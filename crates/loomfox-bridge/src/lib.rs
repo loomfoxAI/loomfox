@@ -261,8 +261,10 @@ impl<E: Env> Service<E> {
         let foxes = company.foxes();
         let name = |id: &str| foxes.iter().find(|fox| fox.id == id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string());
         let live: Vec<loomfox_core::dispatch::Run> = loomfox_core::dispatch::list(&company).into_iter().filter(|run| run.ended.is_none()).collect();
+        // The task file says who made it, and bots can write it: a bot it names is shown,
+        // never "You".
         let made_by = match task.by.as_deref() {
-            None | Some(loomfox_core::fox::GOD) => "You".to_string(),
+            None | Some("") | Some(loomfox_core::fox::GOD) => String::new(),
             Some(bot) => name(bot),
         };
         let short = task.id.clone().unwrap_or(task.key.clone());

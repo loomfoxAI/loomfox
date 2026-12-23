@@ -89,12 +89,10 @@ fn approval_view(key: &str, company_name: &str, open: Option<&Company>, company:
     // ([`loomfox_core::needs::shown_approvals`]), whatever the item's fields now say.
     if loomfox_host::actions::is_command(company, item) {
         let ask = item.access.clone().unwrap_or_default();
-        let task_id = ask.task.clone().or_else(|| item.task.clone());
-        let task = task_id.as_deref().and_then(|id| open.and_then(|open| find_task(open, id))).map(|(_, task)| TaskRef { id: task.id.clone().unwrap_or(task.key.clone()), title: task.title });
-        let steps = match (open, &task) {
-            (Some(open), Some(task)) => task_steps(open, &task.id, 3),
-            _ => Vec::new(),
-        };
+        // Only what the hook recorded: the task it named, by id. Its title and steps live in
+        // files bots can write, so a command card never shows them.
+        let task = ask.task.clone().filter(|id| !id.is_empty()).map(|id| TaskRef { id, title: String::new() });
+        let steps = Vec::new();
         let bot = name_of(&ask.fox);
         let why = [ask.why.trim(), item.summary.trim()].into_iter().find(|why| !why.is_empty()).map(str::to_string).unwrap_or_else(|| {
             // A command request is filed when the agent's own permission settings stop it.
@@ -180,7 +178,11 @@ fn mail_view(key: &str, company_name: &str, open: Option<&Company>, mail: &Mail)
         company: key.to_string(),
         company_name: company_name.to_string(),
         id: mail.id.clone(),
-        from: mail.from_name.clone(),
+        // Named from the run or bot the mail is from, never from the name it gives itself.
+        from: match open {
+            Some(open) if !from_id.is_empty() && from_id != GOD => names(open, std::slice::from_ref(&from_id)).remove(0),
+            _ => mail.from_name.clone(),
+        },
         from_id,
         kind: mail.kind.as_str().to_string(),
         subject: mail.subject.clone(),
@@ -208,11 +210,42 @@ fn sender(company: &Company, handle: &str) -> (String, String) {
 
 /// The channel post that left `mail` (a bot calling you in a channel): its own words are what
 /// the phone shows, not the mail's directions for agents, and its choices are the answers.
+///
+/// Only a post by the bot the mail is from, which rebuilds the mail's whole body exactly as
+/// Loomfox writes it ([`loomfox_core::channel::call_body`]), and only when one post does: none, or
+/// several, leave the mail's own words with no answers to tap.
 fn asking_post(company: &Company, mail: &Mail) -> Option<Post> {
     let name = mail.subject.strip_prefix('#')?;
     let channel = loomfox_core::channel::get(&company.path, name)?;
+    let (bot, _) = sender(company, &mail.from);
+    if bot.is_empty() || bot == GOD {
+        return None;
+    }
     let waiting = [mail.clone()];
-    loomfox_core::channel::posts(&channel).into_iter().rev().find(|post| loomfox_core::channel::asked_mail(&waiting, &channel, post).is_some())
+    let mut matching = loomfox_core::channel::posts(&channel)
+        .into_iter()
+        .filter(|post| post.by == bot && loomfox_core::channel::call_body(&channel.name, post) == mail.body && loomfox_core::channel::asked_mail(&waiting, &channel, post).is_some());
+    let post = matching.next()?;
+    matching.next().is_none().then_some(post)
+}
+
+/// A bot's own words for one line: whitespace collapsed, no control, bidi or zero-width
+/// characters, no curly quotes (the phone quotes them), at most 200 characters.
+pub fn bots_words(text: &str) -> String {
+    let clean: String = text
+        .chars()
+        .map(|c| match c {
+            '“' | '”' => '"',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .filter(|c| !matches!(*c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'))
+        .collect();
+    let words = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    match words.char_indices().nth(200) {
+        Some((at, _)) => format!("{}…", &words[..at]),
+        None => words,
+    }
 }
 
 /// An agent id as people know it ("Claude Code"); empty for none.
@@ -242,7 +275,9 @@ pub fn post_in(company: &Company, channel: &loomfox_core::channel::Channel, post
     } else {
         Vec::new()
     };
-    PostView { called, ..post_view(post) }
+    // A bot's post is named from the bot it says it is by, never from the name it gives.
+    let by_name = if yours || post.by.is_empty() { post.by_name.clone() } else { names(company, std::slice::from_ref(&post.by)).remove(0) };
+    PostView { called, by_name, ..post_view(post) }
 }
 
 /// A channel as the phone lists it: who answers an untagged post, worked out here.
@@ -313,51 +348,53 @@ pub fn find_task(company: &Company, id: &str) -> Option<(Project, loomfox_core::
     })
 }
 
-/// The newest `limit` steps of task `id`, in words, newest first: its activity lines, and the
-/// approvals asked for it that you decided.
+/// The newest `limit` steps of task `id`, in words, newest first, from its activity lines.
+///
+/// Bots can write those lines, so a step never says you did anything: a line by you, by no one
+/// or about no bot reads without a name ("OPN-3 was made"). Decided approvals aren't steps
+/// either: their status is in the company folder too. A bot's own words ride in `words`, apart.
 pub fn task_steps(company: &Company, id: &str, limit: usize) -> Vec<Step> {
-    let who = |by: &str| if by == GOD || by.is_empty() { "You".to_string() } else { names(company, &[by.to_string()]).remove(0) };
+    let named = |who: Option<&str>| match who {
+        None | Some("") | Some(GOD) => None,
+        Some(bot) => Some(names(company, &[bot.to_string()]).remove(0)),
+    };
     let mut steps: Vec<Step> = loomfox_core::activity::recent(&company.path, usize::MAX)
         .into_iter()
         .filter(|event| event.task.as_deref() == Some(id))
         .filter_map(|event| {
-            let by = who(&event.by);
-            let bot = event.fox.as_deref().map(&who).unwrap_or_else(|| by.clone());
-            let detail = event.detail.clone().unwrap_or_default();
-            let text = match event.verb.as_str() {
-                "created" => format!("{by} made {id}"),
-                "started" => format!("{bot} started on {id}"),
-                "review" => format!("{bot} sent {id} for review"),
-                "done" if event.by == GOD => format!("You approved {id}"),
-                "done" => format!("{by} finished {id}"),
-                "todo" => format!("{by} moved {id} back to To do"),
-                "assigned" => format!("{id} went to {bot}"),
-                "edited" => format!("{by} edited {id}"),
-                "asked" if !detail.is_empty() => format!("{bot} asked: {detail}"),
-                "asked" => format!("{bot} asked you something"),
-                "stopped" => format!("{bot} stopped without reporting"),
-                "interrupted" => format!("{bot}'s agent went away mid-work"),
-                "failed" => format!("{bot}'s agent failed"),
-                "discarded" => format!("{by} discarded {id}"),
+            let by = named(Some(&event.by));
+            let bot = named(event.fox.as_deref()).or_else(|| by.clone());
+            let mut words = String::new();
+            let text = match (event.verb.as_str(), &by, &bot) {
+                ("created", Some(by), _) => format!("{by} made {id}"),
+                ("created", None, _) => format!("{id} was made"),
+                ("edited", Some(by), _) => format!("{by} edited {id}"),
+                ("edited", None, _) => format!("{id} was edited"),
+                ("started", _, Some(bot)) => format!("{bot} started on {id}"),
+                ("started", _, None) => format!("{id} was started"),
+                ("review", _, Some(bot)) => format!("{bot} sent {id} for review"),
+                ("review", _, None) => format!("{id} went to review"),
+                ("assigned", _, Some(bot)) => format!("{id} went to {bot}"),
+                ("assigned", _, None) => format!("{id} was assigned"),
+                ("asked", _, Some(bot)) => {
+                    words = bots_words(event.detail.as_deref().unwrap_or_default());
+                    if words.is_empty() { format!("{bot} asked something") } else { format!("{bot} asked") }
+                },
+                ("asked", _, None) => format!("A question came up on {id}"),
+                ("stopped", _, Some(bot)) => format!("{bot} stopped without reporting"),
+                ("interrupted", _, Some(bot)) => format!("{bot}'s agent went away mid-work"),
+                ("failed", _, Some(bot)) => format!("{bot}'s agent failed"),
+                ("stopped", _, None) => format!("{id}'s agent stopped without reporting"),
+                ("interrupted", _, None) => format!("{id}'s agent went away mid-work"),
+                ("failed", _, None) => format!("{id}'s agent failed"),
+                ("done", ..) => format!("{id} moved to Done"),
+                ("todo", ..) => format!("{id} moved back to To do"),
+                ("discarded", ..) => format!("{id} was discarded"),
                 _ => return None,
             };
-            Some(Step { text, at: event.ts })
+            Some(Step { text, at: event.ts, words })
         })
         .collect();
-    for item in loomfox_core::approval::list(&company.path) {
-        let about = item.access.as_ref().and_then(|ask| ask.task.clone()).or_else(|| item.task.clone());
-        if about.as_deref() != Some(id) {
-            continue;
-        }
-        let Some(at) = item.decided_at.clone() else { continue };
-        let what = item.access.as_ref().map(|ask| ask.target.clone()).filter(|target| !target.is_empty()).unwrap_or_else(|| item.title.clone());
-        let text = match item.status {
-            Status::Approved => format!("You approved {what}"),
-            Status::Declined => format!("You declined {what}"),
-            _ => continue,
-        };
-        steps.push(Step { text, at });
-    }
     steps.sort_by_key(|step| std::cmp::Reverse(loomfox_core::time::parse_rfc3339(&step.at).unwrap_or(0)));
     steps.truncate(limit);
     steps

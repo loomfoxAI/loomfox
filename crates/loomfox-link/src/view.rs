@@ -38,11 +38,15 @@ pub struct TaskRef {
     pub title: String,
 }
 
-/// One line of what happened on a task, in words ("You approved the push"), newest first.
+/// One line of what happened on a task, in words ("Mira started on OPN-3"), newest first.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Step {
     pub text: String,
     pub at: String,
+    /// A bot's own words on this step (what it asked), shown apart and quoted as the bot's:
+    /// never part of `text`. Empty for most steps.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub words: String,
 }
 
 /// One thing waiting on you. `company` is the company's key, `company_name` its name. Bots are
@@ -311,7 +315,8 @@ pub struct TaskView {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskDetail {
     pub task: TaskView,
-    /// Who made it: `You`, or a bot's name.
+    /// The bot that made it, by name; empty when the task names no bot (the phone then shows no
+    /// maker: the task file is one bots can write, so it never says "You").
     pub made_by: String,
     pub bots: Vec<TaskBot>,
     /// Newest first.
