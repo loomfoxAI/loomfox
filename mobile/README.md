@@ -15,8 +15,10 @@ Both only show a launch screen for now. The phone link they will use is in
 
 `android/ci/screens.py` opens the Android app in an emulator and walks its v1 screens against a
 made-up computer: pairing (can't reach, expired, paired), Needs you (the list, a command, the risky
-command, the folder, the question), Chats (the company sheet, the list, a DM, a channel post), Tasks
-(the list and a task), task channels, archived channels, Settings and offline. It saves a
+command, the folder, the question), Chats (the company sheet, the list, a DM with
+its proposal card and what a task waits for, a channel post), Tasks (the list and a task), task
+channels, task controls (a tap as the page appears does nothing, the status picker moves a task to
+In review, a task whose words hide a character shows its code and has no Start), archived channels, Settings and offline. It saves a
 screenshot of each screen. CI runs it on every pull request (the "Android (emulator screens)" job in
 `.github/workflows/android-screens.yml`), and the screenshots are the run's `android-screens`
 artifact.

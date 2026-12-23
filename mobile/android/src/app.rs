@@ -667,6 +667,8 @@ impl Root {
             Some("channel-menu")
         } else if self.make.is_some() {
             Some("make-channel")
+        } else if self.task_open.is_some() && self.task_ctl.picked.is_some() {
+            Some("task-status")
         } else {
             None
         };

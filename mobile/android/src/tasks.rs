@@ -326,8 +326,8 @@ impl Root {
                 })
             });
 
-        probe::say_with(|| format!("{} {}", task.id, task.title));
-        probe::say(task.body.trim());
+        probe::say_with(|| format!("{} {}", task.id, loomfox_link::visible::shown(&task.title)));
+        probe::say_with(|| loomfox_link::visible::shown(task.body.trim()));
         let (word, tint) = status_word(&task.status);
         let facts = div()
             .flex()
@@ -339,6 +339,8 @@ impl Root {
                 if controls {
                     div()
                         .id("task-status")
+                        .relative()
+                        .children(probe::target(|| "task-status"))
                         .flex()
                         .items_center()
                         .gap(px(6.))
@@ -487,7 +489,15 @@ impl Root {
                 .disabled(self.task_ctl.acting)
                 .on_click(cx.listener(|this, _, _, cx| this.start_task_work(cx)))
         });
+        let foot = if controls { "Discarding, and approving work that merges, happen on a computer." } else { "Other changes happen on a computer." };
+        probe::say(foot);
         let note = self.task_ctl.note.clone();
+        if let Some((note, _)) = &note {
+            probe::say(note);
+        }
+        if hidden && todo {
+            probe::say("Its words have characters that don’t show as themselves, drawn as their codes above. Start it on your computer.");
+        }
         div()
             .size_full()
             .flex()
@@ -519,11 +529,7 @@ impl Root {
                     })
                     .children(start)
                     .children(note.map(|(note, bad)| div().text_center().text_size(px(14.)).line_height(px(20.)).text_color(color(if bad { style::BAD } else { SOFT })).child(note)))
-                    .child(div().text_center().text_size(px(13.5)).line_height(px(19.)).text_color(color(DIM)).child(if controls {
-                        "Discarding, and approving work that merges, happen on a computer."
-                    } else {
-                        "Other changes happen on a computer."
-                    })),
+                    .child(div().text_center().text_size(px(13.5)).line_height(px(19.)).text_color(color(DIM)).child(foot)),
             )
             .child(make_sheet)
             .child(status_sheet)
@@ -551,6 +557,7 @@ impl Root {
             rows = rows.child(
                 div()
                     .id(SharedString::from(format!("move-{to}")))
+                    .relative()
                     .min_h(px(52.))
                     .px(px(12.))
                     .rounded(px(14.))
@@ -559,7 +566,11 @@ impl Root {
                     .gap(px(14.))
                     .active(|s| s.bg(color(RAISED)))
                     .child(div().size(px(10.)).rounded_full().bg(color(tint)))
-                    .child(div().flex_1().text_size(px(16.)).text_color(color(TEXT)).child(word))
+                    .children(probe::target(|| format!("move-{to}")))
+                    .child({
+                        probe::say(word);
+                        div().flex_1().text_size(px(16.)).text_color(color(TEXT)).child(word)
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.move_task(to, cx))),
             );
         }
