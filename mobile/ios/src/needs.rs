@@ -43,17 +43,25 @@ fn act(hub: &Entity<Hub>, computer: &str, need: &NeedView, act: Act, cx: &mut Ap
         (Act::Approve, NeedView::Command { company, n, hash, .. }) => Request::AllowCommand { company: company.clone(), n: *n, hash: hash.clone() },
         (Act::Decline, NeedView::Command { company, n, .. }) => Request::DeclineCommand { company: company.clone(), n: *n },
         (Act::NotNow, NeedView::Folder { company, n, .. }) => Request::FolderNotNow { company: company.clone(), n: *n },
+        // A bot's question in a channel is answered in its thread, as in the channel itself.
+        (Act::Reply(text), NeedView::Message { company, channel: Some(channel), thread: Some(thread), .. }) => {
+            Request::Post { company: company.clone(), channel: channel.clone(), text: text.clone(), thread: Some(thread.clone()) }
+        },
         (Act::Reply(text), NeedView::Message { company, id, .. }) => Request::Reply { company: company.clone(), mail: id.clone(), text: text.clone() },
         _ => return Task::ready(Err("That can’t be done from a phone.".into())),
     };
     let name = hub.read(cx).computer(computer).map(|each| each.paired.name.clone()).unwrap_or_default();
     let replying = matches!(act, Act::Reply(_));
     let asked = hub.update(cx, |hub, cx| hub.call(computer, request, cx));
-    let (hub, need) = (hub.clone(), need.clone());
+    let (hub, need, computer) = (hub.clone(), need.clone(), computer.to_string());
     cx.spawn(async move |cx| {
         let answer = asked.await.map_err(|why| why.words(&name))?;
-        let line = replying.then(|| serde_json::from_value::<Sent>(answer).ok().map(|sent| sent.line)).flatten();
-        hub.update(cx, |hub, cx| hub.decide(&need, act.word(), cx));
+        let line = replying.then(|| serde_json::from_value::<Sent>(answer.clone()).ok().map(|sent| sent.line)).flatten().or_else(|| {
+            // Answered in the thread: who it went to.
+            let posted = serde_json::from_value::<loomfox_link::view::Posted>(answer).ok()?;
+            Some(format!("Posted in the thread. {} {} it.", style::and_list(&posted.called), if posted.called.len() == 1 { "gets" } else { "get" }))
+        });
+        hub.update(cx, |hub, cx| hub.decide(&computer, &need, act.word(), cx));
         Ok(line)
     })
 }
@@ -120,9 +128,9 @@ impl NeedsPage {
     pub fn status(hub: &Hub) -> (u32, String) {
         let computers = &hub.computers;
         let reached: Vec<_> = computers.iter().filter(|each| each.reach == Reach::Connected).collect();
-        let waiting = hub.needs().iter().filter(|(_, need)| hub.decided(need).is_none()).count();
+        let waiting = hub.needs().iter().filter(|(key, need)| hub.decided(key, need).is_none()).count();
         let companies: std::collections::BTreeSet<String> =
-            hub.needs().iter().filter(|(_, need)| hub.decided(need).is_none()).map(|(key, need)| format!("{key}/{}", need.company())).collect();
+            hub.needs().iter().filter(|(key, need)| hub.decided(key, need).is_none()).map(|(key, need)| format!("{key}/{}", need.company())).collect();
         let all_companies: usize = computers.iter().map(|each| each.companies.len()).sum();
         if computers.is_empty() {
             return (FAINT, "No computer paired".into());
@@ -295,7 +303,7 @@ impl Render for NeedsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hub = self.hub.read(cx);
         let many = hub.computers.len() > 1;
-        let needs: Vec<(String, NeedView)> = hub.needs().into_iter().filter(|(_, need)| hub.decided(need).is_none()).collect();
+        let needs: Vec<(String, NeedView)> = hub.needs().into_iter().filter(|(key, need)| hub.decided(key, need).is_none()).collect();
         let unreachable = !hub.computers.is_empty() && hub.computers.iter().all(|each| matches!(each.reach, Reach::Unreachable | Reach::Refused));
         let refused = hub.computers.iter().find(|each| each.reach == Reach::Refused).map(|each| each.paired.name.clone());
         let page = div().flex().flex_col().min_h(px(600.0)).pb(px(24.0));
@@ -416,7 +424,7 @@ impl NeedDetail {
 
     /// The bar under the page: its buttons, the composer, or what you decided.
     pub fn footer(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let decided = self.hub.read(cx).decided(&self.need).cloned();
+        let decided = self.hub.read(cx).decided(&self.computer, &self.need).cloned();
         let on = self.computer_name(cx);
         let (bot, _) = asker(&self.need);
         let bar = div().flex_none().flex().flex_col().gap(px(10.0)).px(px(16.0)).pt(px(12.0)).pb(px(34.0)).bg(rgb(PAGE));
@@ -588,10 +596,11 @@ impl NeedDetail {
 
 impl Render for NeedDetail {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let decided = self.hub.read(cx).decided(&self.need).cloned();
+        let decided = self.hub.read(cx).decided(&self.computer, &self.need).cloned();
         // Gone from the computer's list without a word from this phone: settled elsewhere.
         let hub = self.hub.read(cx);
-        let still_listed = hub.needs().iter().any(|(_, need)| crate::remote::need_key(need) == crate::remote::need_key(&self.need));
+        let mine = crate::remote::need_key(&self.computer, &self.need);
+        let still_listed = hub.needs().iter().any(|(key, need)| crate::remote::need_key(key, need) == mine);
         let settled_elsewhere = decided.is_none() && !still_listed && hub.computer(&self.computer).is_some_and(|each| each.reach == Reach::Connected);
         let on = self.computer_name(cx);
         let (bot, _) = asker(&self.need);

@@ -20,7 +20,6 @@ use loomfox_bridge::{NoEnv, store};
 use loomfox_core::approval::{self, AccessRequest, NewAccessRequest};
 use loomfox_core::channel::{self, NewChannel, Post};
 use loomfox_core::fox::GOD;
-use loomfox_core::mail::{self, Mailbox};
 use loomfox_core::task::{self, NewTask, TaskStatus};
 use loomfox_core::workflow_chat::{self, Turn};
 
@@ -168,7 +167,6 @@ fn build(root: &Path) {
     let shortlist = make(&forge, "Shortlist ten repos", "", "mira", TaskStatus::Done);
     let shop = project(&ks, "shop");
     let storefront = make(&shop, "Redo the storefront hero", "", "nadia", TaskStatus::Doing);
-    let co = |task: &task::Task| task.id.clone().unwrap_or_default();
     event(&oc, "created", &checklist, GOD, 60);
     event(&oc, "started", &checklist, GOD, 50);
     event(&oc, "started", &biome, GOD, 40);
@@ -192,23 +190,19 @@ fn build(root: &Path) {
         channel::append_to(&general, &post).unwrap();
     }
     let contribution = channel::create(&oc, &NewChannel { name: "contribution".into(), members: vec!["theo".into(), "reed".into()], ..NewChannel::default() }).unwrap();
-    // Theo's question, with the answers it offers: it waits in Needs you.
-    let ask = Post { choices: vec!["Add the test first".into(), "Open the PR now, test later".into()], mentions: vec![GOD.into()], ..bot_post("theo", "Theo", "Should I add a regression test before I open the PR?\n\nMy fix for biome#7814 passes the formatter tests. A regression test would take about 20 more minutes.", None, 20) };
     channel::append_to(&contribution, &bot_post("theo", "Theo", "biome#7814 first, unless you say otherwise.", None, 25)).unwrap();
-    channel::append_to(&contribution, &ask).unwrap();
-    mail::post(&oc, &Mailbox::God, mail::NewMail {
-        from: "worker:theo".into(),
-        from_name: "Theo".into(),
-        to: GOD.into(),
-        kind: mail::Kind::Question,
-        subject: "#contribution".into(),
-        // As Loomfox words a bot calling you in a channel.
-        body: format!("Theo in #contribution:\n\n{}\n\nAnswers offered: {}\n\nAnswer in the channel: loomfox channel post contribution --thread {} --body \"…\"", ask.text, ask.choices.join(" · "), ask.id),
-        reply_to: None,
-        task: Some(co(&biome)),
-        interrupt: false,
-        about: None,
-    })
+    // Theo's question from his run, with the answers it offers: it waits in Needs you.
+    let theo = loomfox_core::dispatch::start(&oc, loomfox_core::dispatch::NewRun { project: &forge, task: biome.id.clone(), worker: Some("theo".into()), by: Some(GOD.into()), goal: None, channel: None, agent: "codex".into(), session_id: "theo-1".into(), session_file: forge.path.join("sessions/theo.jsonl") }).unwrap();
+    let company_oc = loomfox_core::Company::open(&oc).unwrap();
+    channel::ask(
+        &company_oc,
+        &contribution,
+        &loomfox_core::orchestrate::Sender::Run(Box::new(theo)),
+        "Should I add a regression test before I open the PR?\n\nMy fix for biome#7814 passes the formatter tests. A regression test would take about 20 more minutes.",
+        None,
+        &["Add the test first".into(), "Open the PR now, test later".into()],
+        &[],
+    )
     .unwrap();
     let taskch = channel::create_for_task(&oc, &checklist, "forge", None, &["mira".into(), "reed".into()]).unwrap();
     for post in [

@@ -70,14 +70,16 @@ pub struct Hub {
     _poll: Task<()>,
 }
 
-/// A need's key, the same across polls: its kind, company and number or id.
-pub fn need_key(need: &NeedView) -> String {
-    match need {
+/// A need's key, the same across polls: the computer it is on (two computers may each have a
+/// company `me/oc` with a command #1), its kind, company and number or id.
+pub fn need_key(computer: &str, need: &NeedView) -> String {
+    let item = match need {
         NeedView::Command { company, n, .. } => format!("command:{company}:{n}"),
         NeedView::Folder { company, n, .. } => format!("folder:{company}:{n}"),
         NeedView::Message { company, id, .. } => format!("mail:{company}:{id}"),
         NeedView::OnMac { company, n, what, from_id, .. } => format!("mac:{company}:{what}:{n}:{from_id}"),
-    }
+    };
+    format!("{computer}|{item}")
 }
 
 impl Hub {
@@ -178,12 +180,12 @@ impl Hub {
         all
     }
 
-    pub fn decided(&self, need: &NeedView) -> Option<&Decision> {
-        self.decided.get(&need_key(need))
+    pub fn decided(&self, computer: &str, need: &NeedView) -> Option<&Decision> {
+        self.decided.get(&need_key(computer, need))
     }
 
-    pub fn decide(&mut self, need: &NeedView, word: &'static str, cx: &mut Context<Self>) {
-        self.decided.insert(need_key(need), Decision { word, at: crate::style::clock_at(crate::style::now()) });
+    pub fn decide(&mut self, computer: &str, need: &NeedView, word: &'static str, cx: &mut Context<Self>) {
+        self.decided.insert(need_key(computer, need), Decision { word, at: crate::style::clock_at(crate::style::now()) });
         cx.notify();
     }
 
