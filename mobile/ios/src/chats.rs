@@ -657,7 +657,7 @@ impl Thread {
         }
         let card_id = card_key(ix, at);
         // Appeared, moved, or drew anything different: presses wait from now.
-        let drawn = fingerprint(&proposal);
+        let drawn = proposal.drawn();
         if self.placed.get(&card_id).map(|(was, _)| was) != Some(&drawn) {
             self.placed.insert(card_id.clone(), (drawn, Instant::now()));
         }
@@ -1144,17 +1144,6 @@ impl Render for Thread {
 /// the phone checks its title too.
 fn hidden(task: &ProposedTask) -> bool {
     task.hidden || style::hides_anything(&task.title) || style::hides_anything(&task.brief)
-}
-
-/// Everything a proposal card draws, so its settle timer restarts whenever any of it changes:
-/// made or not, and each task's id, title, brief, bot, project, line and whether it may start.
-fn fingerprint(proposal: &ProposalView) -> String {
-    let tasks: Vec<_> = proposal
-        .tasks
-        .iter()
-        .map(|task| (&task.id, &task.title, &task.brief, &task.assignee, &task.assignee_name, &task.project, &task.line, task.can_start, task.hidden))
-        .collect();
-    serde_json::to_string(&(proposal.made, &proposal.error, tasks)).unwrap_or_default()
 }
 
 /// A proposal card's key: its answer's place in the conversation and its time.

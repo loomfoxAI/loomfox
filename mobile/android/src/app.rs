@@ -385,7 +385,7 @@ impl Root {
     /// The key a card settles under: its need key and everything it draws, so the wait starts
     /// again whenever anything on the card changes, not only when it moves.
     pub fn settle_key(&self, computer: usize, need: &NeedView) -> String {
-        format!("{}#{}", self.need_key(computer, need), serde_json::to_string(need).unwrap_or_default())
+        format!("{}#{}", self.need_key(computer, need), need.drawn())
     }
 
     /// Whether the card under `key` (a [`Root::settle_key`]) has stayed put and unchanged long

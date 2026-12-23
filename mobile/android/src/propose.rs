@@ -128,7 +128,7 @@ impl Root {
         }
         let card_id = card_key(bot, ix, at);
         // Appeared, moved, or drew anything different: presses wait from now.
-        let drawn = fingerprint(proposal);
+        let drawn = proposal.drawn();
         if self.propose.placed.get(&card_id).map(|(was, _)| was) != Some(&drawn) {
             self.propose.placed.insert(card_id.clone(), (drawn, Instant::now()));
         }
@@ -276,17 +276,6 @@ impl Root {
 /// Whether a task's words hold anything that doesn't print as itself; missing reads as hidden.
 fn hidden(task: &ProposedTask) -> bool {
     task.hidden || loomfox_link::visible::hides_anything(&task.title) || loomfox_link::visible::hides_anything(&task.brief)
-}
-
-/// Everything a proposal card draws, so its settle timer restarts whenever any of it changes:
-/// made or not, and each task's id, title, brief, bot, project, line and whether it may start.
-fn fingerprint(proposal: &ProposalView) -> String {
-    let tasks: Vec<_> = proposal
-        .tasks
-        .iter()
-        .map(|task| (&task.id, &task.title, &task.brief, &task.assignee, &task.assignee_name, &task.project, &task.line, task.can_start, task.hidden))
-        .collect();
-    serde_json::to_string(&(proposal.made, &proposal.error, tasks)).unwrap_or_default()
 }
 
 /// "In To do" → "in To do".

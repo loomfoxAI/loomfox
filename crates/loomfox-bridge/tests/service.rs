@@ -658,21 +658,37 @@ fn the_phone_moves_a_task_only_from_what_it_saw_and_starts_one_through_the_macs_
     let project = company.projects().into_iter().find(|project| project.id == "shop").unwrap();
     let task = loomfox_core::task::create(&project, &loomfox_core::task::NewTask { title: "Ship it".into(), body: "Today.".into(), fox: Some("mira".into()), ..Default::default() }).unwrap();
     let id = task.id.clone().unwrap();
-    // Start: refused when what the phone saw changed, and without a host here.
-    assert!(service.start_work(CO, &id, "mira", "Ship it later", "Today.").unwrap_err().contains("changed"));
-    assert!(service.start_work(CO, &id, "nadia", "Ship it", "Today.").is_err(), "another bot");
-    assert!(service.start_work(CO, &id, "mira", "Ship it", "Today.").is_err(), "no host here");
-    let now = service.task(CO, &id).unwrap().task.status;
+    // Start: refused when what the phone saw changed (words, bot or project), and without a
+    // host here.
+    assert!(service.start_work(CO, &id, "mira", "Ship it later", "Today.", "shop").unwrap_err().contains("changed"));
+    assert!(service.start_work(CO, &id, "nadia", "Ship it", "Today.", "shop").is_err(), "another bot");
+    assert!(service.start_work(CO, &id, "mira", "Ship it", "Today.", "elsewhere").unwrap_err().contains("changed"), "another project");
+    assert!(service.start_work(CO, &id, "mira", "Ship it", "Today.", "").unwrap_err().contains("changed"), "an older phone");
+    assert!(service.start_work(CO, &id, "mira", "Ship it", "Today.", "shop").is_err(), "no host here");
+    let page = service.task(CO, &id).unwrap().task;
+    let now = page.status.clone();
+    let shown = loomfox_link::view::ShownTask::from(&page);
+    // A move is refused unless the page it was made from still says the same.
+    let others = [
+        loomfox_link::view::ShownTask { title: "Ship it later".into(), ..shown.clone() },
+        loomfox_link::view::ShownTask { brief: "Tomorrow.".into(), ..shown.clone() },
+        loomfox_link::view::ShownTask { assignee: "nadia".into(), ..shown.clone() },
+        loomfox_link::view::ShownTask { project: "elsewhere".into(), ..shown.clone() },
+        loomfox_link::view::ShownTask::default(),
+    ];
+    for other in others {
+        assert!(service.set_task_status(CO, &id, &now, "review", &other).unwrap_err().contains("changed"), "{other:?}");
+    }
     // Moves from the status it showed; a stale one is refused.
-    let moved = service.set_task_status(CO, &id, &now, "review").unwrap();
+    let moved = service.set_task_status(CO, &id, &now, "review", &shown).unwrap();
     assert_eq!(moved.status, "review");
-    assert!(service.set_task_status(CO, &id, &now, "doing").is_err(), "it moved on since");
-    assert!(service.set_task_status(CO, &id, "review", "discarded").is_err(), "discard on the computer");
-    assert!(service.set_task_status(CO, &id, "review", "someday").is_err());
-    assert_eq!(service.set_task_status(CO, &id, "review", "done").unwrap().status, "done");
-    assert_eq!(service.set_task_status(CO, &id, "done", "todo").unwrap().status, "todo");
+    assert!(service.set_task_status(CO, &id, &now, "doing", &shown).is_err(), "it moved on since");
+    assert!(service.set_task_status(CO, &id, "review", "discarded", &shown).is_err(), "discard on the computer");
+    assert!(service.set_task_status(CO, &id, "review", "someday", &shown).is_err());
+    assert_eq!(service.set_task_status(CO, &id, "review", "done", &shown).unwrap().status, "done");
+    assert_eq!(service.set_task_status(CO, &id, "done", "todo", &shown).unwrap().status, "todo");
     // A brief with a bidi override isn't started from a phone, whatever it says.
     let hidden = loomfox_core::task::create(&project, &loomfox_core::task::NewTask { title: "Tidy".into(), body: "Do it\u{202E}tsuj".into(), fox: Some("mira".into()), ..Default::default() }).unwrap();
     let hidden_id = hidden.id.clone().unwrap();
-    assert!(service.start_work(CO, &hidden_id, "mira", "Tidy", "Do it\u{202E}tsuj").unwrap_err().contains("don't show"));
+    assert!(service.start_work(CO, &hidden_id, "mira", "Tidy", "Do it\u{202E}tsuj", "shop").unwrap_err().contains("don't show"));
 }

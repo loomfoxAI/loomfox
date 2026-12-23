@@ -3,7 +3,7 @@
 //! `v1-tasks-2-detail` and `v1-taskch-1-make` to `v1-taskch-7-delete`. Read only, beside the
 //! channel: other changes happen on a computer.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{AnyElement, App, Context, Entity, FontWeight, Render, SharedString, Subscription, Task, WeakEntity, Window, div, prelude::*, px, rgb};
 use loomfox_link::proto::Request;
@@ -19,6 +19,10 @@ use crate::style::{self, ATTENTION, BAD, CARD_EDGE, DOING, DONE, FAINT, MUTED, R
 use crate::ui::input::{InputEvent, TextInput};
 
 const POLL: Duration = Duration::from_secs(3);
+/// How long the task page must stay unchanged before its status picker or Start takes a tap.
+const SETTLE: Duration = Duration::from_millis(500);
+/// The first revision that checks a move or a Start against the page the phone drew.
+const CHECKS_SHOWN: u32 = 4;
 
 /// A status as a pill (`.st`).
 pub fn status_pill(status: &str) -> gpui::Div {
@@ -218,6 +222,9 @@ pub struct TaskPage {
     /// A move or a Start under way, and what came of the last one.
     acting: bool,
     note: Option<String>,
+    /// What the page drew ([`TaskDetail::drawn`]) and since when: a tap counts only once it has
+    /// stayed the same for [`SETTLE`].
+    drawn: Option<(String, Instant)>,
     _poll: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -237,7 +244,7 @@ impl TaskPage {
                 cx.background_executor().timer(POLL).await;
             }
         });
-        Self { hub, stack, computer, company, id, bots, detail: None, error: None, making: false, name, busy: false, sheet_error: None, moving: false, acting: false, note: None, _poll: poll, _subscriptions: subscriptions }
+        Self { hub, stack, computer, company, id, bots, detail: None, error: None, making: false, name, busy: false, sheet_error: None, moving: false, acting: false, note: None, drawn: None, _poll: poll, _subscriptions: subscriptions }
     }
 
     fn computer_name(&self, cx: &App) -> String {
@@ -252,6 +259,7 @@ impl TaskPage {
             this.update(cx, |this, cx| {
                 match detail {
                     Ok(detail) if this.detail.as_ref() != Some(&detail) => {
+                        this.drawn = Some((detail.drawn(), Instant::now()));
                         this.detail = Some(detail);
                         this.error = None;
                         cx.notify();
@@ -317,33 +325,49 @@ impl TaskPage {
         .detach();
     }
 
-    /// Whether the computer takes moves and Start from a phone (revision 3).
+    /// Whether the computer takes moves and Start from a phone, checked against the page the
+    /// phone drew (revision 4).
     fn can_change(&self, cx: &App) -> bool {
-        self.hub.read(cx).computer(&self.computer).and_then(|each| each.revision).is_some_and(|revision| revision >= 3)
+        self.hub.read(cx).computer(&self.computer).and_then(|each| each.revision).is_some_and(|revision| revision >= CHECKS_SHOWN)
+    }
+
+    /// Whether the page has stayed the same long enough to take a move or a Start: a tap that
+    /// lands just as it changed was meant for what was there before.
+    fn settled(&self) -> bool {
+        match (&self.detail, &self.drawn) {
+            (Some(detail), Some((drawn, since))) => *drawn == detail.drawn() && since.elapsed() >= SETTLE,
+            _ => false,
+        }
     }
 
     /// Moves the task from the status shown to `to`, through the computer's checks.
     fn move_to(&mut self, to: &'static str, cx: &mut Context<Self>) {
-        let Some(detail) = &self.detail else { return };
-        if self.acting {
+        if self.acting || !self.settled() {
             return;
         }
+        let Some(detail) = &self.detail else { return };
         let from = detail.task.status.clone();
+        let shown = loomfox_link::view::ShownTask::from(&detail.task);
         self.acting = true;
         self.moving = false;
         self.note = None;
         cx.notify();
         let computer = self.computer_name(cx);
-        let moved = self.hub.update(cx, |hub, cx| hub.call(&self.computer, Request::SetTaskStatus { company: self.company.clone(), task: self.id.clone(), from, to: to.into() }, cx));
+        let moved = self.hub.update(cx, |hub, cx| hub.call(&self.computer, Request::SetTaskStatus { company: self.company.clone(), task: self.id.clone(), from, to: to.into(), shown }, cx));
         cx.spawn(async move |this, cx| {
             let moved = moved.await;
-            this.update(cx, |this, cx| {
-                this.acting = false;
+            // The page stays pressed until it has been read again, so a second tap can't act
+            // on what the move left behind.
+            let Ok(refreshed) = this.update(cx, |this, cx| {
                 this.note = Some(match moved {
                     Ok(_) => format!("Moved to {}.", status_name(to)),
                     Err(why) => why.words(&computer),
                 });
-                this.refresh(cx).detach();
+                this.refresh(cx)
+            }) else { return };
+            refreshed.await;
+            this.update(cx, |this, cx| {
+                this.acting = false;
                 cx.notify();
             })
             .ok();
@@ -353,27 +377,30 @@ impl TaskPage {
 
     /// Start: its bot's run on it, with the computer's checks (paused, budget, folder access).
     fn start(&mut self, cx: &mut Context<Self>) {
-        let Some(detail) = &self.detail else { return };
-        let Some(bot) = detail.task.bot_id.clone() else { return };
-        if self.acting {
+        if self.acting || !self.settled() {
             return;
         }
-        let (title, body) = (detail.task.title.clone(), detail.task.body.clone());
+        let Some(detail) = &self.detail else { return };
+        let Some(bot) = detail.task.bot_id.clone() else { return };
+        let (title, body, project) = (detail.task.title.clone(), detail.task.body.clone(), detail.task.project.clone());
         let name = detail.task.bot.clone().unwrap_or_default();
         self.acting = true;
         self.note = None;
         cx.notify();
         let computer = self.computer_name(cx);
-        let started = self.hub.update(cx, |hub, cx| hub.call(&self.computer, Request::StartWork { company: self.company.clone(), task: self.id.clone(), bot, title, body }, cx));
+        let started = self.hub.update(cx, |hub, cx| hub.call(&self.computer, Request::StartWork { company: self.company.clone(), task: self.id.clone(), bot, title, body, project }, cx));
         cx.spawn(async move |this, cx| {
             let started = started.await;
-            this.update(cx, |this, cx| {
-                this.acting = false;
+            let Ok(refreshed) = this.update(cx, |this, cx| {
                 this.note = Some(match started {
                     Ok(_) => format!("{name} started on it."),
                     Err(why) => format!("{name} didn’t start: {}", why.words(&computer)),
                 });
-                this.refresh(cx).detach();
+                this.refresh(cx)
+            }) else { return };
+            refreshed.await;
+            this.update(cx, |this, cx| {
+                this.acting = false;
                 cx.notify();
             })
             .ok();
@@ -591,8 +618,10 @@ impl Render for TaskPage {
                 .child(status_pill(&task.status))
                 .child(icon(icons::CHEVRON_DOWN).size(px(14.0)).text_color(rgb(FAINT)))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.moving = true;
-                    cx.notify();
+                    if this.settled() && !this.acting {
+                        this.moving = true;
+                        cx.notify();
+                    }
                 }))
                 .into_any_element()
         } else {

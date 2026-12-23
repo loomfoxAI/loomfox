@@ -125,11 +125,29 @@ pub enum Request {
         shown: crate::view::ShownTask,
     },
     /// Moves task `task` from `from` (the status the phone showed: todo, doing, review, done)
-    /// to `to`, as the Mac's status picker does. Since 3.
-    SetTaskStatus { company: String, task: String, from: String, to: String },
+    /// to `to`, as the Mac's status picker does. Since 3. `shown` is the page as the phone drew
+    /// it (since 4: title, body as `brief`, bot id as `assignee`, project): refused unless the
+    /// task still says the same.
+    SetTaskStatus {
+        company: String,
+        task: String,
+        from: String,
+        to: String,
+        #[serde(default)]
+        shown: crate::view::ShownTask,
+    },
     /// Starts To do task `task` on bot `bot`, while it still says `title` and `body` (what the
-    /// phone showed), as Start on the Mac's task page does. Since 3.
-    StartWork { company: String, task: String, bot: String, title: String, body: String },
+    /// phone showed), as Start on the Mac's task page does. Since 3. `project` (since 4) is the
+    /// project the page showed: refused unless the task is still in it.
+    StartWork {
+        company: String,
+        task: String,
+        bot: String,
+        title: String,
+        body: String,
+        #[serde(default)]
+        project: String,
+    },
     /// This phone's Apple push token (hex), or null when alerts are off. The computer keeps it
     /// for Loomfox Cloud, which sends only "Mira needs you". Since 3.
     Alerts { token: Option<String> },

@@ -858,5 +858,5 @@ fn step_row(mark: &'static [u8], tint: u32, text: &str, current: bool) -> gpui::
 /// The key a card settles under: its need key and everything it draws, so the wait starts
 /// again whenever anything on the card changes, not only when it moves.
 fn settle_key(computer: &str, need: &NeedView) -> String {
-    format!("{}#{}", crate::remote::need_key(computer, need), serde_json::to_string(need).unwrap_or_default())
+    format!("{}#{}", crate::remote::need_key(computer, need), need.drawn())
 }
