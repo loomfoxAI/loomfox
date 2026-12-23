@@ -235,13 +235,13 @@ impl<E: Env> Service<E> {
     }
 
     /// Starts task `id`, made from a proposal in bot `fox`'s DM, the way Start on the Mac's card
-    /// does: checked, then through the guarded start, and kept in the same ledger. `title` and
-    /// `brief` are what the phone's row showed: refused unless the card says the same.
-    pub fn start_task(&self, company: &str, fox: &str, id: &str, title: &str, brief: &str) -> Result<(), String> {
+    /// does: checked, then through the guarded start, and kept in the same ledger. `shown` is the
+    /// phone's row: refused unless the card shows the same title, brief, bot and project.
+    pub fn start_task(&self, company: &str, fox: &str, id: &str, shown: &loomfox_link::view::ShownTask) -> Result<(), String> {
         let company = self.company(company)?;
         let (dir, ledger) = propose::ledger(&company, fox);
         let dir = dir.ok_or("Loomfox has no state folder here.")?;
-        let (made, project, task) = propose::check(&company, &dir, &ledger, fox, id, (title, brief))?;
+        let (made, project, task) = propose::check(&company, &dir, &ledger, fox, id, shown)?;
         let shown = ledger.shown(&made);
         let approved = loomfox_core::chat_actions::snapshot(&shown.0, &shown.1);
         // You asked for it: you are who started it; the task's origin stays the bot.

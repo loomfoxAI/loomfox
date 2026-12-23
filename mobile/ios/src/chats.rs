@@ -426,8 +426,9 @@ pub struct Thread {
     /// A proposal's press under way (its card, or a task id), and why the last failed. Kept
     /// until the conversation has been read again after the press.
     pressing: Option<String>,
-    /// Each proposal card on screen (by place and time), whether it was made, and since when.
-    placed: HashMap<String, (bool, Instant)>,
+    /// Each proposal card on screen (by place and time), the fingerprint of what it drew, and
+    /// since when it has been so.
+    placed: HashMap<String, (String, Instant)>,
     card_error: Option<(String, String)>,
     sent_line: Option<String>,
     error: Option<String>,
@@ -655,9 +656,10 @@ impl Thread {
             return div().into_any_element();
         }
         let card_id = card_key(ix, at);
-        // Appeared, moved, or turned from proposed to made: presses wait from now.
-        if self.placed.get(&card_id).map(|(made, _)| *made) != Some(proposal.made) {
-            self.placed.insert(card_id.clone(), (proposal.made, Instant::now()));
+        // Appeared, moved, or drew anything different: presses wait from now.
+        let drawn = fingerprint(&proposal);
+        if self.placed.get(&card_id).map(|(was, _)| was) != Some(&drawn) {
+            self.placed.insert(card_id.clone(), (drawn, Instant::now()));
         }
         // Only a computer that checks what was shown is offered Make and Start.
         let computer = self.hub.read(cx).computer(&self.computer);
@@ -711,7 +713,7 @@ impl Thread {
                     .when(checks && task.can_start && !hidden(task), |this| {
                         let id = task.id.clone().unwrap_or_default();
                         let card = card_id.clone();
-                        let request = Request::StartTask { company: self.company.clone(), bot: fox.clone(), task: id.clone(), title: task.title.clone(), brief: task.brief.clone() };
+                        let request = Request::StartTask { company: self.company.clone(), bot: fox.clone(), task: id.clone(), shown: ShownTask::from(task) };
                         this.child(
                             small_button(format!("start-{id}"), if starting { "Starting" } else { "Start" })
                                 .on_click(cx.listener(move |this, _, _, cx| this.press(&card, id.clone(), vec![request.clone()], cx))),
@@ -749,7 +751,7 @@ impl Thread {
             if startable.len() > 1 {
                 let requests: Vec<Request> = startable
                     .iter()
-                    .map(|task| Request::StartTask { company: self.company.clone(), bot: fox.clone(), task: task.id.clone().unwrap_or_default(), title: task.title.clone(), brief: task.brief.clone() })
+                    .map(|task| Request::StartTask { company: self.company.clone(), bot: fox.clone(), task: task.id.clone().unwrap_or_default(), shown: ShownTask::from(task) })
                     .collect();
                 let key = card_id.clone();
                 let label = if startable.len() == 2 { "Start both".to_string() } else { format!("Start all {}", startable.len()) };
@@ -1142,6 +1144,17 @@ impl Render for Thread {
 /// the phone checks its title too.
 fn hidden(task: &ProposedTask) -> bool {
     task.hidden || style::hides_anything(&task.title) || style::hides_anything(&task.brief)
+}
+
+/// Everything a proposal card draws, so its settle timer restarts whenever any of it changes:
+/// made or not, and each task's id, title, brief, bot, project, line and whether it may start.
+fn fingerprint(proposal: &ProposalView) -> String {
+    let tasks: Vec<_> = proposal
+        .tasks
+        .iter()
+        .map(|task| (&task.id, &task.title, &task.brief, &task.assignee, &task.assignee_name, &task.project, &task.line, task.can_start, task.hidden))
+        .collect();
+    serde_json::to_string(&(proposal.made, &proposal.error, tasks)).unwrap_or_default()
 }
 
 /// A proposal card's key: its answer's place in the conversation and its time.

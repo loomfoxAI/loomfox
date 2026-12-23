@@ -38,8 +38,8 @@ pub struct Propose {
     pub error: Option<(String, String)>,
     /// Cards put away with Not now, kept between launches.
     pub aside: Option<HashSet<String>>,
-    /// Each card on screen, whether it was made, and since when it has been so.
-    pub placed: HashMap<String, (bool, Instant)>,
+    /// Each card on screen, the fingerprint of what it drew, and since when it has been so.
+    pub placed: HashMap<String, (String, Instant)>,
 }
 
 /// A card's key: the bot, its answer's place in the conversation, and its time.
@@ -127,9 +127,10 @@ impl Root {
             return None;
         }
         let card_id = card_key(bot, ix, at);
-        // Appeared, moved, or turned from proposed to made: presses wait from now.
-        if self.propose.placed.get(&card_id).map(|(made, _)| *made) != Some(proposal.made) {
-            self.propose.placed.insert(card_id.clone(), (proposal.made, Instant::now()));
+        // Appeared, moved, or drew anything different: presses wait from now.
+        let drawn = fingerprint(proposal);
+        if self.propose.placed.get(&card_id).map(|(was, _)| was) != Some(&drawn) {
+            self.propose.placed.insert(card_id.clone(), (drawn, Instant::now()));
         }
         // Only a computer that checks what was shown is offered Make and Start.
         let revision = self.computers.iter().find(|computer| computer.mac.computer.key == picked.computer).and_then(|computer| computer.revision);
@@ -167,7 +168,7 @@ impl Root {
             let start = (checks && task.can_start && !hidden(task)).then(|| {
                 let id = task.id.clone().unwrap_or_default();
                 let (company, bot, card) = (company.clone(), bot.to_string(), card_id.clone());
-                let request = Request::StartTask { company, bot, task: id.clone(), title: task.title.clone(), brief: task.brief.clone() };
+                let request = Request::StartTask { company, bot, task: id.clone(), shown: ShownTask::from(task) };
                 style::small(gpui::SharedString::from(format!("start-{id}")), if starting { "Starting" } else { "Start" }, false)
                     .disabled(pressing.is_some())
                     .on_click(cx.listener(move |this, _, _, cx| this.press(&card, id.clone(), vec![request.clone()], cx)))
@@ -247,7 +248,7 @@ impl Root {
                 };
                 let requests: Vec<Request> = startable
                     .iter()
-                    .map(|task| Request::StartTask { company: company.clone(), bot: bot.to_string(), task: task.id.clone().unwrap_or_default(), title: task.title.clone(), brief: task.brief.clone() })
+                    .map(|task| Request::StartTask { company: company.clone(), bot: bot.to_string(), task: task.id.clone().unwrap_or_default(), shown: ShownTask::from(*task) })
                     .collect();
                 let key = card_id.clone();
                 card = card.child(div().flex().px(px(14.)).py(px(12.)).child(style::small(gpui::SharedString::from(format!("start-all-{card_id}")), label, true).disabled(pressing.is_some()).on_click(cx.listener(
@@ -275,6 +276,17 @@ impl Root {
 /// Whether a task's words hold anything that doesn't print as itself; missing reads as hidden.
 fn hidden(task: &ProposedTask) -> bool {
     task.hidden || loomfox_link::visible::hides_anything(&task.title) || loomfox_link::visible::hides_anything(&task.brief)
+}
+
+/// Everything a proposal card draws, so its settle timer restarts whenever any of it changes:
+/// made or not, and each task's id, title, brief, bot, project, line and whether it may start.
+fn fingerprint(proposal: &ProposalView) -> String {
+    let tasks: Vec<_> = proposal
+        .tasks
+        .iter()
+        .map(|task| (&task.id, &task.title, &task.brief, &task.assignee, &task.assignee_name, &task.project, &task.line, task.can_start, task.hidden))
+        .collect();
+    serde_json::to_string(&(proposal.made, &proposal.error, tasks)).unwrap_or_default()
 }
 
 /// "In To do" → "in To do".

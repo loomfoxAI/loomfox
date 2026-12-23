@@ -115,16 +115,14 @@ pub enum Request {
         shown: Vec<crate::view::ShownTask>,
     },
     /// Starts task `task`, made from a proposal in bot `bot`'s DM, through the same checks as
-    /// Start on the Mac. Since 3. `title` and `brief` are what its row showed (since 4): refused
-    /// unless the card would show the same.
+    /// Start on the Mac. Since 3. `shown` is its row as the phone drew it (since 4): refused
+    /// unless the card would show the same title, brief, bot and project.
     StartTask {
         company: String,
         bot: String,
         task: String,
         #[serde(default)]
-        title: String,
-        #[serde(default)]
-        brief: String,
+        shown: crate::view::ShownTask,
     },
     /// Moves task `task` from `from` (the status the phone showed: todo, doing, review, done)
     /// to `to`, as the Mac's status picker does. Since 3.
@@ -219,7 +217,7 @@ mod tests {
         assert!(read_call(br#"{"id":4,"request":{"op":"sign_out","key":"someone else"}}"#).1.is_err(), "sign_out names no other phone");
         assert_eq!(
             read_call(br#"{"id":5,"request":{"op":"start_task","company":"me/co","bot":"mira","task":"OPN-7"}}"#),
-            (5, Ok(Request::StartTask { company: "me/co".into(), bot: "mira".into(), task: "OPN-7".into(), title: String::new(), brief: String::new() })),
+            (5, Ok(Request::StartTask { company: "me/co".into(), bot: "mira".into(), task: "OPN-7".into(), shown: Default::default() })),
             "an older phone's Start reads, with nothing shown: the computer refuses it"
         );
         let make = read_call(br#"{"id":6,"request":{"op":"make_tasks","company":"me/co","bot":"mira","turn":"t","shown":[{"title":"A","brief":"B","assignee":"mira","project":"shop"}]}}"#).1.unwrap();

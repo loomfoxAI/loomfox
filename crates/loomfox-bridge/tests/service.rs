@@ -485,7 +485,7 @@ fn a_bots_proposed_tasks_show_under_its_answer_are_made_and_refuse_to_start_with
     let proposed = card(&service);
     assert!(!proposed.made);
     assert_eq!(proposed.tasks.iter().map(|task| (task.title.as_str(), task.assignee_name.as_str())).collect::<Vec<_>>(), vec![("Check CLA status", "Mira"), ("Draft a note for repos that need a CLA", "Nadia")]);
-    assert!(service.start_task(CO, "mira", "SHOP-1", "Check CLA status", "").is_err(), "nothing to start before Make");
+    assert!(service.start_task(CO, "mira", "SHOP-1", &shown_of(&proposed)[0]).is_err(), "nothing to start before Make");
 
     let shown = shown_of(&proposed);
     service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z", &shown).unwrap();
@@ -499,7 +499,7 @@ fn a_bots_proposed_tasks_show_under_its_answer_are_made_and_refuse_to_start_with
     // card says why, and Start stays, as on the Mac's card, to press again once it can.
     no_agents(&f.root);
     let id = made.tasks[0].id.clone().unwrap();
-    let why = service.start_task(CO, "mira", &id, &made.tasks[0].title, &made.tasks[0].brief).unwrap_err();
+    let why = service.start_task(CO, "mira", &id, &(&made.tasks[0]).into()).unwrap_err();
     assert!(why.contains("No agent is installed"), "{why}");
     let after = card(&service);
     assert!(after.tasks[0].line.starts_with("Didn't start: ") && after.tasks[0].can_start && after.tasks[1].can_start, "{after:?}");
@@ -527,6 +527,7 @@ fn dm_with(f: &Fixture, fox: &str, answers: &[serde_json::Value]) {
 
 #[test]
 fn make_and_start_act_only_on_what_the_phone_showed() {
+    use loomfox_link::view::ShownTask;
     let f = fixture();
     let service = Service::new(&f.root, NoHost);
     dm_with(&f, "mira", &[serde_json::json!({
@@ -547,9 +548,18 @@ fn make_and_start_act_only_on_what_the_phone_showed() {
     let made = service.dm(CO, "mira", 50).unwrap().last().unwrap().proposal.clone().unwrap();
     let task = &made.tasks[0];
     let id = task.id.clone().unwrap();
-    // Start with words the row didn't show is refused before anything else is tried.
-    for (title, brief) in [("Check CLA status", "Delete the repos."), ("Something else", task.brief.as_str()), ("", "")] {
-        assert!(service.start_task(CO, "mira", &id, title, brief).unwrap_err().contains("changed since"), "{title:?} {brief:?}");
+    // Start with a row the card doesn't show (other words, another bot or project, or nothing)
+    // is refused before anything else is tried.
+    let row = ShownTask::from(task);
+    let others = [
+        ShownTask { brief: "Delete the repos.".into(), ..row.clone() },
+        ShownTask { title: "Something else".into(), ..row.clone() },
+        ShownTask { assignee: "nadia".into(), ..row.clone() },
+        ShownTask { project: "elsewhere".into(), ..row.clone() },
+        ShownTask::default(),
+    ];
+    for other in others {
+        assert!(service.start_task(CO, "mira", &id, &other).unwrap_err().contains("changed since"), "{other:?}");
     }
     assert_eq!(service.tasks(CO).unwrap().iter().find(|each| each.id == id).unwrap().status, "todo");
 }

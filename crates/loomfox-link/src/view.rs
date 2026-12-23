@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 ///   `keep_channel`, `archived`, `delete_channel`, and the fields marked "since 2".
 /// - 3: the fields and requests marked "since 3".
 /// - 4: [`ProposedTask::brief`], and `make_tasks` / `start_task` carry what the phone showed
-///   ([`ShownTask`], a title and brief), which the computer checks before it acts.
+///   ([`ShownTask`]: title, brief, bot and project), which the computer checks before it acts.
 pub const REVISION: u32 = 4;
 
 /// The computer: its name ("MacBook Pro") and the revision it speaks. Since 2.
@@ -335,8 +335,9 @@ pub struct ProposedTask {
     pub hidden: bool,
 }
 
-/// A proposed task as the phone showed it, sent back with `make_tasks` so the computer makes
-/// only what was on the screen: the raw text it was given, not the drawn one. Since 4.
+/// A proposed task as the phone showed it, sent back with `make_tasks` and `start_task` so the
+/// computer acts only on what was on the screen: the raw text it was given, not the drawn one.
+/// Since 4.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShownTask {
     pub title: String,

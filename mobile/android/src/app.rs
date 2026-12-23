@@ -382,10 +382,17 @@ impl Root {
         format!("{mac}:{}:{}", need.key(), need.hash())
     }
 
-    /// Whether the card under `key` has stayed put long enough to take an Approve: a tap that
-    /// lands just as a card appears or moves was meant for something else.
+    /// The key a card settles under: its need key and everything it draws, so the wait starts
+    /// again whenever anything on the card changes, not only when it moves.
+    pub fn settle_key(&self, computer: usize, need: &NeedView) -> String {
+        format!("{}#{}", self.need_key(computer, need), serde_json::to_string(need).unwrap_or_default())
+    }
+
+    /// Whether the card under `key` (a [`Root::settle_key`]) has stayed put and unchanged long
+    /// enough to take an Approve: a tap that lands just as a card appears, moves or changes was
+    /// meant for something else.
     pub fn settled(&self, key: &str) -> bool {
-        self.shown.get(key).is_none_or(|(_, since)| since.elapsed() >= SETTLE)
+        self.shown.get(key).is_some_and(|(_, since)| since.elapsed() >= SETTLE)
     }
 
     /// Notes where each card is now, and since when it has been there.

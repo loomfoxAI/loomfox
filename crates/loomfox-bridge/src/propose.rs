@@ -157,7 +157,7 @@ pub fn make(company: &Company, fox: &str, turn: &str, shown: &[ShownTask]) -> Re
 
 /// Made task `id` from bot `fox`'s DM, if it may still start as its card shows it: there, still
 /// for the same bot, in this company's project, that bot hired and unpaused, and its title and
-/// brief unchanged, and `seen` (the title and brief the phone's row showed) what the card says.
+/// brief unchanged, and `seen` (the phone's row: title, brief, bot, project) what the card says.
 /// A changed task's live text is kept in the ledger at `dir`: the card shows it next.
 pub fn check(
     company: &Company,
@@ -165,7 +165,7 @@ pub fn check(
     ledger: &Ledger,
     fox: &str,
     id: &str,
-    seen: (&str, &str),
+    seen: &ShownTask,
 ) -> Result<(Made, loomfox_core::Project, loomfox_core::task::Task), String> {
     let gone = || "That task is gone.".to_string();
     let turns = loomfox_core::workflow_chat::turns(&company.path, fox);
@@ -193,7 +193,8 @@ pub fn check(
     if hides(&title, &brief) || hides(&task.title, &task.body) {
         return Err(HIDDEN.into());
     }
-    if (title.as_str(), brief.as_str()) != seen {
+    let card = ShownTask { title: title.clone(), brief: brief.clone(), assignee: made.assignee.clone(), project: made.project.clone() };
+    if card != *seen {
         return Err("The task changed since. Look at it again, then press Start.".into());
     }
     match ledger.starts.get(id) {

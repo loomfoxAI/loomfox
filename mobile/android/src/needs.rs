@@ -75,7 +75,7 @@ impl Root {
                 ))
                 .into_any_element()
         } else {
-            let keys: Vec<String> = all.iter().map(|(ix, need)| self.need_key(*ix, need)).collect();
+            let keys: Vec<String> = all.iter().map(|(ix, need)| self.settle_key(*ix, need)).collect();
             let all: Vec<(usize, NeedView)> = all.into_iter().map(|(ix, need)| (ix, need.clone())).collect();
             self.place_cards(&keys);
             let cards: Vec<AnyElement> = all.iter().map(|(ix, need)| self.card(*ix, need, several, cx)).collect();
@@ -189,7 +189,7 @@ impl Root {
                     Request::DeclineCommand { company: company.clone(), n: *n },
                 );
                 let (need_a, need_d, need_o) = (need.clone(), need.clone(), need.clone());
-                let settle = key.clone();
+                let settle = self.settle_key(computer, need);
                 // A command whose card can't show all of it (outside its project, more it does,
                 // anything hidden in its text, or no hash) is approved only from its own page.
                 let first = if !needs_a_look(need) {
