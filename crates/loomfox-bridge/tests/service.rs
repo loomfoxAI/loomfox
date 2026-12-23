@@ -223,6 +223,80 @@ fn dms_and_tasks_read_back_and_a_dm_without_a_host_says_why() {
 }
 
 #[test]
+fn a_channel_says_who_answers_an_untagged_post_and_your_post_who_it_went_to() {
+    let f = fixture();
+    let service = Service::new(&f.root, NoHost);
+    let general = service.channels(CO).unwrap().remove(0);
+    // #general lists no members: every hired bot answers, never nobody.
+    assert!(general.members.is_empty());
+    let mut answers = general.answers.clone();
+    answers.sort();
+    assert_eq!(answers, vec!["Mira".to_string(), "Nadia".to_string()]);
+    assert!(!general.called_only);
+    assert_eq!((general.count, general.last.as_ref()), (0, None));
+    service.post(CO, "general", "Who can look at the failing build?", None).unwrap();
+    let general = service.channels(CO).unwrap().remove(0);
+    assert!(general.last.is_some());
+    // Loomfox's note asking for folder access may follow it: read the post itself back.
+    let mut called = service.posts(CO, "general", 50).unwrap().into_iter().find(|post| post.by == "you").unwrap().called;
+    called.sort();
+    assert_eq!(called, vec!["Mira".to_string(), "Nadia".to_string()]);
+    assert!(general.arrivals.len() <= general.count, "your own posts don't count as arrivals");
+    // A DM's newest turn shows on the bot's row.
+    loomfox_core::workflow_chat::say(&f.co, "mira", "Morning!", &[]).unwrap();
+    let mira = service.bots(CO).unwrap().into_iter().find(|bot| bot.id == "mira").unwrap();
+    assert_eq!(mira.last.unwrap().text, "Morning!");
+    assert_eq!(mira.working, None);
+    assert_eq!(service.portrait(CO, "mira").unwrap(), None);
+    assert!(service.portrait(CO, "nobody").is_err());
+}
+
+#[test]
+fn a_task_reads_in_full_gets_a_channel_and_the_channel_archives_and_deletes() {
+    let f = fixture();
+    let service = Service::new(&f.root, NoHost);
+    let project_dir = f.co.join("projects/shop");
+    std::fs::create_dir_all(project_dir.join("sessions")).unwrap();
+    std::fs::write(project_dir.join("project.toml"), "name = \"shop\"\nkind = \"folder\"\n").unwrap();
+    let company = loomfox_core::Company::open(&f.co).unwrap();
+    let project = company.projects().into_iter().find(|project| project.id == "shop").unwrap();
+    let task = loomfox_core::task::create(&project, &loomfox_core::task::NewTask { title: "Write a PR checklist".into(), fox: Some("mira".into()), ..Default::default() }).unwrap();
+    let id = task.id.clone().unwrap();
+    let detail = service.task(CO, &id).unwrap();
+    assert_eq!(detail.made_by, "You");
+    assert_eq!(detail.bots.iter().map(|bot| bot.name.as_str()).collect::<Vec<_>>(), vec!["Mira"]);
+    assert!(detail.channel.is_none());
+    assert!(service.task(CO, "NOPE-1").is_err());
+
+    let made = service.make_channel(CO, &id, &detail.channel_name).unwrap();
+    assert_eq!(made.task.as_ref().map(|task| task.id.as_str()), Some(id.as_str()));
+    // Its members are the task's bots, so an untagged post goes to Mira alone.
+    assert_eq!((made.members.clone(), made.answers.clone()), (vec!["Mira".to_string()], vec!["Mira".to_string()]));
+    assert!(service.make_channel(CO, &id, "again").is_err(), "one channel per task");
+    assert_eq!(service.task(CO, &id).unwrap().channel.map(|channel| channel.name), Some(made.name.clone()));
+
+    // Only an archived channel can be deleted; archived ones still read.
+    assert!(service.delete_channel(CO, &made.name).is_err());
+    service.keep_channel(CO, &made.name).unwrap();
+    let archived = service.archive_channel(CO, &made.name).unwrap();
+    assert!(archived.archived.is_some());
+    assert!(!service.channels(CO).unwrap().iter().any(|channel| channel.name == made.name));
+    assert_eq!(service.archived(CO).unwrap().iter().map(|channel| channel.name.clone()).collect::<Vec<_>>(), vec![made.name.clone()]);
+    assert!(service.posts(CO, &made.name, 10).is_ok());
+    service.delete_channel(CO, &made.name).unwrap();
+    assert!(service.archived(CO).unwrap().is_empty());
+}
+
+#[test]
+fn about_names_the_computer_and_its_revision() {
+    let f = fixture();
+    let service = Service::new(&f.root, NoHost);
+    let about = loomfox_bridge::proto::answer(&service, loomfox_bridge::proto::Request::About {}).unwrap();
+    assert_eq!(about["revision"], loomfox_link::view::REVISION);
+    assert!(!about["computer"].as_str().unwrap().is_empty());
+}
+
+#[test]
 fn bad_names_and_long_text_are_refused() {
     let f = fixture();
     let service = Service::new(&f.root, NoHost);

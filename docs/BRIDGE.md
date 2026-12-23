@@ -3,7 +3,7 @@
 The Loomfox phone app is a remote control for Loomfox on your computer (macOS, Windows or
 Linux; "the Mac" below). Bots, files, memory and connectors stay there. The phone connects straight to the Mac, over the same Wi-Fi or over
 Tailscale. There is no relay and no Loomfox server in between. This page covers the protocol
-(version 1) and the threat model.
+(version 1, revision 2) and the threat model.
 
 Code: `crates/loomfox-bridge` (`pairing`, `store`, `listen`, `Service`), `crates/loomfox-link`
 (the wire format both ends share, the pairing code and the phone's client),
@@ -28,6 +28,19 @@ answered "That isn't something a phone can ask." Unknown fields are refused too.
 | `channels`, `posts`, `post` | Read a channel and post to it. A post that @-mentions nobody goes to every hired, unpaused bot |
 | `bots`, `dm`, `dm_send` | Read a DM with a bot and write in it |
 | `tasks` | Read the tasks |
+
+Since revision 2 (see [Revisions](#revisions)):
+
+| Request | What it does |
+|---|---|
+| `about` | This computer's name and the revision it speaks |
+| `portrait` | A bot's portrait picture, base64, at most 2 MB before encoding; `null` when it has none |
+| `sign_out` | Signs out the phone that asks: its key is forgotten and its connections end. It can't name another phone |
+| `task` | One task in full: who made it, the bots on it, its latest steps, its channel (or the name one would get) |
+| `make_channel` | Makes a channel for a task, its members the task's bots, so a post with no @-mention goes to them |
+| `archive_channel`, `keep_channel` | Archive a channel (it leaves the list and stays readable), or keep a done task's channel without being asked again |
+| `archived` | The archived channels |
+| `delete_channel` | Deletes an archived channel and its posts for good. A channel that isn't archived is refused |
 
 A phone cannot:
 
@@ -92,6 +105,38 @@ messages are used.
    - Requests must be one piece of at most 16 KiB, like `{"id": 1, "request": {"op": "needs"}}`.
    - Replies may span pieces, up to 4 MiB in all:
      `{"id": 1, "ok": …}` or `{"id": 1, "error": "…"}`.
+
+## Revisions
+
+The handshake prologue (`loomfox-bridge/1`) names the wire format. Requests and replies grow
+inside it by revision, `loomfox_link::view::REVISION`:
+
+- Revision 1: the requests in the first table.
+- Revision 2: the second table, and more fields in replies. Every new field has a default, so a
+  phone built for revision 2 reads a revision 1 computer's replies, with those fields empty.
+
+A phone asks `about` first. A computer on revision 1 answers "That isn't something a phone can
+ask.", and the phone says to update Loomfox on that computer before it uses a revision 2
+request. A new revision only adds requests and defaulted fields. Anything else needs a new
+prologue.
+
+The reply types are in `crates/loomfox-link/src/view.rs`, shared by the Mac and both phone
+apps. Fields added in revision 2:
+
+| Type | Fields |
+|---|---|
+| `NeedView::Command` | `bot_id`, `why` (in words, never empty), `task` (id and title), `steps` (the task's latest steps, newest first) |
+| `NeedView::Folder` | `bot_ids`, `project`, `task` |
+| `NeedView::Message` | `from_id`, `agent`, `choices` (the answers a channel question offers). For a bot calling you in a channel, `body` is the post's own words |
+| `NeedView::OnMac` | `from_id` |
+| `ChannelView` | `task`, `task_status`, `answers` and `answer_ids` (who answers a post with no @-mention: never empty while the company has a hired, unpaused bot), `called_only`, `last`, `arrivals` (times of the last 100 posts not by you), `count`, `archived`, `offer_archive` |
+| `PostView` | `called` (who a post of yours went to), `choices` |
+| `BotView` | `agent`, `last` (the newest DM turn), `working` (the task its live run is on), `arrivals` |
+| `TurnView` | `questions` |
+| `TaskView` | `bot_id`, `working`, `waiting_on_you`, `line` (its latest step) |
+
+Unread counts are the phone's own: it keeps when you last read each channel and DM, and counts
+`arrivals` after that.
 
 ## The listener
 
@@ -184,7 +229,7 @@ its own platform state folder; `LOOMFOX_STATE_DIR` counts only in debug builds a
 |---|---|---|
 | Someone on the same network | Connect, replay a captured message 1 | Without the Mac's key (only in the QR code) they can't form a message 1 the Mac accepts. A replay gets the Mac's message 2, but without the ephemeral key no request follows, so nothing is paired or answered. Failures back the address off. |
 | Someone who photographs the QR code | Pair a phone within 10 minutes, before yours | The code works once. Their phone appears in Paired phones, where you sign it out. Show codes only where nobody else can see them. |
-| A stolen, paired phone | The v1 actions until signed out | No terminal, files, settings, folder grants or Always allow. Sign it out in Settings › Phones and it is cut off at once. |
+| A stolen, paired phone | The listed requests until signed out, deleting an archived channel among them | No terminal, files, settings, folder grants or Always allow. Sign it out in Settings › Phones and it is cut off at once. |
 | A program running as you, a bot's agent included | Anything you can do, including editing the key files or putting back old copies | Not stopped by the bridge, as SSH doesn't stop it; see the limit below. |
 
 **Limit (accepted, as with SSH).** A program already running as you (a bot's agent among them)

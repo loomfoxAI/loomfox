@@ -78,6 +78,20 @@ fn the_phone_client_pairs_then_connects_with_no_code() {
 }
 
 #[test]
+fn a_phone_signs_itself_out_and_is_refused_after() {
+    let fixture = fixture();
+    let keys = Keys::generate().unwrap();
+    let code = code(&fixture);
+    let (mut link, _) = Link::pair(&code, &keys, "Test iPhone").unwrap();
+    let about = link.call(Request::About {}).unwrap();
+    assert_eq!(about["revision"], loomfox_link::view::REVISION);
+    assert_eq!(link.call(Request::SignOut {}), Ok(serde_json::Value::Null));
+    assert!(fixture.store.list().unwrap().is_empty());
+    assert!(link.call(Request::Needs {}).is_err(), "the connection ends");
+    assert_eq!(Link::connect(&code.addrs, &code.mac_key, &keys, "Test iPhone").err(), Some(Failure::Refused));
+}
+
+#[test]
 fn used_expired_and_replaced_codes_are_refused() {
     let fixture = fixture();
     let used = code(&fixture);

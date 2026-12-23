@@ -8,7 +8,7 @@ use loomfox_host::actions::Env;
 
 pub use loomfox_link::proto::*;
 
-use crate::Service;
+use crate::{About, Service};
 
 /// Answers `request` with `service`: the one place a phone's request turns into an action.
 pub fn answer<E: Env>(service: &Service<E>, request: Request) -> Result<Value, String> {
@@ -29,6 +29,16 @@ pub fn answer<E: Env>(service: &Service<E>, request: Request) -> Result<Value, S
         Request::Dm { company, bot, limit } => json(service.dm(&company, &bot, limit)?),
         Request::DmSend { company, bot, text } => json(service.dm_send(&company, &bot, &text)?),
         Request::Tasks { company } => json(service.tasks(&company)?),
+        Request::About {} => json(About { computer: crate::pairing::computer_name(), revision: loomfox_link::view::REVISION }),
+        Request::Portrait { company, bot } => json(service.portrait(&company, &bot)?),
+        // The listener answers it, knowing which phone asks.
+        Request::SignOut {} => Err("Sign out from the phone's own connection.".into()),
+        Request::Task { company, id } => json(service.task(&company, &id)?),
+        Request::MakeChannel { company, task, name } => json(service.make_channel(&company, &task, &name)?),
+        Request::ArchiveChannel { company, channel } => json(service.archive_channel(&company, &channel)?),
+        Request::KeepChannel { company, channel } => json(service.keep_channel(&company, &channel)?),
+        Request::Archived { company } => json(service.archived(&company)?),
+        Request::DeleteChannel { company, channel } => json(service.delete_channel(&company, &channel)?),
     }
 }
 

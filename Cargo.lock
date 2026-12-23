@@ -4244,9 +4244,11 @@ dependencies = [
 name = "loomfox-bridge"
 version = "0.1.6"
 dependencies = [
+ "base64 0.22.1",
  "curve25519-dalek",
  "getrandom 0.3.4",
  "if-addrs",
+ "loomfox-agents",
  "loomfox-core",
  "loomfox-host",
  "loomfox-link",
