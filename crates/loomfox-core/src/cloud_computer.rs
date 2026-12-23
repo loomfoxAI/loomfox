@@ -38,7 +38,7 @@ impl ComputerState {
 }
 
 /// `GET /v1/cloud/computer`. The optional fields are left empty until the server has them.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Computer {
     pub id: String,
     pub state: ComputerState,
@@ -73,11 +73,11 @@ pub struct Computer {
     pub plan_price_cents: Option<i64>,
     /// How much of the disk is used, in GB.
     #[serde(default)]
-    pub disk_used_gb: Option<i32>,
+    pub disk_used_gb: Option<f64>,
 }
 
 /// `GET /v1/cloud/computer/usage`: this month's (UTC) active time and what it costs past Pro.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     pub period_start: String,
     pub period_end: String,
@@ -154,6 +154,8 @@ pub enum Action {
     Download,
     /// Opens the cancel sheet.
     CancelPro,
+    /// Takes back a cancel at the period's end.
+    KeepPro,
     /// Change on the page's spend cap line.
     ChangeCap,
 }
@@ -170,11 +172,16 @@ pub fn row_actions(screen: Screen) -> &'static [Action] {
     }
 }
 
-/// The page's buttons. Cancel Pro goes once Pro is cancelled, whatever else holds.
+/// The page's buttons. Once Pro is cancelled, Keep Pro takes Cancel Pro's place, whatever else
+/// holds.
 pub fn page_actions(computer: &Computer, usage: Option<&Usage>) -> Vec<Action> {
     let mut actions = screen_page_actions(screen(computer, usage)).to_vec();
     if computer.cancel_at.is_some() {
-        actions.retain(|action| *action != Action::CancelPro);
+        for action in &mut actions {
+            if *action == Action::CancelPro {
+                *action = Action::KeepPro;
+            }
+        }
     }
     actions
 }
@@ -186,7 +193,7 @@ fn screen_page_actions(screen: Screen) -> &'static [Action] {
         Screen::Ready | Screen::Asleep | Screen::Working => &[Action::CancelPro, Action::ChangeCap],
         Screen::PausedCap => &[Action::RaiseCap, Action::CancelPro, Action::ChangeCap],
         Screen::PausedPayment => &[Action::UpdateCard, Action::CancelPro, Action::ChangeCap],
-        Screen::Cancelling => &[Action::ChangeCap],
+        Screen::Cancelling => &[Action::KeepPro, Action::ChangeCap],
         Screen::KeptReadOnly => &[Action::Download],
     }
 }
@@ -224,14 +231,14 @@ pub fn alert(screen: Screen) -> Option<Alert> {
 }
 
 /// The computer and its month, as last read together.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Known {
     pub computer: Computer,
     pub usage: Option<Usage>,
 }
 
 /// What the app last heard from Loomfox Cloud.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Reading {
     /// Not signed in to Loomfox Cloud (today: always).
     SignedOut,
@@ -253,7 +260,7 @@ impl Reading {
 }
 
 /// What Settings › Computers & phones draws for the Cloud computer.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Shown<'a> {
     /// No row: signed out, no computer, or deleted.
     Nothing,
@@ -293,6 +300,11 @@ pub const CAPS: [i64; 5] = [2_000, 5_000, 10_000, 20_000, 50_000];
 /// What Raise the cap sets it to: the next of [`CAPS`] above `cents`, else twice it.
 pub fn next_cap(cents: i64) -> i64 {
     CAPS.into_iter().find(|cap| *cap > cents).unwrap_or(cents.max(1).saturating_mul(2))
+}
+
+/// Disk use as the server reports it: whole GB as "14", otherwise to a tenth, "13.6".
+pub fn gb(used: f64) -> String {
+    if used.fract() == 0.0 { format!("{used:.0}") } else { format!("{used:.1}") }
 }
 
 /// `cents` as dollars: "$20", "$2.60".
@@ -372,6 +384,8 @@ mod tests {
         let read: Computer = serde_json::from_str(body).unwrap();
         assert_eq!(read.state, ComputerState::PausedPayment);
         assert_eq!((read.cancel_at, read.enrolled), (None, false));
+        let full: Computer = serde_json::from_str(&body.replace(r#""created_at""#, r#""disk_used_gb":13.6,"created_at""#)).unwrap();
+        assert_eq!(full.disk_used_gb, Some(13.6));
         let usage: Usage = serde_json::from_str(
             r#"{"period_start":"2026-12-01T00:00:00Z","period_end":"2027-01-01T00:00:00Z","active_seconds":131400,
             "included_seconds":108000,"overage_seconds":23400,"overage_cents":260,"overage_cents_per_hour":40,
@@ -461,6 +475,7 @@ mod tests {
         assert_eq!(dollars(2_000), "$20");
         assert_eq!(dollars(260), "$2.60");
         assert_eq!(dollars(5), "$0.05");
+        assert_eq!((gb(14.0), gb(13.64), gb(0.0)), ("14".into(), "13.6".into(), "0".into()));
         assert_eq!(dollars(2_900), "$29");
         assert_eq!(hours(43_200), "12");
         assert_eq!(hours(44_280), "12.3");
@@ -532,6 +547,7 @@ mod tests {
                     Action::UpdateCard => prop_assert_eq!(c.state, ComputerState::PausedPayment),
                     Action::Download => prop_assert_eq!(c.state, ComputerState::Retained),
                     Action::CancelPro => prop_assert!(c.cancel_at.is_none() && !matches!(c.state, ComputerState::Retained | ComputerState::Deleted)),
+                    Action::KeepPro => prop_assert!(c.cancel_at.is_some() && !matches!(c.state, ComputerState::Retained | ComputerState::Deleted)),
                     Action::Details | Action::ChangeCap => prop_assert!(c.state != ComputerState::Deleted),
                 }
             }

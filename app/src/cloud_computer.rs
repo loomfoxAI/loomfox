@@ -36,8 +36,10 @@ pub enum Act {
     SetSpendCap(i64),
     /// Opens billing to change the card.
     UpdateCard,
-    /// Opens billing to cancel Pro at the period's end.
+    /// Cancels Pro at the period's end.
     CancelPro,
+    /// Takes the cancel back.
+    KeepPro,
     Download,
     /// Moves a company stored on Cloud back to this computer.
     MoveToComputer,
@@ -143,7 +145,15 @@ impl<T: Transport> CloudComputerSource for Http<T> {
                 self.call("PUT", "/cloud", Some(&serde_json::json!({ "monthly_spend_cap_cents": cents }).to_string()))?;
                 Ok(Done::Nothing)
             },
-            Act::UpdateCard | Act::CancelPro => self.billing(),
+            Act::UpdateCard => self.billing(),
+            Act::CancelPro => {
+                self.call("POST", "/cloud/computer/cancel", Some("{}"))?;
+                Ok(Done::Nothing)
+            },
+            Act::KeepPro => {
+                self.call("POST", "/cloud/computer/cancel/undo", Some("{}"))?;
+                Ok(Done::Nothing)
+            },
             Act::Download => {
                 #[derive(serde::Deserialize)]
                 struct Link {
@@ -153,7 +163,10 @@ impl<T: Transport> CloudComputerSource for Http<T> {
                 let link: Link = serde_json::from_str(&text).map_err(|error| SourceError::Unreachable(error.to_string()))?;
                 Ok(Done::Open(link.url))
             },
-            Act::MoveToComputer => Err(SourceError::Refused { code: "move_not_ready".into(), message: t!("cloud.move_not_ready").into_owned() }),
+            Act::MoveToComputer => {
+                self.call("POST", "/cloud/computer/move-company", Some("{}"))?;
+                Ok(Done::Nothing)
+            },
         }
     }
 }
@@ -220,7 +233,7 @@ impl Fixture {
             period_end: Some("2027-01-23T00:00:00Z".into()),
             plan_price_cents: Some(2_900),
             enrolled: true,
-            disk_used_gb: Some(14),
+            disk_used_gb: Some(14.0),
         };
         let usage = |tenths: i64, capped: bool| {
             let active = tenths * 360;
@@ -241,11 +254,11 @@ impl Fixture {
         let known = |computer: Computer, usage: Usage| Some(Known { computer, usage: Some(usage) });
         let (known, unreachable) = match name {
             "setup" => (
-                known(Computer { last_activity_at: None, disk_used_gb: Some(0), ..computer(ComputerState::Provisioning) }, usage(0, false)),
+                known(Computer { last_activity_at: None, disk_used_gb: Some(0.0), ..computer(ComputerState::Provisioning) }, usage(0, false)),
                 false,
             ),
             "ready" => (
-                known(Computer { last_activity_at: None, disk_used_gb: Some(1), ..computer(ComputerState::Suspended) }, usage(0, false)),
+                known(Computer { last_activity_at: None, disk_used_gb: Some(1.0), ..computer(ComputerState::Suspended) }, usage(0, false)),
                 false,
             ),
             "asleep" => (known(computer(ComputerState::Suspended), usage(120, false)), false),
@@ -299,6 +312,7 @@ impl CloudComputerSource for Fixture {
                 known.computer.pause_reason = None;
             },
             Act::CancelPro => known.computer.cancel_at = known.computer.period_end.clone(),
+            Act::KeepPro => known.computer.cancel_at = None,
             Act::Download | Act::MoveToComputer => {},
         }
         Ok(Done::Nothing)
@@ -370,9 +384,21 @@ mod tests {
     }
 
     #[test]
-    fn update_card_and_cancel_open_billing() {
+    fn update_card_opens_billing() {
         let source = http(vec![Ok((200, r#"{"url":"https://billing.example/p"}"#.into()))]);
-        assert_eq!(source.act(&Act::CancelPro), Ok(Done::Open("https://billing.example/p".into())));
+        assert_eq!(source.act(&Act::UpdateCard), Ok(Done::Open("https://billing.example/p".into())));
+    }
+
+    #[test]
+    fn cancel_keep_and_move_use_their_routes() {
+        let source = http(vec![Ok((200, "{}".into())), Ok((200, "{}".into())), Ok((501, r#"{"error":{"code":"move_company_not_ready","message":"Not yet."}}"#.into()))]);
+        assert_eq!(source.act(&Act::CancelPro), Ok(Done::Nothing));
+        assert_eq!(source.act(&Act::KeepPro), Ok(Done::Nothing));
+        assert_eq!(source.act(&Act::MoveToComputer), Err(SourceError::Refused { code: "move_company_not_ready".into(), message: "Not yet.".into() }));
+        let asked = source.transport.asked.lock().unwrap();
+        assert_eq!(asked[0], "POST https://cloud.example/v1/cloud/computer/cancel {}");
+        assert_eq!(asked[1], "POST https://cloud.example/v1/cloud/computer/cancel/undo {}");
+        assert_eq!(asked[2], "POST https://cloud.example/v1/cloud/computer/move-company {}");
     }
 
     #[test]

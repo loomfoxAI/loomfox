@@ -102,6 +102,12 @@ fn size_line(known: &Known) -> String {
     t!("cloud.size", cpus = known.computer.cpus, memory = known.computer.memory_mb / 1024).into_owned()
 }
 
+/// How full the disk is, from 0 to 1.
+fn disk_fraction(known: &Known) -> f32 {
+    let max = f64::from(known.computer.max_disk_gb);
+    if max <= 0.0 { 0.0 } else { (disk_used(known).max(0.0) / max).min(1.0) as f32 }
+}
+
 /// The line under the row's name: size, region and what the state means.
 fn meta_line(screen: Screen, known: &Known, stale: bool, now: u64) -> String {
     let mut parts = vec![size_line(known), region_name(&known.computer.region)];
@@ -184,8 +190,8 @@ fn bar(fraction: f32, color: Hsla, height: f32, theme: &Theme) -> gpui::Div {
 }
 
 /// The disk as shown: used if Cloud says, else its size.
-fn disk_used(known: &Known) -> i32 {
-    known.computer.disk_used_gb.unwrap_or(known.computer.disk_gb)
+fn disk_used(known: &Known) -> f64 {
+    known.computer.disk_used_gb.unwrap_or(f64::from(known.computer.disk_gb))
 }
 
 impl Shell {
@@ -341,6 +347,7 @@ impl Shell {
             Action::UpdateCard => ("cloud-update-card", t!("cloud.update_card").into(), ButtonVariant::Default),
             Action::Download => ("cloud-download", t!("cloud.download_short").into(), ButtonVariant::Default),
             Action::CancelPro => ("cloud-cancel-pro", t!("cloud.cancel_pro").into(), ButtonVariant::Ghost),
+            Action::KeepPro => ("cloud-undo-cancel", t!("cloud.keep_pro").into(), ButtonVariant::Outline),
             Action::ChangeCap => ("cloud-change-cap", t!("cloud.change").into(), ButtonVariant::Outline),
         };
         let button = Button::new(id, label).variant(variant).size(ButtonSize::Sm).disabled(busy && action != Action::Details);
@@ -356,6 +363,7 @@ impl Shell {
                 this.cloud.cancel_open = true;
                 cx.notify();
             })),
+            Action::KeepPro => button.on_click(cx.listener(|this, _, _, cx| this.cloud_act(Act::KeepPro, cx))),
             Action::ChangeCap => button.on_click(cx.listener(|this, _, _, cx| {
                 this.cloud.caps_open = !this.cloud.caps_open;
                 cx.notify();
@@ -389,9 +397,9 @@ impl Shell {
         });
         let disk = load(
             t!("cloud.disk").into_owned(),
-            cc::fraction(i64::from(disk_used(known)), i64::from(known.computer.max_disk_gb)),
+            disk_fraction(known),
             brand::review(),
-            t!("cloud.of_gb", used = disk_used(known), total = known.computer.max_disk_gb).into_owned(),
+            t!("cloud.of_gb", used = cc::gb(disk_used(known)), total = known.computer.max_disk_gb).into_owned(),
         );
         let actions: Vec<AnyElement> = cc::row_actions(screen).iter().map(|action| self.cloud_button(*action, cx)).collect();
         probed_wide(
@@ -559,9 +567,9 @@ impl Shell {
         };
         cards.push(card(
             t!("cloud.disk").into_owned(),
-            format!("{} GB", disk_used(known)),
+            format!("{} GB", cc::gb(disk_used(known))),
             t!("cloud.disk_of", max = computer.max_disk_gb).into_owned(),
-            bar(cc::fraction(i64::from(disk_used(known)), i64::from(computer.max_disk_gb)), brand::review(), 8.0, theme),
+            bar(disk_fraction(known), brand::review(), 8.0, theme),
             disk_line,
         ));
 
@@ -591,7 +599,7 @@ impl Shell {
             (None, _) => {},
         }
         let mut lines: Vec<AnyElement> = Vec::new();
-        lines.push(line(lines.len(), t!("cloud.plan").into_owned(), plan.join(" · ").into_any_element(), has(Action::CancelPro).then(|| self.cloud_button(Action::CancelPro, cx))).into_any_element());
+        lines.push(line(lines.len(), t!("cloud.plan").into_owned(), plan.join(" · ").into_any_element(), [Action::CancelPro, Action::KeepPro].into_iter().find(|action| has(*action)).map(|action| self.cloud_button(action, cx))).into_any_element());
         if let Some(usage) = known.usage.as_ref() {
             let caps = self.cloud.caps_open.then(|| {
                 div().flex().flex_wrap().gap_2().pt_2().children(cc::CAPS.iter().map(|cents| {

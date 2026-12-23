@@ -3230,7 +3230,6 @@ cloud.cancel_stored_undated: "Cloud에 둔 회사가 있다면 컴퓨터로 옮�
 cloud.move_here: "이 컴퓨터로 옮기기"
 cloud.keep_pro: "Pro 유지"
 cloud.cancel_confirm: "기간이 끝나면 해지"
-cloud.move_not_ready: "Cloud에서 회사를 옮기는 기능은 아직 없어요."
 cloud.unreachable: "Loomfox Cloud에 연결할 수 없어요."
 cloud.need_cap_title: "Loomfox Cloud가 %{month} 한도 %{cap}에 닿았어요"
 cloud.need_cap_line: "이번 달 %{hours}시간 · Cloud의 봇은 깨어날 수 있을 때까지 기다려요"

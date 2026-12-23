@@ -3226,7 +3226,6 @@ cloud.cancel_stored_undated: "A company stored on Cloud needs moving back to a c
 cloud.move_here: "Move to this computer"
 cloud.keep_pro: "Keep Pro"
 cloud.cancel_confirm: "Cancel at period end"
-cloud.move_not_ready: "Moving a company off Cloud isn’t available yet."
 cloud.unreachable: "Can’t reach Loomfox Cloud."
 cloud.need_cap_title: "Loomfox Cloud reached your %{cap} cap for %{month}"
 cloud.need_cap_line: "%{hours} hours this month · bots on Cloud wait until it can wake"
