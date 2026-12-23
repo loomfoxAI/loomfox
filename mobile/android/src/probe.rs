@@ -23,6 +23,8 @@ mod on {
         pub scale: f32,
         /// Sheets and dialogs drawn, opening, open or closing.
         pub overlays: u32,
+        /// Of those, how many are still sliding or fading: their buttons are not where they will rest.
+        pub moving: u32,
         pub texts: Vec<String>,
         pub targets: Vec<Target>,
     }
@@ -97,6 +99,13 @@ pub fn screen<S: Into<String>>(id: impl FnOnce() -> S) {
 pub fn overlay() {
     #[cfg(debug_assertions)]
     on::NOW.with_borrow_mut(|frame| frame.overlays += 1);
+}
+
+/// Notes that a sheet or dialog drawn this frame is still sliding or fading, so a test waits
+/// until it rests before tapping what is on it.
+pub fn moving() {
+    #[cfg(debug_assertions)]
+    on::NOW.with_borrow_mut(|frame| frame.moving += 1);
 }
 
 /// Notes words the screen shows.

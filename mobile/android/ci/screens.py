@@ -106,6 +106,8 @@ class Phone:
                         missing.append(f"screen {frame['screen']}, not {screen}")
                     elif screen and (frame.get("overlays", 0) > 0) != ("+" in screen):
                         missing.append(f"{frame.get('overlays', 0)} sheets or dialogs drawn")
+                    if frame.get("moving", 0) > 0:
+                        missing.append("a sheet or dialog still moving")
                     missing += [f"no “{text}”" for text in texts if not self.has_text(frame, text)]
                     missing += [f"no target {target}*" for target in targets if not self.targets(frame, target)]
                     missing += [f"still “{text}”" for text in gone if self.has_text(frame, text)]
@@ -126,6 +128,10 @@ class Phone:
         # A sheet or dialog still sliding away covers the page: a screen without one waits for
         # it to go, so a tap lands on the page.
         overlaid = frame.get("overlays", 0) > 0
+        # Two reads can match while the emulator is slow to draw the next frame of a sheet still
+        # sliding up, so what the sheet holds is only where the probe says once it reports resting.
+        if frame.get("moving", 0) > 0:
+            return False
         return (
             (screen is None or (frame["screen"] == screen and overlaid == ("+" in screen)))
             and all(self.has_text(frame, text) for text in texts)

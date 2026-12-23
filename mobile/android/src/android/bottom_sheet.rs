@@ -113,6 +113,9 @@ impl RenderOnce for BottomSheet {
         }
         mark_overlay(cx);
         // Loomfox: noted for the emulator screen tests (debug builds only, see probe.rs).
+        if moving {
+            crate::probe::moving();
+        }
         self.title.iter().chain(self.subtitle.iter()).for_each(crate::probe::say);
 
         let c = colors(cx);
