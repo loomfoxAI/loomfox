@@ -123,6 +123,7 @@ pub struct Root {
     pub alert_open: Option<((String, String), Instant)>,
     pub sign_out_ask: bool,
     pub sign_out: crate::settings::SignOut,
+    pub propose: crate::propose::Propose,
     /// The company sheet is open.
     pub switching: bool,
     pub search: Entity<TextInput>,
@@ -187,6 +188,7 @@ impl Root {
             alert_open: None,
             sign_out_ask: false,
             sign_out: Default::default(),
+            propose: Default::default(),
             switching: false,
             search,
             seen,

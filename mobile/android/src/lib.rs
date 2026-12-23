@@ -24,6 +24,7 @@ mod link;
 mod needs;
 mod pair;
 mod probe;
+mod propose;
 mod scan;
 mod settings;
 mod style;
