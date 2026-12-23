@@ -294,7 +294,8 @@ def walk(phone, code, fixture):
     port = fixture.port
     # Pairing: can't reach, expired, then paired (the code works once, so it goes last).
     log("Pairing")
-    phone.wait("pair-scan", texts=["Scan the code on your computer"])
+    # The first launch of a debug build on a cold CI emulator can take well past WAIT.
+    phone.wait("pair-scan", texts=["Scan the code on your computer"], timeout=90.0)
     phone.shot("pair-scan")
 
     # Nothing listens on the emulator's port 1.
