@@ -188,3 +188,45 @@ fn log_err(result: Result<bool, String>) {
         log::error!("android: {error}");
     }
 }
+
+const ALERTS: &str = "si.loomfox.mobile.Alerts";
+
+/// `Alerts.show`: posts "{who} needs you", which opens need `need` on computer `computer`.
+pub fn alert_show(who: &str, computer: &str, need: &str) {
+    let shown = with_env(|env| {
+        let act = activity(env)?;
+        let class = find_app_class(env, ALERTS)?;
+        let who = env.new_string(who).map_err(|e| e.to_string())?;
+        let computer = env.new_string(computer).map_err(|e| e.to_string())?;
+        let need = env.new_string(need).map_err(|e| e.to_string())?;
+        env.call_static_method(
+            &class,
+            jni_str!("show"),
+            jni_sig!("(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
+            &[JValue::Object(&act), JValue::Object(&who), JValue::Object(&computer), JValue::Object(&need)],
+        )
+        .map_err(|e| clear(env, e))?;
+        Ok(())
+    });
+    if let Err(error) = shown {
+        log::error!("alerts: {error}");
+    }
+}
+
+/// The need an alert was tapped for, once: its computer's key and the need's key.
+pub fn alert_taken() -> Option<(String, String)> {
+    with_env(|env| {
+        let act = activity(env)?;
+        let class = find_app_class(env, ALERTS)?;
+        let value = env
+            .call_static_method(&class, jni_str!("take"), jni_sig!("(Landroid/app/Activity;)Ljava/lang/String;"), &[JValue::Object(&act)])
+            .and_then(|value| value.l())
+            .map_err(|e| clear(env, e))?;
+        Ok((!value.is_null()).then(|| get_string(env, &value)))
+    })
+    .unwrap_or_else(|error| {
+        log::error!("alerts: {error}");
+        None
+    })
+    .and_then(|both| both.split_once('\t').map(|(computer, need)| (computer.to_string(), need.to_string())))
+}

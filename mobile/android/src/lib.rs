@@ -15,6 +15,7 @@ mod touch;
 #[allow(clippy::collapsible_if, clippy::type_complexity, clippy::wrong_self_convention, clippy::new_ret_no_self)]
 mod ui;
 
+mod alerts;
 mod app;
 mod chats;
 mod jvm;

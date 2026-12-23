@@ -119,6 +119,8 @@ pub struct Root {
     pub channel_error: Option<String>,
     /// Settings is open, a sign-out is waiting on its dialog, and how the last one went.
     pub settings_open: bool,
+    /// The need an alert was tapped for, waiting for its computer to list it, and since when.
+    pub alert_open: Option<((String, String), Instant)>,
     pub sign_out_ask: bool,
     pub sign_out: crate::settings::SignOut,
     /// The company sheet is open.
@@ -137,8 +139,10 @@ impl Root {
         let poll = cx.spawn_in(window, async move |this, cx| {
             loop {
                 let _ = this.update_in(cx, |this, window, cx| {
+                    crate::alerts::test_alert();
                     if window.is_window_active() {
                         this.refresh(cx);
+                        this.take_alert(window, cx);
                     }
                 });
                 cx.background_executor().timer(EVERY).await;
@@ -147,6 +151,7 @@ impl Root {
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.refresh(cx);
+                this.take_alert(window, cx);
             }
         });
         let search = cx.new(|cx| TextInput::new(cx).placeholder("Search").bare().font_size(gpui::px(16.)));
@@ -179,6 +184,7 @@ impl Root {
             channel_busy: false,
             channel_error: None,
             settings_open: false,
+            alert_open: None,
             sign_out_ask: false,
             sign_out: Default::default(),
             switching: false,
