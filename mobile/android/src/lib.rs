@@ -15,34 +15,21 @@ mod touch;
 #[allow(clippy::collapsible_if, clippy::type_complexity, clippy::wrong_self_convention, clippy::new_ret_no_self)]
 mod ui;
 
+mod app;
 mod jvm;
 mod keep;
+mod link;
+mod needs;
 mod pair;
 mod scan;
 mod style;
+mod view;
+mod when;
 
 use std::borrow::Cow;
 
-use gpui::{App, Application, Context, Entity, Render, Window, WindowOptions, div, prelude::*};
+use gpui::{App, AppContext, Application, WindowOptions, prelude::*};
 use gpui_mobile::android::jni;
-
-/// The window's root: pairing until a computer is paired.
-struct Root {
-    pairing: Entity<pair::Pairing>,
-}
-
-impl Root {
-    fn new(cx: &mut Context<Self>) -> Self {
-        let pairing = cx.new(pair::Pairing::new);
-        Self { pairing }
-    }
-}
-
-impl Render for Root {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().font_family("Inter").child(self.pairing.clone())
-    }
-}
 
 fn load_fonts(cx: &App) {
     let fonts = [
@@ -77,6 +64,6 @@ fn android_main(app: android_activity::AndroidApp) {
         load_fonts(cx);
         theme::init(cx);
         dark_system_bars();
-        cx.open_window(WindowOptions::default(), |_, cx| cx.new(Root::new)).detach_and_log_err(cx);
+        cx.open_window(WindowOptions::default(), |window, cx| cx.new(|cx| app::Root::new(window, cx))).detach_and_log_err(cx);
     });
 }

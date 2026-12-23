@@ -30,6 +30,8 @@ pub struct TopAppBar {
     navigation: Option<Action>,
     actions: Vec<Action>,
     content: Vec<AnyElement>,
+    // Loomfox: the boards' titles are bold.
+    weight: gpui::FontWeight,
 }
 
 impl TopAppBar {
@@ -41,7 +43,14 @@ impl TopAppBar {
             navigation: None,
             actions: Vec::new(),
             content: Vec::new(),
+            weight: gpui::FontWeight::NORMAL,
         }
+    }
+
+    /// The title's weight (Loomfox's boards set their titles bold).
+    pub fn title_weight(mut self, weight: gpui::FontWeight) -> Self {
+        self.weight = weight;
+        self
     }
 
     /// Opens with a 36dp title under the buttons that shrinks into the bar as the content scrolls.
@@ -152,6 +161,7 @@ impl RenderOnce for TopAppBar {
                             .right(px(title_right))
                             .top(px(title_top))
                             .type_scale((size, line_height))
+                            .font_weight(self.weight)
                             .text_color(c.on_surface)
                             .truncate()
                             .child(self.title),

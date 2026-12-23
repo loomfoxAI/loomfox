@@ -132,6 +132,33 @@ pub fn phone_name() -> String {
     .unwrap_or_else(|| "Android phone".to_string())
 }
 
+/// A moment (Unix seconds) as this phone writes the time of day, in its own time zone and
+/// 12 or 24 hour setting.
+pub fn clock(seconds: u64) -> String {
+    with_env(|env| {
+        let act = activity(env)?;
+        let class = find_app_class(env, PHONE)?;
+        let value = env
+            .call_static_method(&class, jni_str!("clock"), jni_sig!("(Landroid/app/Activity;J)Ljava/lang/String;"), &[JValue::Object(&act), JValue::Long(seconds as i64)])
+            .and_then(|value| value.l())
+            .map_err(|e| clear(env, e))?;
+        Ok(get_string(env, &value))
+    })
+    .unwrap_or_else(|_| format!("{}:{:02} UTC", seconds / 3600 % 24, seconds / 60 % 60))
+}
+
+/// How far the keyboard covers the window from the bottom, in physical pixels: the app draws
+/// edge to edge, so Android doesn't shrink the window for it.
+pub fn keyboard() -> f32 {
+    with_env(|env| {
+        let act = activity(env)?;
+        let class = find_app_class(env, PHONE)?;
+        let value = env.call_static_method(&class, jni_str!("keyboard"), jni_sig!("(Landroid/app/Activity;)I"), &[JValue::Object(&act)]).map_err(|e| clear(env, e))?;
+        Ok(value.i().unwrap_or(0) as f32)
+    })
+    .unwrap_or(0.0)
+}
+
 pub fn alerts_ask() {
     log_err(activity_call(PHONE, jni_str!("askAlerts"), jni_sig!("(Landroid/app/Activity;)V")));
 }

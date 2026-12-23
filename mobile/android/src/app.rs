@@ -1,0 +1,361 @@
+//! The app's root: pairing until a computer is paired, then the tabs. It holds what each paired
+//! computer last said and asks again every few seconds while the app is on screen: Needs you on
+//! every computer (it lists every company), and the companies once. Android pauses the app off
+//! screen; asking stops then and starts again on return.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gpui::{App, AppContext, Context, Entity, FocusHandle, KeyDownEvent, Render, Subscription, Task, WeakEntity, Window, div, prelude::*};
+use loomfox_link::proto::Request;
+
+use crate::keep;
+use crate::link::{Mac, Problem};
+use crate::pair::{Done, Pairing};
+use crate::style::{PAGE, TEXT, color};
+use crate::ui::input::{InputEvent, TextInput};
+use crate::view::{self, CompanyView, NeedView};
+use crate::{jvm, when};
+
+/// How often the screen on show is asked again.
+const EVERY: Duration = Duration::from_secs(4);
+
+/// A computer that turns this phone away at least this many times in a row, for at least
+/// `SIGNED_OUT_FOR`, has signed it out. The link can't tell a sign-out from a computer that's
+/// too busy or rate-limiting just now (both end the connection unanswered), so one refusal, or
+/// a short run of them, never forgets a computer.
+const SIGNED_OUT_AFTER: u32 = 3;
+const SIGNED_OUT_FOR: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Net {
+    /// Not asked yet.
+    Opening,
+    Connected,
+    Unreachable,
+}
+
+/// What one paired computer last said.
+pub struct Computer {
+    pub mac: Rc<Mac>,
+    pub net: Net,
+    pub companies: Vec<CompanyView>,
+    pub needs: Vec<NeedView>,
+    /// Asking now: the next round waits for this one.
+    pub asking: bool,
+    /// The current run of refusals: since when, and how many.
+    pub refused: Option<(Instant, u32)>,
+}
+
+impl Computer {
+    pub fn name(&self) -> &str {
+        &self.mac.computer.name
+    }
+}
+
+/// A need opened in full, kept as it was shown: it stays readable after it is answered and the
+/// computer no longer lists it.
+pub struct Opened {
+    pub computer: usize,
+    pub need: NeedView,
+    /// How it was answered here: what was said ("approved", "declined", "answered") and when.
+    pub answered: Option<(String, u64)>,
+    /// The bridge's words after a reply was sent ("Sent. Theo reads it now.").
+    pub sent: Option<String>,
+    pub reply: Option<Entity<TextInput>>,
+}
+
+pub struct Root {
+    pub focus: FocusHandle,
+    pub pairing: Option<Entity<Pairing>>,
+    pub computers: Vec<Computer>,
+    pub opened: Option<Opened>,
+    /// Needs being answered (`computer:key`), and what went wrong answering one.
+    pub busy: Vec<String>,
+    pub errors: HashMap<String, String>,
+    _subscriptions: Vec<Subscription>,
+    _poll: Task<()>,
+}
+
+impl Root {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let poll = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if window.is_window_active() {
+                        this.refresh(cx);
+                    }
+                });
+                cx.background_executor().timer(EVERY).await;
+            }
+        });
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.refresh(cx);
+            }
+        });
+        let mut root = Self {
+            focus,
+            pairing: None,
+            computers: Vec::new(),
+            opened: None,
+            busy: Vec::new(),
+            errors: HashMap::new(),
+            _subscriptions: vec![activation],
+            _poll: poll,
+        };
+        root.start(cx);
+        root
+    }
+
+    /// Opens a link to each paired computer, or pairing when there is none.
+    fn start(&mut self, cx: &mut Context<Self>) {
+        let kept = keep::computers();
+        if kept.is_empty() {
+            self.show_pairing(None, cx);
+            return;
+        }
+        let keys = match keep::keys() {
+            Ok(keys) => keys,
+            Err(error) => {
+                log::error!("keys: {error}");
+                self.show_pairing(None, cx);
+                return;
+            },
+        };
+        let phone = jvm::phone_name();
+        self.computers = kept
+            .into_iter()
+            .map(|computer| Computer {
+                mac: Rc::new(Mac::start(computer, keys.clone(), phone.clone())),
+                net: Net::Opening,
+                companies: Vec::new(),
+                needs: Vec::new(),
+                asking: false,
+                refused: None,
+            })
+            .collect();
+        self.refresh(cx);
+    }
+
+    /// Pairing, from the camera or (debug builds) with a code handed in.
+    pub fn show_pairing(&mut self, code: Option<String>, cx: &mut Context<Self>) {
+        let pairing = cx.new(|cx| Pairing::new(code, cx));
+        let done = cx.subscribe(&pairing, |this, _, _: &Done, cx| {
+            this.pairing = None;
+            this.computers.clear();
+            this.start(cx);
+            cx.notify();
+        });
+        self._subscriptions.push(done);
+        self.pairing = Some(pairing);
+        cx.notify();
+    }
+
+    /// Asks each computer again, unless it is still answering the last round.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.pairing.is_some() {
+            return;
+        }
+        // Debug builds pair another computer from a code handed in through a file.
+        if let Some(code) = crate::scan::test_code() {
+            self.show_pairing(Some(code), cx);
+            return;
+        }
+        for ix in 0..self.computers.len() {
+            if self.computers[ix].asking {
+                continue;
+            }
+            self.computers[ix].asking = true;
+            let mac = self.computers[ix].mac.clone();
+            let key = mac.computer.key.clone();
+            let need_companies = self.computers[ix].companies.is_empty();
+            cx.spawn(async move |this, cx| {
+                let companies = if need_companies { Some(mac.ask::<Vec<CompanyView>>(Request::Companies {}).await) } else { None };
+                let needs = match &companies {
+                    Some(Err(problem)) => Err(problem.clone()),
+                    _ => mac.call(Request::Needs {}).await.unwrap_or(Err(Problem::Unreachable)).map(view::needs),
+                };
+                let _ = this.update(cx, |this, cx| this.heard(&key, companies, needs, cx));
+            })
+            .detach();
+        }
+    }
+
+    fn heard(&mut self, key: &str, companies: Option<Result<Vec<CompanyView>, Problem>>, needs: Result<Vec<NeedView>, Problem>, cx: &mut Context<Self>) {
+        let Some(ix) = self.computers.iter().position(|computer| computer.mac.computer.key == key) else { return };
+        let computer = &mut self.computers[ix];
+        computer.asking = false;
+        if let Some(Ok(companies)) = companies {
+            computer.companies = companies;
+        }
+        match needs {
+            Ok(needs) => {
+                computer.net = Net::Connected;
+                computer.refused = None;
+                computer.needs = needs;
+            },
+            Err(Problem::Refused) => {
+                let (since, times) = computer.refused.get_or_insert((Instant::now(), 0));
+                *times += 1;
+                let gone = *times >= SIGNED_OUT_AFTER && since.elapsed() >= SIGNED_OUT_FOR;
+                computer.net = Net::Unreachable;
+                if gone {
+                    self.signed_out(ix, cx);
+                }
+            },
+            Err(Problem::Unreachable) => computer.net = Net::Unreachable,
+            Err(Problem::Said(why)) => {
+                log::warn!("{}: {why}", computer.name());
+                computer.net = Net::Connected;
+            },
+        }
+        cx.notify();
+    }
+
+    /// A computer that keeps turning this phone away has signed it out: it is forgotten, and
+    /// with none left the phone pairs again.
+    fn signed_out(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let computer = self.computers.remove(ix);
+        log::info!("{} signed this phone out", computer.name());
+        if let Err(error) = keep::forget(&computer.mac.computer.key) {
+            log::error!("keep: {error}");
+        }
+        if self.opened.as_ref().is_some_and(|opened| opened.computer == ix) {
+            self.opened = None;
+        } else if let Some(opened) = self.opened.as_mut()
+            && opened.computer > ix
+        {
+            opened.computer -= 1;
+        }
+        if self.computers.is_empty() {
+            self.show_pairing(None, cx);
+        }
+    }
+
+    /// The need's key across computers.
+    pub fn need_key(computer: usize, need: &NeedView) -> String {
+        format!("{computer}:{}", need.key())
+    }
+
+    /// Every need on every computer, oldest first.
+    pub fn all_needs(&self) -> Vec<(usize, &NeedView)> {
+        let mut all: Vec<(usize, &NeedView)> = self.computers.iter().enumerate().flat_map(|(ix, computer)| computer.needs.iter().map(move |need| (ix, need))).collect();
+        all.sort_by_key(|(_, need)| when::unix(need.asked()).unwrap_or(u64::MAX));
+        all
+    }
+
+    /// Answers a need: `request` is the answer, `said` what it is called once done.
+    pub fn answer(&mut self, computer: usize, need: NeedView, request: Request, said: &'static str, cx: &mut Context<Self>) {
+        let key = Self::need_key(computer, &need);
+        if self.busy.contains(&key) {
+            return;
+        }
+        let Some(mac) = self.computers.get(computer).map(|computer| computer.mac.clone()) else { return };
+        self.busy.push(key.clone());
+        self.errors.remove(&key);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let answer = mac.call(request).await.unwrap_or(Err(Problem::Unreachable));
+            let _ = this.update(cx, |this, cx| {
+                this.busy.retain(|busy| *busy != key);
+                match answer {
+                    Ok(value) => {
+                        let sent = view::sent_line(&value);
+                        if let Some(listed) = this.computers.get_mut(computer) {
+                            listed.needs.retain(|listed| listed.key() != need.key());
+                        }
+                        if let Some(opened) = this.opened.as_mut()
+                            && opened.computer == computer
+                            && opened.need.key() == need.key()
+                        {
+                            opened.answered = Some((said.to_string(), when::now()));
+                            opened.sent = sent;
+                        }
+                    },
+                    Err(problem) => {
+                        this.errors.insert(key, problem_words(&problem, this.computers.get(computer).map(Computer::name).unwrap_or("your computer")));
+                    },
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open(&mut self, computer: usize, need: NeedView, window: &mut Window, cx: &mut Context<Self>) {
+        let reply = matches!(need, NeedView::Message { .. }).then(|| {
+            let placeholder = format!("Reply to {}", need.who());
+            let input = cx.new(|cx| TextInput::new(cx).placeholder(placeholder).multi_line(1).bare().font_size(gpui::px(16.)));
+            let sub = cx.subscribe_in(&input, window, |_, _, event: &InputEvent, _, cx| {
+                if let InputEvent::Change(_) = event {
+                    cx.notify();
+                }
+            });
+            self._subscriptions.push(sub);
+            input
+        });
+        self.opened = Some(Opened { computer, need, answered: None, sent: None, reply });
+        cx.notify();
+    }
+
+    /// Back: from an opened need to the list. False when there is nowhere to go back to, so
+    /// Android takes Back (and leaves the app).
+    pub fn back(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.opened.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    pub fn weak(cx: &Context<Self>) -> WeakEntity<Self> {
+        cx.entity().downgrade()
+    }
+}
+
+/// A problem in words, for under the buttons.
+pub fn problem_words(problem: &Problem, computer: &str) -> String {
+    match problem {
+        Problem::Said(why) => why.clone(),
+        Problem::Unreachable => format!("Can’t reach {computer} just now. Try again in a moment."),
+        Problem::Refused => format!("{computer} turned this phone away. Try again in a moment."),
+    }
+}
+
+impl Render for Root {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Back reaches the app as a key, so something must hold focus: a pressed button that
+        // went away takes focus with it.
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus, cx);
+        }
+        let body = match &self.pairing {
+            Some(pairing) => pairing.clone().into_any_element(),
+            None => match self.opened.is_some() {
+                true => self.need_page(window, cx).into_any_element(),
+                false => self.needs_page(window, cx).into_any_element(),
+            },
+        };
+        div()
+            .id("root")
+            .track_focus(&self.focus)
+            .size_full()
+            .bg(color(PAGE))
+            .text_color(color(TEXT))
+            .font_family("Inter")
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && this.back(cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .child(body)
+    }
+}
+
+pub fn update_root(root: &WeakEntity<Root>, cx: &mut App, f: impl FnOnce(&mut Root, &mut Context<Root>)) {
+    let _ = root.update(cx, f);
+}

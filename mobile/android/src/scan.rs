@@ -84,7 +84,7 @@ impl Drop for Scan {
 /// Debug builds only: a code handed to the app through a file, because the emulator's camera
 /// can't be shown a QR code. Written whole, then renamed, so a half-written file is never read:
 /// `adb shell "run-as si.loomfox.mobile sh -c 'cat > files/.code && mv files/.code files/test-pair-code'" < code.txt`.
-fn test_code() -> Option<String> {
+pub fn test_code() -> Option<String> {
     #[cfg(debug_assertions)]
     {
         let dir = gpui_mobile::android::jni::android_app()?.internal_data_path()?;

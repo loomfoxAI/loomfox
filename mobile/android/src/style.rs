@@ -97,3 +97,9 @@ pub fn bottom_bar(bottom_inset: gpui::Pixels, children: Vec<AnyElement>) -> Div 
 pub fn foot(text: impl Into<SharedString>) -> Div {
     div().text_size(px(13.)).line_height(px(18.)).text_color(color(DIM)).child(text.into())
 }
+
+/// What a bottom bar stays above: the keyboard while it's up, else the gesture bar.
+pub fn bottom_inset(window: &gpui::Window, cx: &gpui::App) -> gpui::Pixels {
+    let keyboard = crate::jvm::keyboard() / window.scale_factor();
+    crate::touch::safe_area(window, cx).bottom.max(px(keyboard))
+}

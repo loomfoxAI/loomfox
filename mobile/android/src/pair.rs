@@ -42,7 +42,8 @@ pub struct Pairing {
 impl EventEmitter<Done> for Pairing {}
 
 impl Pairing {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    /// Opens on the camera, or (debug builds, a code handed in) straight to pairing.
+    pub fn new(code: Option<String>, cx: &mut Context<Self>) -> Self {
         let tick = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(40)).await;
@@ -51,12 +52,13 @@ impl Pairing {
                 }
             }
         });
-        // A phone paired before opens on its computer; the app moves on from there.
-        let kept = keep::computers();
-        match kept.last() {
-            Some(computer) => Self { screen: Screen::Paired, code: None, computer: computer.name.clone(), pairing: false, scan: None, _tick: tick },
-            None => Self { screen: Screen::Scan, code: None, computer: String::new(), pairing: false, scan: Some(Scan::start()), _tick: tick },
+        let mut pairing = Self { screen: Screen::Scan, code: None, computer: String::new(), pairing: false, scan: Some(Scan::start()), _tick: tick };
+        if let Some(code) = code.and_then(|text| PairCode::parse(&text).ok()) {
+            pairing.computer = code.name.clone();
+            pairing.code = Some(code);
+            pairing.pair(cx);
         }
+        pairing
     }
 
     /// Takes what the camera saw since the last frame.
