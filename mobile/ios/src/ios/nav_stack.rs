@@ -21,6 +21,7 @@ pub struct NavPage {
     leading: Option<BarItem>,
     subtitle: Option<BarItem>,
     footer: Option<BarItem>,
+    heading: Option<BarItem>,
     inline_title: bool,
     scroll: ScrollHandle,
 }
@@ -36,6 +37,7 @@ impl NavPage {
             leading: None,
             subtitle: None,
             footer: None,
+            heading: None,
             inline_title: true,
             scroll: ScrollHandle::new(),
         }
@@ -75,6 +77,14 @@ impl NavPage {
     /// A bar fixed under the content, such as a composer or the page's main buttons.
     pub fn footer(mut self, item: impl Fn(&mut Window, &mut App) -> AnyElement + 'static) -> Self {
         self.footer = Some(Rc::new(item));
+        self
+    }
+
+    /// What a conversation shows in its bar after a bare Back chevron: who it is with. The
+    /// title then only names the page on the next page's Back.
+    pub fn heading(mut self, item: impl Fn(&mut Window, &mut App) -> AnyElement + 'static) -> Self {
+        self.heading = Some(Rc::new(item));
+        self.inline_title = false;
         self
     }
 
@@ -195,6 +205,10 @@ impl NavStack {
             if title.len() > 12 { "Back".into() } else { title.clone() }
         });
         let leading = if ix == 0 { page.leading.as_ref().map(|item| item(window, cx)) } else { None };
+        let heading = page.heading.as_ref().map(|item| item(window, cx));
+        let bare_back = heading.is_some();
+        let back_label = back_label.map(|label| if bare_back { SharedString::default() } else { label });
+        let bar_fill = if bare_back { 1.0 } else { bar_fill };
 
         let bar = div()
             .flex_none()
@@ -225,7 +239,7 @@ impl NavStack {
                                 .child(icon(CHEVRON_LEFT).size(px(26.0)).text_color(tint))
                                 .child(label)
                                 .on_click(cx.listener(|this, _, _, cx| this.pop(cx)))
-                        })),
+                        })).children(heading),
                     )
                     .child(
                         div()

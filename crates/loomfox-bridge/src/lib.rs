@@ -199,7 +199,15 @@ impl<E: Env> Service<E> {
     pub fn dm_send(&self, company: &str, fox: &str, text: &str) -> Result<Sent, String> {
         let text = checked_text(text)?;
         let company = self.company(company)?;
-        let line = match actions::dm(&self.env, &company, fox, text)? {
+        let started = match actions::dm(&self.env, &company, fox, text) {
+            Ok(started) => started,
+            // Kept, but the bot couldn't be started: it's still sent, and the phone says why.
+            Err(why) if loomfox_core::workflow_chat::turns(&company.path, fox).last().is_some_and(|turn| turn.yours() && turn.text.trim() == text.trim()) => {
+                return Ok(Sent { line: format!("Sent, but the bot didn't start: {why}") });
+            },
+            Err(why) => return Err(why),
+        };
+        let line = match started {
             loomfox_host::summon::DmStart::Run(n) if loomfox_core::mail::waiting_count(&company.path, &loomfox_core::mail::Mailbox::Dispatch(n)) > 0 => {
                 "Sent. The bot reads it when its turn ends, or after you answer what it asks.".to_string()
             },

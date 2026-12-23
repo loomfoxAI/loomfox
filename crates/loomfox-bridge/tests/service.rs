@@ -207,8 +207,10 @@ fn dms_and_tasks_read_back_and_a_dm_without_a_host_says_why() {
     loomfox_core::workflow_chat::say(&f.co, "mira", "Morning!", &[]).unwrap();
     let turns = service.dm(CO, "mira", 50).unwrap();
     assert_eq!((turns[0].by.as_str(), turns[0].text.as_str()), ("you", "Morning!"));
-    let err = service.dm_send(CO, "mira", "How is the checklist going?").unwrap_err();
-    assert!(!err.is_empty());
+    // Kept even though nothing could start the bot here, and the line says so.
+    let sent = service.dm_send(CO, "mira", "How is the checklist going?").unwrap();
+    assert!(sent.line.starts_with("Sent, but the bot didn't start: "), "{}", sent.line);
+    assert_eq!(service.dm(CO, "mira", 50).unwrap().last().map(|turn| turn.text.as_str()), Some("How is the checklist going?"));
     assert!(service.dm(CO, "nobody", 50).is_err());
 
     let project_dir = f.co.join("projects/shop");

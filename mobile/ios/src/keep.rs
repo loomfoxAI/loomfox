@@ -15,6 +15,8 @@ const KEYS: &str = "phone-key";
 const PAIRED: &str = "paired-computer";
 const COMPUTERS: &str = "paired-computers";
 const ALERTS: &str = "alerts";
+const READ: &str = "read-marks";
+const PLACE: &str = "company";
 
 /// The computer this phone is paired with.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -85,6 +87,30 @@ pub fn alerts_on() -> bool {
 pub fn set_alerts_on(on: bool) {
     if let Err(error) = write(ALERTS, if on { b"on" } else { b"off" }) {
         eprintln!("alerts: {error}");
+    }
+}
+
+/// When you last read each channel and DM, by its key: the phone's own unread counts.
+pub fn read_marks() -> std::collections::HashMap<String, u64> {
+    read(READ).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+pub fn set_read_marks(marks: &std::collections::HashMap<String, u64>) {
+    if let Ok(bytes) = serde_json::to_vec(marks)
+        && let Err(error) = write(READ, &bytes)
+    {
+        eprintln!("read marks: {error}");
+    }
+}
+
+/// The company Chats and Tasks show: its computer's key and the company's key.
+pub fn place() -> Option<(String, String)> {
+    read(PLACE).and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+pub fn set_place(computer: &str, company: &str) {
+    if let Ok(bytes) = serde_json::to_vec(&(computer, company)) {
+        let _ = write(PLACE, &bytes);
     }
 }
 
