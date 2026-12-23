@@ -147,12 +147,18 @@ class Phone:
             target = self.find(prefix, contains)
             # Clear of the status bar at the top, and of the tab bar (or the gesture bar) at the
             # bottom: the list scrolls under them.
+            # A sheet covers the tab bar, and is never swiped: a swipe that starts on the dimmed
+            # page closes it. Its rows come into view as it finishes sliding up.
+            sheet = self.frame.get("overlays", 0) > 0
             tabs = [tab["y"] - tab["h"] // 2 for tab in self.targets(self.frame, "tab-")]
-            bottom = min(tabs) if tabs and not prefix.startswith("tab-") else self.height - 60
+            bottom = min(tabs) if tabs and not sheet and not prefix.startswith("tab-") else self.height - 60
             if 120 < target["y"] < bottom:
                 shell(f"input tap {target['x']} {target['y']}")
                 return target
             frame = self.frame
+            if sheet:
+                self.wait_change(frame)
+                continue
             up = target["y"] >= bottom
             a, b = (int(self.height * 0.70), int(self.height * 0.35)) if up else (int(self.height * 0.35), int(self.height * 0.70))
             shell(f"input swipe {self.width // 2} {a} {self.width // 2} {b} 300")
