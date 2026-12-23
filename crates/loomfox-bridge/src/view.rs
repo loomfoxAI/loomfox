@@ -317,10 +317,10 @@ pub fn channel_view(company: &Company, channel: loomfox_core::channel::Channel) 
 pub fn turn_view(company: &Company, turn: Turn) -> TurnView {
     let questions = turn.questions.clone();
     if turn.yours() {
-        return TurnView { at: turn.ts, by: "you".into(), by_name: "You".into(), text: turn.text, questions };
+        return TurnView { at: turn.ts, by: "you".into(), by_name: "You".into(), text: turn.text, questions, proposal: None };
     }
     let by_name = names(company, std::slice::from_ref(&turn.by)).remove(0);
-    TurnView { at: turn.ts, by: turn.by, by_name, text: turn.text, questions }
+    TurnView { at: turn.ts, by: turn.by, by_name, text: turn.text, questions, proposal: None }
 }
 
 /// A task as the phone shows it. `live` are the company's runs not ended; `waiting` the tasks

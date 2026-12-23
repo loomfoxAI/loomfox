@@ -17,6 +17,7 @@
 
 pub mod listen;
 pub mod pairing;
+pub mod propose;
 pub mod proto;
 pub mod store;
 pub mod view;
@@ -192,7 +193,39 @@ impl<E: Env> Service<E> {
         let bot = company.foxes().into_iter().find(|each| each.id == fox).ok_or("That bot isn't in the company.")?;
         let turns = loomfox_core::workflow_chat::turns(&company.path, &bot.id);
         let skip = turns.len().saturating_sub(limit.clamp(1, MAX_READ));
-        Ok(turns.into_iter().skip(skip).map(|turn| view::turn_view(&company, turn)).collect())
+        let (_, ledger) = propose::ledger(&company, &bot.id);
+        Ok(turns
+            .into_iter()
+            .skip(skip)
+            .map(|turn| {
+                let proposal = (!turn.yours()).then(|| propose::proposal(&company, &turn, &ledger)).flatten();
+                TurnView { proposal, ..view::turn_view(&company, turn) }
+            })
+            .collect())
+    }
+
+    /// Makes the tasks bot `fox`'s DM answer `turn` proposed. Nothing starts.
+    pub fn make_tasks(&self, company: &str, fox: &str, turn: &str) -> Result<(), String> {
+        let company = self.company(company)?;
+        propose::make(&company, fox, turn)
+    }
+
+    /// Starts task `id`, made from a proposal in bot `fox`'s DM, the way Start on the Mac's card
+    /// does: checked, then through the guarded start, and kept in the same ledger.
+    pub fn start_task(&self, company: &str, fox: &str, id: &str) -> Result<(), String> {
+        let company = self.company(company)?;
+        let (dir, ledger) = propose::ledger(&company, fox);
+        let dir = dir.ok_or("Loomfox has no state folder here.")?;
+        let (made, project, task) = propose::check(&company, &dir, &ledger, fox, id)?;
+        let shown = ledger.shown(&made);
+        let approved = loomfox_core::chat_actions::snapshot(&shown.0, &shown.1);
+        // You asked for it: you are who started it; the task's origin stays the bot.
+        let work = loomfox_core::decided::Work { project, task, assignee: made.assignee.clone(), by: Some(loomfox_core::fox::GOD.to_string()), channel: None, approved: Some(shown) };
+        let globe = loomfox_core::worker::globe_of(&company.path).unwrap_or_default();
+        let claude_json = self.env.claude_json().unwrap_or_default();
+        let started = loomfox_host::decided::start_task(|| self.env.host(), &claude_json, &company, &work, |worker| loomfox_host::summon::agent_for(&globe, &company, worker));
+        loomfox_core::chat_actions::record_start(&dir, id, Some(&approved), &started)?;
+        started.map(|_| ())
     }
 
     /// Your DM `text` to bot `fox`: kept in the conversation and the bot started to answer.

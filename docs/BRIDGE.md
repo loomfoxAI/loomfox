@@ -3,7 +3,7 @@
 The Loomfox phone app is a remote control for Loomfox on your computer (macOS, Windows or
 Linux; "the Mac" below). Bots, files, memory and connectors stay there. The phone connects straight to the Mac, over the same Wi-Fi or over
 Tailscale. There is no relay and no Loomfox server in between. This page covers the protocol
-(version 1, revision 2) and the threat model.
+(version 1, revision 3) and the threat model.
 
 Code: `crates/loomfox-bridge` (`pairing`, `store`, `listen`, `Service`), `crates/loomfox-link`
 (the wire format both ends share, the pairing code and the phone's client),
@@ -41,6 +41,16 @@ Since revision 2 (see [Revisions](#revisions)):
 | `archive_channel`, `keep_channel` | Archive a channel (it leaves the list and stays readable), or keep a done task's channel without being asked again |
 | `archived` | The archived channels |
 | `delete_channel` | Deletes an archived channel and its posts for good. A channel that isn't archived is refused |
+
+Since revision 3:
+
+| Request | What it does |
+|---|---|
+| `make_tasks` | Makes the tasks a bot's DM answer proposed (`turn` is the answer's `at`), checked again against the company as it is now. Nothing starts. Made once: a second press is refused |
+| `start_task` | Starts one task made from a DM proposal, with the checks Start on the Mac's card makes: the task is still there and still for that bot, the bot is hired and unpaused, its title and brief are what the card showed, it is in To do and wasn't started before. A changed task is refused, and the card shows its new text |
+
+Both keep presses in the same ledger the Mac's chat card uses (in Loomfox's state folder, never
+a folder a bot can write), so a press on the phone shows on the Mac and the other way round.
 
 A phone cannot:
 
@@ -114,7 +124,9 @@ inside it by revision, `loomfox_link::view::REVISION`:
 - Revision 1: the requests in the first table.
 - Revision 2: the second table, and more fields in replies. Every new field has a default, so a
   phone built for revision 2 reads a revision 1 computer's replies, with those fields empty.
-- Revision 3: `NeedView::Command::needs_review`: the Mac's own rule (`approval::command::
+- Revision 3: `make_tasks` and `start_task`, and `TurnView::proposal`. A revision 2 computer
+  sends no proposal, so the phone shows no card; it never offers Make or Start to one.
+  Also `NeedView::Command::needs_review`: the Mac's own rule (`approval::command::
   needs_review`) for a command whose one line would hide something (several lines, long, spaces
   around it, control or invisible characters). A phone then offers Approve only on the
   command's page, with the command whole and every control and invisible character drawn as its
@@ -141,6 +153,12 @@ apps. Fields added in revision 2:
 | `BotView` | `agent`, `last` (the newest DM turn), `working` (the task its live run is on), `arrivals` |
 | `TurnView` | `questions` |
 | `TaskView` | `bot_id`, `working`, `waiting_on_you`, `line` (its latest step) |
+
+Fields added in revision 3:
+
+| Type | Fields |
+|---|---|
+| `TurnView` | `proposal`: the tasks the answer proposed (`made` false: Make offers them) or made from it (`made` true: each with its `id`, a `line` saying where it stands, and `can_start`), or why the proposal was refused (`error`) |
 
 Unread counts are the phone's own: it keeps when you last read each channel and DM, and counts
 `arrivals` after that.

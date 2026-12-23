@@ -197,6 +197,18 @@ impl Hub {
         arrivals.iter().filter(|at| **at > mark).count()
     }
 
+    /// Whether you set the proposal `key` aside (Not now).
+    pub fn is_aside(&self, key: &str) -> bool {
+        self.marks.contains_key(key)
+    }
+
+    /// Not now on a proposal: it stays in the conversation, without its card.
+    pub fn set_aside(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.marks.insert(key.to_string(), crate::style::now());
+        keep::set_read_marks(&self.marks);
+        cx.notify();
+    }
+
     /// You read `key` up to its newest arrival.
     pub fn mark_read(&mut self, key: &str, arrivals: &[u64], cx: &mut Context<Self>) {
         let newest = arrivals.iter().copied().max().unwrap_or(0).max(crate::style::now());

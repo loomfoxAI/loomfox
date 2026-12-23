@@ -9,12 +9,12 @@ use std::time::Duration;
 
 use gpui::{AnyElement, App, Context, Entity, Focusable, FontWeight, Render, SharedString, Subscription, Task, WeakEntity, Window, div, prelude::*, px, rgb};
 use loomfox_link::proto::Request;
-use loomfox_link::view::{BotView, ChannelView, PostView, Sent, TurnView};
+use loomfox_link::view::{BotView, ChannelView, PostView, ProposalView, ProposedTask, Sent, TurnView};
 
 use crate::icons::{self, icon};
 use crate::ios::nav_stack::{NavPage, NavStack};
 use crate::remote::{Asked, Hub, read_key};
-use crate::style::{self, ATTENTION, BUTTON, CARD, DOING, FAINT, FIELD_EDGE, LINK, MUTED, ON_ATTENTION, PAGE, TEXT};
+use crate::style::{self, ATTENTION, BUTTON, CARD, DOING, FAINT, FIELD_EDGE, MUTED, ON_ATTENTION, PAGE, TEXT};
 use crate::ui::input::{InputEvent, TextInput};
 
 /// How often an open list or conversation asks again.
@@ -257,6 +257,52 @@ impl Render for ChatsPage {
     }
 }
 
+/// "In To do" as it reads after a name: "in To do".
+fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|first| first.to_lowercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// The card's filled button (`.kpb`).
+fn primary_button(id: String, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(id))
+        .h(px(36.0))
+        .px(px(16.0))
+        .rounded_full()
+        .bg(rgb(ATTENTION))
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .text_size(px(14.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(ON_ATTENTION))
+        .child(label.into())
+}
+
+/// The card's outlined button (`.kgb`).
+fn ghost_button(id: String, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(id))
+        .h(px(36.0))
+        .px(px(14.0))
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(0x3A3A3D))
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .text_size(px(14.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(TEXT))
+        .child(label.into())
+}
+
+/// A row's Start (`.ksb`).
+fn small_button(id: String, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+    ghost_button(id, label).ml_auto().flex_none().h(px(30.0)).px(px(12.0)).text_size(px(12.5))
+}
+
 /// Who a conversation is with.
 #[derive(Clone)]
 pub enum Talk {
@@ -293,6 +339,8 @@ struct Line {
     text: String,
     /// Under your own: who it reached ("4 bots got your message · 9:44").
     reached: Option<String>,
+    /// Under a bot's DM answer: the tasks it proposed, or made from it.
+    proposal: Option<ProposalView>,
 }
 
 /// A channel or a DM, with its composer.
@@ -309,6 +357,11 @@ pub struct Thread {
     sending: bool,
     /// Sent: the field empties on the next frame (it needs the window).
     clear: bool,
+    /// Edit on a proposal: the field takes this, focused, on the next frame.
+    prefill: Option<String>,
+    /// A proposal's press under way (its answer's time, or a task id), and why the last failed.
+    pressing: Option<String>,
+    card_error: Option<(String, String)>,
     sent_line: Option<String>,
     error: Option<String>,
     scroll: gpui::ScrollHandle,
@@ -349,6 +402,9 @@ impl Thread {
             text: String::new(),
             sending: false,
             clear: false,
+            prefill: None,
+            pressing: None,
+            card_error: None,
             sent_line: None,
             error: None,
             scroll: gpui::ScrollHandle::new(),
@@ -479,6 +535,135 @@ impl Thread {
         .detach();
     }
 
+    /// Make or Start on a proposal: `key` names the press (the answer's time, or the task),
+    /// `requests` go in order, and the conversation reads again after.
+    fn press(&mut self, key: String, requests: Vec<Request>, cx: &mut Context<Self>) {
+        if self.pressing.is_some() {
+            return;
+        }
+        self.pressing = Some(key.clone());
+        self.card_error = None;
+        cx.notify();
+        let name = self.hub.read(cx).computer(&self.computer).map(|each| each.paired.name.clone()).unwrap_or_default();
+        let calls: Vec<_> = requests.into_iter().map(|request| self.hub.update(cx, |hub, cx| hub.call(&self.computer, request, cx))).collect();
+        cx.spawn(async move |this, cx| {
+            let mut failed = Vec::new();
+            for call in calls {
+                if let Err(why) = call.await {
+                    failed.push(why.words(&name));
+                }
+            }
+            this.update(cx, |this, cx| {
+                this.pressing = None;
+                if !failed.is_empty() {
+                    this.card_error = Some((key, failed.join(" ")));
+                }
+                this.refresh(cx).detach();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The card under a bot's answer (`v1-chats-5-propose`, `v1-chats-6-made`).
+    fn proposal_card(&mut self, at: &str, proposal: ProposalView, cx: &mut Context<Self>) -> AnyElement {
+        let Talk::Dm(bot) = &self.talk else { return div().into_any_element() };
+        let fox = bot.id.clone();
+        let aside_key = read_key(&self.computer, &self.company, &format!("aside|{}|{at}", bot.id));
+        if !proposal.made && self.hub.read(cx).is_aside(&aside_key) {
+            return div().into_any_element();
+        }
+        let edge = || div().border_b_1().border_color(rgb(0x1D1D20));
+        let pressing = self.pressing.clone();
+        let error = self.card_error.as_ref().filter(|(key, _)| key == at || proposal.tasks.iter().any(|task| task.id.as_deref() == Some(key.as_str()))).map(|(_, why)| why.clone());
+        let n = proposal.tasks.len();
+        let all_todo = proposal.tasks.iter().all(|task| task.line == "In To do");
+        let head = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(10.0))
+            .border_b_1()
+            .border_color(rgb(0x222225))
+            .text_size(px(13.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(TEXT))
+            .when(proposal.made, |this| this.child(icon(icons::CHECK).size(px(13.0)).text_color(rgb(style::DONE))))
+            .child(if proposal.made { format!("{n} {} made", if n == 1 { "task" } else { "tasks" }) } else { "Suggested tasks".to_string() })
+            .child(div().ml_auto().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(FAINT)).child(if proposal.made {
+                if all_todo { "To do".to_string() } else { String::new() }
+            } else {
+                n.to_string()
+            }));
+        let mut card = div().mt(px(8.0)).border_1().border_color(rgb(FIELD_EDGE)).rounded(px(14.0)).bg(rgb(CARD)).overflow_hidden().child(head);
+        for task in &proposal.tasks {
+            let portrait = self.hub.update(cx, |hub, cx| hub.portrait(&self.computer, &self.company, &task.assignee, cx));
+            let who = if proposal.made && !task.line.is_empty() { format!("{} · {}", task.assignee_name, lower_first(&task.line)) } else { task.assignee_name.clone() };
+            let starting = task.id.is_some() && pressing.as_deref() == task.id.as_deref();
+            card = card.child(
+                edge()
+                    .flex()
+                    .items_start()
+                    .gap(px(10.0))
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .child(div().mt(px(2.0)).min_w(px(44.0)).text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(rgb(FAINT)).child(task.id.clone().unwrap_or_else(|| "New".into())))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_size(px(14.0)).line_height(px(19.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(task.title.clone()))
+                            .child(div().mt(px(4.0)).flex().items_center().gap(px(6.0)).text_size(px(12.5)).text_color(rgb(MUTED)).child(style::face(&task.assignee_name, portrait, 16.0)).child(who)),
+                    )
+                    .when(task.can_start, |this| {
+                        let id = task.id.clone().unwrap_or_default();
+                        let (company, fox) = (self.company.clone(), fox.clone());
+                        this.child(
+                            small_button(format!("start-{id}"), if starting { "Starting" } else { "Start" })
+                                .on_click(cx.listener(move |this, _, _, cx| this.press(id.clone(), vec![Request::StartTask { company: company.clone(), bot: fox.clone(), task: id.clone() }], cx))),
+                        )
+                    }),
+            );
+        }
+        let mut actions = div().flex().items_center().gap(px(8.0)).px(px(12.0)).py(px(10.0));
+        if !proposal.made && error.is_none() && proposal.error.is_none() {
+            let (company, turn) = (self.company.clone(), at.to_string());
+            let making = pressing.as_deref() == Some(at);
+            let label = if making { "Making".to_string() } else if n == 1 { "Make the task".to_string() } else { format!("Make {n} tasks") };
+            let key = at.to_string();
+            actions = actions
+                .child(primary_button(format!("make-{at}"), label).on_click(cx.listener(move |this, _, _, cx| {
+                    this.press(key.clone(), vec![Request::MakeTasks { company: company.clone(), bot: fox.clone(), turn: turn.clone() }], cx)
+                })))
+                // Edit: tell the bot what to change, in the conversation.
+                .child(ghost_button(format!("edit-{at}"), "Edit").on_click(cx.listener(|this, _, _, cx| {
+                    this.prefill = Some("About those tasks: ".into());
+                    cx.notify();
+                })))
+                .child(ghost_button(format!("aside-{at}"), "Not now").on_click(cx.listener(move |this, _, _, cx| {
+                    this.hub.update(cx, |hub, cx| hub.set_aside(&aside_key, cx));
+                })));
+            card = card.child(actions).child(div().px(px(12.0)).pb(px(10.0)).text_size(px(12.0)).line_height(px(17.0)).text_color(rgb(FAINT)).child("Making them only adds them to To do. Nothing starts until you press Start."));
+        } else if proposal.made {
+            let startable: Vec<ProposedTask> = proposal.tasks.iter().filter(|task| task.can_start).cloned().collect();
+            if startable.len() > 1 {
+                let company = self.company.clone();
+                let key = at.to_string();
+                let label = if startable.len() == 2 { "Start both".to_string() } else { format!("Start all {}", startable.len()) };
+                card = card.child(actions.child(primary_button(format!("start-all-{at}"), label).on_click(cx.listener(move |this, _, _, cx| {
+                    let requests = startable.iter().filter_map(|task| task.id.clone()).map(|id| Request::StartTask { company: company.clone(), bot: fox.clone(), task: id }).collect();
+                    this.press(key.clone(), requests, cx)
+                }))));
+            }
+        }
+        if let Some(why) = error.or(proposal.error) {
+            card = card.child(div().px(px(12.0)).pb(px(10.0)).pt(px(4.0)).text_size(px(13.0)).line_height(px(18.0)).text_color(rgb(style::BAD)).child(why));
+        }
+        card.into_any_element()
+    }
+
     /// The bar's heading: who the conversation is with.
     pub fn heading(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let (art, name, line) = match &self.talk {
@@ -525,7 +710,7 @@ impl Thread {
                         };
                         if who.is_empty() { format!("Sent · {}", style::clock(&post.at)) } else { format!("{who} got your message · {}", style::clock(&post.at)) }
                     });
-                    Line { mine, who: post.by_name.clone(), who_id: post.by.clone(), role: role_of(&post.by), at: post.at.clone(), text: post.text.clone(), reached }
+                    Line { mine, who: post.by_name.clone(), who_id: post.by.clone(), role: role_of(&post.by), at: post.at.clone(), text: post.text.clone(), reached, proposal: None }
                 })
                 .collect(),
             Talk::Dm(bot) => self
@@ -545,7 +730,7 @@ impl Thread {
                             _ => format!("{} got your message · {}", bot.name, style::clock(&turn.at)),
                         }
                     });
-                    Line { mine, who: turn.by_name.clone(), who_id: turn.by.clone(), role: bot.role.clone(), at: turn.at.clone(), text: turn.text.clone(), reached }
+                    Line { mine, who: turn.by_name.clone(), who_id: turn.by.clone(), role: bot.role.clone(), at: turn.at.clone(), text: turn.text.clone(), reached, proposal: turn.proposal.clone() }
                 })
                 .collect(),
         }
@@ -555,6 +740,12 @@ impl Thread {
     pub fn composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if std::mem::take(&mut self.clear) {
             self.input.update(cx, |input, cx| input.set_text("", window, cx));
+        }
+        if let Some(text) = self.prefill.take() {
+            self.input.update(cx, |input, cx| input.set_text(text.clone(), window, cx));
+            self.text = text;
+            let handle = self.input.read(cx).focus_handle(cx);
+            handle.focus(window, cx);
         }
         let answerers = self.answerers();
         let names: Vec<String> = answerers.iter().map(|(name, _)| name.clone()).collect();
@@ -642,7 +833,7 @@ impl Thread {
 impl Render for Thread {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let lines = self.lines();
-        let mut thread = div().flex().flex_col().justify_end().gap(px(18.0)).px(px(16.0)).pt(px(12.0)).pb(px(10.0)).min_h(px(560.0));
+        let mut thread = div().flex().flex_col().justify_end().gap(px(18.0)).px(px(16.0)).pt(px(12.0)).pb(px(10.0)).min_h_full();
         if lines.is_empty() {
             let empty = match &self.talk {
                 Talk::Channel(channel) => format!("Nothing in #{} yet.", channel.name),
@@ -664,6 +855,7 @@ impl Render for Thread {
                         })),
                 );
             } else {
+                let card = line.proposal.clone().map(|proposal| self.proposal_card(&line.at, proposal, cx));
                 let portrait = self.hub.update(cx, |hub, cx| hub.portrait(&self.computer, &self.company, &line.who_id, cx));
                 thread = thread.child(
                     div()
@@ -682,11 +874,12 @@ impl Render for Thread {
                                 .child(line.role)
                                 .child(div().ml_auto().child(style::clock(&line.at))),
                         )
-                        .child(div().text_size(px(16.0)).line_height(px(23.0)).text_color(rgb(style::BODY)).child(line.text)),
+                        .child(div().text_size(px(16.0)).line_height(px(23.0)).text_color(rgb(style::BODY)).child(line.text))
+                        .children(card),
                 );
             }
         }
-        let _ = LINK;
-        div().id("thread").track_scroll(&self.scroll).child(thread)
+        // Its own scroller, so a new message scrolls into view; newest at the bottom.
+        div().id("thread").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(thread)
     }
 }

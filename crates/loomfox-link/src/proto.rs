@@ -104,6 +104,11 @@ pub enum Request {
     Archived { company: String },
     /// Deletes archived channel `channel` and its posts for good.
     DeleteChannel { company: String, channel: String },
+    /// Makes the tasks bot `bot`'s DM answer `turn` (its `at`) proposed; nothing starts. Since 3.
+    MakeTasks { company: String, bot: String, turn: String },
+    /// Starts task `task`, made from a proposal in bot `bot`'s DM, through the same checks as
+    /// Start on the Mac. Since 3.
+    StartTask { company: String, bot: String, task: String },
 }
 
 /// The answer to a [`Call`]: `ok` with the result, or `error` with why, in words.
@@ -186,6 +191,10 @@ mod tests {
             (3, Ok(Request::DeleteChannel { company: "me/co".into(), channel: "old".into() }))
         );
         assert!(read_call(br#"{"id":4,"request":{"op":"sign_out","key":"someone else"}}"#).1.is_err(), "sign_out names no other phone");
+        assert_eq!(
+            read_call(br#"{"id":5,"request":{"op":"start_task","company":"me/co","bot":"mira","task":"OPN-7"}}"#),
+            (5, Ok(Request::StartTask { company: "me/co".into(), bot: "mira".into(), task: "OPN-7".into() }))
+        );
     }
 
     #[test]

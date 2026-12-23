@@ -461,6 +461,49 @@ fn a_command_that_its_one_line_would_hide_needs_review() {
 }
 
 #[test]
+fn a_bots_proposed_tasks_show_under_its_answer_are_made_and_refuse_to_start_without_a_host() {
+    let f = fixture();
+    let service = Service::new(&f.root, NoHost);
+    let project_dir = f.co.join("projects/shop");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::write(project_dir.join("project.toml"), "name = \"shop\"\nkind = \"folder\"\n").unwrap();
+    loomfox_core::workflow_chat::say(&f.co, "mira", "Next, sort out the CLA list.", &[]).unwrap();
+    // Mira's answer, as the Mac keeps it: two tasks proposed, nothing made.
+    let answer = serde_json::json!({
+        "ts": "2026-12-23T09:50:00Z", "by": "mira", "text": "That's two jobs.",
+        "acted": { "proposed": [
+            { "title": "Check CLA status", "assignee": "mira", "project": "shop" },
+            { "title": "Draft a note for repos that need a CLA", "assignee": "nadia", "project": "shop" },
+        ] },
+    });
+    let file = f.co.join("direct/mira/messages.jsonl");
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    text.push_str(&format!("{answer}\n"));
+    std::fs::write(&file, text).unwrap();
+
+    let card = |service: &Service<NoHost>| service.dm(CO, "mira", 50).unwrap().last().unwrap().proposal.clone().expect("a card under the answer");
+    let proposed = card(&service);
+    assert!(!proposed.made);
+    assert_eq!(proposed.tasks.iter().map(|task| (task.title.as_str(), task.assignee_name.as_str())).collect::<Vec<_>>(), vec![("Check CLA status", "Mira"), ("Draft a note for repos that need a CLA", "Nadia")]);
+    assert!(service.start_task(CO, "mira", "SHOP-1").is_err(), "nothing to start before Make");
+
+    service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z").unwrap();
+    assert!(service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z").is_err(), "made once only");
+    let made = card(&service);
+    assert!(made.made);
+    assert!(made.tasks.iter().all(|task| task.id.is_some() && task.line == "In To do" && task.can_start), "{made:?}");
+    assert_eq!(service.tasks(CO).unwrap().len(), 2);
+
+    // Without a session host its run can't start; the press is kept, as on the Mac, and Start
+    // isn't offered again.
+    let id = made.tasks[0].id.clone().unwrap();
+    assert!(service.start_task(CO, "mira", &id).is_err());
+    let after = card(&service);
+    assert!(!after.tasks[0].can_start && after.tasks[1].can_start, "{after:?}");
+    assert!(service.start_task(CO, "mira", &id).is_err(), "pressed once only");
+}
+
+#[test]
 fn about_names_the_computer_and_its_revision() {
     let f = fixture();
     let service = Service::new(&f.root, NoHost);
