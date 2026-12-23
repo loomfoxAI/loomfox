@@ -74,19 +74,6 @@ pub struct Computer {
     /// How much of the disk is used, in GB.
     #[serde(default)]
     pub disk_used_gb: Option<f64>,
-    /// Only while a payment has failed.
-    #[serde(default)]
-    pub card_last4: Option<String>,
-    /// The companies whose records are kept on this computer.
-    #[serde(default)]
-    pub stored_companies: Vec<StoredCompany>,
-}
-
-/// A company kept on the Cloud computer.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoredCompany {
-    pub id: String,
-    pub name: String,
 }
 
 /// `GET /v1/cloud/computer/usage`: this month's (UTC) active time and what it costs past Pro.
@@ -372,8 +359,6 @@ mod tests {
             plan_price_cents: None,
             enrolled: true,
             disk_used_gb: None,
-            card_last4: None,
-            stored_companies: Vec::new(),
         }
     }
 
@@ -398,13 +383,9 @@ mod tests {
             "created_at":"2026-12-01T00:00:00Z"}"#;
         let read: Computer = serde_json::from_str(body).unwrap();
         assert_eq!(read.state, ComputerState::PausedPayment);
-        assert_eq!((read.cancel_at, read.enrolled, read.stored_companies.len()), (None, false, 0));
-        let full: Computer = serde_json::from_str(&body.replace(
-            r#""created_at""#,
-            r#""disk_used_gb":13.6,"card_last4":"4242","stored_companies":[{"id":"k1","name":"Kitsune Studio"}],"created_at""#,
-        ))
-        .unwrap();
-        assert_eq!((full.disk_used_gb, full.card_last4.as_deref(), full.stored_companies[0].name.as_str()), (Some(13.6), Some("4242"), "Kitsune Studio"));
+        assert_eq!((read.cancel_at, read.enrolled), (None, false));
+        let full: Computer = serde_json::from_str(&body.replace(r#""created_at""#, r#""disk_used_gb":13.6,"created_at""#)).unwrap();
+        assert_eq!(full.disk_used_gb, Some(13.6));
         let usage: Usage = serde_json::from_str(
             r#"{"period_start":"2026-12-01T00:00:00Z","period_end":"2027-01-01T00:00:00Z","active_seconds":131400,
             "included_seconds":108000,"overage_seconds":23400,"overage_cents":260,"overage_cents_per_hour":40,

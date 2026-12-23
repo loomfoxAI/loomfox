@@ -10,7 +10,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use loomfox_core::cloud_computer::{Computer, ComputerState, Known, StoredCompany, Usage};
+use loomfox_core::cloud_computer::{Computer, ComputerState, Known, Usage};
 
 /// Why a read or an action didn't go through.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,8 +41,8 @@ pub enum Act {
     /// Takes the cancel back.
     KeepPro,
     Download,
-    /// Moves a company stored on Cloud (by its id) back to this computer.
-    MoveCompany(String),
+    /// Moves a company stored on Cloud back to this computer.
+    MoveToComputer,
 }
 
 /// What an action left to do: nothing, or a page to open in the browser.
@@ -163,8 +163,8 @@ impl<T: Transport> CloudComputerSource for Http<T> {
                 let link: Link = serde_json::from_str(&text).map_err(|error| SourceError::Unreachable(error.to_string()))?;
                 Ok(Done::Open(link.url))
             },
-            Act::MoveCompany(id) => {
-                self.call("POST", "/cloud/computer/move-company", Some(&serde_json::json!({ "company_id": id }).to_string()))?;
+            Act::MoveToComputer => {
+                self.call("POST", "/cloud/computer/move-company", Some("{}"))?;
                 Ok(Done::Nothing)
             },
         }
@@ -234,8 +234,6 @@ impl Fixture {
             plan_price_cents: Some(2_900),
             enrolled: true,
             disk_used_gb: Some(14.0),
-            card_last4: None,
-            stored_companies: vec![StoredCompany { id: "co_kitsune".into(), name: "Kitsune Studio".into() }],
         };
         let usage = |tenths: i64, capped: bool| {
             let active = tenths * 360;
@@ -256,11 +254,11 @@ impl Fixture {
         let known = |computer: Computer, usage: Usage| Some(Known { computer, usage: Some(usage) });
         let (known, unreachable) = match name {
             "setup" => (
-                known(Computer { last_activity_at: None, disk_used_gb: Some(0.0), stored_companies: Vec::new(), ..computer(ComputerState::Provisioning) }, usage(0, false)),
+                known(Computer { last_activity_at: None, disk_used_gb: Some(0.0), ..computer(ComputerState::Provisioning) }, usage(0, false)),
                 false,
             ),
             "ready" => (
-                known(Computer { last_activity_at: None, disk_used_gb: Some(1.0), stored_companies: Vec::new(), ..computer(ComputerState::Suspended) }, usage(0, false)),
+                known(Computer { last_activity_at: None, disk_used_gb: Some(1.0), ..computer(ComputerState::Suspended) }, usage(0, false)),
                 false,
             ),
             "asleep" => (known(computer(ComputerState::Suspended), usage(120, false)), false),
@@ -271,7 +269,7 @@ impl Fixture {
             "usage" => (known(computer(ComputerState::Suspended), usage(365, false)), false),
             "capped" => (known(computer(ComputerState::Suspended), usage(800, true)), false),
             "payment" => (
-                known(Computer { pause_reason: Some("payment".into()), card_last4: Some("4242".into()), ..computer(ComputerState::PausedPayment) }, usage(120, false)),
+                known(Computer { pause_reason: Some("payment".into()), ..computer(ComputerState::PausedPayment) }, usage(120, false)),
                 false,
             ),
             "cancelling" => (known(Computer { cancel_at: Some("2027-01-23T00:00:00Z".into()), ..computer(ComputerState::Suspended) }, usage(120, false)), false),
@@ -315,8 +313,7 @@ impl CloudComputerSource for Fixture {
             },
             Act::CancelPro => known.computer.cancel_at = known.computer.period_end.clone(),
             Act::KeepPro => known.computer.cancel_at = None,
-            Act::MoveCompany(id) => known.computer.stored_companies.retain(|company| company.id != *id),
-            Act::Download => {},
+            Act::Download | Act::MoveToComputer => {},
         }
         Ok(Done::Nothing)
     }
@@ -397,11 +394,11 @@ mod tests {
         let source = http(vec![Ok((200, "{}".into())), Ok((200, "{}".into())), Ok((501, r#"{"error":{"code":"move_company_not_ready","message":"Not yet."}}"#.into()))]);
         assert_eq!(source.act(&Act::CancelPro), Ok(Done::Nothing));
         assert_eq!(source.act(&Act::KeepPro), Ok(Done::Nothing));
-        assert_eq!(source.act(&Act::MoveCompany("co_1".into())), Err(SourceError::Refused { code: "move_company_not_ready".into(), message: "Not yet.".into() }));
+        assert_eq!(source.act(&Act::MoveToComputer), Err(SourceError::Refused { code: "move_company_not_ready".into(), message: "Not yet.".into() }));
         let asked = source.transport.asked.lock().unwrap();
         assert_eq!(asked[0], "POST https://cloud.example/v1/cloud/computer/cancel {}");
         assert_eq!(asked[1], "POST https://cloud.example/v1/cloud/computer/cancel/undo {}");
-        assert_eq!(asked[2], r#"POST https://cloud.example/v1/cloud/computer/move-company {"company_id":"co_1"}"#);
+        assert_eq!(asked[2], "POST https://cloud.example/v1/cloud/computer/move-company {}");
     }
 
     #[test]
