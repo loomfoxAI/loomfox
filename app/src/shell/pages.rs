@@ -22,6 +22,7 @@ pub(super) mod globe_settings;
 pub(super) mod new_globe;
 pub(super) mod onboarding;
 pub(super) mod org_chart;
+pub(super) mod cloud_computer;
 pub(super) mod phones;
 pub(super) mod project_page;
 pub(super) mod needs_you;

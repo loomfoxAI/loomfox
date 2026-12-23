@@ -591,6 +591,8 @@ pub(in crate::shell) enum Need<'a> {
     Budget(&'a FoxView),
     /// A worktree's setup command failed; its Setup tab says why.
     Setup(SetupFailed),
+    /// The account's Loomfox Cloud computer is paused at the cap or for a payment.
+    Cloud(loomfox_core::cloud_computer::Alert),
 }
 
 /// A failed Setup tab: the task it ran for and where the tab is.
@@ -617,6 +619,7 @@ impl Need<'_> {
             Need::Memory(run) => format!("memory-{}", run.n),
             Need::Budget(fox) => format!("budget-{}", fox.id),
             Need::Setup(failed) => format!("setup-{}", failed.path.display()),
+            Need::Cloud(alert) => alert.key().to_string(),
         }
     }
 }
@@ -646,6 +649,7 @@ impl Shell {
     /// [`needs`], and after them each failed Setup tab of the company's worktrees.
     pub(in crate::shell) fn all_needs<'a>(&self, company: &'a CompanyView, now: u64, cx: &App) -> Vec<Need<'a>> {
         let mut out = needs(company, now);
+        out.extend(self.cloud_alert().map(Need::Cloud));
         for row in &company.rows {
             let Some(set) = self.tab_sets.get(&row.path) else { continue };
             for (pane, tabs) in &set.panes {
@@ -1203,6 +1207,14 @@ impl Shell {
                 };
                 (t!("co.setup").into_owned(), None, t!("notify.setup_failed", task = failed.task).into_owned(), line, t!("needs.open_tab").into())
             },
+            Need::Cloud(alert) => {
+                let (who, title, line) = self.cloud_need_words(*alert);
+                let action = match alert {
+                    loomfox_core::cloud_computer::Alert::Cap => t!("cloud.raise_cap"),
+                    loomfox_core::cloud_computer::Alert::Payment => t!("cloud.update_card"),
+                };
+                (who, None, title, line, action.into())
+            },
             Need::Budget(fox) => {
                 let limit = limit_usd(fox).unwrap_or_default();
                 let failed = self.co.pause_failed.get(&(company.path.clone(), fox.id.clone())).cloned();
@@ -1246,6 +1258,8 @@ impl Shell {
                 (Page::Worker(worker.clone()), NeedAction::Settle(worker))
             },
             Need::Setup(failed) => (Page::Home, NeedAction::OpenTab(failed.path.clone(), failed.pane, failed.ix)),
+            // Its row opens the computer's page in Settings (see `open_need`).
+            Need::Cloud(alert) => (Page::Home, NeedAction::Cloud(*alert)),
             Need::Budget(fox) if fox.budget.is_some_and(|budget| budget.on_limit == loomfox_core::usage::OnLimit::Ask) => {
                 (Page::Worker(fox.id.clone()), NeedAction::Allow(fox.id.clone()))
             },
@@ -1328,6 +1342,7 @@ impl Shell {
             | NeedAction::Read(_)
             | NeedAction::Settle(_)
             | NeedAction::OpenTab(..) => self.need_action(act, window, cx),
+            NeedAction::Cloud(_) => self.open_cloud_details(window, cx),
             _ => {
                 if matches!(open, Page::Worker(_)) {
                     self.co.worker_tab = crate::shell::pages::bot_page::BotTab::Budget;
@@ -1441,6 +1456,7 @@ impl Shell {
                 }
             },
             NeedAction::MarkDone(run) => self.mark_run_done(&run, cx),
+            NeedAction::Cloud(alert) => self.cloud_need_action(alert, cx),
             NeedAction::ReadFirst(n) => {
                 self.go(Page::Approval(n), cx);
                 self.open_approval_detail(n, cx);
@@ -2272,6 +2288,8 @@ pub(in crate::shell) enum NeedAction {
     /// Open an approval's page first: a command too long or of several lines to allow from a
     /// one-line row.
     ReadFirst(u32),
+    /// Raise the Cloud computer's cap, or update the card.
+    Cloud(loomfox_core::cloud_computer::Alert),
 }
 
 /// Where a press on approval `n` goes, by what the screens showed (`displayed`) rather than what

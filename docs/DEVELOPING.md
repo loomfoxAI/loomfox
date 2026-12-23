@@ -2469,7 +2469,7 @@ notice (`dx self-update` would break the match).
   approvals they guard against mistakes, not against a bot set on getting past them.
 - **Marks and avatars**: Crush and custom agents have letter tiles; foxes without a portrait (made before portraits, or with `file = ""`) show their initial until one is chosen.
 
-- **Phone bridge** (`crates/loomfox-bridge`, `loomfox bridge`, Settings › Phones; see
+- **Phone bridge** (`crates/loomfox-bridge`, `loomfox bridge`, Settings › Computers & phones; see
   [BRIDGE.md](BRIDGE.md)): phones pair in the app and connect over Wi-Fi or Tailscale on port
   7468; there is no phone app or push alert yet. `loomfox bridge` prints what waits on you each
   time it changes (`--once` once); only the app listens for phones, on macOS, Windows and Linux. The list covers what is read from the folder
@@ -2480,6 +2480,20 @@ notice (`dx self-update` would break the match).
   (Not now) from a phone: Allow is a lasting grant, given on the Mac. A DM from a phone starts the
   bot's run and its reply lands in the conversation, but the actions a reply proposes (a task, a
   workflow) are taken only in the app.
+
+- **Cloud computer (Pro)** (`loomfox_core::cloud_computer`, `app/src/cloud_computer.rs`,
+  `shell/pages/cloud_computer.rs`): Settings › Computers & phones lists the account's Loomfox
+  Cloud computer above the phones, with its page (this month's hours, use billed so far, disk,
+  plan, spend cap) and the Cancel Pro sheet. A cap reached or a failed payment is one Needs you
+  item and one notification for the account. The screen for each server state is an exhaustive
+  match in core; hours, money and disk are the server's numbers, only formatted. The app doesn't
+  sign in to Loomfox Cloud yet, so the HTTP adapter is never made and nothing is drawn; a
+  screenshot run shows a fixture with `LOOMFOX_SCREENSHOT_CLOUD=setup|ready|asleep|working|usage|capped|payment|cancelling|kept|gone|none|unreachable`
+  and `LOOMFOX_SCREENSHOT_SETUP=computers|cloud|cloud:cancel` (the row, its page, the sheet).
+  Not sent by the server yet, so not shown: when a cancel takes effect (the Cancelling screen),
+  the plan's price and period end, the card's last digits, the companies stored on Cloud, and
+  the disk used (the provisioned size shows instead). Move to this computer has no route yet and
+  says so.
 
 ## Publishing the crates
 

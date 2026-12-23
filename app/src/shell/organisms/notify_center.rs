@@ -260,6 +260,36 @@ impl Shell {
             self.need_items(company, now, cx, &mut items);
             event_items(company, now as i64, &mut items);
         }
+        // The Cloud computer belongs to the account, not a company: one item, in every company's bell.
+        if let Some(alert) = self.cloud_alert() {
+            let (who, text, line) = self.cloud_need_words(alert);
+            let action = match alert {
+                loomfox_core::cloud_computer::Alert::Cap => t!("cloud.raise_cap"),
+                loomfox_core::cloud_computer::Alert::Payment => t!("cloud.update_card"),
+            };
+            items.push(Item {
+                key: format!("app#{}", alert.key()),
+                level: Level::NeedsYou,
+                company: PathBuf::new(),
+                company_name: String::new(),
+                who,
+                portrait: None,
+                app: true,
+                text,
+                place: vec![line],
+                task_id: None,
+                task: None,
+                quote: None,
+                mention: false,
+                access: false,
+                group: None,
+                group_title: None,
+                step: String::new(),
+                at: now as i64,
+                actions: vec![(action.into_owned(), Act::Need(PathBuf::new(), NeedAction::Cloud(alert)))],
+                open: Some(Act::OpenNeed(PathBuf::new(), Page::Home, NeedAction::Cloud(alert))),
+            });
+        }
         if let Some(ready) = &self.updates.ready {
             items.push(Item {
                 key: format!("app#update:{}", ready.id),
@@ -316,6 +346,8 @@ impl Shell {
                 open: Some(Act::OpenNeed(co.clone(), parts.open.clone(), parts.act.clone())),
             };
             let item = match &need {
+                // One for the whole account, after the companies (`notice_items`).
+                Need::Cloud(_) => continue,
                 Need::Approval(approval) => {
                     let mut text = match approval.kind {
                         Kind::Publish | Kind::Hire | Kind::Connector | Kind::Browser | Kind::Simulator => t!("notify.wants_to", what = lower_first(&approval.title)).into_owned(),
@@ -805,6 +837,9 @@ impl Shell {
 
     fn run_notice_act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
         match act {
+            // The Cloud computer is the account's: no company to show.
+            Act::Need(_, NeedAction::Cloud(alert)) => self.cloud_need_action(alert, cx),
+            Act::OpenNeed(_, _, NeedAction::Cloud(_)) => self.open_cloud_details(window, cx),
             // Approving never needs the company on screen.
             Act::Need(company, NeedAction::Approve(n)) => self.decide_in(company, n, Status::Approved, None, cx),
             // These answer in place, in the mode you are in: a session (Code shows it, Companies

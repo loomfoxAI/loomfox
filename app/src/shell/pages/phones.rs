@@ -1,4 +1,4 @@
-//! Settings › Phones: pairing a phone with a code that lasts ten minutes and works once, the
+//! Settings › Computers & phones, its phones: pairing a phone with a code that lasts ten minutes and works once, the
 //! phones paired with this Mac, and Sign out. The phone link ([`loomfox_bridge::listen`]) runs
 //! in this app only while a phone is paired or a code is shown; signing out the last phone
 //! stops it. Boards: canvas Mobile page, v1-mac-phones-1 and v1-mac-phones-2-qr.
@@ -501,11 +501,16 @@ impl Shell {
                 })
                 .collect(),
         };
+        // The Cloud computer above the phones, when there is one.
+        let computers = self.cloud_computers(theme, cx);
+        let phones_heading = computers.is_some().then(|| div().text_base().font_weight(FontWeight::SEMIBOLD).child(t!("cloud.phones").to_string()));
         div()
             .flex()
             .flex_col()
             .gap(px(CARD_GAP + 4.0))
             .max_w(px(900.0))
+            .children(computers)
+            .children(phones_heading)
             .child(pair)
             .children(error)
             .child(note)

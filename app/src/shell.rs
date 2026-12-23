@@ -144,6 +144,8 @@ pub struct Shell {
     globe_settings: pages::globe_settings::GlobeSettings,
     /// Settings › Phones: the phone link and the code shown.
     phones: pages::phones::PhonesUi,
+    /// Settings › Computers & phones: the Loomfox Cloud computer, as last read.
+    cloud: pages::cloud_computer::CloudUi,
     /// Settings › Notifications' open sound picker, and the last notice sound played.
     notice_sounds: organisms::notifications::NoticeSounds,
     /// New globe, while it is open: a full page in place of the mode.
@@ -347,6 +349,7 @@ impl Shell {
             company_find: organisms::company_find::CompanyFind::new(company_scope),
             globe_settings: pages::globe_settings::GlobeSettings::new(globe_rename),
             phones: Default::default(),
+            cloud: Default::default(),
             notice_sounds: Default::default(),
             new_globe: None,
             git,

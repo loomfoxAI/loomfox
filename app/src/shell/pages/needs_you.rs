@@ -69,6 +69,7 @@ pub(in crate::shell) enum ItemId {
     Memory(u32),
     Budget(String),
     Setup(PathBuf),
+    Cloud(loomfox_core::cloud_computer::Alert),
 }
 
 /// Needs you's own state.
@@ -229,6 +230,7 @@ impl Need<'_> {
             Need::Memory(run) => ItemId::Memory(run.n),
             Need::Budget(fox) => ItemId::Budget(fox.id.clone()),
             Need::Setup(failed) => ItemId::Setup(failed.path.clone()),
+            Need::Cloud(alert) => ItemId::Cloud(*alert),
         }
     }
 
@@ -238,7 +240,7 @@ impl Need<'_> {
     pub(in crate::shell) fn holds(&self) -> bool {
         match self {
             Need::Mail(mail) => mail.kind == MailKind::Question,
-            Need::Approval(_) | Need::Question(_) | Need::Memory(_) | Need::Budget(_) | Need::Setup(_) => true,
+            Need::Approval(_) | Need::Question(_) | Need::Memory(_) | Need::Budget(_) | Need::Setup(_) | Need::Cloud(_) => true,
         }
     }
 }
@@ -725,6 +727,8 @@ fn other_row(need: &Need, parts: NeedParts) -> Row {
         kind: match need {
             Need::Budget(_) => t!("needs.kind_budget").into_owned(),
             Need::Memory(_) => t!("needs.kind_memory").into_owned(),
+            Need::Cloud(loomfox_core::cloud_computer::Alert::Cap) => t!("needs.kind_cap").into_owned(),
+            Need::Cloud(loomfox_core::cloud_computer::Alert::Payment) => t!("needs.kind_payment").into_owned(),
             _ => t!("co.setup").into_owned(),
         },
         task_id: None,
