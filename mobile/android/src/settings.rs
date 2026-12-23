@@ -94,7 +94,7 @@ impl Root {
         let back = div()
             .id("settings-back")
             .relative()
-            .children(crate::probe::target("settings-back"))
+            .children(crate::probe::target(|| "settings-back"))
             .ml(px(-8.))
             .h(px(44.))
             .pr(px(10.))
@@ -155,7 +155,11 @@ impl Root {
                     .gap(px(12.))
                     .child(icon(BELL).size(px(20.)).text_color(color(DIM)))
                     .child(div().flex_1().min_w_0().text_size(px(16.)).text_color(color(TEXT)).child("Alerts when a bot needs you"))
-                    .child(div().relative().children(crate::probe::target(if wanted && allowed { "alerts-on" } else { "alerts-off" })).child(toggle)),
+                    // The switch can't take a child, so debug builds wrap it to note where it is.
+                    .map(|row| match crate::probe::target(|| if wanted && allowed { "alerts-on" } else { "alerts-off" }) {
+                        Some(target) => row.child(div().relative().child(target).child(toggle)),
+                        None => row.child(toggle),
+                    }),
             )
             .when(wanted && !allowed, |s| {
                 s.child(
@@ -182,7 +186,7 @@ impl Root {
         let sign_out = div()
             .id("sign-out")
             .relative()
-            .children(crate::probe::target("sign-out"))
+            .children(crate::probe::target(|| "sign-out"))
             .min_h(px(52.))
             .bg(color(CARD))
             .border_1()

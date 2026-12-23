@@ -103,7 +103,7 @@ pub fn icon_button(
     let id = id.into();
     let group: SharedString = format!("android-icon-button-{id:?}").into();
     // Loomfox: noted for the emulator screen tests (debug builds only, see probe.rs).
-    let probe = crate::probe::target(id.to_string());
+    let probe = crate::probe::target(|| id.to_string());
     div()
         .relative()
         .children(probe)

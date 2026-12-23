@@ -227,7 +227,7 @@ pub fn text_button(
     let label: SharedString = label.into();
     crate::probe::say(&label);
     let id: ElementId = id.into();
-    let probe = crate::probe::target(format!("{id}:{label}"));
+    let probe = crate::probe::target(|| format!("{id}:{label}"));
     div()
         .relative()
         .children(probe)

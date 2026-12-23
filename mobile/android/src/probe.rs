@@ -82,11 +82,11 @@ pub fn begin() {
 }
 
 /// Names the screen on show. The last call in a frame wins, so a page drawn inside another
-/// (pairing inside the root) names itself after it.
-pub fn screen(id: impl Into<String>) {
+/// (pairing inside the root) names itself after it. Release builds never call `id`.
+pub fn screen<S: Into<String>>(id: impl FnOnce() -> S) {
     #[cfg(debug_assertions)]
     {
-        let id = id.into();
+        let id = id().into();
         on::NOW.with_borrow_mut(|frame| frame.screen = id);
     }
     #[cfg(not(debug_assertions))]
@@ -112,13 +112,21 @@ pub fn say(text: impl AsRef<str>) {
     let _ = text;
 }
 
+/// `say` for words made only to be noted: release builds never call `text`.
+pub fn say_with<S: AsRef<str>>(text: impl FnOnce() -> S) {
+    #[cfg(debug_assertions)]
+    say(text());
+    #[cfg(not(debug_assertions))]
+    let _ = text;
+}
+
 /// An invisible child that notes where its parent sits, under `id`, so a test can tap it. Goes
-/// in with `.children(probe::target(..))`; release builds get nothing.
-pub fn target(id: impl Into<SharedString>) -> Option<AnyElement> {
+/// in with `.children(probe::target(|| ..))`; release builds get nothing and never call `id`.
+pub fn target<S: Into<SharedString>>(id: impl FnOnce() -> S) -> Option<AnyElement> {
     #[cfg(debug_assertions)]
     {
         use gpui::{IntoElement, Styled, canvas};
-        let id: SharedString = id.into();
+        let id: SharedString = id().into();
         Some(
             canvas(move |bounds, window, _| on::place(&id, bounds, window.scale_factor()), |_, _, _, _| {})
                 .absolute()

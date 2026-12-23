@@ -94,7 +94,7 @@ impl RenderOnce for NavigationBar {
                     let pill_fill = c.secondary_container;
                     // Loomfox: noted for the emulator screen tests (debug builds only, see probe.rs).
                     crate::probe::say(&item.label);
-                    let probe = crate::probe::target(format!("tab-{}", item.label));
+                    let probe = crate::probe::target(|| format!("tab-{}", item.label));
                     div()
                         .id(ix)
                         .relative()

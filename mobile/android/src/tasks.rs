@@ -165,7 +165,7 @@ impl Root {
         let back = div()
             .id("task-back")
             .relative()
-            .children(probe::target("task-back"))
+            .children(probe::target(|| "task-back"))
             .h(px(44.))
             .pr(px(10.))
             .flex()
@@ -183,7 +183,7 @@ impl Root {
                 })
             });
 
-        probe::say(format!("{} {}", task.id, task.title));
+        probe::say_with(|| format!("{} {}", task.id, task.title));
         probe::say(task.body.trim());
         let (word, tint) = status_word(&task.status);
         let facts = div()
@@ -458,11 +458,11 @@ fn task_row(task: &TaskView) -> gpui::Stateful<Div> {
         None => div().flex_none().size(px(32.)).rounded(px(8.)).bg(color(CARD)).border_1().border_color(color(CARD_EDGE)),
     };
     let id = SharedString::from(format!("task-{}-{}", task.project, task.id));
-    probe::say(format!("{} {}", task.id, task.title));
+    probe::say_with(|| format!("{} {}", task.id, task.title));
     div()
         .id(id.clone())
         .relative()
-        .children(probe::target(id))
+        .children(probe::target(|| id))
         .min_h(px(64.))
         .px(px(16.))
         .py(px(10.))

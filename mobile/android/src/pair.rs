@@ -130,7 +130,7 @@ impl Render for Pairing {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let safe = safe_area(window, cx);
         let page = div().size_full().relative().flex().flex_col().bg(color(PAGE)).text_color(color(TEXT)).font_family("Inter");
-        crate::probe::screen(match self.screen {
+        crate::probe::screen(|| match self.screen {
             Screen::Scan if self.pairing => "pair-pairing",
             Screen::Scan => "pair-scan",
             Screen::Paired => "pair-paired",

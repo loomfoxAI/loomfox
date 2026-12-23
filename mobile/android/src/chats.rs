@@ -347,7 +347,7 @@ impl Root {
             div()
                 .id("company-pill")
                 .relative()
-                .children(probe::target("company-pill"))
+                .children(probe::target(|| "company-pill"))
                 .h(px(40.))
                 .pl(px(8.))
                 .pr(px(12.))
@@ -455,7 +455,7 @@ impl Root {
                     div()
                         .id("archived")
                         .relative()
-                        .children(probe::target("archived"))
+                        .children(probe::target(|| "archived"))
                         .mt(px(16.))
                         .min_h(px(52.))
                         .px(px(16.))
@@ -501,7 +501,6 @@ impl Root {
                 let current = self.company.as_ref() == Some(&picked);
                 let waiting = computer.needs.iter().filter(|need| need.company() == company.key).count();
                 let root = root.clone();
-                let id = SharedString::from(format!("co-{}", picked.company));
                 if self.switching {
                     probe::say(&company.name);
                 }
@@ -509,7 +508,7 @@ impl Root {
                     div()
                         .id(SharedString::from(format!("co-{}-{}", picked.computer, picked.company)))
                         .relative()
-                        .children(self.switching.then(|| probe::target(id)).flatten())
+                        .children(self.switching.then(|| probe::target(|| format!("co-{}", picked.company))).flatten())
                         .min_h(px(56.))
                         .px(px(12.))
                         .rounded(px(14.))
@@ -617,7 +616,7 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().id("thread-back").relative().children(probe::target("thread-back")).size(px(44.)).flex().items_center().justify_center().rounded_full().active(|s| s.bg(color(RAISED))).child(icon(CHEVRON_LEFT).size(px(24.)).text_color(color(LINK))).on_click(back))
+                    .child(div().id("thread-back").relative().children(probe::target(|| "thread-back")).size(px(44.)).flex().items_center().justify_center().rounded_full().active(|s| s.bg(color(RAISED))).child(icon(CHEVRON_LEFT).size(px(24.)).text_color(color(LINK))).on_click(back))
                     .child(tile)
                     .child(
                         div()
@@ -633,7 +632,7 @@ impl Root {
                             div()
                                 .id("channel-menu")
                                 .relative()
-                                .children(probe::target("channel-menu"))
+                                .children(probe::target(|| "channel-menu"))
                                 .flex_none()
                                 .size(px(44.))
                                 .flex()
@@ -783,12 +782,12 @@ impl Root {
                     .flex()
                     .items_end()
                     .gap(px(8.))
-                    .child(div().flex_1().relative().children(probe::target("thread-input")).min_h(px(40.)).rounded(px(20.)).border_1().border_color(color(FIELD_EDGE)).bg(color(CARD)).px(px(14.)).py(px(8.)).child(input))
+                    .child(div().flex_1().relative().children(probe::target(|| "thread-input")).min_h(px(40.)).rounded(px(20.)).border_1().border_color(color(FIELD_EDGE)).bg(color(CARD)).px(px(14.)).py(px(8.)).child(input))
                     .child(
                         div()
                             .id("thread-send")
                             .relative()
-                            .children(probe::target(if ready { "thread-send" } else { "thread-send-off" }))
+                            .children(probe::target(|| if ready { "thread-send" } else { "thread-send-off" }))
                             .flex_none()
                             .size(px(40.))
                             .rounded_full()
@@ -929,7 +928,7 @@ fn row(id: SharedString, tile: Div, name: String, time: String, line: Option<Div
     div()
         .id(id.clone())
         .relative()
-        .children(probe::target(id))
+        .children(probe::target(|| id))
         .min_h(px(70.))
         .px(px(16.))
         .py(px(10.))

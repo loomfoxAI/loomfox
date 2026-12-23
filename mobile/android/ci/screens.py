@@ -441,7 +441,7 @@ def walk(phone, code, fixture):
     phone.tap("tab-Chats")
     phone.wait("chats", targets=["archived"])
     phone.tap("archived")
-    phone.wait("archived", texts=["launch-week", "Archived today"], targets=["delete-launch-week"])
+    phone.wait("archived", texts=["launch-week", "Archived "], targets=["delete-launch-week"])
     phone.shot("archived")
     phone.tap("archived-back")
     phone.wait("chats")

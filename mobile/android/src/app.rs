@@ -509,7 +509,7 @@ impl Render for Root {
             window.focus(&self.focus, cx);
         }
         crate::probe::begin();
-        crate::probe::screen(self.screen_id());
+        crate::probe::screen(|| self.screen_id());
         let body = if let Some(pairing) = &self.pairing {
             pairing.clone().into_any_element()
         } else if self.opened.is_some() {

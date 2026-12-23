@@ -392,7 +392,7 @@ impl RenderOnce for Button {
 
         // Loomfox: noted for the emulator screen tests (debug builds only, see probe.rs).
         crate::probe::say(&self.label);
-        let probe = crate::probe::target(self.id.to_string());
+        let probe = crate::probe::target(|| self.id.to_string());
         let button = div()
             .id(self.id)
             .children(probe)

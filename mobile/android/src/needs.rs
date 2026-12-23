@@ -146,7 +146,7 @@ impl Root {
             .child(face(need.who(), 24.))
             .child(div().flex_none().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(color(TEXT)).child(need.who().to_string()))
             .child(div().min_w_0().truncate().child(need.company_name().to_string()))
-            .children(probe::target(format!("card-{}", need.key())))
+            .children(probe::target(|| format!("card-{}", need.key())))
             .child(div().ml_auto().flex_none().flex().items_center().gap(px(4.)).child(icon(CLOCK).size(px(12.)).text_color(color(DIM))).child(when::ago(need.asked())));
 
         let open = {
@@ -414,7 +414,7 @@ impl Root {
                             div()
                                 .id(("choice", ix))
                                 .relative()
-                                .children(probe::target(format!("choice-{ix}")))
+                                .children(probe::target(|| format!("choice-{ix}")))
                                 .flex()
                                 .items_center()
                                 .gap(px(10.))
@@ -618,7 +618,7 @@ fn why_line(text: &str) -> Div {
 
 /// The command as it will run, in the UI font (`.cmd`).
 fn command_box(call: &str, large: bool) -> Div {
-    probe::say(loomfox_link::visible::shown(call));
+    probe::say_with(|| loomfox_link::visible::shown(call));
     div()
         .flex()
         .items_start()
@@ -646,7 +646,7 @@ fn needs_a_look(need: &NeedView) -> bool {
 
 /// What else the command does, in full: never shortened, it may be the part that matters.
 fn extra_line(extra: &str) -> Div {
-    probe::say(loomfox_link::visible::shown(extra));
+    probe::say_with(|| loomfox_link::visible::shown(extra));
     div().text_size(px(14.)).line_height(px(20.)).text_color(color(SOFT)).child(loomfox_link::visible::shown(extra))
 }
 

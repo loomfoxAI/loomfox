@@ -341,7 +341,7 @@ impl Root {
             div()
                 .id("channel-task")
                 .relative()
-                .children(probe::target("channel-task"))
+                .children(probe::target(|| "channel-task"))
                 .flex_none()
                 .mx(px(12.))
                 .mt(px(8.))
@@ -371,7 +371,7 @@ impl Root {
         }
         let id = channel.task.as_ref().map(|task| task.id.clone()).unwrap_or_default();
         let (archive, keep) = (channel.name.clone(), channel.name.clone());
-        probe::say(format!("{id} is done"));
+        probe::say_with(|| format!("{id} is done"));
         Some(
             div()
                 .bg(color(CARD))
@@ -402,7 +402,7 @@ impl Root {
         let back = div()
             .id("archived-back")
             .relative()
-            .children(probe::target("archived-back"))
+            .children(probe::target(|| "archived-back"))
             .ml(px(-8.))
             .h(px(44.))
             .pr(px(10.))
@@ -434,7 +434,7 @@ impl Root {
                 div()
                     .id(SharedString::from(format!("archived-{}", channel.name)))
                     .relative()
-                    .children(probe::target(format!("archived-{}", channel.name)))
+                    .children(probe::target(|| format!("archived-{}", channel.name)))
                     .min_h(px(64.))
                     .px(px(16.))
                     .flex()
@@ -456,7 +456,7 @@ impl Root {
                         div()
                             .id(SharedString::from(format!("delete-{}", channel.name)))
                             .relative()
-                            .children(probe::target(format!("delete-{}", channel.name)))
+                            .children(probe::target(|| format!("delete-{}", channel.name)))
                             .h(px(36.))
                             .px(px(12.))
                             .rounded_full()
@@ -521,7 +521,7 @@ fn menu_row(id: &'static str, glyph: &'static [u8], label: String, value: Option
     div()
         .id(id)
         .relative()
-        .children(probe::target(id))
+        .children(probe::target(|| id))
         .min_h(px(52.))
         .px(px(12.))
         .rounded(px(14.))
@@ -611,7 +611,7 @@ pub fn channel_cell(channel: &ChannelView) -> gpui::Stateful<Div> {
     div()
         .id("task-channel")
         .relative()
-        .children(probe::target("task-channel"))
+        .children(probe::target(|| "task-channel"))
         .min_h(px(56.))
         .px(px(14.))
         .py(px(10.))
