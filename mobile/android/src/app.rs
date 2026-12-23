@@ -107,6 +107,8 @@ pub struct Root {
     pub task_open: Option<(String, String)>,
     /// The open task in full, from a computer on revision 2: who made it, its bots and steps.
     pub task_detail: Option<loomfox_link::view::TaskDetail>,
+    /// Moving and starting the open task: the picker, a press under way, what came of it.
+    pub task_ctl: crate::tasks::TaskControl,
     /// The sheet that makes the open task's channel.
     pub make: Option<crate::taskch::MakeSheet>,
     /// The open channel's menu is up.
@@ -179,6 +181,7 @@ impl Root {
             tasks: TaskList::default(),
             task_open: None,
             task_detail: None,
+            task_ctl: Default::default(),
             make: None,
             channel_menu: false,
             archived_open: false,
@@ -301,6 +304,10 @@ impl Root {
             Tab::Chats if self.thread.is_none() && !self.archived_open => self.refresh_chats(cx),
             Tab::Tasks => self.refresh_tasks(cx),
             _ => {},
+        }
+        // The open task's page keeps up too, so what a move or Start binds is what it draws.
+        if self.task_open.is_some() && !self.task_ctl.acting {
+            self.refresh_task(cx).detach();
         }
     }
 
