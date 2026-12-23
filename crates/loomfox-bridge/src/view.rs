@@ -173,6 +173,8 @@ fn mail_view(key: &str, company_name: &str, open: Option<&Company>, mail: &Mail)
     };
     let asked = open.and_then(|open| asking_post(open, mail));
     let body = asked.as_ref().map(|post| post.text.clone()).unwrap_or_else(|| mail.body.clone());
+    let channel = asked.as_ref().and_then(|_| mail.subject.strip_prefix('#')).map(str::to_string);
+    let thread = asked.as_ref().map(|post| post.thread.clone().unwrap_or_else(|| post.id.clone()));
     let choices = asked.map(|post| post.choices).unwrap_or_default();
     NeedView::Message {
         company: key.to_string(),
@@ -187,6 +189,8 @@ fn mail_view(key: &str, company_name: &str, open: Option<&Company>, mail: &Mail)
         at: mail.at.clone(),
         agent,
         choices,
+        channel,
+        thread,
     }
 }
 

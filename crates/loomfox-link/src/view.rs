@@ -127,6 +127,12 @@ pub enum NeedView {
         /// Since 2.
         #[serde(default)]
         choices: Vec<String>,
+        /// For a bot calling you in a channel: the channel, and the thread to answer in. A
+        /// `post` there with this `thread` answers it, as in the channel itself. Since 2.
+        #[serde(default)]
+        channel: Option<String>,
+        #[serde(default)]
+        thread: Option<String>,
     },
     /// Anything else waiting on you: decided on the Mac. `what` is an approval's kind, or
     /// `unfinished` (your answer stopped short: tried again on the Mac only), or `budget` (a bot

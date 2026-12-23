@@ -88,7 +88,7 @@ mod tests {
                 steps: Vec::new(),
             },
             NeedView::Folder { company: "me/co".into(), company_name: NASTY.into(), n: 2, bots: Vec::new(), agent: NASTY.into(), title: NASTY.into(), place: NASTY.into(), folder: NASTY.into(), why: NASTY.into(), asked: String::new(), bot_ids: Vec::new(), project: NASTY.into(), task: None },
-            NeedView::Message { company: "me/co".into(), company_name: NASTY.into(), id: "m".into(), from: NASTY.into(), kind: "question".into(), subject: NASTY.into(), body: NASTY.into(), task: None, at: String::new(), from_id: String::new(), agent: NASTY.into(), choices: vec![NASTY.into()] },
+            NeedView::Message { company: "me/co".into(), company_name: NASTY.into(), id: "m".into(), from: NASTY.into(), kind: "question".into(), subject: NASTY.into(), body: NASTY.into(), task: None, at: String::new(), from_id: String::new(), agent: NASTY.into(), choices: vec![NASTY.into()], channel: None, thread: None },
             NeedView::OnMac { company: "me/co".into(), company_name: NASTY.into(), n: 3, what: "budget".into(), title: NASTY.into(), from: NASTY.into(), asked: String::new(), from_id: String::new() },
         ];
         let text = super::lines(&needs);

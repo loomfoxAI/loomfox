@@ -288,6 +288,41 @@ fn a_task_reads_in_full_gets_a_channel_and_the_channel_archives_and_deletes() {
 }
 
 #[test]
+fn a_bots_question_in_a_channel_shows_its_answers_and_a_post_in_its_thread_answers_it() {
+    let f = fixture();
+    let service = Service::new(&f.root, NoHost);
+    let project_dir = f.co.join("projects/shop");
+    std::fs::create_dir_all(project_dir.join("sessions")).unwrap();
+    std::fs::write(project_dir.join("project.toml"), "name = \"shop\"\nkind = \"folder\"\n").unwrap();
+    let company = loomfox_core::Company::open(&f.co).unwrap();
+    let project = company.projects().into_iter().find(|project| project.id == "shop").unwrap();
+    let run = loomfox_core::dispatch::start(&f.co, loomfox_core::dispatch::NewRun {
+        project: &project,
+        task: None,
+        worker: Some("mira".into()),
+        by: None,
+        goal: None,
+        channel: None,
+        agent: "claude".into(),
+        session_id: "s".into(),
+        session_file: project_dir.join("sessions/s.jsonl"),
+    })
+    .unwrap();
+    let channel = loomfox_core::channel::get(&f.co, "general").unwrap();
+    let choices = vec!["Add the test first".to_string(), "Open the PR now".to_string()];
+    let asked = loomfox_core::channel::ask(&company, &channel, &loomfox_core::orchestrate::Sender::Run(Box::new(run)), "Test first?", None, &choices, &[]).unwrap();
+    let question = service.needs().into_iter().find_map(|need| match need {
+        NeedView::Message { body, choices, channel, thread, .. } => Some((body, choices, channel, thread)),
+        _ => None,
+    });
+    let (body, offered, channel, thread) = question.expect("the question waits on you");
+    assert_eq!((body.as_str(), offered), ("Test first?", choices));
+    assert_eq!((channel.as_deref(), thread.as_deref()), (Some("general"), Some(asked.post.id.as_str())));
+    service.post(CO, "general", "Add the test first", thread.as_deref()).unwrap();
+    assert!(!service.needs().iter().any(|need| matches!(need, NeedView::Message { .. })), "answered in its thread");
+}
+
+#[test]
 fn about_names_the_computer_and_its_revision() {
     let f = fixture();
     let service = Service::new(&f.root, NoHost);

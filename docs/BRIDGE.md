@@ -127,7 +127,7 @@ apps. Fields added in revision 2:
 |---|---|
 | `NeedView::Command` | `bot_id`, `why` (in words, never empty), `task` (id and title), `steps` (the task's latest steps, newest first) |
 | `NeedView::Folder` | `bot_ids`, `project`, `task` |
-| `NeedView::Message` | `from_id`, `agent`, `choices` (the answers a channel question offers). For a bot calling you in a channel, `body` is the post's own words |
+| `NeedView::Message` | `from_id`, `agent`, `choices` (the answers a channel question offers), `channel` and `thread`. For a bot calling you in a channel, `body` is the post's own words, and a `post` in that thread answers it as in the channel |
 | `NeedView::OnMac` | `from_id` |
 | `ChannelView` | `task`, `task_status`, `answers` and `answer_ids` (who answers a post with no @-mention: never empty while the company has a hired, unpaused bot), `called_only`, `last`, `arrivals` (times of the last 100 posts not by you), `count`, `archived`, `offer_archive` |
 | `PostView` | `called` (who a post of yours went to), `choices` |
