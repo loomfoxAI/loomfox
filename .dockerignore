@@ -1,0 +1,7 @@
+# The machine image (machine/Dockerfile) builds from the repository root: only what Cargo needs.
+.git
+target
+**/target
+**/.DS_Store
+mobile/android/build
+mobile/ios/build
