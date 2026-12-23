@@ -106,6 +106,8 @@ class Phone:
                         missing.append(f"screen {frame['screen']}, not {screen}")
                     elif screen and (frame.get("overlays", 0) > 0) != ("+" in screen):
                         missing.append(f"{frame.get('overlays', 0)} sheets or dialogs drawn")
+                    if frame.get("moving", 0) > 0:
+                        missing.append("a sheet or dialog still moving")
                     missing += [f"no “{text}”" for text in texts if not self.has_text(frame, text)]
                     missing += [f"no target {target}*" for target in targets if not self.targets(frame, target)]
                     missing += [f"still “{text}”" for text in gone if self.has_text(frame, text)]
@@ -126,6 +128,10 @@ class Phone:
         # A sheet or dialog still sliding away covers the page: a screen without one waits for
         # it to go, so a tap lands on the page.
         overlaid = frame.get("overlays", 0) > 0
+        # Two reads can match while the emulator is slow to draw the next frame of a sheet still
+        # sliding up, so what the sheet holds is only where the probe says once it reports resting.
+        if frame.get("moving", 0) > 0:
+            return False
         return (
             (screen is None or (frame["screen"] == screen and overlaid == ("+" in screen)))
             and all(self.has_text(frame, text) for text in texts)
@@ -313,7 +319,17 @@ def walk(phone, code, fixture):
     # Pairing: can't reach, expired, then paired (the code works once, so it goes last).
     log("Pairing")
     # The first launch of a debug build on a cold CI emulator can take well past WAIT.
-    phone.wait("pair-scan", texts=["Scan the code on your computer"], timeout=90.0)
+    try:
+        phone.wait("pair-scan", texts=["Scan the code on your computer"], timeout=30.0)
+    except Failed:
+        if phone.frame:
+            raise
+        # No probe file at all: the app died or never drew (a first launch can be thrown out and
+        # started again in the same process, which the app doesn't survive). Start it once more.
+        log("The app never drew: starting it again")
+        shell(f"am force-stop {APP}")
+        adb("shell", "am", "start", "-W", "-n", ACTIVITY)
+        phone.wait("pair-scan", texts=["Scan the code on your computer"], timeout=90.0)
     phone.shot("pair-scan")
 
     # Nothing listens on the emulator's port 1.

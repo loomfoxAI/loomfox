@@ -23,7 +23,7 @@
         android:theme="@style/Loomfox">
         <activity
             android:name="dev.gpui.mobile.GpuiInputActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|fontScale"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|fontScale|locale|layoutDirection|mcc|mnc|colorMode|touchscreen"
             android:exported="true"
             android:launchMode="singleTask"
             android:screenOrientation="portrait"

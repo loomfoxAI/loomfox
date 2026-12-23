@@ -95,6 +95,9 @@ impl RenderOnce for Dialog {
         }
         mark_overlay(cx);
         // Loomfox: noted for the emulator screen tests (debug builds only, see probe.rs).
+        if moving {
+            crate::probe::moving();
+        }
         self.headline.iter().chain(self.body.iter()).for_each(crate::probe::say);
 
         let c = colors(cx);
