@@ -36,6 +36,45 @@ impl Act {
     }
 }
 
+/// A command whose details can't all be shown on a card, or can't be checked: it is approved
+/// only from its page, after reading them.
+fn needs_a_look(need: &NeedView) -> bool {
+    matches!(need, NeedView::Command { extra, cwd_usual, hash, .. } if !extra.trim().is_empty() || !cwd_usual || hash.is_empty())
+}
+
+/// What a command does beyond its text, said plainly: where it runs when that isn't the usual
+/// folder, the settings it passes, and when it can't be checked at all.
+fn command_warnings(need: &NeedView, on: &str) -> Vec<gpui::Div> {
+    let NeedView::Command { extra, cwd, cwd_usual, hash, .. } = need else { return Vec::new() };
+    let warning = |text: String| {
+        div()
+            .flex()
+            .items_start()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(rgb(ATTENTION))
+            .text_size(px(14.0))
+            .line_height(px(20.0))
+            .text_color(rgb(TEXT))
+            .child(icon(icons::TRIANGLE_ALERT).flex_none().mt(px(1.0)).size(px(16.0)).text_color(rgb(ATTENTION)))
+            .child(div().flex_1().min_w_0().child(text))
+    };
+    let mut out = Vec::new();
+    if hash.is_empty() {
+        out.push(warning(format!("{on} can’t check this request, so it can’t be approved from the phone.")));
+    }
+    if !cwd_usual {
+        out.push(warning(format!("It runs outside the usual folder, in {cwd}")));
+    }
+    if !extra.trim().is_empty() {
+        out.push(div().flex().flex_col().gap(px(6.0)).child(warning("It passes more than the command, all of it below:".to_string())).child(style::command(extra.clone(), false)));
+    }
+    out
+}
+
 /// Sends `act` for `need` to the computer it is on. Ok carries the computer's line about how a
 /// reply reached the bot.
 fn act(hub: &Entity<Hub>, computer: &str, need: &NeedView, act: Act, cx: &mut App) -> Task<Result<Option<String>, String>> {
@@ -115,13 +154,19 @@ pub struct NeedsPage {
     hub: Entity<Hub>,
     stack: WeakEntity<NavStack>,
     error: Option<String>,
+    /// Where each card is in the list, and since when: a tap on a card that just came or moved
+    /// is taken for one meant for what was there before, and ignored.
+    placed: std::collections::HashMap<String, (usize, std::time::Instant)>,
     _observe: Subscription,
 }
+
+/// How long a card must keep its place before its buttons answer.
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl NeedsPage {
     pub fn new(hub: Entity<Hub>, stack: WeakEntity<NavStack>, cx: &mut Context<Self>) -> Self {
         let observe = cx.observe(&hub, |_, _, cx| cx.notify());
-        Self { hub, stack, error: None, _observe: observe }
+        Self { hub, stack, error: None, placed: Default::default(), _observe: observe }
     }
 
     /// The line under the title: where the phone is connected and how much waits.
@@ -174,7 +219,14 @@ impl NeedsPage {
         .detach();
     }
 
-    fn card(&self, ix: usize, computer: &str, need: &NeedView, many: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// Whether the card for `key` has kept its place long enough to take a tap.
+    fn settled(&self, key: &str) -> bool {
+        self.placed.get(key).is_some_and(|(_, at)| at.elapsed() >= SETTLE)
+    }
+
+    fn card(&self, computer: &str, need: &NeedView, many: bool, cx: &mut Context<Self>) -> AnyElement {
+        let key = crate::remote::need_key(computer, need);
+        let id = |what: &str| gpui::ElementId::Name(SharedString::from(format!("{what}|{key}")));
         let hub = self.hub.read(cx);
         let on = hub.computer(computer).map(|each| each.paired.name.clone()).unwrap_or_default();
         let (name, _) = asker(need);
@@ -211,17 +263,21 @@ impl NeedsPage {
         let ask = div().text_size(px(16.5)).line_height(px(22.0)).font_weight(FontWeight::SEMIBOLD).child(ask_line(need));
         let why = |text: String| div().text_size(px(14.0)).line_height(px(20.0)).text_color(rgb(SOFT)).child(text);
         let (open_computer, open_need) = (computer.to_string(), need.clone());
-        let mut card = style::card(("need", ix)).cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.open(open_computer.clone(), open_need.clone(), cx))).child(who).child(ask);
+        let mut card = style::card(id("need")).cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.open(open_computer.clone(), open_need.clone(), cx))).child(who).child(ask);
         let target = (computer.to_string(), need.clone());
-        let button = |id: &'static str, label: &'static str, style: ButtonStyle, what: Act, cx: &mut Context<Self>| {
+        let button = |name: &'static str, label: &'static str, style: ButtonStyle, what: Act, cx: &mut Context<Self>| {
             let (computer, need) = target.clone();
-            Button::new((id, ix), label)
+            let key = key.clone();
+            Button::new(id(name), label)
                 .style(style)
                 .tint(color(ATTENTION))
                 .grow(true)
+                .disabled(!self.settled(&key))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.run(computer.clone(), need.clone(), what.clone(), cx)
+                    if this.settled(&key) {
+                        this.run(computer.clone(), need.clone(), what.clone(), cx)
+                    }
                 }))
         };
         match need {
@@ -230,13 +286,22 @@ impl NeedsPage {
                 if many {
                     line = line.child(device());
                 }
-                card = card.child(style::command(call.clone(), false)).child(line).child(
-                    div()
-                        .flex()
-                        .gap(px(8.0))
-                        .child(button("approve", "Approve", ButtonStyle::Filled, Act::Approve, cx))
-                        .child(button("decline", "Decline", ButtonStyle::Bordered, Act::Decline, cx)),
-                );
+                let on = hub_name(&self.hub, computer, cx);
+                card = card.child(style::command(call.clone(), false)).children(command_warnings(need, &on)).child(line);
+                // Anything more than the command: Approve only on its page.
+                let first = if needs_a_look(need) {
+                    let (computer, need) = target.clone();
+                    Button::new(id("review"), "Review")
+                        .tint(color(ATTENTION))
+                        .grow(true)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open(computer.clone(), need.clone(), cx)
+                        }))
+                } else {
+                    button("approve", "Approve", ButtonStyle::Filled, Act::Approve, cx)
+                };
+                card = card.child(div().flex().gap(px(8.0)).child(first).child(button("decline", "Decline", ButtonStyle::Bordered, Act::Decline, cx)));
             },
             NeedView::Folder { why: reason, .. } => {
                 let on = hub_name(&self.hub, computer, cx);
@@ -276,7 +341,7 @@ impl NeedsPage {
                 let (computer, need) = target.clone();
                 card = card.child(
                     div().flex().child(
-                        Button::new(("reply", ix), "Reply")
+                        Button::new(id("reply"), "Reply")
                             .tint(color(ATTENTION))
                             .grow(true)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -340,7 +405,24 @@ impl Render for NeedsPage {
                 ))
                 .into_any_element();
         }
-        let cards: Vec<AnyElement> = needs.iter().enumerate().map(|(ix, (computer, need))| self.card(ix, computer, need, many, cx)).collect();
+        let now = std::time::Instant::now();
+        let keys: Vec<String> = needs.iter().map(|(computer, need)| crate::remote::need_key(computer, need)).collect();
+        self.placed.retain(|key, _| keys.contains(key));
+        for (ix, key) in keys.iter().enumerate() {
+            let place = self.placed.entry(key.clone()).or_insert((ix, now));
+            if place.0 != ix {
+                *place = (ix, now);
+            }
+        }
+        // Wakes again once the newest card settles, so its buttons look ready when they are.
+        if let Some(wait) = self.placed.values().map(|(_, at)| SETTLE.saturating_sub(at.elapsed())).filter(|wait| !wait.is_zero()).max() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                this.update(cx, |_, cx| cx.notify()).ok();
+            })
+            .detach();
+        }
+        let cards: Vec<AnyElement> = needs.iter().map(|(computer, need)| self.card(computer, need, many, cx)).collect();
         page.child(div().flex().flex_col().gap(px(12.0)).px(px(16.0)).pt(px(14.0)).children(cards))
             .children(self.error.clone().map(|error| div().px(px(16.0)).pt(px(12.0)).text_size(px(14.0)).text_color(rgb(style::BAD)).child(error)))
             .into_any_element()
@@ -467,8 +549,12 @@ impl NeedDetail {
                         .size(ButtonSize::Large)
                         .tint(color(ATTENTION))
                         .full_width(true)
-                        .disabled(self.sending)
-                        .on_click(cx.listener(|this, _, _, cx| this.run(Act::Approve, cx))),
+                        .disabled(self.sending || matches!(&self.need, NeedView::Command { hash, .. } if hash.is_empty()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !matches!(&this.need, NeedView::Command { hash, .. } if hash.is_empty()) {
+                                this.run(Act::Approve, cx)
+                            }
+                        })),
                 )
                 .child(
                     Button::new("decline", "Decline")
@@ -637,11 +723,16 @@ impl Render for NeedDetail {
         let mut body = div().flex().flex_col().gap(px(14.0)).px(px(16.0)).pt(px(4.0)).pb(px(24.0)).child(who);
         match &self.need {
             NeedView::Command { title, why: reason, call, place, company_name, task, steps, .. } => {
-                body = body.child(heading(title.clone())).children((!reason.is_empty()).then(|| why(reason.clone()))).child(style::command(call.clone(), true)).child(style::where_line(icons::FOLDER, format!("{place} · {company_name}")));
+                body = body
+                    .child(heading(title.clone()))
+                    .children((!reason.is_empty()).then(|| why(reason.clone())))
+                    .child(style::command(call.clone(), true))
+                    .children(command_warnings(&self.need, &on))
+                    .child(style::where_line(icons::FOLDER, format!("{place} · {company_name}")));
                 if let Some(task) = task {
                     // Steps arrive newest first; the board reads oldest first, with what is
                     // waiting on you last.
-                    let mut group = style::group().px(px(14.0)).py(px(12.0)).gap(px(9.0)).child(div().text_size(px(14.5)).line_height(px(20.0)).font_weight(FontWeight::SEMIBOLD).child(format!("{} · {}", task.id, task.title)));
+                    let mut group = style::group().px(px(14.0)).py(px(12.0)).gap(px(9.0)).child(div().text_size(px(14.5)).line_height(px(20.0)).font_weight(FontWeight::SEMIBOLD).child(if task.title.is_empty() { task.id.clone() } else { format!("{} · {}", task.id, task.title) }));
                     for step in steps.iter().rev() {
                         group = group.child(step_row(icons::CHECK, FAINT, &step.text, false));
                     }

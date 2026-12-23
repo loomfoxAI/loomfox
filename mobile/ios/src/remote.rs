@@ -74,7 +74,8 @@ pub struct Hub {
 /// company `me/oc` with a command #1), its kind, company and number or id.
 pub fn need_key(computer: &str, need: &NeedView) -> String {
     let item = match need {
-        NeedView::Command { company, n, .. } => format!("command:{company}:{n}"),
+        // The exact call too: a request whose command changed is another need.
+        NeedView::Command { company, n, hash, .. } => format!("command:{company}:{n}:{hash}"),
         NeedView::Folder { company, n, .. } => format!("folder:{company}:{n}"),
         NeedView::Message { company, id, .. } => format!("mail:{company}:{id}"),
         NeedView::OnMac { company, n, what, from_id, .. } => format!("mac:{company}:{what}:{n}:{from_id}"),
@@ -263,9 +264,13 @@ impl Hub {
         let key = key.to_string();
         cx.spawn(async move |this, cx| {
             let answer = signed_out.await;
-            // Refused means it had already forgotten this phone; either way it goes from here.
+            // Only the computer's own answer, over the paired link, says it forgot this phone.
             match answer {
-                Ok(_) | Err(Asked::Refused) => {},
+                Ok(_) => {},
+                Err(Asked::Refused) => {
+                    let name = this.read_with(cx, |this, _| this.computer(&key).map(|each| each.paired.name.clone())).ok().flatten().unwrap_or_else(|| "that computer".into());
+                    return Err(format!("{name} didn’t confirm it removed this phone. Remove it in Settings › Phones on {name}."));
+                },
                 Err(Asked::Declined(why)) | Err(Asked::Lost(why)) => return Err(why),
                 Err(Asked::Unreachable) => return Err("Can’t reach that computer to sign out. Try again when it’s on.".into()),
             }

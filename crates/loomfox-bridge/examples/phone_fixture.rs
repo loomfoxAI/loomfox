@@ -257,4 +257,20 @@ fn build(root: &Path) {
         ..AccessRequest::default()
     };
     approval::ask_folder(&ks, &NewAccessRequest { ask, name: "Nadia".into(), channel: None }).unwrap();
+    // A command with more than its text: another folder, and settings beyond the command.
+    approval::ask_command(&ks, &approval::NewCommandAsk {
+        fox: "reed".into(),
+        name: "Reed".into(),
+        agent: "Claude Code".into(),
+        tool: "Bash".into(),
+        input: serde_json::json!({ "command": "npm publish", "timeout": 600000, "run_in_background": true }),
+        target: "npm publish".into(),
+        cwd: root.join("elsewhere/storefront-old").display().to_string(),
+        cwd_usual: false,
+        place: "shop".into(),
+        session: Some("reed-1".into()),
+        wait_secs: 60 * 60 * 24,
+        ..approval::NewCommandAsk::default()
+    })
+    .unwrap();
 }

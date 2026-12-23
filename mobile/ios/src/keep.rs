@@ -59,10 +59,22 @@ pub fn set_paired(mac_key: &[u8; 32], name: &str, addrs: &[SocketAddr]) -> Resul
 }
 
 /// Forgets computer `key`, as after signing this phone out of it.
+/// With the last one gone, the phone's key pair goes too: pairing again starts afresh.
 pub fn forget(key: &str) -> Result<(), String> {
     let mut all = computers();
     all.retain(|each| each.key != key);
-    save(&all)
+    save(&all)?;
+    if all.is_empty() {
+        for account in [KEYS.to_string(), format!("{KEYS}.public")] {
+            match delete_generic_password(SERVICE, &account) {
+                Ok(()) => {},
+                // errSecItemNotFound: nothing kept.
+                Err(error) if error.code() == -25300 => {},
+                Err(error) => return Err(format!("The key pair stays in the Keychain: {error}")),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether you want an alert when a bot needs you. On unless turned off.
