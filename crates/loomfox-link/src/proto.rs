@@ -105,16 +105,49 @@ pub enum Request {
     /// Deletes archived channel `channel` and its posts for good.
     DeleteChannel { company: String, channel: String },
     /// Makes the tasks bot `bot`'s DM answer `turn` (its `at`) proposed; nothing starts. Since 3.
-    MakeTasks { company: String, bot: String, turn: String },
+    /// `shown` is the card as the phone drew it (since 4): refused unless it is what the answer
+    /// proposes now, and when more than one answer has that time.
+    MakeTasks {
+        company: String,
+        bot: String,
+        turn: String,
+        #[serde(default)]
+        shown: Vec<crate::view::ShownTask>,
+    },
     /// Starts task `task`, made from a proposal in bot `bot`'s DM, through the same checks as
-    /// Start on the Mac. Since 3.
-    StartTask { company: String, bot: String, task: String },
+    /// Start on the Mac. Since 3. `shown` is its row as the phone drew it (since 4): refused
+    /// unless the card would show the same title, brief, bot and project.
+    StartTask {
+        company: String,
+        bot: String,
+        task: String,
+        #[serde(default)]
+        shown: crate::view::ShownTask,
+    },
     /// Moves task `task` from `from` (the status the phone showed: todo, doing, review, done)
-    /// to `to`, as the Mac's status picker does. Since 3.
-    SetTaskStatus { company: String, task: String, from: String, to: String },
+    /// to `to`, as the Mac's status picker does. Since 3. `shown` is the page as the phone drew
+    /// it (since 4: title, body as `brief`, bot id as `assignee`, project id): refused unless the
+    /// task still says the same.
+    SetTaskStatus {
+        company: String,
+        task: String,
+        from: String,
+        to: String,
+        #[serde(default)]
+        shown: crate::view::ShownTask,
+    },
     /// Starts To do task `task` on bot `bot`, while it still says `title` and `body` (what the
-    /// phone showed), as Start on the Mac's task page does. Since 3.
-    StartWork { company: String, task: String, bot: String, title: String, body: String },
+    /// phone showed), as Start on the Mac's task page does. Since 3. `project_id` (since 4) is
+    /// the id of the project the page showed: refused unless the task is still in it.
+    StartWork {
+        company: String,
+        task: String,
+        bot: String,
+        title: String,
+        body: String,
+        #[serde(default)]
+        project_id: String,
+    },
     /// This phone's Apple push token (hex), or null when alerts are off. The computer keeps it
     /// for Loomfox Cloud, which sends only "Mira needs you". Since 3.
     Alerts { token: Option<String> },
@@ -202,8 +235,12 @@ mod tests {
         assert!(read_call(br#"{"id":4,"request":{"op":"sign_out","key":"someone else"}}"#).1.is_err(), "sign_out names no other phone");
         assert_eq!(
             read_call(br#"{"id":5,"request":{"op":"start_task","company":"me/co","bot":"mira","task":"OPN-7"}}"#),
-            (5, Ok(Request::StartTask { company: "me/co".into(), bot: "mira".into(), task: "OPN-7".into() }))
+            (5, Ok(Request::StartTask { company: "me/co".into(), bot: "mira".into(), task: "OPN-7".into(), shown: Default::default() })),
+            "an older phone's Start reads, with nothing shown: the computer refuses it"
         );
+        let make = read_call(br#"{"id":6,"request":{"op":"make_tasks","company":"me/co","bot":"mira","turn":"t","shown":[{"title":"A","brief":"B","assignee":"mira","project_id":"shop"}]}}"#).1.unwrap();
+        let Request::MakeTasks { shown, .. } = make else { panic!("{make:?}") };
+        assert_eq!(shown, vec![crate::view::ShownTask { title: "A".into(), brief: "B".into(), assignee: "mira".into(), project_id: "shop".into(), waits_for: Vec::new() }]);
     }
 
     #[test]

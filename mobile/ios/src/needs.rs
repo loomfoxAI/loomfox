@@ -233,7 +233,8 @@ impl NeedsPage {
         .detach();
     }
 
-    /// Whether the card for `key` has kept its place long enough to take a tap.
+    /// Whether the card for `key` (a [`settle_key`]) has kept its place, unchanged, long enough
+    /// to take a tap.
     fn settled(&self, key: &str) -> bool {
         self.placed.get(key).is_some_and(|(_, at)| at.elapsed() >= SETTLE)
     }
@@ -281,7 +282,7 @@ impl NeedsPage {
         let target = (computer.to_string(), need.clone());
         let button = |name: &'static str, label: &'static str, style: ButtonStyle, what: Act, cx: &mut Context<Self>| {
             let (computer, need) = target.clone();
-            let key = key.clone();
+            let key = settle_key(&computer, &need);
             Button::new(id(name), label)
                 .style(style)
                 .tint(color(ATTENTION))
@@ -420,7 +421,7 @@ impl Render for NeedsPage {
                 .into_any_element();
         }
         let now = std::time::Instant::now();
-        let keys: Vec<String> = needs.iter().map(|(computer, need)| crate::remote::need_key(computer, need)).collect();
+        let keys: Vec<String> = needs.iter().map(|(computer, need)| settle_key(computer, need)).collect();
         self.placed.retain(|key, _| keys.contains(key));
         for (ix, key) in keys.iter().enumerate() {
             let place = self.placed.entry(key.clone()).or_insert((ix, now));
@@ -852,4 +853,10 @@ fn step_row(mark: &'static [u8], tint: u32, text: &str, current: bool) -> gpui::
         .when(current, |this| this.font_weight(FontWeight::MEDIUM))
         .child(div().w(px(18.0)).pt(px(2.0)).flex().justify_center().child(icon(mark).size(px(15.0)).text_color(rgb(tint))))
         .child(div().flex_1().min_w_0().child(text.to_string()))
+}
+
+/// The key a card settles under: its need key and everything it draws, so the wait starts
+/// again whenever anything on the card changes, not only when it moves.
+fn settle_key(computer: &str, need: &NeedView) -> String {
+    format!("{}#{}", crate::remote::need_key(computer, need), need.drawn())
 }

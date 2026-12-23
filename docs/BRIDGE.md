@@ -3,7 +3,7 @@
 The Loomfox phone app is a remote control for Loomfox on your computer (macOS, Windows or
 Linux; "the Mac" below). Bots, files, memory and connectors stay there. The phone connects straight to the Mac, over the same Wi-Fi or over
 Tailscale. There is no relay and no Loomfox server in between. This page covers the protocol
-(version 1, revision 3) and the threat model.
+(version 1, revision 4) and the threat model.
 
 Code: `crates/loomfox-bridge` (`pairing`, `store`, `listen`, `Service`), `crates/loomfox-link`
 (the wire format both ends share, the pairing code and the phone's client),
@@ -46,11 +46,11 @@ Since revision 3:
 
 | Request | What it does |
 |---|---|
-| `make_tasks` | Makes the tasks a bot's DM answer proposed (`turn` is the answer's `at`), checked again against the company as it is now. Nothing starts. Made once: a second press is refused |
-| `set_task_status` | Moves a task from `from` (the status the phone showed: `todo`, `doing`, `review`, `done`) to `to`, as the Mac's status picker does, logged the same way. Refused when the task's status is no longer `from`. Discarding, and Done for a task that merges on approval, stay on the computer |
-| `start_work` | Starts a To do task on its bot (`bot`) from its page, while its `title` and `body` are still what the phone showed: the Mac task page's Start, through the same checks (paused, over budget, folder trust) before it moves to Doing |
+| `make_tasks` | Makes the tasks a bot's DM answer proposed (`turn` is the answer's `at`), checked again against the company as it is now, and only if `shown` (since 4) is what it proposes. Nothing starts. Made once: a second press is refused |
+| `set_task_status` | Moves a task from `from` (the status the phone showed: `todo`, `doing`, `review`, `done`) to `to`, as the Mac's status picker does, logged the same way. Refused when the task's status is no longer `from`, or (revision 4) when its title, body, bot or project id is no longer what `shown` says the page drew, checked on the task's record under its lock as the move writes it. Discarding, and Done for a task that merges on approval, stay on the computer |
+| `start_work` | Starts a To do task on its bot (`bot`) from its page, while its `title`, `body`, bot and (revision 4) `project_id` are still what the phone showed (checked again on the task as it starts): the Mac task page's Start, through the same checks (paused, over budget, folder trust) before it moves to Doing |
 | `alerts` | This phone's Apple push token (hex), or null when you turn alerts off. The computer keeps it beside the phone's record (`seen.json`), drops it when the phone signs out, and gives it only to Loomfox Cloud, whose alert says only who needs you ("Mira needs you") |
-| `start_task` | Starts one task made from a DM proposal, with the checks Start on the Mac's card makes: the task is still there and still for that bot, the bot is hired and unpaused, its title and brief are what the card showed, it is in To do and wasn't started before. A changed task is refused, and the card shows its new text |
+| `start_task` | Starts one task made from a DM proposal, with the checks Start on the Mac's card makes: the task is still there and still for that bot, the bot is hired and unpaused, its title and brief are what the card showed (and, since 4, the row the phone sent as `shown`), it is in To do and wasn't started before. A changed task is refused, and the card shows its new text |
 
 Both keep presses in the same ledger the Mac's chat card uses (in Loomfox's state folder, never
 a folder a bot can write), so a press on the phone shows on the Mac and the other way round.
@@ -145,6 +145,35 @@ inside it by revision, `loomfox_link::view::REVISION`:
   too (`start_work`, `make_tasks`, `start_task`). A phone still sends the raw `title` and `body`
   it was given in `start_work`, so the computer's comparison works. Android: the same.
 
+- Revision 4: **Make and Start act only on what the phone showed.** `ProposedTask::brief`
+  carries each proposed task's brief, drawn under its title through `visible::shown`.
+  `make_tasks` sends `shown`, the card's tasks as the phone was given them (`title`, `brief`,
+  `assignee`, `project_id`); the computer refuses unless that is exactly what the answer proposes
+  now, and refuses when more than one answer in the DM has that `turn` time, since the time
+  then names neither for sure. `start_task` sends `shown`, the row as drawn (title, brief, bot
+  and project); the computer refuses unless the card would show the same, before any other
+  check. `set_task_status` sends `shown`, the task page as drawn, and `start_work` sends the
+  `project_id` it showed; the computer refuses either when the task no longer matches, checked
+  inside the move or start on the record it changes. Projects are bound by id
+  (`TaskView::project_id`, `ShownTask::project_id`), never by name, which can change. The iOS
+  status picker sends the status and page as they were when it opened, and closes when the page
+  changes. The rule:
+  every field a card draws is bound in its request. A request without them
+  (a revision 3 phone) is refused. A phone offers Make and Start, and the task page's status
+  picker and Start, only to a revision 4 computer: a revision 3 one would act without checking
+  what was shown. `ProposedTask::waits_for` names the tasks one waits for
+  (by title; by id for one made elsewhere), drawn as "Waits for: …", and is part of each
+  `ShownTask`; `make_tasks` is refused when a task waited for shares its title with another.
+- **Settle on proposal cards** (revision 4, both phones). As on Needs you cards, a press on
+  Make, Start or Start all is ignored until 500 ms after the card appeared, moved in the
+  conversation, or drew anything different: whether it is made, and each task's id, title,
+  brief, bot, project, line and whether it may start. A card is keyed by its place in the
+  conversation, never by its time alone, and stays pressed until the conversation has been read
+  again after the press. The task page (iOS) does the same for its status picker and Start, and
+  Needs you cards on both phones settle under their key plus the whole need. Each phone takes
+  the fingerprint from `drawn()` on the view type (`ProposalView`, `TaskDetail`, `NeedView`),
+  which serializes all of it, so a field added later is covered too.
+
 A phone asks `about` first. A computer on revision 1 answers "That isn't something a phone can
 ask.", and the phone says to update Loomfox on that computer before it uses a revision 2
 request. A new revision only adds requests and defaulted fields. Anything else needs a new
@@ -170,6 +199,17 @@ Fields added in revision 3:
 | Type | Fields |
 |---|---|
 | `TurnView` | `proposal`: the tasks the answer proposed (`made` false: Make offers them) or made from it (`made` true: each with its `id`, a `line` saying where it stands, and `can_start`), or why the proposal was refused (`error`) |
+
+Fields added in revision 4:
+
+| Type | Fields |
+|---|---|
+| `ProposedTask` | `brief`, `waits_for` |
+| `TaskView` | `project_id` |
+| `make_tasks` (request) | `shown`: a list of `{title, brief, assignee, project_id, waits_for}` |
+| `start_task` (request) | `shown`: one `{title, brief, assignee, project_id, waits_for}` |
+| `set_task_status` (request) | `shown`: the page as drawn, `{title, brief (the body), assignee (the bot id), project_id}` |
+| `start_work` (request) | `project_id` |
 
 Unread counts are the phone's own: it keeps when you last read each channel and DM, and counts
 `arrivals` after that.

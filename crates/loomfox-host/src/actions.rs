@@ -351,7 +351,18 @@ pub fn dm_kept(env: &impl Env, company: &Company, fox: &str, text: &str) -> Resu
 /// status picker does on the Mac (logged with that status's verb). Refused when it moved on
 /// since. Discarded is the Mac's alone, and so is Done for a task that lands on a branch when
 /// approved, since that merges ([`loomfox_core::land::approve`], which reads the branch first).
-pub fn move_task(company: &Company, id: &str, from: TaskStatus, to: TaskStatus, caller: Caller) -> Result<loomfox_core::task::Task, String> {
+///
+/// `seen`, when given, is the project id and what the caller was shown of the task: the move
+/// then happens only in that project, and only while the task's record, read under its lock,
+/// still says it ([`loomfox_core::task::set_status_seen`]).
+pub fn move_task(
+    company: &Company,
+    id: &str,
+    from: TaskStatus,
+    to: TaskStatus,
+    caller: Caller,
+    seen: Option<(&str, &loomfox_core::task::Seen)>,
+) -> Result<loomfox_core::task::Task, String> {
     let (project, task) = find_task(company, id).ok_or_else(|| format!("There is no task {id}."))?;
     if task.status != from {
         return Err(format!("{id} is {} now, not {}. Look again before you move it.", task.status.as_str(), from.as_str()));
@@ -369,14 +380,22 @@ pub fn move_task(company: &Company, id: &str, from: TaskStatus, to: TaskStatus, 
             return Err(format!("Approving {id} merges it into {branch}: approve it on your computer, where you can see the change."));
         }
     }
-    loomfox_core::task::set_status(&project, &task, to)
+    match seen {
+        Some((project_id, _)) if project.id != project_id => Err(format!("{id} changed since you saw it. Look again before you move it.")),
+        Some((_, seen)) => loomfox_core::task::set_status_seen(&project, &task, from, to, seen),
+        None => loomfox_core::task::set_status(&project, &task, to),
+    }
 }
 
 /// Starts To do task `id` of `company` on its bot, as Start on the Mac's task page does: only
-/// while it is still in To do, for the same bot, saying what you saw (`title`, `body`); then
+/// while it is still in To do, in project `project_id`, for the same bot, saying what you saw
+/// (`title`, `body`, checked again on the task as it starts); then
 /// [`crate::decided::start_task`] (paused, over budget, folder trust, moved to Doing).
-pub fn start_task(env: &impl Env, company: &Company, id: &str, bot: &str, title: &str, body: &str) -> Result<u32, String> {
+pub fn start_task(env: &impl Env, company: &Company, id: &str, project_id: &str, bot: &str, title: &str, body: &str) -> Result<u32, String> {
     let (project, task) = find_task(company, id).ok_or_else(|| format!("There is no task {id}."))?;
+    if project.id != project_id {
+        return Err(format!("{id} changed since you saw it. Look again before you start it."));
+    }
     if task.status != TaskStatus::Todo {
         return Err(format!("{id} isn't in To do any more."));
     }

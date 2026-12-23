@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 /// - 2: `about`, `portrait`, `sign_out`, `task`, `make_channel`, `archive_channel`,
 ///   `keep_channel`, `archived`, `delete_channel`, and the fields marked "since 2".
 /// - 3: the fields and requests marked "since 3".
-pub const REVISION: u32 = 3;
+/// - 4: [`ProposedTask::brief`], and `make_tasks` / `start_task` carry what the phone showed
+///   ([`ShownTask`]: title, brief, bot and project), which the computer checks before it acts.
+pub const REVISION: u32 = 4;
 
 /// The computer: its name ("MacBook Pro") and the revision it speaks. Since 2.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +164,11 @@ pub enum NeedView {
 }
 
 impl NeedView {
+    /// Everything the need's card draws, for its settle wait.
+    pub fn drawn(&self) -> String {
+        drawn(self)
+    }
+
     /// The key of the company it waits in.
     pub fn company(&self) -> &str {
         match self {
@@ -314,10 +321,17 @@ pub struct ProposedTask {
     /// Its id (OPN-7), once made.
     pub id: Option<String>,
     pub title: String,
+    /// What the bot is told to do, under the title. Since 4.
+    #[serde(default)]
+    pub brief: String,
     /// The bot it is for: id and name.
     pub assignee: String,
     pub assignee_name: String,
     pub project: String,
+    /// The tasks it waits for, by title (or by id for one made elsewhere), drawn as
+    /// "Waits for: …". Since 4.
+    #[serde(default)]
+    pub waits_for: Vec<String>,
     /// Where it stands once made: `To do`, `Doing`, `In review`, `Done`, `Waits for OPN-7`,
     /// or why it wasn't made or didn't start.
     pub line: String,
@@ -328,6 +342,55 @@ pub struct ProposedTask {
     /// neither Make nor Start, which then happen on the computer. Missing reads as true.
     #[serde(default = "yes")]
     pub hidden: bool,
+}
+
+/// A proposed task as the phone showed it, sent back with `make_tasks` and `start_task` so the
+/// computer acts only on what was on the screen: the raw text it was given, not the drawn one.
+/// Since 4.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShownTask {
+    pub title: String,
+    pub brief: String,
+    pub assignee: String,
+    /// The project's id, never its name: a name can change, and is for showing only.
+    pub project_id: String,
+    /// The tasks it waits for, as the card drew them ([`ProposedTask::waits_for`]).
+    #[serde(default)]
+    pub waits_for: Vec<String>,
+}
+
+impl From<&TaskView> for ShownTask {
+    /// A task's page as the phone drew it: its body is the brief, its bot the assignee (empty
+    /// when it has none), its project by id.
+    fn from(task: &TaskView) -> Self {
+        Self { title: task.title.clone(), brief: task.body.clone(), assignee: task.bot_id.clone().unwrap_or_default(), project_id: task.project_id.clone(), waits_for: Vec::new() }
+    }
+}
+
+/// Everything in `value`, as one string: a phone's card settles under it, so the wait before a
+/// press starts again whenever anything the card draws changes, a field added later included.
+fn drawn(value: &impl Serialize) -> String {
+    serde_json::to_string(value).unwrap_or_default()
+}
+
+impl ProposalView {
+    /// Everything the proposal card draws, for its settle wait.
+    pub fn drawn(&self) -> String {
+        drawn(self)
+    }
+}
+
+impl TaskDetail {
+    /// Everything the task page draws, for the settle wait on its status picker and Start.
+    pub fn drawn(&self) -> String {
+        drawn(self)
+    }
+}
+
+impl From<&ProposedTask> for ShownTask {
+    fn from(task: &ProposedTask) -> Self {
+        Self { title: task.title.clone(), brief: task.brief.clone(), assignee: task.assignee.clone(), project_id: task.project.clone(), waits_for: task.waits_for.clone() }
+    }
 }
 
 /// A task, read only.
@@ -353,6 +416,9 @@ pub struct TaskView {
     /// The newest step, in words. Since 2.
     #[serde(default)]
     pub line: String,
+    /// Its project's id (`project` is the name, for showing). Since 4.
+    #[serde(default)]
+    pub project_id: String,
 }
 
 /// A task in full, for its page. Since 2.
@@ -410,5 +476,90 @@ mod needs_review_tests {
         });
         let need: NeedView = serde_json::from_value(older).unwrap();
         assert!(matches!(need, NeedView::Command { needs_review: true, .. }));
+    }
+}
+
+#[cfg(test)]
+mod drawn_tests {
+    use super::*;
+
+    /// Each field changed in turn changes what a card settles under.
+    fn every_change_shows<T: Clone>(base: &T, drawn: impl Fn(&T) -> String, changes: &[&dyn Fn(&mut T)]) {
+        let before = drawn(base);
+        for (ix, change) in changes.iter().enumerate() {
+            let mut changed = base.clone();
+            change(&mut changed);
+            assert_ne!(drawn(&changed), before, "change {ix} kept the same fingerprint");
+        }
+    }
+
+    #[test]
+    fn a_proposal_cards_fingerprint_changes_with_anything_it_draws() {
+        let task = ProposedTask { id: Some("OPN-7".into()), title: "T".into(), brief: "B".into(), assignee: "mira".into(), assignee_name: "Mira".into(), project: "forge".into(), waits_for: Vec::new(), line: "In To do".into(), can_start: true, hidden: false };
+        let base = ProposalView { tasks: vec![task], made: true, error: None };
+        every_change_shows(&base, ProposalView::drawn, &[
+            &|p| p.made = false,
+            &|p| p.error = Some("x".into()),
+            &|p| p.tasks[0].id = Some("OPN-8".into()),
+            &|p| p.tasks[0].title.push('!'),
+            &|p| p.tasks[0].brief.push('!'),
+            &|p| p.tasks[0].assignee = "nadia".into(),
+            &|p| p.tasks[0].assignee_name = "Nadia".into(),
+            &|p| p.tasks[0].project = "shop".into(),
+            &|p| p.tasks[0].waits_for = vec!["Write the copy".into()],
+            &|p| p.tasks[0].line = "Doing".into(),
+            &|p| p.tasks[0].can_start = false,
+            &|p| p.tasks[0].hidden = true,
+            &|p| p.tasks.push(p.tasks[0].clone()),
+        ]);
+    }
+
+    #[test]
+    fn a_task_pages_fingerprint_changes_with_anything_it_draws() {
+        let task = TaskView { project: "forge".into(), id: "OPN-7".into(), title: "T".into(), status: "todo".into(), bot: Some("Mira".into()), body: "B".into(), bot_id: Some("mira".into()), ..TaskView::default() };
+        let base = TaskDetail { task, made_by: "Mira".into(), ..TaskDetail::default() };
+        every_change_shows(&base, TaskDetail::drawn, &[
+            &|d| d.task.title.push('!'),
+            &|d| d.task.body.push('!'),
+            &|d| d.task.status = "doing".into(),
+            &|d| d.task.bot = Some("Nadia".into()),
+            &|d| d.task.bot_id = Some("nadia".into()),
+            &|d| d.task.project = "shop".into(),
+            &|d| d.task.project_id = "shop2".into(),
+            &|d| d.task.id = "OPN-8".into(),
+            &|d| d.made_by = "Reed".into(),
+        ]);
+    }
+
+    #[test]
+    fn a_need_cards_fingerprint_changes_with_anything_it_draws() {
+        let base: NeedView = serde_json::from_value(serde_json::json!({
+            "type": "command", "company": "me/co", "company_name": "Co", "n": 1, "bot": "Mira", "agent": "Claude Code",
+            "title": "t", "call": "ls", "tool": "Bash", "place": "forge", "cwd": "/w", "cwd_usual": true,
+            "extra": "", "hash": "h", "asked": "", "expires": "", "why": "w"
+        }))
+        .unwrap();
+        let set = |field: &'static str, value: serde_json::Value| {
+            move |need: &mut NeedView| {
+                let mut json = serde_json::to_value(&*need).unwrap();
+                json[field] = value.clone();
+                *need = serde_json::from_value(json).unwrap();
+            }
+        };
+        type Change = Box<dyn Fn(&mut NeedView)>;
+        let changes: Vec<Change> = vec![
+            Box::new(set("bot", "Nadia".into())),
+            Box::new(set("agent", "Codex".into())),
+            Box::new(set("title", "u".into())),
+            Box::new(set("call", "rm".into())),
+            Box::new(set("place", "shop".into())),
+            Box::new(set("cwd", "/x".into())),
+            Box::new(set("cwd_usual", false.into())),
+            Box::new(set("extra", "{}".into())),
+            Box::new(set("why", "v".into())),
+            Box::new(set("expires", "2027".into())),
+        ];
+        let refs: Vec<&dyn Fn(&mut NeedView)> = changes.iter().map(|change| change.as_ref()).collect();
+        every_change_shows(&base, NeedView::drawn, &refs);
     }
 }

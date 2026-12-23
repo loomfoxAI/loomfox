@@ -485,10 +485,11 @@ fn a_bots_proposed_tasks_show_under_its_answer_are_made_and_refuse_to_start_with
     let proposed = card(&service);
     assert!(!proposed.made);
     assert_eq!(proposed.tasks.iter().map(|task| (task.title.as_str(), task.assignee_name.as_str())).collect::<Vec<_>>(), vec![("Check CLA status", "Mira"), ("Draft a note for repos that need a CLA", "Nadia")]);
-    assert!(service.start_task(CO, "mira", "SHOP-1").is_err(), "nothing to start before Make");
+    assert!(service.start_task(CO, "mira", "SHOP-1", &shown_of(&proposed)[0]).is_err(), "nothing to start before Make");
 
-    service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z").unwrap();
-    assert!(service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z").is_err(), "made once only");
+    let shown = shown_of(&proposed);
+    service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z", &shown).unwrap();
+    assert!(service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z", &shown).is_err(), "made once only");
     let made = card(&service);
     assert!(made.made);
     assert!(made.tasks.iter().all(|task| task.id.is_some() && task.line == "In To do" && task.can_start), "{made:?}");
@@ -498,11 +499,142 @@ fn a_bots_proposed_tasks_show_under_its_answer_are_made_and_refuse_to_start_with
     // card says why, and Start stays, as on the Mac's card, to press again once it can.
     no_agents(&f.root);
     let id = made.tasks[0].id.clone().unwrap();
-    let why = service.start_task(CO, "mira", &id).unwrap_err();
+    let why = service.start_task(CO, "mira", &id, &(&made.tasks[0]).into()).unwrap_err();
     assert!(why.contains("No agent is installed"), "{why}");
     let after = card(&service);
     assert!(after.tasks[0].line.starts_with("Didn't start: ") && after.tasks[0].can_start && after.tasks[1].can_start, "{after:?}");
     assert_eq!(service.tasks(CO).unwrap().iter().find(|task| task.id == id).unwrap().status, "todo");
+}
+
+/// A proposal card as a phone sends it back with Make.
+fn shown_of(card: &loomfox_link::view::ProposalView) -> Vec<loomfox_link::view::ShownTask> {
+    card.tasks.iter().map(loomfox_link::view::ShownTask::from).collect()
+}
+
+/// Bot `fox`'s DM in the fixture, with `answers` (as the Mac keeps them) after one line of yours.
+fn dm_with(f: &Fixture, fox: &str, answers: &[serde_json::Value]) {
+    let project_dir = f.co.join("projects/shop");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::write(project_dir.join("project.toml"), "name = \"shop\"\nkind = \"folder\"\n").unwrap();
+    loomfox_core::workflow_chat::say(&f.co, fox, "Next?", &[]).unwrap();
+    let file = f.co.join(format!("direct/{fox}/messages.jsonl"));
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    for answer in answers {
+        text.push_str(&format!("{answer}\n"));
+    }
+    std::fs::write(&file, text).unwrap();
+}
+
+#[test]
+fn make_and_start_act_only_on_what_the_phone_showed() {
+    use loomfox_link::view::ShownTask;
+    let f = fixture();
+    let service = Service::new(&f.root, NoHost);
+    dm_with(&f, "mira", &[serde_json::json!({
+        "ts": "2026-12-23T09:50:00Z", "by": "mira", "text": "One job.",
+        "acted": { "proposed": [ { "title": "Check CLA status", "brief": "For the 10 shortlisted repos.", "assignee": "mira", "project": "shop" } ] },
+    })]);
+    let card = service.dm(CO, "mira", 50).unwrap().last().unwrap().proposal.clone().unwrap();
+    assert_eq!(card.tasks[0].brief, "For the 10 shortlisted repos.", "the brief shows under the title");
+
+    // A card drawn from other words, or none at all (an older phone), makes nothing.
+    let mut other = shown_of(&card);
+    other[0].brief = "Delete the repos.".into();
+    assert!(service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z", &other).unwrap_err().contains("changed since"));
+    assert!(service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z", &[]).unwrap_err().contains("changed since"));
+    assert!(service.tasks(CO).unwrap().is_empty());
+
+    service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z", &shown_of(&card)).unwrap();
+    let made = service.dm(CO, "mira", 50).unwrap().last().unwrap().proposal.clone().unwrap();
+    let task = &made.tasks[0];
+    let id = task.id.clone().unwrap();
+    // Start with a row the card doesn't show (other words, another bot or project, or nothing)
+    // is refused before anything else is tried.
+    let row = ShownTask::from(task);
+    let others = [
+        ShownTask { brief: "Delete the repos.".into(), ..row.clone() },
+        ShownTask { title: "Something else".into(), ..row.clone() },
+        ShownTask { assignee: "nadia".into(), ..row.clone() },
+        ShownTask { project_id: "elsewhere".into(), ..row.clone() },
+        ShownTask::default(),
+    ];
+    for other in others {
+        assert!(service.start_task(CO, "mira", &id, &other).unwrap_err().contains("changed since"), "{other:?}");
+    }
+    assert_eq!(service.tasks(CO).unwrap().iter().find(|each| each.id == id).unwrap().status, "todo");
+}
+
+#[test]
+fn make_is_refused_when_two_answers_share_the_time() {
+    let f = fixture();
+    let service = Service::new(&f.root, NoHost);
+    let answer = |title: &str| {
+        serde_json::json!({
+            "ts": "2026-12-23T09:50:00Z", "by": "mira", "text": "A job.",
+            "acted": { "proposed": [ { "title": title, "assignee": "mira", "project": "shop" } ] },
+        })
+    };
+    dm_with(&f, "mira", &[answer("Tidy the README"), answer("Rewrite the history")]);
+    let turns = service.dm(CO, "mira", 50).unwrap();
+    for turn in turns.iter().filter_map(|turn| turn.proposal.as_ref()) {
+        let why = service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z", &shown_of(turn)).unwrap_err();
+        assert!(why.contains("same time"), "{why}");
+    }
+    assert!(service.tasks(CO).unwrap().is_empty());
+}
+
+#[test]
+fn what_a_task_waits_for_is_drawn_and_bound() {
+    use loomfox_link::view::ShownTask;
+    let f = fixture();
+    let service = Service::new(&f.root, NoHost);
+    let ts = "2026-12-23T09:50:00Z";
+    dm_with(&f, "mira", &[serde_json::json!({
+        "ts": ts, "by": "mira", "text": "Two jobs.",
+        "acted": { "proposed": [
+            { "title": "Write the copy", "assignee": "mira", "project": "shop" },
+            { "title": "Lay out the page", "assignee": "mira", "project": "shop", "waits_for": [0] },
+        ] },
+    })]);
+    let card = service.dm(CO, "mira", 50).unwrap().into_iter().find_map(|turn| turn.proposal).unwrap();
+    assert_eq!(card.tasks[1].waits_for, vec!["Write the copy".to_string()], "drawn by title");
+    let rows = shown_of(&card);
+    assert_eq!(rows[1].waits_for, vec!["Write the copy".to_string()]);
+    // A card that didn't show the wait, or showed another, makes nothing.
+    let unshown: Vec<ShownTask> = rows.iter().cloned().map(|row| ShownTask { waits_for: Vec::new(), ..row }).collect();
+    assert!(service.make_tasks(CO, "mira", ts, &unshown).unwrap_err().contains("changed"));
+    let mut other = rows.clone();
+    other[1].waits_for = vec!["Something else".into()];
+    assert!(service.make_tasks(CO, "mira", ts, &other).unwrap_err().contains("changed"));
+    assert!(service.tasks(CO).unwrap().is_empty());
+    service.make_tasks(CO, "mira", ts, &rows).unwrap();
+    // Made: the row still draws what it waits for, and Start binds it.
+    let made = service.dm(CO, "mira", 50).unwrap().into_iter().find_map(|turn| turn.proposal).unwrap();
+    assert!(made.made);
+    assert_eq!(made.tasks[1].waits_for, vec!["Write the copy".to_string()]);
+    let row = ShownTask::from(&made.tasks[1]);
+    let id = made.tasks[1].id.clone().unwrap();
+    let why = service.start_task(CO, "mira", &id, &ShownTask { waits_for: Vec::new(), ..row }).unwrap_err();
+    assert!(why.contains("changed"), "{why}");
+}
+
+#[test]
+fn make_is_refused_when_a_waited_for_title_is_shared() {
+    let f = fixture();
+    let service = Service::new(&f.root, NoHost);
+    let ts = "2026-12-23T09:50:00Z";
+    dm_with(&f, "mira", &[serde_json::json!({
+        "ts": ts, "by": "mira", "text": "Three jobs.",
+        "acted": { "proposed": [
+            { "title": "Draft", "assignee": "mira", "project": "shop" },
+            { "title": "Draft", "assignee": "mira", "project": "shop" },
+            { "title": "Send it", "assignee": "mira", "project": "shop", "waits_for": [1] },
+        ] },
+    })]);
+    let card = service.dm(CO, "mira", 50).unwrap().into_iter().find_map(|turn| turn.proposal).unwrap();
+    let why = service.make_tasks(CO, "mira", ts, &shown_of(&card)).unwrap_err();
+    assert!(why.contains("same title"), "{why}");
+    assert!(service.tasks(CO).unwrap().is_empty());
 }
 
 /// Every agent switched off in the fixture's globe: none counts as installed, whatever the PATH
@@ -531,7 +663,7 @@ fn a_proposed_task_whose_words_hide_characters_is_neither_made_nor_started_from_
     std::fs::write(&file, text).unwrap();
     let card = service.dm(CO, "mira", 50).unwrap().last().unwrap().proposal.clone().unwrap();
     assert!(card.tasks[0].hidden && !card.tasks[0].can_start, "{card:?}");
-    assert!(service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z").unwrap_err().contains("don't show"));
+    assert!(service.make_tasks(CO, "mira", "2026-12-23T09:50:00Z", &shown_of(&card)).unwrap_err().contains("don't show"));
     assert!(service.tasks(CO).unwrap().is_empty());
 }
 
@@ -575,26 +707,46 @@ fn the_phone_moves_a_task_only_from_what_it_saw_and_starts_one_through_the_macs_
     let service = Service::new(&f.root, NoHost);
     let project_dir = f.co.join("projects/shop");
     std::fs::create_dir_all(project_dir.join("sessions")).unwrap();
-    std::fs::write(project_dir.join("project.toml"), "name = \"shop\"\nkind = \"folder\"\n").unwrap();
+    // Its name isn't its id: the phone binds the id, and the name is only shown.
+    std::fs::write(project_dir.join("project.toml"), "name = \"Shop front\"\nkind = \"folder\"\n").unwrap();
     let company = loomfox_core::Company::open(&f.co).unwrap();
     let project = company.projects().into_iter().find(|project| project.id == "shop").unwrap();
     let task = loomfox_core::task::create(&project, &loomfox_core::task::NewTask { title: "Ship it".into(), body: "Today.".into(), fox: Some("mira".into()), ..Default::default() }).unwrap();
     let id = task.id.clone().unwrap();
-    // Start: refused when what the phone saw changed, and without a host here.
-    assert!(service.start_work(CO, &id, "mira", "Ship it later", "Today.").unwrap_err().contains("changed"));
-    assert!(service.start_work(CO, &id, "nadia", "Ship it", "Today.").is_err(), "another bot");
-    assert!(service.start_work(CO, &id, "mira", "Ship it", "Today.").is_err(), "no host here");
-    let now = service.task(CO, &id).unwrap().task.status;
+    // Start: refused when what the phone saw changed (words, bot or project), and without a
+    // host here.
+    assert!(service.start_work(CO, &id, "mira", "Ship it later", "Today.", "shop").unwrap_err().contains("changed"));
+    assert!(service.start_work(CO, &id, "nadia", "Ship it", "Today.", "shop").is_err(), "another bot");
+    assert!(service.start_work(CO, &id, "mira", "Ship it", "Today.", "elsewhere").unwrap_err().contains("changed"), "another project");
+    assert!(service.start_work(CO, &id, "mira", "Ship it", "Today.", "").unwrap_err().contains("changed"), "an older phone");
+    assert!(service.start_work(CO, &id, "mira", "Ship it", "Today.", "shop").is_err(), "no host here");
+    let page = service.task(CO, &id).unwrap().task;
+    assert_eq!((page.project.as_str(), page.project_id.as_str()), ("Shop front", "shop"));
+    assert!(service.start_work(CO, &id, "mira", "Ship it", "Today.", "Shop front").unwrap_err().contains("changed"), "a name is not an id");
+    let now = page.status.clone();
+    let shown = loomfox_link::view::ShownTask::from(&page);
+    assert_eq!(shown.project_id, "shop");
+    // A move is refused unless the page it was made from still says the same.
+    let others = [
+        loomfox_link::view::ShownTask { title: "Ship it later".into(), ..shown.clone() },
+        loomfox_link::view::ShownTask { brief: "Tomorrow.".into(), ..shown.clone() },
+        loomfox_link::view::ShownTask { assignee: "nadia".into(), ..shown.clone() },
+        loomfox_link::view::ShownTask { project_id: "elsewhere".into(), ..shown.clone() },
+        loomfox_link::view::ShownTask::default(),
+    ];
+    for other in others {
+        assert!(service.set_task_status(CO, &id, &now, "review", &other).unwrap_err().contains("changed"), "{other:?}");
+    }
     // Moves from the status it showed; a stale one is refused.
-    let moved = service.set_task_status(CO, &id, &now, "review").unwrap();
+    let moved = service.set_task_status(CO, &id, &now, "review", &shown).unwrap();
     assert_eq!(moved.status, "review");
-    assert!(service.set_task_status(CO, &id, &now, "doing").is_err(), "it moved on since");
-    assert!(service.set_task_status(CO, &id, "review", "discarded").is_err(), "discard on the computer");
-    assert!(service.set_task_status(CO, &id, "review", "someday").is_err());
-    assert_eq!(service.set_task_status(CO, &id, "review", "done").unwrap().status, "done");
-    assert_eq!(service.set_task_status(CO, &id, "done", "todo").unwrap().status, "todo");
+    assert!(service.set_task_status(CO, &id, &now, "doing", &shown).is_err(), "it moved on since");
+    assert!(service.set_task_status(CO, &id, "review", "discarded", &shown).is_err(), "discard on the computer");
+    assert!(service.set_task_status(CO, &id, "review", "someday", &shown).is_err());
+    assert_eq!(service.set_task_status(CO, &id, "review", "done", &shown).unwrap().status, "done");
+    assert_eq!(service.set_task_status(CO, &id, "done", "todo", &shown).unwrap().status, "todo");
     // A brief with a bidi override isn't started from a phone, whatever it says.
     let hidden = loomfox_core::task::create(&project, &loomfox_core::task::NewTask { title: "Tidy".into(), body: "Do it\u{202E}tsuj".into(), fox: Some("mira".into()), ..Default::default() }).unwrap();
     let hidden_id = hidden.id.clone().unwrap();
-    assert!(service.start_work(CO, &hidden_id, "mira", "Tidy", "Do it\u{202E}tsuj").unwrap_err().contains("don't show"));
+    assert!(service.start_work(CO, &hidden_id, "mira", "Tidy", "Do it\u{202E}tsuj", "shop").unwrap_err().contains("don't show"));
 }

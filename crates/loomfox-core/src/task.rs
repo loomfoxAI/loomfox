@@ -752,6 +752,39 @@ pub fn set_status(project: &Project, task: &Task, status: TaskStatus) -> Result<
     update(project, task, |meta| meta.status = status)
 }
 
+/// What someone was shown of a task when they asked to change it: a change goes through only
+/// while the task still says this.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    pub title: String,
+    pub body: String,
+    pub fox: Option<String>,
+}
+
+/// Moves the task from `from` to `status`, only while its file, read under its lock, is still
+/// in `from` and still has the title, body and bot in `seen`: the check and the write see the
+/// same record, so nothing can change it in between.
+pub fn set_status_seen(project: &Project, task: &Task, from: TaskStatus, status: TaskStatus, seen: &Seen) -> Result<Task, String> {
+    let id = task.id.clone().unwrap_or_else(|| task.key.clone());
+    let mut refused = None;
+    let moved = update_if(project, task, |meta, body| {
+        if meta.status != from {
+            refused = Some(format!("{id} is {} now, not {}. Look again before you move it.", meta.status.as_str(), from.as_str()));
+            return false;
+        }
+        if (meta.title.trim(), body.trim(), &meta.fox) != (seen.title.trim(), seen.body.trim(), &seen.fox) {
+            refused = Some(format!("{id} changed since you saw it. Look again before you move it."));
+            return false;
+        }
+        if meta.status == status {
+            return false;
+        }
+        meta.status = status;
+        true
+    })?;
+    refused.map_or(Ok(moved), Err)
+}
+
 /// Records the task's pull request number.
 pub fn set_pr(project: &Project, task: &Task, pr: u32) -> Result<Task, String> {
     update(project, task, |meta| meta.pr = Some(pr))
@@ -1632,6 +1665,23 @@ pub(crate) mod tests {
 
     fn tasks(project: &Project) -> Vec<Task> {
         list(project, &[], &|fox| fox.to_string())
+    }
+
+    #[test]
+    fn a_seen_move_checks_the_record_it_writes_not_the_copy_it_was_given() {
+        let (_dir, project) = setup();
+        let made = create(&project, &NewTask { title: "Ship it".into(), body: "Today.".into(), fox: Some("mira".into()), ..NewTask::default() }).unwrap();
+        let seen = Seen { title: "Ship it".into(), body: "Today.".into(), fox: Some("mira".into()) };
+        // Changed on disk after the caller read it: the stale copy and what was seen both lose.
+        edit(&project, &made, Some("Ship it later"), None, None, "mira").unwrap();
+        let refused = set_status_seen(&project, &made, TaskStatus::Todo, TaskStatus::Review, &seen).unwrap_err();
+        assert!(refused.contains("changed"), "{refused}");
+        assert_eq!(get(&project, &[], &made.key).unwrap().status, TaskStatus::Todo, "nothing written");
+        let other_bot = Seen { title: "Ship it later".into(), fox: Some("nadia".into()), ..seen.clone() };
+        assert!(set_status_seen(&project, &made, TaskStatus::Todo, TaskStatus::Review, &other_bot).is_err());
+        assert!(set_status_seen(&project, &made, TaskStatus::Doing, TaskStatus::Review, &Seen { title: "Ship it later".into(), ..seen.clone() }).unwrap_err().contains("not doing"));
+        let moved = set_status_seen(&project, &made, TaskStatus::Todo, TaskStatus::Review, &Seen { title: "Ship it later".into(), ..seen }).unwrap();
+        assert_eq!(moved.status, TaskStatus::Review);
     }
 
     #[test]

@@ -32,7 +32,7 @@ const EVERY: Duration = Duration::from_secs(4);
 const SIGNED_OUT_AFTER: u32 = 3;
 const SIGNED_OUT_FOR: Duration = Duration::from_secs(120);
 /// How long a card stays put before Approve on it counts.
-const SETTLE: Duration = Duration::from_millis(500);
+pub const SETTLE: Duration = Duration::from_millis(500);
 
 /// The tabs along the bottom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +63,8 @@ pub struct Computer {
     /// It has refused this phone for a while. A refusal proves nothing about who sent it, so
     /// the phone asks before it forgets the computer.
     pub turned_away: bool,
+    /// The revision it speaks (`About`), once it has said; one too old to say is 1.
+    pub revision: Option<u32>,
 }
 
 impl Computer {
@@ -123,6 +125,7 @@ pub struct Root {
     pub alert_open: Option<((String, String), Instant)>,
     pub sign_out_ask: bool,
     pub sign_out: crate::settings::SignOut,
+    pub propose: crate::propose::Propose,
     /// The company sheet is open.
     pub switching: bool,
     pub search: Entity<TextInput>,
@@ -187,6 +190,7 @@ impl Root {
             alert_open: None,
             sign_out_ask: false,
             sign_out: Default::default(),
+            propose: Default::default(),
             switching: false,
             search,
             seen,
@@ -223,6 +227,7 @@ impl Root {
                 asking: false,
                 refused: None,
                 turned_away: false,
+                revision: None,
             })
             .collect();
         self.refresh(cx);
@@ -260,13 +265,31 @@ impl Root {
             let mac = self.computers[ix].mac.clone();
             let key = mac.computer.key.clone();
             let need_companies = self.computers[ix].companies.is_empty();
+            let need_revision = self.computers[ix].revision.is_none();
             cx.spawn(async move |this, cx| {
+                // A computer too old to know `About` refuses it in words: revision 1.
+                let revision = if need_revision {
+                    match mac.ask::<loomfox_link::view::About>(Request::About {}).await {
+                        Ok(about) => Some(about.revision),
+                        Err(Problem::Said(_)) => Some(1),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
                 let companies = if need_companies { Some(mac.ask::<Vec<CompanyView>>(Request::Companies {}).await) } else { None };
                 let needs = match &companies {
                     Some(Err(problem)) => Err(problem.clone()),
                     _ => mac.call(Request::Needs {}).await.unwrap_or(Err(Problem::Unreachable)).map(view::needs),
                 };
-                let _ = this.update(cx, |this, cx| this.heard(&key, companies, needs, cx));
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(computer) = this.computers.iter_mut().find(|computer| computer.mac.computer.key == key)
+                        && revision.is_some()
+                    {
+                        computer.revision = revision;
+                    }
+                    this.heard(&key, companies, needs, cx)
+                });
             })
             .detach();
         }
@@ -359,10 +382,17 @@ impl Root {
         format!("{mac}:{}:{}", need.key(), need.hash())
     }
 
-    /// Whether the card under `key` has stayed put long enough to take an Approve: a tap that
-    /// lands just as a card appears or moves was meant for something else.
+    /// The key a card settles under: its need key and everything it draws, so the wait starts
+    /// again whenever anything on the card changes, not only when it moves.
+    pub fn settle_key(&self, computer: usize, need: &NeedView) -> String {
+        format!("{}#{}", self.need_key(computer, need), need.drawn())
+    }
+
+    /// Whether the card under `key` (a [`Root::settle_key`]) has stayed put and unchanged long
+    /// enough to take an Approve: a tap that lands just as a card appears, moves or changes was
+    /// meant for something else.
     pub fn settled(&self, key: &str) -> bool {
-        self.shown.get(key).is_none_or(|(_, since)| since.elapsed() >= SETTLE)
+        self.shown.get(key).is_some_and(|(_, since)| since.elapsed() >= SETTLE)
     }
 
     /// Notes where each card is now, and since when it has been there.

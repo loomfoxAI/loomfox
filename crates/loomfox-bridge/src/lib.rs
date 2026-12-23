@@ -204,42 +204,48 @@ impl<E: Env> Service<E> {
             .collect())
     }
 
-    /// Makes the tasks bot `fox`'s DM answer `turn` proposed. Nothing starts.
-    pub fn make_tasks(&self, company: &str, fox: &str, turn: &str) -> Result<(), String> {
+    /// Makes the tasks bot `fox`'s DM answer `turn` proposed, if they are still what the phone
+    /// showed (`shown`). Nothing starts.
+    pub fn make_tasks(&self, company: &str, fox: &str, turn: &str, shown: &[loomfox_link::view::ShownTask]) -> Result<(), String> {
         let company = self.company(company)?;
-        propose::make(&company, fox, turn)
+        propose::make(&company, fox, turn, shown)
     }
 
     /// Moves task `id` from `from` to `to` (todo, doing, review, done), as the Mac's status
     /// picker does: only from the status the phone showed. Discarding, and approving a task that
-    /// merges, stay on the Mac. The task as it is now.
-    pub fn set_task_status(&self, key: &str, id: &str, from: &str, to: &str) -> Result<TaskView, String> {
+    /// merges, stay on the Mac. `shown` is the page as the phone drew it: refused unless the
+    /// task still has that title, body, bot and project (by id), checked by the move itself on
+    /// the record it writes. The task as it is now.
+    pub fn set_task_status(&self, key: &str, id: &str, from: &str, to: &str, shown: &loomfox_link::view::ShownTask) -> Result<TaskView, String> {
         let company = self.company(key)?;
         let parse = |word: &str| loomfox_core::task::TaskStatus::parse(word).map_err(|_| format!("“{word}” isn't a status."));
-        let moved = actions::move_task(&company, id, parse(from)?, parse(to)?, actions::Caller::Phone)?;
+        let seen = loomfox_core::task::Seen { title: shown.title.clone(), body: shown.brief.clone(), fox: (!shown.assignee.is_empty()).then(|| shown.assignee.clone()) };
+        let moved = actions::move_task(&company, id, parse(from)?, parse(to)?, actions::Caller::Phone, Some((&shown.project_id, &seen)))?;
         let short = moved.id.clone().unwrap_or(moved.key.clone());
         self.task(key, &short).map(|detail| detail.task)
     }
 
     /// Starts To do task `id` on bot `fox`, while it still says what the phone showed, as Start
     /// on the Mac's task page does (paused, over budget, folder trust, then moved to Doing).
-    pub fn start_work(&self, company: &str, id: &str, fox: &str, title: &str, body: &str) -> Result<(), String> {
+    /// `project_id` is the project the page showed: refused unless the task is still in it.
+    pub fn start_work(&self, company: &str, id: &str, fox: &str, title: &str, body: &str, project_id: &str) -> Result<(), String> {
         let company = self.company(company)?;
         let bot = company.foxes().into_iter().find(|each| each.id == fox).ok_or("That bot isn't in the company.")?;
         // Words that don't show as themselves could hide what the bot is told: not from a phone.
         if loomfox_link::visible::hides_anything(title) || loomfox_link::visible::hides_anything(body) {
             return Err(format!("{id} has characters that don't show as themselves. Look at it on your computer and start it there."));
         }
-        actions::start_task(&self.env, &company, id, &bot.id, title, body).map(|_| ())
+        actions::start_task(&self.env, &company, id, project_id, &bot.id, title, body).map(|_| ())
     }
 
     /// Starts task `id`, made from a proposal in bot `fox`'s DM, the way Start on the Mac's card
-    /// does: checked, then through the guarded start, and kept in the same ledger.
-    pub fn start_task(&self, company: &str, fox: &str, id: &str) -> Result<(), String> {
+    /// does: checked, then through the guarded start, and kept in the same ledger. `shown` is the
+    /// phone's row: refused unless the card shows the same title, brief, bot and project.
+    pub fn start_task(&self, company: &str, fox: &str, id: &str, shown: &loomfox_link::view::ShownTask) -> Result<(), String> {
         let company = self.company(company)?;
         let (dir, ledger) = propose::ledger(&company, fox);
         let dir = dir.ok_or("Loomfox has no state folder here.")?;
-        let (made, project, task) = propose::check(&company, &dir, &ledger, fox, id)?;
+        let (made, project, task) = propose::check(&company, &dir, &ledger, fox, id, shown)?;
         let shown = ledger.shown(&made);
         let approved = loomfox_core::chat_actions::snapshot(&shown.0, &shown.1);
         // You asked for it: you are who started it; the task's origin stays the bot.

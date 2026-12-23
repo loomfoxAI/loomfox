@@ -24,7 +24,7 @@ use crate::view::{self, BotView, ChannelView, PostView, Posted, TurnView};
 use crate::{jvm, probe, when};
 
 /// How many posts or turns a conversation shows.
-const SHOWN: usize = 50;
+pub const SHOWN: usize = 50;
 
 /// The company Chats shows: on which computer, by key and name.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -59,17 +59,19 @@ pub struct Line {
     pub text: String,
     pub at: String,
     pub called: Vec<String>,
+    /// The tasks a bot's DM answer proposed, or made from it (revision 3).
+    pub proposal: Option<loomfox_link::view::ProposalView>,
 }
 
 impl From<PostView> for Line {
     fn from(post: PostView) -> Self {
-        Line { by: post.by, by_name: post.by_name, text: post.text, at: post.at, called: post.called }
+        Line { by: post.by, by_name: post.by_name, text: post.text, at: post.at, called: post.called, proposal: None }
     }
 }
 
 impl From<TurnView> for Line {
     fn from(turn: TurnView) -> Self {
-        Line { by: turn.by, by_name: turn.by_name, text: turn.text, at: turn.at, called: Vec::new() }
+        Line { by: turn.by, by_name: turn.by_name, text: turn.text, at: turn.at, called: Vec::new(), proposal: turn.proposal }
     }
 }
 
@@ -189,7 +191,7 @@ impl Root {
         self.refresh_thread(cx);
     }
 
-    fn refresh_thread(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh_thread(&mut self, cx: &mut Context<Self>) {
         let Some(picked) = self.company.clone() else { return };
         let Some((_, mac)) = self.picked_mac() else { return };
         let Some(thread) = self.thread.as_mut() else { return };
@@ -310,7 +312,7 @@ impl Root {
                                 Receipt { text: text.clone(), reached: reached(&called), at: when::now(), note: (!failed.is_empty()).then(|| failed.join(" ")) }
                             },
                             Conv::Dm { name, .. } => {
-                                thread.lines.push(Line { by: "you".into(), by_name: "You".into(), text: text.clone(), at: String::new(), called: vec![name.clone()] });
+                                thread.lines.push(Line { by: "you".into(), by_name: "You".into(), text: text.clone(), at: String::new(), proposal: None, called: vec![name.clone()] });
                                 Receipt { text: text.clone(), reached: format!("{name} got your message"), at: when::now(), note: view::sent_line(&value) }
                             },
                         };
@@ -560,6 +562,23 @@ impl Root {
             }
             thread.inset = bottom;
         }
+        // The proposal cards under a bot's DM answers, built before the thread is borrowed.
+        let mut cards: HashMap<usize, AnyElement> = HashMap::new();
+        if let Some(Conv::Dm { id, .. }) = self.thread.as_ref().map(|thread| thread.conv.clone()) {
+            // Keyed by place in the conversation: two answers can share a time.
+            let proposed: Vec<(usize, String, loomfox_link::view::ProposalView)> = self
+                .thread
+                .as_ref()
+                .map(|thread| thread.lines.iter().enumerate().filter(|(_, line)| line.by != "you").filter_map(|(ix, line)| line.proposal.clone().map(|proposal| (ix, line.at.clone(), proposal))).collect())
+                .unwrap_or_default();
+            let keys: Vec<String> = proposed.iter().map(|(ix, at, _)| crate::propose::card_key(&id, *ix, at)).collect();
+            self.propose.placed.retain(|key, _| keys.contains(key));
+            for (ix, at, proposal) in proposed {
+                if let Some(card) = self.proposal_card(&id, ix, &at, &proposal, cx) {
+                    cards.insert(ix, card);
+                }
+            }
+        }
         let Some(thread) = self.thread.as_ref() else { return div() };
         let conv = thread.conv.clone();
         let channel = match &conv {
@@ -706,6 +725,7 @@ impl Root {
                                 .child(div().ml_auto().child(clock_of(&line.at))),
                         )
                         .child(div().text_size(px(16.)).line_height(px(23.)).text_color(color(BODY)).child(line.text.clone()))
+                        .children(cards.remove(&ix))
                         .into_any_element(),
                 );
             }
