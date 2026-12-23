@@ -10,8 +10,8 @@
 //! 3. Starts `loomfox session-host` as that user, with only the variables it needs (never the
 //!    code), and starts it again whenever it ends.
 //! 4. Signs in ([`loomfox_machine::Machine::sign_in`]).
-//! 5. Every heartbeat period: while a session runs, sends a heartbeat; after a 401 drops the
-//!    sign-in and signs in again.
+//! 5. Every heartbeat period: while a session is at work (`loomfox --json agent list` shows one
+//!    working), sends a heartbeat; after a 401 drops the sign-in and signs in again.
 //! 6. On SIGTERM, SIGINT or SIGHUP, stops the session host (its sessions end tidily) and exits.
 
 #[cfg(unix)]
@@ -28,14 +28,14 @@ fn main() -> std::process::ExitCode {
 #[cfg(unix)]
 mod unix {
     use std::os::unix::process::CommandExt;
-    use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, ExitCode};
+    use std::path::PathBuf;
+    use std::process::{Child, Command, ExitCode, Stdio};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
     use loomfox_core::platform::{catch_stop, stop_requested};
-    use loomfox_machine::{Beat, Config, Machine, disk_used_gb, has_live_child, private_dir, sleep_unless};
+    use loomfox_machine::{Beat, Config, Machine, any_working, disk_used_gb, private_dir, sleep_unless};
 
     /// How long the session host stays up with nothing running: as good as forever. Cloud puts
     /// the computer to sleep, not the host.
@@ -44,6 +44,8 @@ mod unix {
     const HOST_RESTART: Duration = Duration::from_secs(5);
     /// How long the session host gets to end its sessions after SIGTERM.
     const HOST_STOP_GRACE: Duration = Duration::from_secs(20);
+    /// How long `loomfox agent list` may take.
+    const LIST_LIMIT: Duration = Duration::from_secs(10);
 
     fn log(line: &str) {
         eprintln!("loomfox-machine: {line}");
@@ -81,8 +83,7 @@ mod unix {
                 break;
             }
             let Some(signed_in) = &token else { break };
-            let pid = host_pid.load(Ordering::SeqCst);
-            if pid == 0 || !busy(&machine.config, pid) {
+            if host_pid.load(Ordering::SeqCst) == 0 || !busy(&machine.config, user) {
                 continue;
             }
             match machine.heartbeat(signed_in, disk_used_gb(&machine.config.data)) {
@@ -105,19 +106,34 @@ mod unix {
         ExitCode::SUCCESS
     }
 
-    /// Whether a session runs: the session host has a live child (its sessions' programs).
-    fn busy(config: &Config, host: u32) -> bool {
-        if cfg!(target_os = "linux") {
-            return has_live_child(Path::new("/proc"), host);
-        }
-        // Elsewhere (a developer's machine), the host is ours: ask it.
-        loomfox_host::client::Host::connect(&config.host_dir())
-            .and_then(|host| {
-                let list = host.list();
-                host.close();
-                list
-            })
-            .is_ok_and(|sessions| sessions.iter().any(|session| session.exited.is_none()))
+    /// Whether a session is at work ([`any_working`]), from `loomfox --json agent list` run as
+    /// the agent user: the host only answers its own user, and the command never starts one.
+    fn busy(config: &Config, user: Option<(u32, u32)>) -> bool {
+        let Ok(mut child) = loomfox(config, user).args(["--json", "agent", "list"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+        else {
+            return false;
+        };
+        // Read while it runs, so a long answer can't fill the pipe and stall it.
+        let mut stdout = child.stdout.take().expect("piped");
+        let reader = std::thread::spawn(move || {
+            let mut out = String::new();
+            let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
+            out
+        });
+        let until = Instant::now() + LIST_LIMIT;
+        let finished = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                },
+            }
+        };
+        let out = reader.join().unwrap_or_default();
+        finished && serde_json::from_str(&out).is_ok_and(|sessions| any_working(&sessions))
     }
 
     /// The user the session host and the agents run as, when this runs as root.
@@ -154,10 +170,11 @@ mod unix {
             .unwrap_or_else(|| "loomfox".into())
     }
 
-    fn start_host(config: &Config, user: Option<(u32, u32)>) -> std::io::Result<Child> {
+    /// `loomfox`, as the agent user with only what it needs: never the enrollment code or the
+    /// sign-in.
+    fn loomfox(config: &Config, user: Option<(u32, u32)>) -> Command {
         let mut command = Command::new(loomfox_bin());
-        command.arg("session-host").env_clear();
-        // Only what the host and its agents need: never the enrollment code or the sign-in.
+        command.env_clear();
         for name in ["PATH", "LANG", "LC_ALL", "TZ", "TERM"] {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
@@ -177,7 +194,11 @@ mod unix {
         if let Some((uid, gid)) = user {
             command.uid(uid).gid(gid);
         }
-        command.spawn()
+        command
+    }
+
+    fn start_host(config: &Config, user: Option<(u32, u32)>) -> std::io::Result<Child> {
+        loomfox(config, user).arg("session-host").spawn()
     }
 
     /// Keeps the session host running until stop, then stops it.

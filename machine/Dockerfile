@@ -42,10 +42,12 @@ RUN apt-get update \
  && rm -rf /root/.npm
 # The agent user: the session host and every agent run as it, never as root. The machine
 # agent itself runs as root, so the machine's sign-in (root's alone) is out of the agents'
-# reach, and so it can read the enrollment code whoever wrote it.
+# reach. /etc/loomfox is root's alone for the same reason: an agent that could write there
+# could plant a link where the enrollment code lands and read it, or delete it. The provider
+# writes the code as root; the agent reads only a root-owned file nobody else can read.
 RUN groupadd --gid 1000 loomfox \
  && useradd --uid 1000 --gid 1000 --home-dir /data/home --no-create-home --shell /bin/bash loomfox \
- && install -d -o loomfox -g loomfox -m 0700 /etc/loomfox \
+ && install -d -m 0700 /etc/loomfox \
  && install -d -m 0755 /data
 COPY --from=build /out/ /usr/local/bin/
 ENV LANG=C.UTF-8 \

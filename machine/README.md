@@ -28,7 +28,9 @@ docker build -f machine/Dockerfile -t loomfox-machine .
    1. If the provider wrote a one-time enrollment code to `/etc/loomfox/enroll_code`
       (`LOOMFOX_ENROLL_CODE_FILE`), the agent trades it at `POST /v1/cloud/computer/enroll`. The code
       may land a little after boot, so the agent watches for it: every 2 s for the first 5 minutes,
-      then every 30 s.
+      then every 30 s. `/etc/loomfox` is root's alone, and the agent uses only a plain file owned by
+      root that nobody else can read (no link), so the provider must write it as root. An agent
+      session can't plant, read or delete it.
    2. Otherwise, if a sign-in is saved on the disk, the agent checks it once at
       `GET /v1/cloud/computer/machine`.
    3. Otherwise it uses the code in `LOOMFOX_ENROLL_CODE`, sent with the machine's id
@@ -36,10 +38,13 @@ docker build -f machine/Dockerfile -t loomfox-machine .
 
    A code works once: Cloud spends it on any try, so a refused code is never sent again and the
    agent waits for a new one. A used code file is deleted.
-5. While a session runs (the session host has a live child), the agent sends
-   `POST /v1/cloud/computer/heartbeat` every 30 s (`LOOMFOX_HEARTBEAT_SECS`) with the disk in use.
-   When nothing runs it sends nothing, so the computer can go to sleep. If a heartbeat gets a 401,
-   the sign-in was revoked: the agent drops it and waits for a new code.
+5. While a session is at work, the agent sends `POST /v1/cloud/computer/heartbeat` every 30 s
+   (`LOOMFOX_HEARTBEAT_SECS`) with the disk in use. "At work" comes from `loomfox --json agent list`,
+   run as the agent user: a session whose agent reports Working, or an agent with no status hooks
+   that is still running. A session waiting on a person, ready, idle or ended doesn't count, and
+   neither does a plain shell tab. Otherwise the agent sends nothing, so the computer can go to
+   sleep. If a heartbeat gets a 401, the sign-in was revoked: the agent drops it and waits for a
+   new code.
 6. On SIGTERM it stops the session host, which ends its sessions tidily, then exits.
 
 The agent never logs the code or the sign-in, and it refuses a Cloud address that isn't https

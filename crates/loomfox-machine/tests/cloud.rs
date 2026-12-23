@@ -1,5 +1,8 @@
 //! The machine agent against a stand-in Cloud: enrollment, the saved sign-in and heartbeats.
-//! Nothing here reaches a real server; every folder is a temporary one.
+//! Nothing here reaches a real server; every folder is a temporary one. Unix only: the code
+//! file's owner and mode are checked the Unix way.
+
+#![cfg(unix)]
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -87,9 +90,15 @@ fn machine(dir: &Path, cloud: &Cloud, env: &[(&str, &str)], lines: &Arc<Mutex<Ve
     Machine::new(config, move |line| lines.lock().unwrap().push(line.to_string()))
 }
 
+/// Writes the code the way the provider does: a file only its owner can read.
 fn write_code(dir: &Path, code: &str) {
+    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir.join("etc")).unwrap();
-    std::fs::write(dir.join("etc/enroll_code"), format!("{code}\n")).unwrap();
+    let file = dir.join("etc/enroll_code");
+    let temp = dir.join("etc/.enroll_code");
+    std::fs::write(&temp, format!("{code}\n")).unwrap();
+    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::rename(&temp, &file).unwrap();
 }
 
 /// Enrolls with whatever code the stand-in was given as good, once.
@@ -198,6 +207,31 @@ fn a_malformed_code_is_never_sent() {
     let stop_at = std::time::Instant::now() + Duration::from_millis(400);
     assert_eq!(m.sign_in(&|| std::time::Instant::now() >= stop_at), None);
     assert!(cloud.seen().is_empty());
+}
+
+#[test]
+fn a_code_file_others_can_read_or_a_link_is_never_used() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cloud = Cloud::start(enrolling(code('a'), token('t')));
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let m = machine(dir.path(), &cloud, &[], &lines);
+    std::fs::create_dir_all(dir.path().join("etc")).unwrap();
+    let file = dir.path().join("etc/enroll_code");
+    std::fs::write(&file, code('a')).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let stop_at = std::time::Instant::now() + Duration::from_millis(300);
+    assert_eq!(m.sign_in(&|| std::time::Instant::now() >= stop_at), None);
+    std::fs::remove_file(&file).unwrap();
+    let elsewhere = dir.path().join("planted");
+    std::fs::write(&elsewhere, code('a')).unwrap();
+    std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+    let stop_at = std::time::Instant::now() + Duration::from_millis(300);
+    assert_eq!(m.sign_in(&|| std::time::Instant::now() >= stop_at), None);
+    assert!(cloud.seen().is_empty(), "nothing was sent");
+    let log = lines.lock().unwrap().join("\n");
+    assert_eq!(log.matches("isn't used").count(), 1, "said once: {log}");
 }
 
 #[test]

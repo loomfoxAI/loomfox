@@ -1,6 +1,6 @@
-//! The `loomfox-machine` program end to end: a stand-in Cloud, and a stand-in for
-//! `loomfox session-host` (a shell script with one child process, like a host with one session
-//! running). No real session host or agent runs.
+//! The `loomfox-machine` program end to end: a stand-in Cloud, and a shell script standing in for
+//! `loomfox` (`session-host` waits to be stopped; `--json agent list` answers with one session
+//! whose status is read from a file the test writes). No real session host or agent runs.
 
 #![cfg(unix)]
 
@@ -56,17 +56,27 @@ fn boots_enrolls_runs_the_host_and_stops_tidily() {
         });
     }
 
-    // Stands in for `loomfox session-host`: notes what it was started with, then keeps one
-    // child running until it is told to stop.
+    // Stands in for `loomfox`: `session-host` notes what it was started with and waits to be
+    // stopped; `agent list` reports one Claude Code session in the status the test sets.
     let stub = dir.path().join("loomfox");
     std::fs::write(
         &stub,
-        "#!/bin/sh\nenv > \"$HOME/host-env.txt\"\necho \"$@\" > \"$HOME/host-args.txt\"\nsleep 600 &\nchild=$!\ntrap 'kill $child; echo stopped > \"$HOME/host-stopped.txt\"; exit 0' TERM\nwait $child\n",
+        r#"#!/bin/sh
+if [ "$1" = session-host ]; then
+  env > "$HOME/host-env.txt"
+  echo "$@" > "$HOME/host-args.txt"
+  trap 'echo stopped > "$HOME/host-stopped.txt"; exit 0' TERM
+  while :; do sleep 1; done
+fi
+env > "$HOME/list-env.txt"
+printf '[{"session":1,"agent":"claude","status":"%s"}]' "$(cat "$HOME/status" 2>/dev/null || echo idle)"
+"#,
     )
     .unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::create_dir_all(dir.path().join("etc")).unwrap();
     std::fs::write(dir.path().join("etc/enroll_code"), code()).unwrap();
+    std::fs::set_permissions(dir.path().join("etc/enroll_code"), std::fs::Permissions::from_mode(0o600)).unwrap();
     let data = dir.path().join("data");
 
     let mut agent = Command::new(env!("CARGO_BIN_EXE_loomfox-machine"))
@@ -84,10 +94,14 @@ fn boots_enrolls_runs_the_host_and_stops_tidily() {
     wait_for("the session host to start", Duration::from_secs(10), || home.join("host-env.txt").exists());
     wait_for("the sign-in", Duration::from_secs(10), || data.join("loomfox/machine/token").exists());
     assert!(!dir.path().join("etc/enroll_code").exists(), "the used code is deleted");
-    if cfg!(target_os = "linux") {
-        // The stand-in host has a live child: a session runs, so heartbeats go out.
-        wait_for("a heartbeat", Duration::from_secs(10), || paths.lock().unwrap().iter().any(|p| p == "/v1/cloud/computer/heartbeat"));
-    }
+    let beats = || paths.lock().unwrap().iter().filter(|p| *p == "/v1/cloud/computer/heartbeat").count();
+    // Idle: the agent asks, and sends nothing.
+    wait_for("a look at the sessions", Duration::from_secs(10), || home.join("list-env.txt").exists());
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(beats(), 0, "no heartbeat while nothing works");
+    // Working: heartbeats go out.
+    std::fs::write(home.join("status"), "working").unwrap();
+    wait_for("a heartbeat", Duration::from_secs(10), || beats() > 0);
 
     // SAFETY: a signal to our own child.
     unsafe { libc::kill(agent.id() as libc::pid_t, libc::SIGTERM) };
@@ -114,6 +128,9 @@ fn boots_enrolls_runs_the_host_and_stops_tidily() {
     }
     assert!(!env.contains(&code()) && !env.contains(&token()), "a secret reached the host:\n{env}");
     assert!(!env.contains("LOOMFOX_ENROLL_CODE") && !env.contains("LOOMFOX_API_URL"), "{env}");
+    let list_env = std::fs::read_to_string(home.join("list-env.txt")).unwrap();
+    assert!(!list_env.contains(&code()) && !list_env.contains(&token()), "a secret reached `agent list`");
+    assert!(list_env.lines().any(|line| line == format!("LOOMFOX_HOST_DIR={}", data.join("loomfox/host").display())));
 
     let mut stderr = String::new();
     agent.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();

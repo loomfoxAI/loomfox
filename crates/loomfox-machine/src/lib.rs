@@ -15,8 +15,8 @@
 //! `/data/loomfox/machine/token` (0600, in a 0700 folder), on the disk that survives a stop, and
 //! the code file is deleted once used.
 //!
-//! While a session runs, the agent sends `POST /v1/cloud/computer/heartbeat` every
-//! [`Config::heartbeat_every`] with the disk in use. When nothing runs it sends nothing at all,
+//! While a session is at work ([`any_working`]), the agent sends `POST /v1/cloud/computer/heartbeat` every
+//! [`Config::heartbeat_every`] with the disk in use. Otherwise it sends nothing at all,
 //! so Cloud's quiet-period sleep (and a provider that sleeps a machine with no outbound
 //! traffic) can put the computer to sleep. A 401 there means the sign-in was revoked: it is
 //! dropped and the agent waits for a new code.
@@ -26,6 +26,7 @@
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -164,6 +165,8 @@ pub struct Machine {
     pub config: Config,
     http: ureq::Agent,
     log: Box<dyn Fn(&str) + Send + Sync>,
+    /// A code file that isn't used is said once, not at every look.
+    said_bad_file: AtomicBool,
 }
 
 impl Machine {
@@ -180,7 +183,7 @@ impl Machine {
             .user_agent(concat!("loomfox-machine/", env!("CARGO_PKG_VERSION")))
             .build()
             .into();
-        Self { config, http, log: Box::new(log) }
+        Self { config, http, log: Box::new(log), said_bad_file: AtomicBool::new(false) }
     }
 
     fn log(&self, line: &str) {
@@ -243,8 +246,22 @@ impl Machine {
     }
 
     /// The code in the file, if one is there.
+    ///
+    /// Only a plain file of this user's that nobody else can read counts: a link, or a file
+    /// someone else could have put there or read, is never used.
     fn file_code(&self) -> Option<Secret> {
-        let text = std::fs::read_to_string(&self.config.code_file).ok()?;
+        let mut text = String::new();
+        let mut file = match loomfox_host::private_files::open_private(&self.config.code_file) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+            Err(error) => {
+                if !self.said_bad_file.swap(true, Ordering::Relaxed) {
+                    self.log(&format!("the enrollment code file isn't used: {error}"));
+                }
+                return None;
+            },
+        };
+        file.read_to_string(&mut text).ok()?;
         Some(Secret::new(text.trim())).filter(|code| !code.expose().is_empty())
     }
 
@@ -440,24 +457,18 @@ pub fn disk_used_gb(_path: &Path) -> Option<f64> {
     None
 }
 
-/// Whether the process `pid` has a live child, read from `proc` (`/proc`): the session host's
-/// children are its sessions' programs, so this is whether a session runs. A zombie (exited,
-/// not yet reaped) doesn't count.
-pub fn has_live_child(proc: &Path, pid: u32) -> bool {
-    let Ok(entries) = std::fs::read_dir(proc) else { return false };
-    entries.flatten().filter(|entry| entry.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit())).any(|entry| {
-        let mut stat = String::new();
-        let read = std::fs::File::open(entry.path().join("stat")).and_then(|mut file| file.read_to_string(&mut stat));
-        read.is_ok() && live_child_of(&stat, pid)
+/// Whether any session in `loomfox --json agent list`'s answer is at work: its agent says it
+/// is working, or it is an agent that reports no status (a run without hooks), still running.
+/// Waiting on a person, ready, idle, failed or ended doesn't count, nor does a plain shell tab:
+/// those leave the computer free to sleep.
+pub fn any_working(sessions: &Value) -> bool {
+    sessions.as_array().is_some_and(|sessions| {
+        sessions.iter().any(|session| match session["status"].as_str() {
+            Some("working") => true,
+            Some("running") => session["agent"].as_str().is_some_and(|agent| !agent.is_empty()),
+            _ => false,
+        })
     })
-}
-
-/// `/proc/<n>/stat`: `pid (comm) state ppid …`; the name may hold spaces and parentheses.
-fn live_child_of(stat: &str, parent: u32) -> bool {
-    let Some((_, rest)) = stat.rsplit_once(')') else { return false };
-    let mut fields = rest.split_whitespace();
-    let (Some(state), Some(ppid)) = (fields.next(), fields.next()) else { return false };
-    ppid.parse::<u32>().ok() == Some(parent) && !matches!(state, "Z" | "X" | "x")
 }
 
 /// Makes `dir` (and its parents) with only its owner allowed in.
@@ -519,26 +530,15 @@ mod tests {
     }
 
     #[test]
-    fn stat_lines() {
-        assert!(live_child_of("42 (claude) S 7 42 42 0", 7));
-        assert!(live_child_of("42 (my (odd) name) R 7 1", 7));
-        assert!(!live_child_of("42 (claude) Z 7 42", 7));
-        assert!(!live_child_of("42 (claude) S 8 42", 7));
-        assert!(!live_child_of("garbage", 7));
-    }
-
-    #[test]
-    fn children_from_a_proc_folder() {
-        let proc = tempfile::tempdir().unwrap();
-        let write = |pid: &str, stat: &str| {
-            std::fs::create_dir_all(proc.path().join(pid)).unwrap();
-            std::fs::write(proc.path().join(pid).join("stat"), stat).unwrap();
-        };
-        write("7", "7 (loomfox) S 1 7 7 0");
-        write("self", "9 (x) S 7 1");
-        write("40", "40 (sh) Z 7 40");
-        assert!(!has_live_child(proc.path(), 7));
-        write("41", "41 (claude) S 7 41");
-        assert!(has_live_child(proc.path(), 7));
+    fn what_counts_as_work() {
+        let one = |session: Value| any_working(&json!([session]));
+        assert!(one(json!({ "status": "working", "agent": "claude" })));
+        assert!(one(json!({ "status": "running", "agent": "codex" })));
+        assert!(!one(json!({ "status": "running", "agent": null })), "a plain shell");
+        for status in ["needs-you", "ready", "idle", "failed", "exited"] {
+            assert!(!one(json!({ "status": status, "agent": "claude" })), "{status}");
+        }
+        assert!(!any_working(&json!([])));
+        assert!(!any_working(&json!({ "error": "x" })));
     }
 }
