@@ -16,6 +16,7 @@ use loomfox_core::channel::{self, Channel, Outcome, Post};
 use loomfox_core::decided::FollowUp;
 use loomfox_core::mail::{self, Mailbox};
 use loomfox_core::orchestrate::{Sent, Sender};
+use loomfox_core::task::TaskStatus;
 
 use crate::client::Host;
 use crate::decided::{Reached, Started};
@@ -344,6 +345,62 @@ pub fn dm_kept(env: &impl Env, company: &Company, fox: &str, text: &str) -> Resu
         let host = env.host()?;
         summon::dm_wake(&host, company, &bot.id, prompt, follow_up, message, spec, &claude_json, None)
     })())
+}
+
+/// Moves task `id` of `company` from `from` (the status you saw) to `to`, as the task page's
+/// status picker does on the Mac (logged with that status's verb). Refused when it moved on
+/// since. Discarded is the Mac's alone, and so is Done for a task that lands on a branch when
+/// approved, since that merges ([`loomfox_core::land::approve`], which reads the branch first).
+pub fn move_task(company: &Company, id: &str, from: TaskStatus, to: TaskStatus, caller: Caller) -> Result<loomfox_core::task::Task, String> {
+    let (project, task) = find_task(company, id).ok_or_else(|| format!("There is no task {id}."))?;
+    if task.status != from {
+        return Err(format!("{id} is {} now, not {}. Look again before you move it.", task.status.as_str(), from.as_str()));
+    }
+    if to == from {
+        return Ok(task);
+    }
+    if caller == Caller::Phone {
+        if to == TaskStatus::Discarded {
+            return Err("Discard a task on your computer.".into());
+        }
+        if to == TaskStatus::Done
+            && let Some(branch) = loomfox_core::land::seen(&project, &task).target
+        {
+            return Err(format!("Approving {id} merges it into {branch}: approve it on your computer, where you can see the change."));
+        }
+    }
+    loomfox_core::task::set_status(&project, &task, to)
+}
+
+/// Starts To do task `id` of `company` on its bot, as Start on the Mac's task page does: only
+/// while it is still in To do, for the same bot, saying what you saw (`title`, `body`); then
+/// [`crate::decided::start_task`] (paused, over budget, folder trust, moved to Doing).
+pub fn start_task(env: &impl Env, company: &Company, id: &str, bot: &str, title: &str, body: &str) -> Result<u32, String> {
+    let (project, task) = find_task(company, id).ok_or_else(|| format!("There is no task {id}."))?;
+    if task.status != TaskStatus::Todo {
+        return Err(format!("{id} isn't in To do any more."));
+    }
+    if task.fox.as_deref() != Some(bot) {
+        return Err(format!("{id} is for another bot now."));
+    }
+    if (task.title.trim(), task.body.trim()) != (title.trim(), body.trim()) {
+        return Err(format!("{id} changed since you saw it. Look again before you start it."));
+    }
+    let work = loomfox_core::decided::Work { project, task, assignee: bot.to_string(), by: Some(loomfox_core::fox::GOD.to_string()), channel: None, approved: Some((title.to_string(), body.to_string())) };
+    let globe = loomfox_core::worker::globe_of(&company.path).unwrap_or_default();
+    let claude_json = env.claude_json().unwrap_or_default();
+    crate::decided::start_task(|| env.host(), &claude_json, company, &work, |worker| summon::agent_for(&globe, company, worker))
+}
+
+/// Task `id` (its short id or its key) of `company`, with its project.
+fn find_task(company: &Company, id: &str) -> Option<(loomfox_core::Project, loomfox_core::task::Task)> {
+    let foxes = company.foxes();
+    let ids: Vec<String> = foxes.iter().map(|fox| fox.id.clone()).collect();
+    let name = |id: &str| foxes.iter().find(|fox| fox.id == id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string());
+    company.projects().into_iter().filter(|project| !project.removed).find_map(|project| {
+        let task = loomfox_core::task::list(&project, &ids, &name).into_iter().find(|task| task.id.as_deref() == Some(id) || task.key == id)?;
+        Some((project, task))
+    })
 }
 
 #[cfg(test)]

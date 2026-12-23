@@ -568,3 +568,33 @@ fn bad_names_and_long_text_are_refused() {
 fn tests_never_use_your_home_folder() {
     loomfox_testenv::assert_isolated();
 }
+
+#[test]
+fn the_phone_moves_a_task_only_from_what_it_saw_and_starts_one_through_the_macs_checks() {
+    let f = fixture();
+    let service = Service::new(&f.root, NoHost);
+    let project_dir = f.co.join("projects/shop");
+    std::fs::create_dir_all(project_dir.join("sessions")).unwrap();
+    std::fs::write(project_dir.join("project.toml"), "name = \"shop\"\nkind = \"folder\"\n").unwrap();
+    let company = loomfox_core::Company::open(&f.co).unwrap();
+    let project = company.projects().into_iter().find(|project| project.id == "shop").unwrap();
+    let task = loomfox_core::task::create(&project, &loomfox_core::task::NewTask { title: "Ship it".into(), body: "Today.".into(), fox: Some("mira".into()), ..Default::default() }).unwrap();
+    let id = task.id.clone().unwrap();
+    // Start: refused when what the phone saw changed, and without a host here.
+    assert!(service.start_work(CO, &id, "mira", "Ship it later", "Today.").unwrap_err().contains("changed"));
+    assert!(service.start_work(CO, &id, "nadia", "Ship it", "Today.").is_err(), "another bot");
+    assert!(service.start_work(CO, &id, "mira", "Ship it", "Today.").is_err(), "no host here");
+    let now = service.task(CO, &id).unwrap().task.status;
+    // Moves from the status it showed; a stale one is refused.
+    let moved = service.set_task_status(CO, &id, &now, "review").unwrap();
+    assert_eq!(moved.status, "review");
+    assert!(service.set_task_status(CO, &id, &now, "doing").is_err(), "it moved on since");
+    assert!(service.set_task_status(CO, &id, "review", "discarded").is_err(), "discard on the computer");
+    assert!(service.set_task_status(CO, &id, "review", "someday").is_err());
+    assert_eq!(service.set_task_status(CO, &id, "review", "done").unwrap().status, "done");
+    assert_eq!(service.set_task_status(CO, &id, "done", "todo").unwrap().status, "todo");
+    // A brief with a bidi override isn't started from a phone, whatever it says.
+    let hidden = loomfox_core::task::create(&project, &loomfox_core::task::NewTask { title: "Tidy".into(), body: "Do it\u{202E}tsuj".into(), fox: Some("mira".into()), ..Default::default() }).unwrap();
+    let hidden_id = hidden.id.clone().unwrap();
+    assert!(service.start_work(CO, &hidden_id, "mira", "Tidy", "Do it\u{202E}tsuj").unwrap_err().contains("don't show"));
+}

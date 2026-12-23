@@ -64,12 +64,14 @@ pub struct SignedOut;
 enum Tabbed {
     Needs,
     Chats,
+    Tasks,
 }
 
 pub struct Home {
     hub: Entity<Hub>,
     needs: Entity<NavStack>,
     chats: Entity<NavStack>,
+    tasks: Entity<NavStack>,
     tab: Tabbed,
     switching: bool,
     settings: bool,
@@ -111,21 +113,27 @@ impl Home {
             )
             .tint(color(LINK))
         });
-        let chats = Self::chats_stack(hub.clone(), cx);
+        let chats = Self::company_stack("Chats", hub.clone(), cx, |hub, stack, cx| cx.new(|cx| ChatsPage::new(hub, stack, cx)).into());
+        let tasks = Self::company_stack("Tasks", hub.clone(), cx, |hub, stack, cx| cx.new(|cx| crate::tasks::TasksPage::new(hub, stack, cx)).into());
         // The tab bar hides while a page is pushed on the tab shown.
-        let observe = vec![cx.observe(&hub, |_, _, cx| cx.notify()), cx.observe(&needs, |_, _, cx| cx.notify()), cx.observe(&chats, |_, _, cx| cx.notify())];
-        Self { hub, needs, chats, tab: Tabbed::Needs, switching: false, settings: false, confirm_sign_out: false, alerts_on: keep::alerts_on(), error: None, _observe: observe }
+        let observe = vec![cx.observe(&hub, |_, _, cx| cx.notify()), cx.observe(&needs, |_, _, cx| cx.notify()), cx.observe(&chats, |_, _, cx| cx.notify()), cx.observe(&tasks, |_, _, cx| cx.notify())];
+        Self { hub, needs, chats, tasks, tab: Tabbed::Needs, switching: false, settings: false, confirm_sign_out: false, alerts_on: keep::alerts_on(), error: None, _observe: observe }
     }
 
-    /// Chats: the company switch on the left, Settings on the right.
-    fn chats_stack(hub: Entity<Hub>, cx: &mut Context<Self>) -> Entity<NavStack> {
+    /// Chats or Tasks: the company switch on the left, Settings on the right.
+    fn company_stack(
+        title: &'static str,
+        hub: Entity<Hub>,
+        cx: &mut Context<Self>,
+        page: impl FnOnce(Entity<Hub>, gpui::WeakEntity<NavStack>, &mut Context<NavStack>) -> gpui::AnyView,
+    ) -> Entity<NavStack> {
         let home = cx.entity().downgrade();
         cx.new(|cx| {
             let stack = cx.entity().downgrade();
-            let page = cx.new(|cx| ChatsPage::new(hub.clone(), stack, cx));
+            let page = page(hub.clone(), stack, cx);
             let (switch_home, gear_home) = (home.clone(), home);
             NavStack::new(
-                NavPage::new("Chats", page)
+                NavPage::new(title, page)
                     .large_title(true)
                     .leading(move |_, cx| {
                         let home = switch_home.clone();
@@ -194,6 +202,7 @@ impl Home {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.hub.update(cx, |hub, cx| hub.pick(&pick_computer, &pick_company, cx));
                         this.chats.update(cx, |stack, cx| stack.pop_to_root(cx));
+                        this.tasks.update(cx, |stack, cx| stack.pop_to_root(cx));
                         this.switching = false;
                         cx.notify();
                     })),
@@ -242,6 +251,14 @@ impl Home {
                 .ok();
             })
             .into_any_element()
+    }
+
+    fn stack(&self, tab: Tabbed) -> Entity<NavStack> {
+        match tab {
+            Tabbed::Needs => self.needs.clone(),
+            Tabbed::Chats => self.chats.clone(),
+            Tabbed::Tasks => self.tasks.clone(),
+        }
     }
 
     fn sign_out(&mut self, cx: &mut Context<Self>) {
@@ -378,10 +395,7 @@ impl Render for Home {
         let home = cx.entity().downgrade();
         let settings = self.settings.then(|| self.settings_page(window, cx));
         let confirm = self.confirm_sign_out;
-        let shown = match self.tab {
-            Tabbed::Needs => self.needs.clone(),
-            Tabbed::Chats => self.chats.clone(),
-        };
+        let shown = self.stack(self.tab);
         // A pushed page (a need, a conversation) has the whole screen, as in Messages.
         let at_root = shown.read(cx).depth() <= 1;
         let hub = self.hub.read(cx);
@@ -392,19 +406,24 @@ impl Render for Home {
         let tabs = TabBar::new("tabs")
             .tab(needs_tab)
             .tab(Tab::new(icons::MESSAGE_CIRCLE, "Chats"))
+            .tab(Tab::new(icons::SQUARE_CHECK, "Tasks"))
             .selected(match self.tab {
                 Tabbed::Needs => 0,
                 Tabbed::Chats => 1,
+                Tabbed::Tasks => 2,
             })
             .tint(color(ATTENTION))
             .on_select(move |ix, _, cx| {
                 tab_home
                     .update(cx, |home, cx| {
-                        let tab = if *ix == 0 { Tabbed::Needs } else { Tabbed::Chats };
+                        let tab = match *ix {
+                            0 => Tabbed::Needs,
+                            1 => Tabbed::Chats,
+                            _ => Tabbed::Tasks,
+                        };
                         // The tab you're on again: back to its first page.
                         if tab == home.tab {
-                            let stack = if tab == Tabbed::Needs { home.needs.clone() } else { home.chats.clone() };
-                            stack.update(cx, |stack, cx| stack.pop_to_root(cx));
+                            home.stack(tab).update(cx, |stack, cx| stack.pop_to_root(cx));
                         }
                         home.tab = tab;
                         cx.notify();

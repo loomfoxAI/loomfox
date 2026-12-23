@@ -31,6 +31,7 @@ mod pair;
 mod remote;
 #[cfg(target_os = "ios")]
 mod style;
+mod tasks;
 
 /// Pairing until a computer is paired, then the app.
 #[cfg(target_os = "ios")]

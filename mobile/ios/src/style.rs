@@ -304,3 +304,26 @@ pub fn and_list(names: &[String]) -> String {
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
+
+/// `child` over the whole window, above everything else: for a sheet or alert a page opens.
+pub fn overlay(window: &gpui::Window, child: impl IntoElement) -> gpui::AnyElement {
+    let size = window.viewport_size();
+    gpui::deferred(gpui::anchored().position(gpui::point(px(0.0), px(0.0))).child(div().w(size.width).h(size.height).relative().child(child))).with_priority(1).into_any_element()
+}
+
+/// The day of `text` in words: "today", "yesterday", else like "3 Dec".
+pub fn day(text: &str) -> String {
+    let Some(then) = parse_time(text) else { return String::new() };
+    let offset = local_offset(then);
+    let day = |secs: u64| (secs as i64 + offset).div_euclid(86_400);
+    match day(now()) - day(then) {
+        0 => "today".into(),
+        1 => "yesterday".into(),
+        _ => {
+            const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+            let month = text.get(5..7).and_then(|m| m.parse::<usize>().ok()).unwrap_or(1);
+            let date = text.get(8..10).and_then(|d| d.parse::<u32>().ok()).unwrap_or(1);
+            format!("{date} {}", MONTHS[month.clamp(1, 12) - 1])
+        },
+    }
+}
