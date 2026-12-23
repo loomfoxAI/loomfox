@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 /// - 1: the first set (`companies` … `tasks`).
 /// - 2: `about`, `portrait`, `sign_out`, `task`, `make_channel`, `archive_channel`,
 ///   `keep_channel`, `archived`, `delete_channel`, and the fields marked "since 2".
-pub const REVISION: u32 = 2;
+/// - 3: the fields and requests marked "since 3".
+pub const REVISION: u32 = 3;
 
 /// The computer: its name ("MacBook Pro") and the revision it speaks. Since 2.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,8 +81,9 @@ pub enum NeedView {
         hash: String,
         /// Whether its one line would hide anything (several lines, long, spaces around it,
         /// control or invisible characters): the Mac's own rule. Then it is approved only from
-        /// its page, after it is read whole. Since 2.
-        #[serde(default)]
+        /// its page, after it is read whole. Since 3; missing (an older Mac) reads as true, so
+        /// a phone never skips the look.
+        #[serde(default = "yes")]
         needs_review: bool,
         asked: String,
         /// When it is denied if nobody answers.
@@ -350,4 +352,26 @@ pub struct Portrait {
     pub ext: String,
     /// The image, base64 (standard alphabet, padded).
     pub data: String,
+}
+
+/// A missing flag that guards something reads as set: an older computer that doesn't send it
+/// gets the careful path.
+fn yes() -> bool {
+    true
+}
+
+#[cfg(test)]
+mod needs_review_tests {
+    use super::*;
+
+    #[test]
+    fn a_command_from_a_computer_that_sends_no_needs_review_needs_review() {
+        let older = serde_json::json!({
+            "type": "command", "company": "me/co", "company_name": "Co", "n": 1, "bot": "Mira", "agent": "Claude Code",
+            "title": "t", "call": "ls", "tool": "Bash", "place": "forge", "cwd": "/w", "cwd_usual": true,
+            "extra": "", "hash": "h", "asked": "", "expires": ""
+        });
+        let need: NeedView = serde_json::from_value(older).unwrap();
+        assert!(matches!(need, NeedView::Command { needs_review: true, .. }));
+    }
 }

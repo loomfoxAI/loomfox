@@ -114,6 +114,13 @@ inside it by revision, `loomfox_link::view::REVISION`:
 - Revision 1: the requests in the first table.
 - Revision 2: the second table, and more fields in replies. Every new field has a default, so a
   phone built for revision 2 reads a revision 1 computer's replies, with those fields empty.
+- Revision 3: `NeedView::Command::needs_review`: the Mac's own rule (`approval::command::
+  needs_review`) for a command whose one line would hide something (several lines, long, spaces
+  around it, control or invisible characters). A phone then offers Approve only on the
+  command's page, with the command whole and every control and invisible character drawn as its
+  code (`loomfox_link::visible::shown`, the rule the Mac uses). The field **fails closed**: when
+  it is missing (an older computer), a phone must read it as `true`. Android: use
+  `loomfox_link::visible` and the same default.
 
 A phone asks `about` first. A computer on revision 1 answers "That isn't something a phone can
 ask.", and the phone says to update Loomfox on that computer before it uses a revision 2
@@ -125,7 +132,7 @@ apps. Fields added in revision 2:
 
 | Type | Fields |
 |---|---|
-| `NeedView::Command` | `bot_id`, `why` (in words, never empty), `task` (the id the hook recorded; its title is empty and `steps` stay empty, since both live in files bots can write), `needs_review` (the Mac's rule: the command's one line would hide something, so Approve is offered only on its page, with the command shown whole and its control and invisible characters made visible) |
+| `NeedView::Command` | `bot_id`, `why` (in words, never empty), `task` (the id the hook recorded; its title is empty and `steps` stay empty, since both live in files bots can write) |
 | `NeedView::Folder` | `bot_ids`, `project`, `task` |
 | `NeedView::Message` | `from_id`, `agent`, `choices` (the answers a channel question offers), `channel` and `thread`. For a bot calling you in a channel, `body` is the post's own words, and a `post` in that thread answers it as in the channel |
 | `NeedView::OnMac` | `from_id` |

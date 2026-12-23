@@ -4270,6 +4270,7 @@ dependencies = [
  "chrono",
  "getrandom 0.3.4",
  "libc",
+ "loomfox-link",
  "loomfox-testenv",
  "proptest",
  "rusqlite",

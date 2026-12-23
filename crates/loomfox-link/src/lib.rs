@@ -7,6 +7,7 @@ pub mod client;
 pub mod code;
 pub mod proto;
 pub mod view;
+pub mod visible;
 
 pub use client::{CallError, Failure, Keys, Link};
 pub use code::PairCode;

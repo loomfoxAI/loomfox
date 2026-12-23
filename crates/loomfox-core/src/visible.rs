@@ -1,18 +1,9 @@
 //! Characters that don't print as themselves: what a command or a call shows must be what runs,
 //! so these are shown as escapes ([`escaped`]) wherever one is rendered.
 
-/// A character that prints as nothing, as a blank that isn't a plain space, or changes how the
-/// text around it reads: every Default_Ignorable_Code_Point (bidi controls, zero-width
-/// characters, variation selectors, Hangul fillers, tags), the other format characters, the
-/// line and paragraph separators U+2028 and U+2029 (which break a line where `str::lines`
-/// doesn't), the space separators other than U+0020, and the blank Braille pattern U+2800.
-pub fn invisible(c: char) -> bool {
-    matches!(c as u32,
-        0xA0 | 0xAD | 0x34F | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x890..=0x891 | 0x8E2 | 0x115F..=0x1160
-        | 0x1680 | 0x17B4..=0x17B5 | 0x180B..=0x180F | 0x2000..=0x200F | 0x2028..=0x202F | 0x205F..=0x206F
-        | 0x2800 | 0x3000 | 0x3164 | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFFB | 0x110BD | 0x110CD
-        | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0000..=0xE0FFF)
-}
+/// A character that prints as nothing or changes how the text around it reads: the one rule
+/// the Mac and both phones share, kept in `loomfox-link`.
+pub use loomfox_link::visible::invisible;
 
 /// `text` with every character that doesn't print as itself (controls but the line break,
 /// [`invisible`] ones) shown as an escape (`\u{202e}`).
