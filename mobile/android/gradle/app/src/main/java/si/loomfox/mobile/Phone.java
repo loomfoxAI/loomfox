@@ -6,7 +6,7 @@ import android.content.pm.PackageManager;
 import android.os.Build;
 import android.provider.Settings;
 
-/** Small things the app asks Android: this phone's name and the alerts permission. */
+/** Small things the app asks Android: this phone's name, its clock and the alerts permission. */
 public final class Phone {
     private Phone() {}
 
@@ -16,6 +16,21 @@ public final class Phone {
         if (name == null || name.trim().isEmpty()) name = Build.MODEL;
         if (name == null || name.trim().isEmpty()) name = "Android phone";
         return name.trim();
+    }
+
+    /** A moment ({@code seconds} since 1970) as this phone shows the time of day: "9:42" or "21:42". */
+    public static String clock(Activity activity, long seconds) {
+        return android.text.format.DateFormat.getTimeFormat(activity).format(new java.util.Date(seconds * 1000L));
+    }
+
+    /** How far the keyboard covers the window from the bottom, in pixels (0 when it's down). */
+    public static int keyboard(Activity activity) {
+        android.view.WindowInsets insets = activity.getWindow().getDecorView().getRootWindowInsets();
+        if (insets == null) return 0;
+        if (Build.VERSION.SDK_INT >= 30) return insets.getInsets(android.view.WindowInsets.Type.ime()).bottom;
+        // Before Android 11 the bottom system inset is the keyboard while it's up (and the
+        // navigation bar otherwise, which the caller already keeps clear of).
+        return insets.getSystemWindowInsetBottom();
     }
 
     /** Whether Loomfox may post alerts. Before Android 13 apps may, unless turned off in Settings. */

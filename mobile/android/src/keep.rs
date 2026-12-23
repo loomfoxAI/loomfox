@@ -58,6 +58,34 @@ pub fn add_computer(computer: Computer) -> Result<(), String> {
     save(&all)
 }
 
+/// Puts the address that answered first, so the next connection tries it first.
+pub fn reached(key: &str, at: SocketAddr) {
+    let mut all = computers();
+    let Some(computer) = all.iter_mut().find(|kept| kept.key == key) else { return };
+    if computer.addrs.first() == Some(&at) {
+        return;
+    }
+    computer.addrs.retain(|addr| *addr != at);
+    computer.addrs.insert(0, at);
+    if let Err(error) = save(&all) {
+        log::error!("keep: {error}");
+    }
+}
+
+/// Forgets a computer: it signed this phone out, or you did.
+pub fn forget(key: &str) -> Result<(), String> {
+    let mut all = computers();
+    all.retain(|kept| kept.key != key);
+    save(&all)
+}
+
+impl Computer {
+    /// The key the computer proves itself with.
+    pub fn mac_key(&self) -> Option<[u8; 32]> {
+        unhex32(&self.key)
+    }
+}
+
 fn save(all: &[Computer]) -> Result<(), String> {
     jvm::keep_write(COMPUTERS, &serde_json::to_string(all).map_err(|error| error.to_string())?)
 }
