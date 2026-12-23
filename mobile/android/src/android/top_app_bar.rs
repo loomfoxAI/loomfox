@@ -32,6 +32,8 @@ pub struct TopAppBar {
     content: Vec<AnyElement>,
     // Loomfox: the boards' titles are bold.
     weight: gpui::FontWeight,
+    // Loomfox: an element in the navigation button's place (the company pill).
+    lead: Option<AnyElement>,
 }
 
 impl TopAppBar {
@@ -44,6 +46,7 @@ impl TopAppBar {
             actions: Vec::new(),
             content: Vec::new(),
             weight: gpui::FontWeight::NORMAL,
+            lead: None,
         }
     }
 
@@ -56,6 +59,13 @@ impl TopAppBar {
     /// Opens with a 36dp title under the buttons that shrinks into the bar as the content scrolls.
     pub fn large(mut self, large: bool) -> Self {
         self.large = large;
+        self
+    }
+
+    /// An element where the navigation button goes, for a page with no way back (Loomfox's
+    /// company pill).
+    pub fn lead(mut self, lead: impl IntoElement) -> Self {
+        self.lead = Some(lead.into_any_element());
         self
     }
 
@@ -179,6 +189,7 @@ impl RenderOnce for TopAppBar {
                                 let handler = nav.handler;
                                 icon_button(nav.id, nav.icon, c.on_surface, move |window, cx| handler(window, cx))
                             }))
+                            .children(self.lead.map(|lead| div().pl(px(12.0)).child(lead)))
                             .child(div().flex_1())
                             .children(self.actions.into_iter().map(|action| {
                                 let handler = action.handler;

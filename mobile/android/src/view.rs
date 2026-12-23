@@ -171,3 +171,84 @@ pub struct Sent {
 pub fn sent_line(value: &Value) -> Option<String> {
     serde_json::from_value::<Sent>(value.clone()).ok().map(|sent| sent.line).filter(|line| !line.is_empty())
 }
+
+/// A list the computer sent, read item by item like `needs`.
+pub fn list<T: serde::de::DeserializeOwned>(value: Value) -> Vec<T> {
+    match value {
+        Value::Array(items) => items.into_iter().filter_map(|item| serde_json::from_value(item).ok()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A channel. Revision 2 adds who is in it, who answers a post that @-mentions nobody (worked
+/// out on the computer: the phone never guesses it), its newest post and when others posted.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct ChannelView {
+    pub name: String,
+    #[serde(default)]
+    pub purpose: String,
+    #[serde(default)]
+    pub task: Option<TaskRef>,
+    #[serde(default)]
+    pub members: Vec<String>,
+    #[serde(default)]
+    pub answers: Vec<String>,
+    #[serde(default)]
+    pub called_only: bool,
+    #[serde(default)]
+    pub last: Option<PostView>,
+    #[serde(default)]
+    pub arrivals: Vec<u64>,
+}
+
+/// A channel post. `by` is `you` for yours; `called` (revision 2) is who a post of yours went to.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct PostView {
+    pub id: String,
+    pub at: String,
+    pub by: String,
+    pub by_name: String,
+    pub text: String,
+    #[serde(default)]
+    pub thread: Option<String>,
+    #[serde(default)]
+    pub called: Vec<String>,
+}
+
+/// A post of yours, written: who it called, by name.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Posted {
+    pub post: PostView,
+    pub called: Vec<String>,
+    #[serde(default)]
+    pub failed: Vec<String>,
+}
+
+/// A bot you can DM. Revision 2 adds its agent, your DM's newest turn, what it works on now and
+/// when it answered you.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct BotView {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default)]
+    pub last: Option<TurnView>,
+    #[serde(default)]
+    pub working: Option<String>,
+    #[serde(default)]
+    pub arrivals: Vec<u64>,
+}
+
+/// One turn of a DM. `by` is `you` for yours.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct TurnView {
+    pub at: String,
+    pub by: String,
+    pub by_name: String,
+    pub text: String,
+}

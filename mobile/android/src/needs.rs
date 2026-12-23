@@ -62,21 +62,7 @@ impl Root {
         let content: AnyElement = if self.computers.iter().all(|computer| computer.net == Net::Opening) {
             div().into_any_element()
         } else if reachable.is_empty() {
-            let name = names(&unreachable);
-            div()
-                .pt(px(120.))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(18.))
-                .child(style::state(
-                    WIFI_OFF,
-                    ORANGE,
-                    format!("Can’t reach {name}"),
-                    format!("Your bots keep working on {name}. To see them here, join the same Wi-Fi as {name}, or turn on Tailscale on both."),
-                ))
-                .child(style::small("try-again", "Try again", true).on_click(cx.listener(|this, _, _, cx| this.refresh(cx))))
-                .into_any_element()
+            offline_state(&names(&unreachable), cx).pt(px(120.)).into_any_element()
         } else if all.is_empty() {
             div()
                 .pt(px(140.))
@@ -514,6 +500,22 @@ impl Root {
             .child(div().id("need-body").flex_1().min_h_0().overflow_y_scroll().child(body))
             .child(style::bottom_bar(bottom, bar).border_t_1().border_color(color(LINE)))
     }
+}
+
+/// What shows while no computer can be reached (v1-offline-tailscale), with Try again.
+pub fn offline_state(name: &str, cx: &mut Context<Root>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(18.))
+        .child(style::state(
+            WIFI_OFF,
+            ORANGE,
+            format!("Can’t reach {name}"),
+            format!("Your bots keep working on {name}. To see them here, join the same Wi-Fi as {name}, or turn on Tailscale on both."),
+        ))
+        .child(style::small("try-again", "Try again", true).on_click(cx.listener(|this, _, _, cx| this.refresh(cx))))
 }
 
 /// "MacBook Pro", "MacBook Pro and Studio Mac", "MacBook Pro, Studio Mac and Office PC".
