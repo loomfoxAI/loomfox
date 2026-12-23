@@ -39,7 +39,7 @@ impl Act {
 /// A command whose details can't all be shown on a card, or can't be checked: it is approved
 /// only from its page, after reading them.
 fn needs_a_look(need: &NeedView) -> bool {
-    matches!(need, NeedView::Command { extra, cwd_usual, hash, .. } if !extra.trim().is_empty() || !cwd_usual || hash.is_empty())
+    matches!(need, NeedView::Command { extra, cwd_usual, hash, needs_review, call, .. } if *needs_review || style::hides_anything(call) || !extra.trim().is_empty() || !cwd_usual || hash.is_empty())
 }
 
 /// What a command does beyond its text, said plainly: where it runs when that isn't the usual

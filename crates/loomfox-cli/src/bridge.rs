@@ -80,6 +80,7 @@ mod tests {
                 cwd_usual: true,
                 extra: NASTY.into(),
                 hash: String::new(),
+                needs_review: false,
                 asked: String::new(),
                 expires: String::new(),
                 bot_id: String::new(),

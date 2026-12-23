@@ -78,6 +78,11 @@ pub enum NeedView {
         /// timeout): shown whole.
         extra: String,
         hash: String,
+        /// Whether its one line would hide anything (several lines, long, spaces around it,
+        /// control or invisible characters): the Mac's own rule. Then it is approved only from
+        /// its page, after it is read whole. Since 2.
+        #[serde(default)]
+        needs_review: bool,
         asked: String,
         /// When it is denied if nobody answers.
         expires: String,

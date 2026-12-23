@@ -125,7 +125,7 @@ apps. Fields added in revision 2:
 
 | Type | Fields |
 |---|---|
-| `NeedView::Command` | `bot_id`, `why` (in words, never empty), `task` (id and title), `steps` (the task's latest steps, newest first) |
+| `NeedView::Command` | `bot_id`, `why` (in words, never empty), `task` (the id the hook recorded; its title is empty and `steps` stay empty, since both live in files bots can write), `needs_review` (the Mac's rule: the command's one line would hide something, so Approve is offered only on its page, with the command shown whole and its control and invisible characters made visible) |
 | `NeedView::Folder` | `bot_ids`, `project`, `task` |
 | `NeedView::Message` | `from_id`, `agent`, `choices` (the answers a channel question offers), `channel` and `thread`. For a bot calling you in a channel, `body` is the post's own words, and a `post` in that thread answers it as in the channel |
 | `NeedView::OnMac` | `from_id` |

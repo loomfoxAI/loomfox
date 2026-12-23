@@ -126,7 +126,37 @@ pub fn command(text: impl Into<SharedString>, large: bool) -> Div {
         .line_height(px(if large { 22.0 } else { 20.0 }))
         .font_weight(FontWeight::MEDIUM)
         .child(div().pt(px(2.0)).child(icon(icons::SQUARE_TERMINAL).text_color(rgb(FAINT))))
-        .child(div().flex_1().min_w_0().child(text.into()))
+        .child(div().flex_1().min_w_0().child(visible(&text.into())))
+}
+
+/// Whether a character draws as nothing or reorders the text around it: zero-width, bidi
+/// controls, the byte-order mark.
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
+}
+
+/// Whether `text` holds anything that would not show as itself: control or invisible
+/// characters (a line break is shown as one).
+pub fn hides_anything(text: &str) -> bool {
+    text.chars().any(|c| (c.is_control() && c != '\n') || invisible(c))
+}
+
+/// `text` with every control and invisible character drawn as its code (`⟨U+202E⟩`, a tab as
+/// `⟨tab⟩`), so a command shows all it holds. Line breaks stay line breaks.
+pub fn visible(text: &str) -> SharedString {
+    if !hides_anything(text) {
+        return SharedString::from(text.to_string());
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    for c in text.chars() {
+        match c {
+            '\n' => out.push('\n'),
+            '\t' => out.push_str("⟨tab⟩"),
+            c if c.is_control() || invisible(c) => out.push_str(&format!("⟨U+{:04X}⟩", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.into()
 }
 
 /// A small grey line with an icon (`.where`).
