@@ -152,6 +152,9 @@ impl RenderOnce for TopAppBar {
         let title_left = lerp(16.0, if self.navigation.is_some() { 56.0 } else { 16.0 });
         let title_top = lerp(64.0, (SMALL_HEIGHT - text::TITLE_LARGE.1) / 2.0);
         let title_right = lerp(16.0, 4.0 + 48.0 * self.actions.len() as f32 + 4.0);
+        // A lead (a company pill, a back link) owns the bar's left: the title fades out before it
+        // would shrink under it.
+        let title_opacity = if self.lead.is_some() { (1.0 - collapse * 1.6).max(0.0) } else { 1.0 };
 
         let bar = div()
             .flex_none()
@@ -171,6 +174,7 @@ impl RenderOnce for TopAppBar {
                             .right(px(title_right))
                             .top(px(title_top))
                             .type_scale((size, line_height))
+                            .opacity(title_opacity)
                             .font_weight(self.weight)
                             .text_color(c.on_surface)
                             .truncate()
