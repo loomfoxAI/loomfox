@@ -1,0 +1,895 @@
+//! Settings › Computers & phones: the Loomfox Cloud computer (Pro). Its row above the phones,
+//! its page (this month's hours, what use has cost, the disk, the plan) and the cancel sheet.
+//! Which screen shows, and which buttons, comes from [`loomfox_core::cloud_computer`]; the
+//! numbers are the server's, formatted here.
+//!
+//! There is no paywall: without a Cloud computer (or signed out of Loomfox Cloud) nothing is
+//! drawn. Pro is sold on the website.
+
+use std::cell::Cell;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{AnyElement, App, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px};
+use loomfox_core::cloud_computer::{self as cc, Action, Alert, Known, Reading, Screen, Shown};
+
+use crate::cloud_computer::{Act, CloudComputerSource, Done};
+use crate::shell::Shell;
+use crate::shell::atoms::glyphs::Glyph;
+use crate::shell::pages::onboarding::probed;
+use crate::shell::pages::settings_page::SettingsSection;
+use crate::shell::templates::companies::{elapsed, month_name};
+use crate::tokens::brand;
+use crate::tokens::icons::{ARROW_LEFT, CLOUD, INFO, LOCK, icon};
+use crate::tokens::theme::Theme;
+use crate::ui::button::{Button, ButtonSize, ButtonVariant};
+use crate::ui::dialog::{Modal, ModalTransition};
+
+/// How long a reading is shown before the page reads again.
+const READ_FOR: Duration = Duration::from_secs(30);
+/// How often the computer is read in the background, for Needs you.
+const WATCH_EVERY: Duration = Duration::from_secs(60);
+
+/// Which part of the Cloud computer is shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::shell) enum CloudView {
+    /// Its row in Computers & phones.
+    #[default]
+    Row,
+    /// Its own page.
+    Details,
+}
+
+/// The Cloud computer's state in the app.
+pub(in crate::shell) struct CloudUi {
+    source: Option<Arc<dyn CloudComputerSource>>,
+    pub reading: Reading,
+    pub view: CloudView,
+    pub cancel_open: bool,
+    caps_open: bool,
+    busy: bool,
+    error: Option<String>,
+    read_at: Cell<Option<Instant>>,
+    reading_now: Cell<bool>,
+}
+
+impl Default for CloudUi {
+    fn default() -> Self {
+        CloudUi {
+            source: crate::cloud_computer::source(),
+            reading: Reading::SignedOut,
+            view: CloudView::Row,
+            cancel_open: false,
+            caps_open: false,
+            busy: false,
+            error: None,
+            read_at: Cell::new(None),
+            reading_now: Cell::new(false),
+        }
+    }
+}
+
+/// `at` (RFC 3339, read as UTC) `days` later, as "Jan 23".
+fn day(at: &str, days: u64) -> Option<String> {
+    let (month, day) = cc::utc_month_day(at, days)?;
+    Some(t!("time.month_day", month = t!(format!("time.month_{month}")), day = day).into_owned())
+}
+
+/// A region's city, else its code.
+fn region_name(code: &str) -> String {
+    let city = match code {
+        "nrt" => "Tokyo",
+        "icn" => "Seoul",
+        "sin" => "Singapore",
+        "syd" => "Sydney",
+        "bom" => "Mumbai",
+        "fra" => "Frankfurt",
+        "ams" => "Amsterdam",
+        "lhr" => "London",
+        "cdg" => "Paris",
+        "iad" => "Virginia",
+        "ord" => "Chicago",
+        "sjc" => "San Jose",
+        "lax" => "Los Angeles",
+        "yyz" => "Toronto",
+        "gru" => "São Paulo",
+        other => return other.to_uppercase(),
+    };
+    city.to_string()
+}
+
+fn size_line(known: &Known) -> String {
+    t!("cloud.size", cpus = known.computer.cpus, memory = known.computer.memory_mb / 1024).into_owned()
+}
+
+/// The line under the row's name: size, region and what the state means.
+fn meta_line(screen: Screen, known: &Known, stale: bool, now: u64) -> String {
+    let computer = &known.computer;
+    let mut parts = vec![size_line(known), region_name(&computer.region)];
+    let state = match screen {
+        Screen::SettingUp | Screen::Gone => None,
+        Screen::Ready => Some(t!("cloud.ready_line").into_owned()),
+        Screen::Asleep => Some(match computer.last_activity_at.as_deref().and_then(loomfox_core::time::parse_rfc3339) {
+            Some(at) => t!("cloud.asleep_since", time = loomfox_core::time::local(at).hm).into_owned(),
+            None => t!("cloud.asleep").into_owned(),
+        }),
+        Screen::Working => computer
+            .awake_since
+            .as_deref()
+            .and_then(loomfox_core::time::parse_rfc3339)
+            .map(|since| t!("cloud.awake_for", time = elapsed(since, now)).into_owned()),
+        Screen::PausedCap => known.usage.as_ref().and_then(|usage| day(&usage.period_end, 0)).map(|date| t!("cloud.capped_line", date = date).into_owned()),
+        Screen::PausedPayment => Some(t!("cloud.payment_line").into_owned()),
+        Screen::Cancelling => computer.cancel_at.as_deref().and_then(|at| day(at, 0)).map(|date| t!("cloud.cancelling_line", date = date).into_owned()),
+        Screen::KeptReadOnly => Some(match computer.delete_after.as_deref().and_then(|at| day(at, 0)) {
+            Some(date) => t!("cloud.kept_line", date = date).into_owned(),
+            None => t!("cloud.kept_line_undated").into_owned(),
+        }),
+    };
+    parts.extend(state);
+    if stale {
+        parts.push(t!("cloud.stale").into_owned());
+    }
+    parts.join(" · ")
+}
+
+/// The state's tag: its word in a pill of its colour; a spinner while it works.
+fn state_tag(screen: Screen, theme: &Theme, cx: &App) -> AnyElement {
+    let (word, color, spins) = match screen {
+        Screen::SettingUp => (t!("cloud.tag_setting_up"), brand::working(), true),
+        Screen::Working => (t!("cloud.tag_working"), brand::working(), true),
+        Screen::Ready => (t!("cloud.tag_ready"), brand::success(), false),
+        Screen::Asleep => (t!("cloud.tag_asleep"), brand::quiet(), false),
+        Screen::PausedCap => (t!("cloud.tag_paused_cap"), brand::failed(), false),
+        Screen::PausedPayment => (t!("cloud.tag_paused_payment"), brand::failed(), false),
+        Screen::Cancelling => (t!("cloud.tag_cancelling"), brand::apricot(), false),
+        Screen::KeptReadOnly | Screen::Gone => (t!("cloud.tag_kept"), brand::quiet(), false),
+    };
+    let spinner = spins.then(|| crate::shell::glyph_mark(Glyph::Working, 11.0, "cloud-tag", theme, cx));
+    pill(spinner, word.into_owned(), color).into_any_element()
+}
+
+fn pill(lead: Option<AnyElement>, word: String, color: Hsla) -> gpui::Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .px(px(8.0))
+        .py(px(1.0))
+        .rounded_full()
+        .border_1()
+        .border_color(color.opacity(0.45))
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color)
+        .whitespace_nowrap()
+        .children(lead)
+        .child(word)
+}
+
+/// A thin bar `fraction` full.
+fn bar(fraction: f32, color: Hsla, height: f32, theme: &Theme) -> gpui::Div {
+    div()
+        .h(px(height))
+        .w_full()
+        .rounded(px(height / 2.0))
+        .bg(theme.border)
+        .overflow_hidden()
+        .child(div().h_full().w(gpui::relative(fraction)).rounded(px(height / 2.0)).bg(color))
+}
+
+/// The disk as shown: used if Cloud says, else its size.
+fn disk_used(known: &Known) -> i32 {
+    known.computer.disk_used_gb.unwrap_or(known.computer.disk_gb)
+}
+
+impl Shell {
+    /// Reads the computer now and every minute after, so a cap or a failed payment reaches
+    /// Needs you. Nothing runs without a source (signed out of Loomfox Cloud).
+    pub(crate) fn start_cloud_watch(&mut self, cx: &mut Context<Self>) {
+        if self.cloud.source.is_none() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                if this.update(cx, |this, cx| this.refresh_cloud(cx)).is_err() {
+                    break;
+                }
+                cx.background_executor().timer(WATCH_EVERY).await;
+            }
+        })
+        .detach();
+    }
+
+    /// Reads the computer off the UI thread (once at a time), then redraws. A failed read keeps
+    /// the last state known.
+    fn refresh_cloud(&self, cx: &mut Context<Self>) {
+        let Some(source) = self.cloud.source.clone() else { return };
+        if self.cloud.reading_now.replace(true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let read = cx.background_executor().spawn(async move { source.read() }).await;
+            let _ = this.update(cx, |this, cx| {
+                let before = std::mem::replace(&mut this.cloud.reading, Reading::SignedOut);
+                this.cloud.reading = match read {
+                    Ok(Some(known)) => Reading::Fresh(known),
+                    Ok(None) => Reading::NoComputer,
+                    Err(_) => before.failed(),
+                };
+                this.cloud.read_at.set(Some(Instant::now()));
+                this.cloud.reading_now.set(false);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Does `act` off the UI thread, opens the page it leaves to open, then reads again.
+    fn cloud_act(&mut self, act: Act, cx: &mut Context<Self>) {
+        let Some(source) = self.cloud.source.clone() else { return };
+        if self.cloud.busy {
+            return;
+        }
+        self.cloud.busy = true;
+        self.cloud.error = None;
+        cx.spawn(async move |this, cx| {
+            let done = cx.background_executor().spawn(async move { source.act(&act) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.cloud.busy = false;
+                match done {
+                    Ok(Done::Open(url)) => cx.open_url(&url),
+                    Ok(Done::Nothing) => {},
+                    Err(error) => this.cloud.error = Some(error.message().to_string()),
+                }
+                this.cloud.read_at.set(None);
+                this.refresh_cloud(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn raise_cloud_cap(&mut self, cx: &mut Context<Self>) {
+        let Shown::Row { known, .. } = cc::shown(&self.cloud.reading) else { return };
+        let Some(usage) = known.usage.as_ref() else { return };
+        let cap = cc::next_cap(usage.monthly_spend_cap_cents);
+        self.cloud_act(Act::SetSpendCap(cap), cx);
+    }
+
+    /// Opens the Cloud computer's page in Settings.
+    pub(in crate::shell) fn open_cloud_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_section(SettingsSection::Devices, window, cx);
+        self.cloud.view = CloudView::Details;
+        cx.notify();
+    }
+
+    /// The main button of a Cloud item in Needs you or a notification.
+    pub(in crate::shell) fn cloud_need_action(&mut self, alert: Alert, cx: &mut Context<Self>) {
+        match alert {
+            Alert::Cap => self.raise_cloud_cap(cx),
+            Alert::Payment => self.cloud_act(Act::UpdateCard, cx),
+        }
+    }
+
+    /// The Cloud computer's Needs you item, if it has one: one for the whole account.
+    pub(in crate::shell) fn cloud_alert(&self) -> Option<Alert> {
+        cc::alert_of(&self.cloud.reading)
+    }
+
+    /// Who, what and the line of a Cloud item in Needs you.
+    pub(in crate::shell) fn cloud_need_words(&self, alert: Alert) -> (String, String, String) {
+        let known = match cc::shown(&self.cloud.reading) {
+            Shown::Row { known, .. } => Some(known),
+            Shown::Nothing | Shown::CantReach => None,
+        };
+        let usage = known.and_then(|known| known.usage.as_ref());
+        let who = t!("cloud.name").into_owned();
+        match alert {
+            Alert::Cap => {
+                let cap = usage.map(|usage| cc::dollars(usage.monthly_spend_cap_cents)).unwrap_or_default();
+                let month = usage.map(|usage| month_name(&usage.period_start)).unwrap_or_default();
+                let hours = usage.map(|usage| cc::hours(usage.active_seconds)).unwrap_or_default();
+                (who, t!("cloud.need_cap_title", cap = cap, month = month).into_owned(), t!("cloud.need_cap_line", hours = hours).into_owned())
+            },
+            Alert::Payment => {
+                let mut line = Vec::new();
+                if let Some(last4) = known.and_then(|known| known.computer.card_last4.as_deref()) {
+                    line.push(t!("cloud.need_payment_card", last4 = loomfox_core::visible::escaped(last4)).into_owned());
+                }
+                line.push(t!("cloud.need_payment_line").into_owned());
+                (who, t!("cloud.need_payment_title").into_owned(), line.join(" · "))
+            },
+        }
+    }
+
+    /// The Computers group above the phones, or None when there is no Cloud computer to show.
+    pub(in crate::shell) fn cloud_computers(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.cloud.source.is_some() && self.cloud.read_at.get().is_none_or(|at| at.elapsed() >= READ_FOR) {
+            self.refresh_cloud(cx);
+        }
+        let row = match cc::shown(&self.cloud.reading) {
+            Shown::Nothing => return None,
+            Shown::Row { screen, known, stale } => self.cloud_row(screen, known, stale, theme, cx),
+            Shown::CantReach => cant_reach_row(theme),
+        };
+        let error = self.cloud.error.clone().map(|error| div().text_sm().text_color(theme.destructive).child(error));
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(t!("cloud.computers").to_string()))
+                        .child(div().text_sm().text_color(theme.muted_foreground).child(t!("cloud.computers_line").to_string())),
+                )
+                .child(div().flex().flex_col().rounded_lg().border_1().border_color(theme.border).bg(brand::panel_raised()).overflow_hidden().child(row))
+                .children(error)
+                .into_any_element(),
+        )
+    }
+
+    fn cloud_button(&self, action: Action, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.cloud.busy;
+        let (id, label, variant): (&'static str, SharedString, ButtonVariant) = match action {
+            Action::Details => ("cloud-details", t!("cloud.details").into(), ButtonVariant::Outline),
+            Action::RaiseCap => ("cloud-raise-cap", t!("cloud.raise_cap").into(), ButtonVariant::Default),
+            Action::UpdateCard => ("cloud-update-card", t!("cloud.update_card").into(), ButtonVariant::Default),
+            Action::Download => ("cloud-download", t!("cloud.download").into(), ButtonVariant::Default),
+            Action::CancelPro => ("cloud-cancel-pro", t!("cloud.cancel_pro").into(), ButtonVariant::Ghost),
+            Action::ChangeCap => ("cloud-change-cap", t!("cloud.change").into(), ButtonVariant::Outline),
+        };
+        let button = Button::new(id, label).variant(variant).size(ButtonSize::Sm).disabled(busy && action != Action::Details);
+        let button = match action {
+            Action::Details => button.on_click(cx.listener(|this, _, _, cx| {
+                this.cloud.view = CloudView::Details;
+                cx.notify();
+            })),
+            Action::RaiseCap => button.on_click(cx.listener(|this, _, _, cx| this.raise_cloud_cap(cx))),
+            Action::UpdateCard => button.on_click(cx.listener(|this, _, _, cx| this.cloud_act(Act::UpdateCard, cx))),
+            Action::Download => button.on_click(cx.listener(|this, _, _, cx| this.cloud_act(Act::Download, cx))),
+            Action::CancelPro => button.on_click(cx.listener(|this, _, _, cx| {
+                this.cloud.cancel_open = true;
+                cx.notify();
+            })),
+            Action::ChangeCap => button.on_click(cx.listener(|this, _, _, cx| {
+                this.cloud.caps_open = !this.cloud.caps_open;
+                cx.notify();
+            })),
+        };
+        probed(id, button)
+    }
+
+    fn cloud_row(&self, screen: Screen, known: &Known, stale: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let now = loomfox_core::time::now_secs();
+        let usage = known.usage.as_ref();
+        let load = |label: String, fraction: f32, color: Hsla, value: String| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(div().w(px(34.0)).flex_none().child(label))
+                .child(div().flex_1().child(bar(fraction, color, 5.0, theme)))
+                .child(div().flex_none().text_color(theme.foreground.opacity(0.8)).child(value))
+        };
+        let hours = usage.map(|usage| {
+            let past = usage.active_seconds > usage.included_seconds;
+            load(
+                t!("cloud.hours").into_owned(),
+                cc::fraction(usage.active_seconds, usage.included_seconds),
+                if past { brand::working() } else { brand::success() },
+                t!("cloud.of", used = cc::hours(usage.active_seconds), total = cc::hours(usage.included_seconds)).into_owned(),
+            )
+        });
+        let disk = load(
+            t!("cloud.disk").into_owned(),
+            cc::fraction(i64::from(disk_used(known)), i64::from(known.computer.max_disk_gb)),
+            brand::review(),
+            t!("cloud.of_gb", used = disk_used(known), total = known.computer.max_disk_gb).into_owned(),
+        );
+        let actions: Vec<AnyElement> = cc::row_actions(screen).iter().map(|action| self.cloud_button(*action, cx)).collect();
+        probed(
+            "cloud-row",
+            div()
+                .flex()
+                .items_center()
+                .gap(px(14.0))
+                .px_4()
+                .py(px(13.0))
+                .when(stale, |row| row.opacity(0.85))
+                .child(device_icon(theme))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(t!("cloud.name").to_string())
+                                .child(pill(None, t!("cloud.pro").into_owned(), brand::review()))
+                                .child(state_tag(screen, theme, cx)),
+                        )
+                        .child(div().text_xs().text_color(theme.muted_foreground).child(meta_line(screen, known, stale, now))),
+                )
+                .child(div().w(px(230.0)).flex_none().flex().flex_col().gap(px(5.0)).children(hours).child(disk))
+                .child(div().flex_none().flex().items_center().gap_2().children(actions)),
+        )
+    }
+
+    /// The Cloud computer's page: this month's hours, what use cost, the disk and the plan.
+    pub(in crate::shell) fn cloud_details_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        if self.cloud.read_at.get().is_none_or(|at| at.elapsed() >= READ_FOR) {
+            self.refresh_cloud(cx);
+        }
+        let back = probed(
+            "cloud-back",
+            div()
+                .id("cloud-back")
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .cursor_pointer()
+                .hover(|style| style.text_color(theme.foreground))
+                .child(icon(ARROW_LEFT).size(px(14.0)))
+                .child(t!("devices.title").to_string())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.cloud.view = CloudView::Row;
+                    this.cloud.caps_open = false;
+                    cx.notify();
+                })),
+        );
+        let Shown::Row { screen, known, stale } = cc::shown(&self.cloud.reading) else {
+            let line = match cc::shown(&self.cloud.reading) {
+                Shown::CantReach => t!("cloud.cant_reach_line").to_string(),
+                Shown::Nothing | Shown::Row { .. } => String::new(),
+            };
+            return div().flex().flex_col().gap_4().child(back).child(div().text_sm().text_color(theme.muted_foreground).child(line)).into_any_element();
+        };
+        let computer = &known.computer;
+        let now = loomfox_core::time::now_secs();
+        let mut lede = vec![t!("cloud.pro").into_owned(), region_name(&computer.region), size_line(known)];
+        if stale {
+            lede.push(t!("cloud.stale").into_owned());
+        }
+        let page_actions = cc::page_actions(computer, known.usage.as_ref());
+        let main: Vec<AnyElement> = page_actions
+            .iter()
+            .filter(|action| matches!(action, Action::RaiseCap | Action::UpdateCard | Action::Download))
+            .map(|action| self.cloud_button(*action, cx))
+            .collect();
+        let header = div()
+            .flex()
+            .items_start()
+            .gap_4()
+            .child(device_icon(theme))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().flex().items_center().gap_2().child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(t!("cloud.name").to_string())).child(state_tag(screen, theme, cx)))
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(lede.join(" · ")))
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(meta_line(screen, known, false, now))),
+            )
+            .child(div().flex_none().flex().gap_2().children(main));
+
+        let card = |label: String, value: String, of: String, meter: gpui::Div, line: String| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .px_4()
+                .py(px(14.0))
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.border)
+                .bg(brand::panel_raised())
+                .child(div().text_xs().text_color(theme.muted_foreground).child(label))
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(6.0))
+                        .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child(value))
+                        .child(div().text_xs().text_color(theme.muted_foreground).child(of)),
+                )
+                .child(meter)
+                .child(div().text_xs().text_color(theme.muted_foreground).child(line))
+        };
+        let mut cards: Vec<gpui::Div> = Vec::new();
+        if let Some(usage) = known.usage.as_ref() {
+            let rate = cc::dollars(usage.overage_cents_per_hour);
+            let included = cc::fraction(usage.included_seconds, usage.active_seconds.max(usage.included_seconds));
+            let used = cc::fraction(usage.active_seconds, usage.active_seconds.max(usage.included_seconds));
+            // Green up to the included hours, amber past them.
+            let meter = div()
+                .h(px(8.0))
+                .w_full()
+                .rounded(px(4.0))
+                .bg(theme.border)
+                .overflow_hidden()
+                .flex()
+                .child(div().h_full().w(gpui::relative(used.min(included))).bg(brand::success()))
+                .child(div().h_full().w(gpui::relative((used - included).max(0.0))).bg(brand::working()));
+            let line = if usage.overage_seconds > 0 {
+                t!("cloud.past_allowance", hours = cc::hours(usage.overage_seconds), rate = rate).into_owned()
+            } else {
+                t!("cloud.within_allowance", rate = rate).into_owned()
+            };
+            cards.push(card(
+                t!("cloud.hours_in", month = month_name(&usage.period_start)).into_owned(),
+                cc::hours(usage.active_seconds),
+                t!("cloud.of_included", hours = cc::hours(usage.included_seconds)).into_owned(),
+                meter,
+                line,
+            ));
+            cards.push(card(
+                t!("cloud.billed").into_owned(),
+                cc::dollars(usage.overage_cents),
+                t!("cloud.of_cap", cap = cc::dollars(usage.monthly_spend_cap_cents)).into_owned(),
+                bar(cc::fraction(usage.overage_cents, usage.monthly_spend_cap_cents), brand::working(), 8.0, theme),
+                t!("cloud.cap_line").into_owned(),
+            ));
+        }
+        let disk_line = if computer.disk_used_gb.is_some() {
+            t!("cloud.disk_now", gb = computer.disk_gb).into_owned()
+        } else {
+            t!("cloud.disk_grows").into_owned()
+        };
+        cards.push(card(
+            t!("cloud.disk").into_owned(),
+            format!("{} GB", disk_used(known)),
+            t!("cloud.disk_of", max = computer.max_disk_gb).into_owned(),
+            bar(cc::fraction(i64::from(disk_used(known)), i64::from(computer.max_disk_gb)), brand::review(), 8.0, theme),
+            disk_line,
+        ));
+
+        // The plan and settings, one per line.
+        let line = |ix: usize, label: String, value: AnyElement, button: Option<AnyElement>| {
+            div()
+                .flex()
+                .items_center()
+                .gap_4()
+                .px_4()
+                .py(px(11.0))
+                .min_h(px(44.0))
+                .text_sm()
+                .when(ix > 0, |row| row.border_t_1().border_color(theme.border))
+                .child(div().w(px(200.0)).flex_none().text_color(theme.muted_foreground).child(label))
+                .child(div().flex_1().min_w_0().child(value))
+                .children(button)
+        };
+        let has = |action: Action| page_actions.contains(&action);
+        let mut plan = vec![match computer.plan_price_cents {
+            Some(cents) => t!("cloud.plan_price", price = cc::dollars(cents)).into_owned(),
+            None => t!("cloud.plan_plain").into_owned(),
+        }];
+        match (computer.cancel_at.as_deref(), computer.period_end.as_deref()) {
+            (Some(at), _) => plan.extend(day(at, 0).map(|date| t!("cloud.stops", date = date).into_owned())),
+            (None, Some(at)) if screen != Screen::KeptReadOnly => plan.extend(day(at, 0).map(|date| t!("cloud.renews", date = date).into_owned())),
+            (None, _) => {},
+        }
+        let mut lines: Vec<AnyElement> = Vec::new();
+        lines.push(line(lines.len(), t!("cloud.plan").into_owned(), plan.join(" · ").into_any_element(), has(Action::CancelPro).then(|| self.cloud_button(Action::CancelPro, cx))).into_any_element());
+        if let Some(usage) = known.usage.as_ref() {
+            let caps = self.cloud.caps_open.then(|| {
+                div().flex().flex_wrap().gap_2().pt_2().children(cc::CAPS.iter().map(|cents| {
+                    let cents = *cents;
+                    let on = cents == usage.monthly_spend_cap_cents;
+                    probed(
+                        format!("cloud-cap-{cents}"),
+                        Button::new(SharedString::from(format!("cloud-cap-{cents}")), cc::dollars(cents))
+                            .variant(if on { ButtonVariant::Secondary } else { ButtonVariant::Outline })
+                            .size(ButtonSize::Xs)
+                            .disabled(on || self.cloud.busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cloud.caps_open = false;
+                                this.cloud_act(Act::SetSpendCap(cents), cx);
+                            })),
+                    )
+                }))
+            });
+            let value = div().flex().flex_col().child(t!("cloud.cap_value", cap = cc::dollars(usage.monthly_spend_cap_cents)).to_string()).children(caps).into_any_element();
+            lines.push(line(lines.len(), t!("cloud.cap").into_owned(), value, has(Action::ChangeCap).then(|| self.cloud_button(Action::ChangeCap, cx))).into_any_element());
+        }
+        if !computer.stored_companies.is_empty() {
+            let names = computer.stored_companies.iter().map(|name| loomfox_core::visible::escaped(name)).collect::<Vec<_>>().join(", ");
+            lines.push(line(lines.len(), t!("cloud.stored").into_owned(), names.into_any_element(), None).into_any_element());
+        }
+        lines.push(
+            line(
+                lines.len(),
+                t!("cloud.keys").into_owned(),
+                div().flex().items_center().gap_2().child(icon(LOCK).size(px(14.0)).text_color(theme.muted_foreground)).child(t!("cloud.keys_line").to_string()).into_any_element(),
+                None,
+            )
+            .into_any_element(),
+        );
+        let error = self.cloud.error.clone().map(|error| div().text_sm().text_color(theme.destructive).child(error));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(20.0))
+            .max_w(px(900.0))
+            .child(back)
+            .child(header)
+            .children(error)
+            .child(div().flex().gap(px(12.0)).children(cards))
+            .child(div().flex().flex_col().rounded_lg().border_1().border_color(theme.border).bg(brand::panel_raised()).overflow_hidden().children(lines))
+            .child(div().text_sm().text_color(theme.muted_foreground).child(t!("cloud.snapshots").to_string()))
+            .children(self.cloud.cancel_open.then(|| self.cloud_cancel_sheet(known, theme, cx)))
+            .into_any_element()
+    }
+
+    /// Cancel Pro?: when the computer stops, how long its disk is kept, and what is stored on it.
+    fn cloud_cancel_sheet(&self, known: &Known, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let computer = &known.computer;
+        let end = computer.period_end.as_deref();
+        let stops = end.and_then(|at| day(at, 0));
+        let kept = end.and_then(|at| day(at, cc::RETAIN_DAYS));
+        let line = |ix: usize, label: String, text: String| {
+            div()
+                .flex()
+                .gap_4()
+                .px_4()
+                .py(px(11.0))
+                .text_sm()
+                .when(ix > 0, |row| row.border_t_1().border_color(theme.border))
+                .child(div().w(px(130.0)).flex_none().text_color(theme.muted_foreground).child(label))
+                .child(div().flex_1().min_w_0().child(text))
+        };
+        let lines = div()
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .overflow_hidden()
+            .child(line(0, stops.clone().unwrap_or_else(|| t!("cloud.period_end").into_owned()), t!("cloud.cancel_stops").into_owned()))
+            .child(line(
+                1,
+                kept.as_ref().map(|date| t!("cloud.cancel_until", date = date).into_owned()).unwrap_or_else(|| t!("cloud.cancel_until_undated", days = cc::RETAIN_DAYS).into_owned()),
+                t!("cloud.cancel_kept").into_owned(),
+            ))
+            .child(line(2, t!("cloud.cancel_after").into_owned(), t!("cloud.cancel_deleted").into_owned()));
+        // A7: a company kept on Cloud is named, with where to take it.
+        let stored = (!computer.stored_companies.is_empty()).then(|| {
+            let names: Vec<String> = computer.stored_companies.iter().map(|name| loomfox_core::visible::escaped(name)).collect();
+            let joined = names.join(", ");
+            let warning = match &kept {
+                Some(date) => t!("cloud.cancel_stored", names = joined, date = date).into_owned(),
+                None => t!("cloud.cancel_stored_undated", names = joined).into_owned(),
+            };
+            let moves = names.iter().enumerate().map(|(ix, name)| {
+                let id = format!("cloud-move-{ix}");
+                let company = computer.stored_companies[ix].clone();
+                probed(
+                    id.clone(),
+                    Button::new(SharedString::from(id), t!("cloud.move_here", name = name).to_string())
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Sm)
+                        .disabled(self.cloud.busy)
+                        .on_click(cx.listener(move |this, _, _, cx| this.cloud_act(Act::MoveCompany(company.clone()), cx))),
+                )
+            });
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .px(px(14.0))
+                .py(px(12.0))
+                .rounded_lg()
+                .border_1()
+                .border_color(brand::apricot().opacity(0.4))
+                .text_sm()
+                .child(div().flex().gap(px(10.0)).child(div().pt(px(2.0)).child(icon(INFO).text_color(brand::apricot()))).child(div().flex_1().min_w_0().child(warning)))
+                .child(
+                    div().flex().flex_wrap().gap_2().children(moves).child(probed(
+                        "cloud-cancel-download",
+                        Button::new("cloud-cancel-download", t!("cloud.download").to_string())
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .disabled(self.cloud.busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.cloud_act(Act::Download, cx))),
+                    )),
+                )
+        });
+        let error = self.cloud.error.clone().map(|error| div().text_sm().text_color(theme.destructive).child(error));
+        let panel = div()
+            .w(px(600.0))
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .p(px(24.0))
+            .rounded(px(14.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(brand::panel_raised())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(t!("cloud.cancel_title").to_string()))
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(match &stops {
+                        Some(date) => t!("cloud.cancel_line", date = date).into_owned(),
+                        None => t!("cloud.cancel_line_undated").into_owned(),
+                    })),
+            )
+            .child(lines)
+            .children(stored)
+            .children(error)
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(probed(
+                        "cloud-keep-pro",
+                        Button::new("cloud-keep-pro", t!("cloud.keep_pro").to_string()).variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, _, cx| {
+                            this.cloud.cancel_open = false;
+                            cx.notify();
+                        })),
+                    ))
+                    .child(probed(
+                        "cloud-cancel-confirm",
+                        Button::new("cloud-cancel-confirm", t!("cloud.cancel_confirm").to_string())
+                            .variant(ButtonVariant::Destructive)
+                            .disabled(self.cloud.busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cloud.cancel_open = false;
+                                this.cloud_act(Act::CancelPro, cx);
+                            })),
+                    )),
+            );
+        Modal::new("cloud-cancel", true)
+            .scrim_color(gpui::black().opacity(0.55))
+            .transition(ModalTransition::DIALOG_NEW_YORK)
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                if !*open {
+                    this.cloud.cancel_open = false;
+                    cx.notify();
+                }
+            }))
+            .panel(panel)
+            .into_any_element()
+    }
+
+    /// For screenshot runs: opens the Cloud computer's page, and its cancel sheet.
+    #[cfg(feature = "screenshot")]
+    pub(crate) fn show_cloud_screenshot(&mut self, part: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_section(SettingsSection::Devices, window, cx);
+        self.cloud.view = if matches!(part, "details" | "cancel") { CloudView::Details } else { CloudView::Row };
+        self.cloud.cancel_open = part == "cancel";
+        self.refresh_cloud(cx);
+        cx.notify();
+    }
+}
+
+fn device_icon(theme: &Theme) -> AnyElement {
+    div()
+        .flex_none()
+        .size(px(36.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon(CLOUD).size(px(18.0)).text_color(theme.muted_foreground))
+        .into_any_element()
+}
+
+/// Cloud didn't answer and no state is known: a row that says so, with no state.
+fn cant_reach_row(theme: &Theme) -> AnyElement {
+    probed(
+        "cloud-row",
+        div()
+            .flex()
+            .items_center()
+            .gap(px(14.0))
+            .px_4()
+            .py(px(13.0))
+            .child(device_icon(theme))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(t!("cloud.name").to_string())
+                            .child(pill(None, t!("cloud.tag_cant_reach").into_owned(), brand::quiet())),
+                    )
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(t!("cloud.cant_reach_line").to_string())),
+            ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud_computer::{CloudComputerSource, Fixture};
+
+    fn known(name: &str) -> Known {
+        Fixture::named(name).unwrap().read().unwrap().unwrap()
+    }
+
+    fn line(name: &str, stale: bool) -> String {
+        let known = known(name);
+        meta_line(cc::screen(&known.computer, known.usage.as_ref()), &known, stale, 0)
+    }
+
+    // A3 and the boards' rows: the server's size, region and dates, in UTC.
+    #[test]
+    fn row_lines_say_what_each_state_means() {
+        assert!(line("ready", false).starts_with("4 CPUs, 8 GB · Tokyo · asleep until work arrives"));
+        assert_eq!(line("capped", false), "4 CPUs, 8 GB · Tokyo · won’t wake until Jan 1 or a higher cap");
+        assert_eq!(line("cancelling", false), "4 CPUs, 8 GB · Tokyo · stops Jan 23, when Pro ends");
+        assert_eq!(line("kept", false), "4 CPUs, 8 GB · Tokyo · read-only until Feb 22, then deleted");
+        assert_eq!(line("setup", false), "4 CPUs, 8 GB · Tokyo");
+    }
+
+    // A6: a stale row says it can't reach Cloud.
+    #[test]
+    fn a_stale_row_says_so() {
+        assert!(line("working", true).ends_with("can’t reach Loomfox Cloud, showing the last state it sent"));
+        assert!(!line("working", false).contains("can’t reach"));
+    }
+
+    #[test]
+    fn regions_read_as_cities() {
+        assert_eq!(region_name("nrt"), "Tokyo");
+        assert_eq!(region_name("xyz"), "XYZ");
+    }
+
+    // A8: no file paths and the right words in what the Cloud computer says.
+    #[test]
+    fn copy_has_no_paths_and_says_bots() {
+        let words: Vec<String> = [
+            "cloud.computers_line",
+            "cloud.cancel_stops",
+            "cloud.need_cap_line",
+            "cloud.need_payment_line",
+            "cloud.keys_line",
+            "cloud.snapshots",
+            "cloud.cant_reach_line",
+        ]
+        .iter()
+        .map(|key| t!(*key).into_owned())
+        .collect();
+        for text in &words {
+            assert!(!text.contains('/') && !text.contains('~'), "{text}");
+            assert!(!text.to_lowercase().contains("worker") && !text.contains("GOD"), "{text}");
+        }
+    }
+}

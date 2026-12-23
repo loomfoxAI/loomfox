@@ -14,6 +14,7 @@ macro_rules! t {
 mod activity;
 mod app_menu;
 mod commands;
+mod cloud_computer;
 mod data;
 mod file_drop;
 mod files;
@@ -212,6 +213,9 @@ fn open_main_window(cx: &mut App) -> gpui::WindowHandle<shell::Shell> {
             if !cfg!(feature = "screenshot") {
                 shell.update(cx, |shell, cx| shell.start_phone_link_if_paired(cx));
             }
+            // The Cloud computer, for Needs you: only when signed in to Loomfox Cloud (or a
+            // screenshot run's fixture).
+            shell.update(cx, |shell, cx| shell.start_cloud_watch(cx));
             let closing = shell.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
                 if !cfg!(feature = "screenshot") {
@@ -749,6 +753,10 @@ mod screenshot {
     ///   so other checks never read the user's shell); `=settings` also opens Settings › Setup, `=general` Settings › General,
     ///   and `=0` to `=6` the setup flow at that step. Setup writes only into a home of the
     ///   check's own (`HOME` = `LOOMFOX_SKILLS_HOME`, with `LOOMFOX_BIN_DIR` inside).
+    /// - `LOOMFOX_SCREENSHOT_CLOUD=asleep` (or `setup`, `ready`, `working`, `usage`, `capped`,
+    ///   `payment`, `cancelling`, `kept`, `gone`, `none`, `unreachable`) shows that made-up Cloud
+    ///   computer; `LOOMFOX_SCREENSHOT_SETUP=computers` opens Settings › Computers & phones,
+    ///   `=cloud` its page and `=cloud:cancel` the Cancel Pro sheet.
     /// - `LOOMFOX_SCREENSHOT_NEW_GLOBE=name` opens New globe with `name` typed.
     /// - `LOOMFOX_SCREENSHOT_SKILLS=fox` opens that fox's Skills & memories sheet.
     /// - `LOOMFOX_SCREENSHOT_OPEN=path` opens a file as the Files panel does.
@@ -1006,6 +1014,11 @@ mod screenshot {
                 },
                 Some(name) if name.starts_with("project:") => {
                     let _ = window.update(cx, |shell, window, cx| shell.show_settings_named(name, window, cx));
+                },
+                Some(part @ ("computers" | "cloud" | "cloud:cancel")) => {
+                    let part = part.split(':').nth(1).unwrap_or(if part == "cloud" { "details" } else { "row" }).to_string();
+                    let _ = window.update(cx, |shell, window, cx| shell.show_cloud_screenshot(&part, window, cx));
+                    cx.background_executor().timer(Duration::from_millis(400)).await;
                 },
                 Some(name @ ("access" | "notifications" | "connectors" | "connectors:agents")) => {
                     let _ = window.update(cx, |shell, window, cx| shell.show_settings_named(name, window, cx));

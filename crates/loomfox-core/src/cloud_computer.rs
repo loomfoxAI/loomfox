@@ -281,6 +281,23 @@ pub fn shown(reading: &Reading) -> Shown<'_> {
     }
 }
 
+/// The Needs you item a reading raises, if any: from the last state known, so a capped
+/// computer stays in Needs you while Cloud can't be reached.
+pub fn alert_of(reading: &Reading) -> Option<Alert> {
+    match shown(reading) {
+        Shown::Row { screen, .. } => alert(screen),
+        Shown::Nothing | Shown::CantReach => None,
+    }
+}
+
+/// The spend caps Change offers, in cents.
+pub const CAPS: [i64; 5] = [2_000, 5_000, 10_000, 20_000, 50_000];
+
+/// What Raise the cap sets it to: the next of [`CAPS`] above `cents`, else twice it.
+pub fn next_cap(cents: i64) -> i64 {
+    CAPS.into_iter().find(|cap| *cap > cents).unwrap_or(cents.max(1).saturating_mul(2))
+}
+
 /// `cents` as dollars: "$20", "$2.60".
 pub fn dollars(cents: i64) -> String {
     let sign = if cents < 0 { "-" } else { "" };
@@ -430,6 +447,16 @@ mod tests {
         assert_eq!(alert(Screen::PausedPayment), Some(Alert::Payment));
         // Resolved: the alert goes with the screen.
         assert_eq!(alert(Screen::Asleep), None);
+    }
+
+    #[test]
+    fn the_alert_follows_the_reading_and_raising_steps_up() {
+        let capped = Reading::Fresh(Known { computer: computer(ComputerState::Suspended), usage: Some(usage(true)) });
+        assert_eq!(alert_of(&capped), Some(Alert::Cap));
+        assert_eq!(alert_of(&capped.clone().failed()), Some(Alert::Cap));
+        assert_eq!(alert_of(&Reading::SignedOut), None);
+        assert_eq!(alert_of(&Reading::Unreachable(None)), None);
+        assert_eq!((next_cap(2_000), next_cap(3_000), next_cap(50_000)), (5_000, 5_000, 100_000));
     }
 
     // A3: the server's numbers, formatted.

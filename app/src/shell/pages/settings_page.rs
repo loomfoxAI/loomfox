@@ -43,8 +43,8 @@ pub(in crate::shell) enum SettingsSection {
     Library,
     Storage,
     Notifications,
-    /// Settings › Phones: pairing phones with this Mac.
-    Phones,
+    /// Settings › Computers & phones: the Loomfox Cloud computer, and pairing phones with this Mac.
+    Devices,
     /// Settings › Access: what you let every bot do.
     Access,
 }
@@ -87,12 +87,14 @@ impl Shell {
             | SettingsSection::Library
             | SettingsSection::Storage
             | SettingsSection::Notifications
-            | SettingsSection::Phones
+            | SettingsSection::Devices
             | SettingsSection::Access => Some(section),
             _ => None,
         };
         self.ws.error = None;
         self.ws.notice = None;
+        self.cloud.view = crate::shell::pages::cloud_computer::CloudView::Row;
+        self.cloud.cancel_open = false;
         self.agent_settings.open = true;
         self.onboarding.settings_page = section == SettingsSection::Setup;
         self.projects.settings_project = match section {
@@ -143,7 +145,7 @@ impl Shell {
             | SettingsSection::Connectors
             | SettingsSection::Library
             | SettingsSection::Notifications
-            | SettingsSection::Phones => {},
+            | SettingsSection::Devices => {},
             SettingsSection::Access => self.check_access(cx),
         }
         cx.notify();
@@ -290,8 +292,9 @@ impl Shell {
                 self.notifications_page(theme, cx),
                 theme,
             ),
-            SettingsSection::Phones => self.page_frame(
-                &t!("phones.title"),
+            SettingsSection::Devices if self.cloud.view == crate::shell::pages::cloud_computer::CloudView::Details => self.cloud_details_page(theme, cx),
+            SettingsSection::Devices => self.page_frame(
+                &t!("devices.title"),
                 Some(t!("phones.line").to_string()),
                 self.phones_page(theme, cx),
                 theme,
@@ -530,17 +533,17 @@ impl Shell {
                 })),
             ));
         }
-        if shown(&["phones", "phone", "mobile", "iphone", "pair", "qr"]) {
+        if shown(&["computers", "computer", "cloud", "pro", "phones", "phone", "mobile", "iphone", "pair", "qr"]) {
             loomfox.push(probed(
-                "settings-tab-phones",
+                "settings-tab-devices",
                 nav_row(
-                    "settings-tab-phones".into(),
-                    section == SettingsSection::Phones,
+                    "settings-tab-devices".into(),
+                    section == SettingsSection::Devices,
                     icon(SMARTPHONE).size(px(16.0)).text_color(theme.muted_foreground).into_any_element(),
-                    t!("phones.title").to_string(),
+                    t!("devices.title").to_string(),
                     None,
                 )
-                .on_click(cx.listener(|this, _, window, cx| this.open_settings_section(SettingsSection::Phones, window, cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.open_settings_section(SettingsSection::Devices, window, cx))),
             ));
         }
         if shown(&["access", "folders", "trust", "allow", "permission"]) {
