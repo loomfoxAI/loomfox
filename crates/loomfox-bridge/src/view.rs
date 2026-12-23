@@ -99,7 +99,9 @@ fn approval_view(key: &str, company_name: &str, open: Option<&Company>, company:
             let agent = if ask.agent.is_empty() { "agent".to_string() } else { ask.agent.clone() };
             format!("{bot}’s {agent} settings ask before this command, so the turn stops here.")
         });
+        let needs_review = loomfox_core::approval::command::needs_review(&ask.target);
         return NeedView::Command {
+            needs_review,
             company: key,
             company_name,
             n: item.n,
@@ -396,6 +398,9 @@ pub fn task_steps(company: &Company, id: &str, limit: usize) -> Vec<Step> {
         })
         .collect();
     steps.sort_by_key(|step| std::cmp::Reverse(loomfox_core::time::parse_rfc3339(&step.at).unwrap_or(0)));
+    // The same step twice (a task started again) reads once, at its newest.
+    let mut seen = std::collections::HashSet::new();
+    steps.retain(|step| seen.insert(step.text.clone()));
     steps.truncate(limit);
     steps
 }

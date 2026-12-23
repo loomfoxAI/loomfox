@@ -12,6 +12,8 @@ keywords = ["ai-agents", "claude-code", "codex", "worktrees", "loomfox"]
 categories = ["development-tools", "filesystem"]
 
 [dependencies]
+# The one rule for characters that don't print as themselves, shared with the phones.
+loomfox-link.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"

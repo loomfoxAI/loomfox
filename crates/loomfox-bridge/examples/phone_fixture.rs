@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! HOME=$scratch/home LOOMFOX_STATE_DIR=$scratch/state LOOMFOX_COMPUTER_NAME="MacBook Pro" \
-//!   cargo run -p loomfox-bridge --example phone_fixture -- $scratch 127.0.0.1
+//!   cargo run -p loomfox-bridge --example phone_fixture -- $scratch 127.0.0.1 [port]
 //! ```
 //!
 //! It refuses to run unless HOME and LOOMFOX_STATE_DIR are inside the scratch folder it is given.
@@ -20,14 +20,15 @@ use loomfox_bridge::{NoEnv, store};
 use loomfox_core::approval::{self, AccessRequest, NewAccessRequest};
 use loomfox_core::channel::{self, NewChannel, Post};
 use loomfox_core::fox::GOD;
-use loomfox_core::mail::{self, Mailbox};
 use loomfox_core::task::{self, NewTask, TaskStatus};
 use loomfox_core::workflow_chat::{self, Turn};
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let scratch = PathBuf::from(args.next().expect("usage: phone_fixture <scratch folder> [address]"));
+    let scratch = PathBuf::from(args.next().expect("usage: phone_fixture <scratch folder> [address] [port]"));
     let addr: std::net::IpAddr = args.next().unwrap_or_else(|| "127.0.0.1".into()).parse().expect("an IP address");
+    // Another port when 7468 is taken: the pairing code carries it.
+    let port: u16 = args.next().map(|port| port.parse().expect("a port")).unwrap_or(loomfox_bridge::proto::PORT);
     std::fs::create_dir_all(&scratch).unwrap();
     let scratch = scratch.canonicalize().unwrap();
     for var in ["HOME", "LOOMFOX_STATE_DIR"] {
@@ -41,7 +42,7 @@ fn main() {
         build(&root);
     }
     let store = store::Store::new(scratch.join("bridge"));
-    let config = Config { root: root.clone(), store, addrs: vec![addr], port: loomfox_bridge::proto::PORT, follow_network: false, pause: None };
+    let config = Config { root: root.clone(), store, addrs: vec![addr], port, follow_network: false, pause: None };
     let listener = Listener::start(config, NoEnv).expect("listen");
     eprintln!("listening on {:?}", listener.bound());
     let oc = root.join("globes/me/companies/oc");
@@ -166,7 +167,6 @@ fn build(root: &Path) {
     let shortlist = make(&forge, "Shortlist ten repos", "", "mira", TaskStatus::Done);
     let shop = project(&ks, "shop");
     let storefront = make(&shop, "Redo the storefront hero", "", "nadia", TaskStatus::Doing);
-    let co = |task: &task::Task| task.id.clone().unwrap_or_default();
     event(&oc, "created", &checklist, GOD, 60);
     event(&oc, "started", &checklist, GOD, 50);
     event(&oc, "started", &biome, GOD, 40);
@@ -190,23 +190,19 @@ fn build(root: &Path) {
         channel::append_to(&general, &post).unwrap();
     }
     let contribution = channel::create(&oc, &NewChannel { name: "contribution".into(), members: vec!["theo".into(), "reed".into()], ..NewChannel::default() }).unwrap();
-    // Theo's question, with the answers it offers: it waits in Needs you.
-    let ask = Post { choices: vec!["Add the test first".into(), "Open the PR now, test later".into()], mentions: vec![GOD.into()], ..bot_post("theo", "Theo", "Should I add a regression test before I open the PR?\n\nMy fix for biome#7814 passes the formatter tests. A regression test would take about 20 more minutes.", None, 20) };
     channel::append_to(&contribution, &bot_post("theo", "Theo", "biome#7814 first, unless you say otherwise.", None, 25)).unwrap();
-    channel::append_to(&contribution, &ask).unwrap();
-    mail::post(&oc, &Mailbox::God, mail::NewMail {
-        from: "worker:theo".into(),
-        from_name: "Theo".into(),
-        to: GOD.into(),
-        kind: mail::Kind::Question,
-        subject: "#contribution".into(),
-        // As Loomfox words a bot calling you in a channel.
-        body: format!("Theo in #contribution:\n\n{}\n\nAnswers offered: {}\n\nAnswer in the channel: loomfox channel post contribution --thread {} --body \"…\"", ask.text, ask.choices.join(" · "), ask.id),
-        reply_to: None,
-        task: Some(co(&biome)),
-        interrupt: false,
-        about: None,
-    })
+    // Theo's question from his run, with the answers it offers: it waits in Needs you.
+    let theo = loomfox_core::dispatch::start(&oc, loomfox_core::dispatch::NewRun { project: &forge, task: biome.id.clone(), worker: Some("theo".into()), by: Some(GOD.into()), goal: None, channel: None, agent: "codex".into(), session_id: "theo-1".into(), session_file: forge.path.join("sessions/theo.jsonl") }).unwrap();
+    let company_oc = loomfox_core::Company::open(&oc).unwrap();
+    channel::ask(
+        &company_oc,
+        &contribution,
+        &loomfox_core::orchestrate::Sender::Run(Box::new(theo)),
+        "Should I add a regression test before I open the PR?\n\nMy fix for biome#7814 passes the formatter tests. A regression test would take about 20 more minutes.",
+        None,
+        &["Add the test first".into(), "Open the PR now, test later".into()],
+        &[],
+    )
     .unwrap();
     let taskch = channel::create_for_task(&oc, &checklist, "forge", None, &["mira".into(), "reed".into()]).unwrap();
     for post in [
@@ -261,4 +257,20 @@ fn build(root: &Path) {
         ..AccessRequest::default()
     };
     approval::ask_folder(&ks, &NewAccessRequest { ask, name: "Nadia".into(), channel: None }).unwrap();
+    // A command with more than its text: another folder, and settings beyond the command.
+    approval::ask_command(&ks, &approval::NewCommandAsk {
+        fox: "reed".into(),
+        name: "Reed".into(),
+        agent: "Claude Code".into(),
+        tool: "Bash".into(),
+        input: serde_json::json!({ "command": "npm publish", "timeout": 600000, "run_in_background": true }),
+        target: "npm publish".into(),
+        cwd: root.join("elsewhere/storefront-old").display().to_string(),
+        cwd_usual: false,
+        place: "shop".into(),
+        session: Some("reed-1".into()),
+        wait_secs: 60 * 60 * 24,
+        ..approval::NewCommandAsk::default()
+    })
+    .unwrap();
 }

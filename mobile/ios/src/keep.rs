@@ -1,5 +1,5 @@
 //! What the phone keeps between launches, in the Keychain, on this device only: its own key
-//! pair, and once paired, the computer it trusts (its pinned key, name and addresses).
+//! pair, and once paired, the computers it trusts (each one's pinned key, name and addresses).
 
 use std::net::SocketAddr;
 
@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 
 const SERVICE: &str = "si.loomfox.mobile";
 const KEYS: &str = "phone-key";
+/// Where the first build kept its one computer.
 const PAIRED: &str = "paired-computer";
+const COMPUTERS: &str = "paired-computers";
+const ALERTS: &str = "alerts";
 
 /// The computer this phone is paired with.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -36,13 +39,59 @@ pub fn keys() -> Result<Keys, String> {
     Ok(keys)
 }
 
-pub fn paired() -> Option<Paired> {
-    read(PAIRED).and_then(|bytes| serde_json::from_slice(&bytes).ok())
+/// The computers this phone is paired with, first paired first.
+pub fn computers() -> Vec<Paired> {
+    if let Some(all) = read(COMPUTERS).and_then(|bytes| serde_json::from_slice::<Vec<Paired>>(&bytes).ok()) {
+        return all;
+    }
+    read(PAIRED).and_then(|bytes| serde_json::from_slice::<Paired>(&bytes).ok()).into_iter().collect()
 }
 
+/// Keeps computer `mac_key` (paired again, it replaces the one kept).
 pub fn set_paired(mac_key: &[u8; 32], name: &str, addrs: &[SocketAddr]) -> Result<(), String> {
     let paired = Paired { key: hex(mac_key), name: name.into(), addrs: addrs.to_vec() };
-    write(PAIRED, &serde_json::to_vec(&paired).map_err(|error| error.to_string())?)
+    let mut all = computers();
+    match all.iter_mut().find(|each| each.key == paired.key) {
+        Some(kept) => *kept = paired,
+        None => all.push(paired),
+    }
+    save(&all)
+}
+
+/// Forgets computer `key`, as after signing this phone out of it.
+/// With the last one gone, the phone's key pair goes too: pairing again starts afresh.
+pub fn forget(key: &str) -> Result<(), String> {
+    let mut all = computers();
+    all.retain(|each| each.key != key);
+    save(&all)?;
+    if all.is_empty() {
+        for account in [KEYS.to_string(), format!("{KEYS}.public")] {
+            match delete_generic_password(SERVICE, &account) {
+                Ok(()) => {},
+                // errSecItemNotFound: nothing kept.
+                Err(error) if error.code() == -25300 => {},
+                Err(error) => return Err(format!("The key pair stays in the Keychain: {error}")),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether you want an alert when a bot needs you. On unless turned off.
+pub fn alerts_on() -> bool {
+    read(ALERTS).is_none_or(|bytes| bytes != b"off")
+}
+
+pub fn set_alerts_on(on: bool) {
+    if let Err(error) = write(ALERTS, if on { b"on" } else { b"off" }) {
+        eprintln!("alerts: {error}");
+    }
+}
+
+fn save(all: &[Paired]) -> Result<(), String> {
+    write(COMPUTERS, &serde_json::to_vec(all).map_err(|error| error.to_string())?)?;
+    let _ = delete_generic_password(SERVICE, PAIRED);
+    Ok(())
 }
 
 fn read(account: &str) -> Option<Vec<u8>> {

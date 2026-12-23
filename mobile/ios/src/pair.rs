@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, ObjectFit, Render, SharedString, Stateful, Window, div, prelude::*, px, rgb, surface,
+    AnyElement, Context, Div, EventEmitter, FontWeight, ObjectFit, Render, SharedString, Stateful, Window, div, prelude::*, px, rgb, surface,
     svg,
 };
 use loomfox_link::{Failure, Link, PairCode};
@@ -25,8 +25,12 @@ const OK: u32 = 0xFFF5DF;
 const ATTENTION: u32 = 0xFF9A4B;
 const ON_ATTENTION: u32 = 0x160C04;
 
-/// The phone's name, as Settings › Phones on the computer shows it.
-const PHONE_NAME: &str = "iPhone";
+use crate::remote::PHONE_NAME;
+
+/// Pairing is done: go on to Needs you.
+pub struct Paired;
+
+impl EventEmitter<Paired> for Pairing {}
 
 enum Screen {
     Scan,
@@ -52,7 +56,7 @@ pub struct Pairing {
 
 impl Pairing {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let kept = keep::paired();
+        let kept = keep::computers().into_iter().next();
         let watch = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(33)).await;
@@ -175,8 +179,19 @@ impl Render for Pairing {
                 format!("Paired with {}", self.computer),
                 "Get an alert when a bot needs you? It says only who, like “Mira needs you”. The rest stays between this phone and your Mac.".to_string(),
                 vec![
-                    primary("alerts", None, "Turn on alerts").on_click(|_, _, _| alerts::ask()).into_any_element(),
-                    quiet("not-now", "Not now").into_any_element(),
+                    primary("alerts", None, "Turn on alerts")
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            keep::set_alerts_on(true);
+                            alerts::ask();
+                            cx.emit(Paired);
+                        }))
+                        .into_any_element(),
+                    quiet("not-now", "Not now")
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            keep::set_alerts_on(false);
+                            cx.emit(Paired);
+                        }))
+                        .into_any_element(),
                 ],
             )),
             Screen::Expired => page.child(state(

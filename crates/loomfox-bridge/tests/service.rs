@@ -424,6 +424,41 @@ fn a_tasks_steps_never_say_you_decided_from_lines_bots_can_write() {
 }
 
 #[test]
+fn a_command_that_its_one_line_would_hide_needs_review() {
+    let f = fixture();
+    let service = Service::new(&f.root, NoHost);
+    for command in ["git status", "echo hi\nrm -rf ~/work", "echo \u{202E}fdp.exe", "  ls  "] {
+        loomfox_core::approval::ask_command(&f.co, &loomfox_core::approval::NewCommandAsk {
+            fox: "mira".into(),
+            name: "Mira".into(),
+            agent: "Claude Code".into(),
+            tool: "Bash".into(),
+            input: serde_json::json!({ "command": command }),
+            target: command.into(),
+            cwd: f.co.display().to_string(),
+            cwd_usual: true,
+            session: Some(format!("s-{}", command.len())),
+            wait_secs: 3600,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    let mut flagged: Vec<(String, bool)> = service
+        .needs()
+        .into_iter()
+        .filter_map(|need| match need {
+            NeedView::Command { call, needs_review, .. } => Some((call, needs_review)),
+            _ => None,
+        })
+        .collect();
+    flagged.sort();
+    assert_eq!(flagged.len(), 4, "{flagged:?}");
+    for (call, needs_review) in flagged {
+        assert_eq!(needs_review, call != "git status", "{call:?}");
+    }
+}
+
+#[test]
 fn about_names_the_computer_and_its_revision() {
     let f = fixture();
     let service = Service::new(&f.root, NoHost);
