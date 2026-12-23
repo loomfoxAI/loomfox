@@ -24,6 +24,7 @@ mod needs;
 mod pair;
 mod scan;
 mod style;
+mod tasks;
 mod view;
 mod when;
 

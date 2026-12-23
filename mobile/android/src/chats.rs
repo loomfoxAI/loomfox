@@ -121,6 +121,8 @@ impl Root {
         });
         self.chats = ChatList::default();
         self.thread = None;
+        self.tasks = crate::tasks::TaskList::default();
+        self.task_open = None;
     }
 
     pub fn pick_company(&mut self, picked: Picked, cx: &mut Context<Self>) {
@@ -134,7 +136,12 @@ impl Root {
             self.company = Some(picked);
             self.chats = ChatList::default();
             self.thread = None;
-            self.refresh_chats(cx);
+            self.tasks = crate::tasks::TaskList::default();
+            self.task_open = None;
+            match self.tab {
+                crate::app::Tab::Tasks => self.refresh_tasks(cx),
+                _ => self.refresh_chats(cx),
+            }
         }
         cx.notify();
     }
@@ -329,10 +336,9 @@ impl Root {
         channel.filter(|channel| !channel.answers.is_empty()).map(|channel| channel.answers.clone())
     }
 
-    /// The Chats tab: the company pill, search, channels, then DMs.
-    pub fn chats_page(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let picked = self.company.clone();
-        let pill = picked.as_ref().map(|picked| {
+    /// The picked company at the top of Chats and Tasks; it opens the company sheet.
+    pub fn company_pill(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
+        self.company.as_ref().map(|picked| {
             div()
                 .id("company-pill")
                 .h(px(40.))
@@ -354,7 +360,13 @@ impl Root {
                     this.switching = true;
                     cx.notify();
                 }))
-        });
+        })
+    }
+
+    /// The Chats tab: the company pill, search, channels, then DMs.
+    pub fn chats_page(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let picked = self.company.clone();
+        let pill = self.company_pill(cx);
 
         let query = self.search.read(cx).text().to_lowercase();
         let search = div()

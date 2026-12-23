@@ -267,3 +267,26 @@ pub struct TurnView {
     pub by_name: String,
     pub text: String,
 }
+
+/// A task on the board, read only. Revision 2 adds whether its bot works on it now, whether
+/// something of it waits on you and its newest step.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct TaskView {
+    pub project: String,
+    pub id: String,
+    pub title: String,
+    /// `todo`, `doing`, `review`, `done`.
+    pub status: String,
+    #[serde(default)]
+    pub bot: Option<String>,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub updated: String,
+    #[serde(default)]
+    pub working: bool,
+    #[serde(default)]
+    pub waiting_on_you: bool,
+    #[serde(default)]
+    pub line: String,
+}

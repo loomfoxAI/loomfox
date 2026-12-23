@@ -626,7 +626,7 @@ fn outside_warning(cwd: &str) -> Div {
 }
 
 /// A quiet line led by an icon (`.where`).
-fn tag(data: &'static [u8], text: String) -> Div {
+pub fn tag(data: &'static [u8], text: String) -> Div {
     div()
         .flex()
         .items_center()
@@ -640,7 +640,7 @@ fn tag(data: &'static [u8], text: String) -> Div {
 }
 
 /// The status pill (`.st`).
-fn pill(text: &str, tint: u32, data: Option<&'static [u8]>) -> Div {
+pub fn pill(text: &str, tint: u32, data: Option<&'static [u8]>) -> Div {
     div()
         .flex_none()
         .flex()

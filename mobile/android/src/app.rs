@@ -12,7 +12,8 @@ use loomfox_link::proto::Request;
 
 use crate::android::navigation_bar::{NavigationBar, NavigationItem};
 use crate::chats::{ChatList, Picked, Thread};
-use crate::icons::{INBOX, MESSAGE_CIRCLE};
+use crate::icons::{INBOX, LIST_TODO, MESSAGE_CIRCLE};
+use crate::tasks::TaskList;
 use crate::keep;
 use crate::link::{Mac, Problem};
 use crate::pair::{Done, Pairing};
@@ -38,6 +39,7 @@ const SETTLE: Duration = Duration::from_millis(500);
 pub enum Tab {
     Needs,
     Chats,
+    Tasks,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +100,11 @@ pub struct Root {
     pub company: Option<Picked>,
     pub chats: ChatList,
     pub thread: Option<Thread>,
+    pub tasks: TaskList,
+    /// The task open in full: its project and id.
+    pub task_open: Option<(String, String)>,
+    /// The open task in full, from a computer on revision 2: who made it, its bots and steps.
+    pub task_detail: Option<loomfox_link::view::TaskDetail>,
     /// The company sheet is open.
     pub switching: bool,
     pub search: Entity<TextInput>,
@@ -145,6 +152,9 @@ impl Root {
             company: jvm::keep_read("company").and_then(|text| serde_json::from_str(&text).ok()),
             chats: ChatList::default(),
             thread: None,
+            tasks: TaskList::default(),
+            task_open: None,
+            task_detail: None,
             switching: false,
             search,
             seen,
@@ -228,8 +238,10 @@ impl Root {
             })
             .detach();
         }
-        if self.tab == Tab::Chats {
-            self.refresh_chats(cx);
+        match self.tab {
+            Tab::Chats => self.refresh_chats(cx),
+            Tab::Tasks => self.refresh_tasks(cx),
+            Tab::Needs => {},
         }
     }
 
@@ -264,8 +276,10 @@ impl Root {
         }
         if listed && self.company.is_none() {
             self.keep_company();
-            if self.tab == Tab::Chats {
-                self.refresh_chats(cx);
+            match self.tab {
+                Tab::Chats => self.refresh_chats(cx),
+                Tab::Tasks => self.refresh_tasks(cx),
+                Tab::Needs => {},
             }
         }
         cx.notify();
@@ -393,7 +407,7 @@ impl Root {
             self.switching = false;
             true
         } else {
-            self.opened.take().is_some() || self.thread.take().is_some()
+            self.opened.take().is_some() || self.thread.take().is_some() || self.task_open.take().is_some()
         };
         // Needs you is where the app starts, so Back from another tab goes there before it
         // leaves the app.
@@ -410,8 +424,10 @@ impl Root {
     pub fn show_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         if self.tab != tab {
             self.tab = tab;
-            if tab == Tab::Chats {
-                self.refresh_chats(cx);
+            match tab {
+                Tab::Chats => self.refresh_chats(cx),
+                Tab::Tasks => self.refresh_tasks(cx),
+                Tab::Needs => {},
             }
             cx.notify();
         }
@@ -444,10 +460,13 @@ impl Render for Root {
             self.need_page(window, cx).into_any_element()
         } else if self.thread.is_some() {
             self.thread_page(window, cx).into_any_element()
+        } else if self.task_open.is_some() {
+            self.task_page(window, cx).into_any_element()
         } else {
             let page = match self.tab {
                 Tab::Needs => self.needs_page(window, cx).into_any_element(),
                 Tab::Chats => self.chats_page(window, cx).into_any_element(),
+                Tab::Tasks => self.tasks_page(window, cx).into_any_element(),
             };
             let waiting = self.all_needs().len();
             let mut needs_tab = NavigationItem::new(INBOX, INBOX, "Needs you");
@@ -458,12 +477,18 @@ impl Render for Root {
             let tabs = NavigationBar::new("tabs")
                 .item(needs_tab)
                 .item(NavigationItem::new(MESSAGE_CIRCLE, MESSAGE_CIRCLE, "Chats"))
+                .item(NavigationItem::new(LIST_TODO, LIST_TODO, "Tasks"))
                 .selected(match self.tab {
                     Tab::Needs => 0,
                     Tab::Chats => 1,
+                    Tab::Tasks => 2,
                 })
                 .on_select(move |ix, _, cx| {
-                    let tab = if *ix == 0 { Tab::Needs } else { Tab::Chats };
+                    let tab = match *ix {
+                        0 => Tab::Needs,
+                        1 => Tab::Chats,
+                        _ => Tab::Tasks,
+                    };
                     update_root(&root, cx, |root, cx| root.show_tab(tab, cx));
                 });
             div()
