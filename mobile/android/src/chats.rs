@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use gpui::{AnyElement, Context, Div, Entity, FontWeight, ScrollHandle, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, Entity, FontWeight, Pixels, ScrollHandle, SharedString, Window, div, prelude::*, px};
 use loomfox_link::proto::Request;
 
 use crate::android::bottom_sheet::BottomSheet;
@@ -94,6 +94,9 @@ pub struct Thread {
     pub receipt: Option<Receipt>,
     pub error: Option<String>,
     pub scroll: ScrollHandle,
+    /// The bottom inset at the last render: when the keyboard comes up, the newest lines stay in
+    /// view above it.
+    pub inset: Pixels,
 }
 
 impl Root {
@@ -254,7 +257,7 @@ impl Root {
         if let Some(key) = self.seen_key(&conv) {
             self.mark_seen(key);
         }
-        self.thread = Some(Thread { conv, lines: Vec::new(), loaded: false, asking: false, input, sending: false, receipt: None, error: None, scroll: ScrollHandle::new() });
+        self.thread = Some(Thread { conv, lines: Vec::new(), loaded: false, asking: false, input, sending: false, receipt: None, error: None, scroll: ScrollHandle::new(), inset: px(0.) });
         self.refresh_thread(cx);
         cx.notify();
     }
@@ -497,6 +500,14 @@ impl Root {
     pub fn thread_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let top = safe_area(window, cx).top;
         let bottom = style::bottom_inset(window, cx);
+        if let Some(thread) = self.thread.as_mut()
+            && thread.inset != bottom
+        {
+            if bottom > thread.inset {
+                thread.scroll.scroll_to_bottom();
+            }
+            thread.inset = bottom;
+        }
         let Some(thread) = self.thread.as_ref() else { return div() };
         let conv = thread.conv.clone();
         let channel = match &conv {
