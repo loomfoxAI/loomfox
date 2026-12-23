@@ -395,6 +395,12 @@ impl Root {
         } else {
             self.opened.take().is_some() || self.thread.take().is_some()
         };
+        // Needs you is where the app starts, so Back from another tab goes there before it
+        // leaves the app.
+        let went = went || (self.pairing.is_none() && self.tab != Tab::Needs && {
+            self.tab = Tab::Needs;
+            true
+        });
         if went {
             cx.notify();
         }
@@ -477,8 +483,16 @@ impl Render for Root {
             .bg(color(PAGE))
             .text_color(color(TEXT))
             .font_family("Inter")
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && this.back(cx) {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key != "escape" {
+                    return;
+                }
+                // Back first puts away the keyboard of a field being typed in, as Android does.
+                if !this.focus.is_focused(window) {
+                    window.focus(&this.focus, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                } else if this.back(cx) {
                     cx.stop_propagation();
                 }
             }))
