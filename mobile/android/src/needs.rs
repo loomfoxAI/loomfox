@@ -185,9 +185,9 @@ impl Root {
                 );
                 let (need_a, need_d, need_o) = (need.clone(), need.clone(), need.clone());
                 let settle = key.clone();
-                // A command that runs outside its project is approved only from its own page,
-                // where the folder is shown in full.
-                let first = if *cwd_usual {
+                // A command whose card can't show all of it (outside its project, more it does,
+                // anything hidden in its text, or no hash) is approved only from its own page.
+                let first = if !needs_a_look(need) {
                     style::small(SharedString::from(format!("approve-{key}")), "Approve", true)
                         .full_width()
                         .disabled(busy || hash.is_empty())
@@ -615,12 +615,19 @@ fn command_box(call: &str, large: bool) -> Div {
         .font_weight(FontWeight::MEDIUM)
         .text_color(color(TEXT))
         .child(div().pt(px(2.)).child(icon(TERMINAL).size(px(16.)).text_color(color(DIM))))
-        .child(div().flex_1().min_w_0().child(call.to_string()))
+        .child(div().flex_1().min_w_0().child(loomfox_link::visible::shown(call)))
+}
+
+/// A command whose details can't all be shown on a card, or can't be checked: it is approved
+/// only from its page, after reading them. The same rule as the iPhone's.
+fn needs_a_look(need: &NeedView) -> bool {
+    matches!(need, NeedView::Command { extra, cwd_usual, hash, needs_review, call, .. }
+        if *needs_review || loomfox_link::visible::hides_anything(call) || !extra.trim().is_empty() || !cwd_usual || hash.is_empty())
 }
 
 /// What else the command does, in full: never shortened, it may be the part that matters.
 fn extra_line(extra: &str) -> Div {
-    div().text_size(px(14.)).line_height(px(20.)).text_color(color(SOFT)).child(extra.to_string())
+    div().text_size(px(14.)).line_height(px(20.)).text_color(color(SOFT)).child(loomfox_link::visible::shown(extra))
 }
 
 /// A command request the computer has no record of: nothing to show and nothing to approve.
@@ -649,7 +656,7 @@ fn outside_warning(cwd: &str) -> Div {
                 .flex_col()
                 .gap(px(2.))
                 .child(div().text_size(px(14.5)).line_height(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(color(ORANGE)).child("Runs outside its project folder"))
-                .child(div().text_size(px(14.)).line_height(px(20.)).text_color(color(TEXT)).child(cwd.to_string())),
+                .child(div().text_size(px(14.)).line_height(px(20.)).text_color(color(TEXT)).child(loomfox_link::visible::shown(cwd))),
         )
 }
 
