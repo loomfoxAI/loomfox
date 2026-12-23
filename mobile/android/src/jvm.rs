@@ -173,6 +173,11 @@ pub fn alerts_allowed() -> bool {
     activity_call(PHONE, jni_str!("alertsAllowed"), jni_sig!("(Landroid/app/Activity;)Z")).unwrap_or(false)
 }
 
+/// Whether the phone has any network at all. When Android can't say, it counts as online.
+pub fn online() -> bool {
+    activity_call(PHONE, jni_str!("online"), jni_sig!("(Landroid/app/Activity;)Z")).unwrap_or(true)
+}
+
 /// Android's alert settings for Loomfox.
 pub fn alerts_settings() {
     log_err(activity_call(PHONE, jni_str!("openAlertSettings"), jni_sig!("(Landroid/app/Activity;)V")));

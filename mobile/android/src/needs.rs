@@ -34,7 +34,7 @@ impl Root {
         // The line under the title says the phone is connected, so an empty list isn't taken
         // for a broken link.
         let (live, line) = if reachable.is_empty() && !unreachable.is_empty() {
-            (false, format!("{} · not reachable", names(&unreachable)))
+            (false, if crate::jvm::online() { format!("{} · not reachable", names(&unreachable)) } else { "This phone is offline".to_string() })
         } else {
             let to = if several { format!("Connected to {} of {} computers", reachable.len(), self.computers.len()) } else { format!("Connected to {}", reachable.first().copied().unwrap_or("")) };
             let to = if several && unreachable.is_empty() { format!("Connected to {} computers", self.computers.len()) } else { to };
@@ -516,12 +516,22 @@ pub fn offline_state(name: &str, cx: &mut Context<Root>) -> Div {
         .flex_col()
         .items_center()
         .gap(px(18.))
-        .child(style::state(
-            WIFI_OFF,
-            ORANGE,
-            format!("Can’t reach {name}"),
-            format!("Your bots keep working on {name}. To see them here, join the same Wi-Fi as {name}, or turn on Tailscale on both."),
-        ))
+        .child(if crate::jvm::online() {
+            style::state(
+                WIFI_OFF,
+                ORANGE,
+                format!("Can’t reach {name}"),
+                format!("Your bots keep working on {name}. To see them here, join the same Wi-Fi as {name}, or turn on Tailscale on both."),
+            )
+        } else {
+            // The phone itself has no network: nothing on the computer is wrong.
+            style::state(
+                WIFI_OFF,
+                ORANGE,
+                "This phone is offline".to_string(),
+                format!("Your bots keep working on {name}. They show up here again once this phone is back on Wi-Fi or mobile data."),
+            )
+        })
         .child(style::small("try-again", "Try again", true).on_click(cx.listener(|this, _, _, cx| this.refresh(cx))))
 }
 
