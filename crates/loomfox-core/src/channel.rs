@@ -990,20 +990,7 @@ fn post_full(
                 Mention::You => GOD.to_string(),
                 Mention::Channel => format!("{MEMBERS}{}", channel.name),
             };
-            let offered = if post.choices.is_empty() {
-                String::new()
-            } else {
-                format!("Answers offered: {}\n\n", post.choices.join(" · "))
-            };
-            let body = format!(
-                "{} in #{}{}:\n\n{text}\n\n{offered}{}Answer in the channel: loomfox channel post {} --thread {answer_in} --body \"…\"\nThe whole conversation: loomfox channel read {}",
-                post.by_name,
-                channel.name,
-                if thread.is_some() { " (thread)" } else { "" },
-                unnamed_note(&post),
-                channel.name,
-                channel.name,
-            );
+            let body = call_body(&channel.name, &post);
             let question = !post.choices.is_empty() && mention == Mention::You;
             let message = Message {
                 to: &to,
@@ -1037,6 +1024,20 @@ fn post_full(
         })
         .collect();
     Ok(Posted { post, calls })
+}
+
+/// The message a post calling someone in channel `channel` sends them: the post's words, the
+/// answers it offers, and how to answer in its thread.
+pub fn call_body(channel: &str, post: &Post) -> String {
+    let offered = if post.choices.is_empty() { String::new() } else { format!("Answers offered: {}\n\n", post.choices.join(" · ")) };
+    let answer_in = post.thread.clone().unwrap_or_else(|| post.id.clone());
+    format!(
+        "{} in #{channel}{}:\n\n{}\n\n{offered}{}Answer in the channel: loomfox channel post {channel} --thread {answer_in} --body \"…\"\nThe whole conversation: loomfox channel read {channel}",
+        post.by_name,
+        if post.thread.is_some() { " (thread)" } else { "" },
+        post.text,
+        unnamed_note(post),
+    )
 }
 
 /// The message to you that `post` (a run's post calling you in `channel`) left waiting in

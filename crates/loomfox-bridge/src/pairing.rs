@@ -156,6 +156,12 @@ fn percent(text: &str) -> String {
 
 /// This computer's name as its owner knows it ("MacBook Pro"), for the pairing code.
 pub fn computer_name() -> String {
+    // Screenshot and phone-fixture runs name a made-up computer: debug builds only, like
+    // LOOMFOX_STATE_DIR.
+    #[cfg(debug_assertions)]
+    if let Some(name) = std::env::var("LOOMFOX_COMPUTER_NAME").ok().filter(|name| !name.trim().is_empty()) {
+        return name;
+    }
     #[cfg(target_os = "macos")]
     let named = std::process::Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"]).output().ok().filter(|out| out.status.success()).map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
     #[cfg(windows)]

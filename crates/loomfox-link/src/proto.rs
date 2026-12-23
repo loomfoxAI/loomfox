@@ -85,6 +85,25 @@ pub enum Request {
     Dm { company: String, bot: String, limit: usize },
     DmSend { company: String, bot: String, text: String },
     Tasks { company: String },
+    // Since revision 2 (see `view::REVISION`).
+    /// This computer's name and revision.
+    About {},
+    /// Bot `bot`'s portrait, or null when it has none.
+    Portrait { company: String, bot: String },
+    /// Signs this phone out: the computer forgets its key and ends the connection.
+    SignOut {},
+    /// Task `id` in full.
+    Task { company: String, id: String },
+    /// Makes a channel for task `id`, named `name`, with the task's bots.
+    MakeChannel { company: String, task: String, name: String },
+    /// Archives channel `channel`: off the list, read only.
+    ArchiveChannel { company: String, channel: String },
+    /// Keeps channel `channel` when its task is done: no more offer to archive it.
+    KeepChannel { company: String, channel: String },
+    /// The archived channels.
+    Archived { company: String },
+    /// Deletes archived channel `channel` and its posts for good.
+    DeleteChannel { company: String, channel: String },
 }
 
 /// The answer to a [`Call`]: `ok` with the result, or `error` with why, in words.
@@ -161,6 +180,12 @@ mod tests {
         let long = format!(r#"{{"id":1,"request":{{"op":"post","company":"me/co","channel":"general","text":"{}"}}}}"#, "x".repeat(MAX_REQUEST));
         assert!(read_call(long.as_bytes()).1.is_err());
         assert_eq!(read_call(br#"{"id":7,"request":{"op":"input"}}"#).0, 7);
+        assert_eq!(read_call(br#"{"id":2,"request":{"op":"about"}}"#), (2, Ok(Request::About {})));
+        assert_eq!(
+            read_call(br#"{"id":3,"request":{"op":"delete_channel","company":"me/co","channel":"old"}}"#),
+            (3, Ok(Request::DeleteChannel { company: "me/co".into(), channel: "old".into() }))
+        );
+        assert!(read_call(br#"{"id":4,"request":{"op":"sign_out","key":"someone else"}}"#).1.is_err(), "sign_out names no other phone");
     }
 
     #[test]

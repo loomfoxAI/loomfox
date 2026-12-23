@@ -578,6 +578,19 @@ fn serve(shared: &Shared, stream: TcpStream, peer: SocketAddr, id: u64, proven: 
                     if shared.stop.load(Ordering::SeqCst) || shared.phones.find(&phone).is_none() {
                         return Ok(());
                     }
+                    // Signing itself out: only this phone's own key, never another's. It is
+                    // forgotten here and now; the answer is the last this connection sends.
+                    if matches!(asked, proto::Request::SignOut {}) {
+                        let gone = shared.phones.remove(&store::hex(&phone));
+                        let reply = match gone {
+                            Ok(_) => Reply::ok(call, serde_json::Value::Null),
+                            Err(error) => Reply::error(call, error),
+                        };
+                        send_reply(&mut socket, &mut noise, &mut buf, &reply)?;
+                        // Its other connection (Wi-Fi and Tailscale) ends too.
+                        shared.cut(&phone);
+                        return Ok(());
+                    }
                     match (shared.answer)(asked) {
                         Ok(value) => Reply::ok(call, value),
                         Err(error) => Reply::error(call, error),
