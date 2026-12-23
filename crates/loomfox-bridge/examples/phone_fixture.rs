@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! HOME=$scratch/home LOOMFOX_STATE_DIR=$scratch/state LOOMFOX_COMPUTER_NAME="MacBook Pro" \
-//!   cargo run -p loomfox-bridge --example phone_fixture -- $scratch 127.0.0.1
+//!   cargo run -p loomfox-bridge --example phone_fixture -- $scratch 127.0.0.1 [port]
 //! ```
 //!
 //! It refuses to run unless HOME and LOOMFOX_STATE_DIR are inside the scratch folder it is given.
@@ -26,8 +26,10 @@ use loomfox_core::workflow_chat::{self, Turn};
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let scratch = PathBuf::from(args.next().expect("usage: phone_fixture <scratch folder> [address]"));
+    let scratch = PathBuf::from(args.next().expect("usage: phone_fixture <scratch folder> [address] [port]"));
     let addr: std::net::IpAddr = args.next().unwrap_or_else(|| "127.0.0.1".into()).parse().expect("an IP address");
+    // Another port when 7468 is taken: the pairing code carries it.
+    let port: u16 = args.next().map(|port| port.parse().expect("a port")).unwrap_or(loomfox_bridge::proto::PORT);
     std::fs::create_dir_all(&scratch).unwrap();
     let scratch = scratch.canonicalize().unwrap();
     for var in ["HOME", "LOOMFOX_STATE_DIR"] {
@@ -41,7 +43,7 @@ fn main() {
         build(&root);
     }
     let store = store::Store::new(scratch.join("bridge"));
-    let config = Config { root: root.clone(), store, addrs: vec![addr], port: loomfox_bridge::proto::PORT, follow_network: false, pause: None };
+    let config = Config { root: root.clone(), store, addrs: vec![addr], port, follow_network: false, pause: None };
     let listener = Listener::start(config, NoEnv).expect("listen");
     eprintln!("listening on {:?}", listener.bound());
     let oc = root.join("globes/me/companies/oc");

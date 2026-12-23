@@ -396,6 +396,9 @@ pub fn task_steps(company: &Company, id: &str, limit: usize) -> Vec<Step> {
         })
         .collect();
     steps.sort_by_key(|step| std::cmp::Reverse(loomfox_core::time::parse_rfc3339(&step.at).unwrap_or(0)));
+    // The same step twice (a task started again) reads once, at its newest.
+    let mut seen = std::collections::HashSet::new();
+    steps.retain(|step| seen.insert(step.text.clone()));
     steps.truncate(limit);
     steps
 }
