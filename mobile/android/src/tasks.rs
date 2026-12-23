@@ -1,6 +1,6 @@
 //! Tasks: the picked company's board, read only (boards v1-tasks-1 and v1-tasks-2). Status
-//! changes happen on a computer. Making a task's channel, the one thing the board lets the phone
-//! do, waits for the bridge's MakeChannel (revision 2), and so does a task's list of steps.
+//! changes happen on a computer. A computer on revision 2 also tells who made a task, its bots
+//! and its latest steps; an older one leaves the page to what the list knows.
 
 use gpui::{AnyElement, Context, Div, FontWeight, HighlightStyle, SharedString, StyledText, Window, div, prelude::*, px};
 use loomfox_link::proto::Request;
@@ -13,6 +13,7 @@ use crate::needs::{face, offline_state, pill, tag};
 use crate::style::{self, BODY, CARD, CARD_EDGE, DIM, LINE, LINK, MUTED, OK, ORANGE, RAISED, REVIEW, RUN, SOFT, TEXT, color};
 use crate::touch::safe_area;
 use crate::view::{self, TaskView};
+use loomfox_link::view::TaskDetail;
 use crate::when;
 
 /// The board's columns, in the order the phone lists them: what moves first.
@@ -54,6 +55,31 @@ impl Root {
                     Err(problem) => this.tasks.error = Some(problem_words(&problem, &on)),
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Opens a task in full and asks its computer for the rest of it (revision 2). An older
+    /// computer refuses the request; the page then shows what the list has.
+    pub fn open_task(&mut self, key: (String, String), cx: &mut Context<Self>) {
+        self.task_open = Some(key.clone());
+        self.task_detail = None;
+        cx.notify();
+        let Some(picked) = self.company.clone() else { return };
+        let Some(computer) = self.computers.iter().find(|computer| computer.mac.computer.key == picked.computer) else { return };
+        let mac = computer.mac.clone();
+        cx.spawn(async move |this, cx| {
+            let answer = mac.call(Request::Task { company: picked.company.clone(), id: key.1.clone() }).await;
+            let detail = match answer {
+                Ok(Ok(value)) => serde_json::from_value::<TaskDetail>(value).ok(),
+                _ => None,
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.task_open.as_ref() == Some(&key) && this.company.as_ref() == Some(&picked) {
+                    this.task_detail = detail.filter(|detail| detail.task.project == key.0 && detail.task.id == key.1);
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -101,10 +127,7 @@ impl Root {
                 for task in rows {
                     let key = (task.project.clone(), task.id.clone());
                     list = list.child(
-                        task_row(task).on_click(cx.listener(move |this, _, _, cx| {
-                            this.task_open = Some(key.clone());
-                            cx.notify();
-                        })),
+                        task_row(task).on_click(cx.listener(move |this, _, _, cx| this.open_task(key.clone(), cx))),
                     );
                 }
             }
@@ -153,7 +176,11 @@ impl Root {
             .flex_col()
             .gap(px(10.))
             .child(fact("Status", pill(word, tint, None)))
-            .child(fact("Project", tag(FOLDER, task.project.clone()).text_size(px(15.)).text_color(color(BODY))));
+            .child(fact("Project", tag(FOLDER, task.project.clone()).text_size(px(15.)).text_color(color(BODY))))
+            // Only a bot is named as maker: the task file is one bots can write, so it never says "You".
+            .children(self.task_detail.as_ref().filter(|detail| !detail.made_by.is_empty()).map(|detail| {
+                fact("Made by", div().flex().items_center().gap(px(8.)).child(face(&detail.made_by, 22.).rounded(px(6.))).child(div().text_size(px(15.)).child(detail.made_by.clone())))
+            }));
 
         let mut page = div()
             .px(px(16.))
@@ -179,37 +206,71 @@ impl Root {
         if !task.body.trim().is_empty() {
             page = page.child(div().text_size(px(15.5)).line_height(px(22.)).text_color(color(SOFT)).child(task.body.trim().to_string()));
         }
-        if let Some(bot) = task.bot.clone() {
-            let state = if task.waiting_on_you {
-                Some(("Waiting for you", ORANGE))
-            } else if task.working {
-                Some(("Working", RUN))
-            } else {
-                None
-            };
-            page = page.child(div().pt(px(6.)).text_size(px(19.)).line_height(px(24.)).font_weight(FontWeight::BOLD).child("Bot on it")).child(
-                div()
-                    .bg(color(CARD))
-                    .border_1()
-                    .border_color(color(CARD_EDGE))
-                    .rounded(px(14.))
-                    .px(px(14.))
-                    .py(px(12.))
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(face(&bot, 32.).rounded(px(8.)))
-                    .child(
+        match self.task_detail.clone() {
+            Some(detail) => {
+                if !detail.bots.is_empty() {
+                    let heading = if detail.bots.len() == 1 { "Bot on it" } else { "Bots on it" };
+                    let mut group = div().bg(color(CARD)).border_1().border_color(color(CARD_EDGE)).rounded(px(14.)).flex().flex_col();
+                    for (ix, bot) in detail.bots.iter().enumerate() {
+                        let sub = [bot.agent.as_str(), bot.part.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+                        let state = if bot.working { working_mark("Working") } else { div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(color(DIM)).child("Idle") };
+                        group = group.child(bot_cell(&bot.name, &sub, state).when(ix > 0, |s| s.border_t_1().border_color(color(CARD_EDGE))));
+                    }
+                    page = page.child(section(heading)).child(group);
+                }
+                if !detail.steps.is_empty() {
+                    let mut steps = div().flex().flex_col().gap(px(12.));
+                    for (ix, step) in detail.steps.iter().take(STEPS).enumerate() {
+                        let current = ix == 0 && task.working;
+                        let at = step_time(&step.at);
+                        let text = if at.is_empty() { step.text.clone() } else { format!("{} · {at}", step.text) };
+                        let glyph = if current {
+                            icon(LOADER_CIRCLE).size(px(14.)).text_color(color(ORANGE))
+                        } else {
+                            icon(CHECK).size(px(14.)).text_color(color(DIM))
+                        };
+                        steps = steps.child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap(px(10.))
+                                .child(div().w(px(18.)).pt(px(3.)).flex().flex_none().justify_center().child(glyph))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .text_size(px(14.5))
+                                        .line_height(px(20.))
+                                        .text_color(color(if current { TEXT } else { SOFT }))
+                                        .when(current, |s| s.font_weight(FontWeight::MEDIUM))
+                                        .child(text)
+                                        // The bot's own words on the step, quoted as its, apart from Loomfox's line.
+                                        .when(!step.words.trim().is_empty(), |s| {
+                                            s.child(div().pl(px(10.)).border_l_2().border_color(color(LINE)).text_color(color(SOFT)).font_weight(FontWeight::NORMAL).child(step.words.trim().to_string()))
+                                        }),
+                                ),
+                        );
+                    }
+                    page = page.child(section("Latest steps")).child(steps);
+                }
+            },
+            None => {
+                if let Some(bot) = task.bot.clone() {
+                    let state = if task.waiting_on_you {
+                        div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).text_color(color(ORANGE)).child("Waiting for you")
+                    } else if task.working {
+                        working_mark("Working")
+                    } else {
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(div().text_size(px(16.)).font_weight(FontWeight::MEDIUM).child(bot))
-                            .when(!task.line.is_empty(), |s| s.child(div().text_size(px(13.5)).text_color(color(DIM)).truncate().child(task.line.clone()))),
-                    )
-                    .children(state.map(|(text, tint)| div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).text_color(color(tint)).child(text))),
-            );
+                    };
+                    page = page.child(section("Bot on it")).child(
+                        div().bg(color(CARD)).border_1().border_color(color(CARD_EDGE)).rounded(px(14.)).child(bot_cell(&bot, &task.line, state)),
+                    );
+                }
+            },
         }
 
         div()
@@ -232,6 +293,58 @@ impl Root {
                     .text_color(color(DIM))
                     .child("Other changes happen on a computer."),
             )
+    }
+}
+
+/// How many of a task's steps its page shows, newest first.
+const STEPS: usize = 6;
+
+/// A heading over a part of the task page (`.h2s`).
+fn section(text: &str) -> Div {
+    div().pt(px(6.)).text_size(px(19.)).line_height(px(24.)).font_weight(FontWeight::BOLD).text_color(color(TEXT)).child(text.to_string())
+}
+
+/// A bot on the task (`.cell`): its face, name, what it does there, and its state on the right.
+fn bot_cell(name: &str, sub: &str, state: Div) -> Div {
+    div()
+        .min_h(px(56.))
+        .px(px(14.))
+        .py(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .child(face(name, 32.).rounded(px(8.)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(div().text_size(px(16.)).line_height(px(21.)).font_weight(FontWeight::MEDIUM).text_color(color(TEXT)).child(name.to_string()))
+                .when(!sub.is_empty(), |s| s.child(div().text_size(px(13.)).line_height(px(18.)).text_color(color(DIM)).truncate().child(sub.to_string()))),
+        )
+        .child(div().flex_none().child(state))
+}
+
+/// "Working", with the spinner glyph (`.sl.run`).
+fn working_mark(text: &str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .text_size(px(13.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color(RUN))
+        .child(icon(LOADER_CIRCLE).size(px(12.)).text_color(color(RUN)))
+        .child(text.to_string())
+}
+
+/// When a step happened: "now" in the first minute, else the time of day.
+fn step_time(at: &str) -> String {
+    match when::unix(at) {
+        Some(seconds) if when::now().saturating_sub(seconds) < 60 => "now".to_string(),
+        Some(seconds) => when::clock(seconds),
+        None => String::new(),
     }
 }
 
@@ -275,7 +388,11 @@ fn task_row(task: &TaskView) -> gpui::Stateful<Div> {
                 .line_height(px(19.))
                 .text_color(color(RUN))
                 .child(icon(LOADER_CIRCLE).size(px(12.)).text_color(color(RUN)))
-                .child(div().truncate().child(format!("{} · {what}", who.clone().unwrap_or_default())))
+                // The computer's line usually names the bot already ("Nadia started on OPN-3").
+                .child(div().truncate().child(match &who {
+                    Some(name) if !what.starts_with(name.as_str()) => format!("{name} · {what}"),
+                    _ => what,
+                }))
         },
         _ => quiet(who.clone().unwrap_or_else(|| "No bot on it yet".to_string()), MUTED),
     };

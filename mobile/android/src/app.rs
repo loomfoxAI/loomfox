@@ -103,6 +103,8 @@ pub struct Root {
     pub tasks: TaskList,
     /// The task open in full: its project and id.
     pub task_open: Option<(String, String)>,
+    /// The open task in full, from a computer on revision 2: who made it, its bots and steps.
+    pub task_detail: Option<loomfox_link::view::TaskDetail>,
     /// The company sheet is open.
     pub switching: bool,
     pub search: Entity<TextInput>,
@@ -152,6 +154,7 @@ impl Root {
             thread: None,
             tasks: TaskList::default(),
             task_open: None,
+            task_detail: None,
             switching: false,
             search,
             seen,
