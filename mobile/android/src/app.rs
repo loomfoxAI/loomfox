@@ -117,6 +117,10 @@ pub struct Root {
     /// A channel is being archived, kept or deleted, and what went wrong last.
     pub channel_busy: bool,
     pub channel_error: Option<String>,
+    /// Settings is open, a sign-out is waiting on its dialog, and how the last one went.
+    pub settings_open: bool,
+    pub sign_out_ask: bool,
+    pub sign_out: crate::settings::SignOut,
     /// The company sheet is open.
     pub switching: bool,
     pub search: Entity<TextInput>,
@@ -174,6 +178,9 @@ impl Root {
             delete_ask: None,
             channel_busy: false,
             channel_error: None,
+            settings_open: false,
+            sign_out_ask: false,
+            sign_out: Default::default(),
             switching: false,
             search,
             seen,
@@ -429,6 +436,9 @@ impl Root {
         let went = if self.switching {
             self.switching = false;
             true
+        } else if self.sign_out_ask {
+            self.sign_out_ask = false;
+            true
         } else if self.delete_ask.is_some() {
             self.delete_ask = None;
             true
@@ -437,6 +447,9 @@ impl Root {
             true
         } else if self.make.is_some() {
             self.make = None;
+            true
+        } else if self.settings_open && self.opened.is_none() && self.thread.is_none() {
+            self.settings_open = false;
             true
         } else if self.archived_open && self.thread.is_none() {
             self.archived_open = false;
@@ -495,6 +508,8 @@ impl Render for Root {
             self.need_page(window, cx).into_any_element()
         } else if self.thread.is_some() {
             self.thread_page(window, cx).into_any_element()
+        } else if self.settings_open {
+            self.settings_page(window, cx).into_any_element()
         } else if self.archived_open {
             self.archived_page(window, cx).into_any_element()
         } else if self.task_open.is_some() {

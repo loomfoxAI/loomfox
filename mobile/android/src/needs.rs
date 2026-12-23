@@ -9,7 +9,7 @@ use loomfox_link::proto::Request;
 use crate::android::top_app_bar::TopAppBar;
 use crate::app::{Net, Root, update_root};
 use crate::icons::{
-    ARROW_LEFT, CHECK, CIRCLE_DOT, CLOCK, FOLDER, LAPTOP, SEND, TERMINAL, TRIANGLE_ALERT, WIFI_OFF, icon,
+    ARROW_LEFT, CHECK, CIRCLE_DOT, CLOCK, FOLDER, LAPTOP, SEND, SETTINGS, TERMINAL, TRIANGLE_ALERT, WIFI_OFF, icon,
 };
 use crate::style::{self, BAD, CARD, CARD_EDGE, DIM, FIELD_EDGE, LINE, MUTED, OK, ON_ORANGE, ORANGE, PAGE, RAISED, SOFT, TEXT, color};
 use crate::touch::safe_area;
@@ -82,6 +82,10 @@ impl Root {
         };
 
         TopAppBar::new("needs-bar", "Needs you")
+            .action("settings", SETTINGS, {
+                let root = Root::weak(cx);
+                move |_, cx| update_root(&root, cx, |root, cx| root.open_settings(cx))
+            })
             .large(true)
             .title_weight(FontWeight::BOLD)
             .child(subtitle)

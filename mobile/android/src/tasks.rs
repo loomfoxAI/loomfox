@@ -7,7 +7,7 @@ use loomfox_link::proto::Request;
 
 use crate::android::top_app_bar::TopAppBar;
 use crate::app::{Net, Root, problem_words, update_root};
-use crate::icons::{CHECK, CHEVRON_LEFT, CHEVRON_RIGHT, FOLDER, HASH, LOADER_CIRCLE, icon};
+use crate::icons::{CHECK, CHEVRON_LEFT, CHEVRON_RIGHT, FOLDER, HASH, LOADER_CIRCLE, SETTINGS, icon};
 use crate::link::Problem;
 use crate::needs::{face, offline_state, pill, tag};
 use crate::style::{self, BODY, CARD, CARD_EDGE, DIM, LINE, LINK, MUTED, OK, ORANGE, RAISED, REVIEW, RUN, SOFT, TEXT, color};
@@ -143,7 +143,10 @@ impl Root {
             list.into_any_element()
         };
 
-        let mut bar = TopAppBar::new("tasks-bar", "Tasks").large(true).title_weight(FontWeight::BOLD);
+        let mut bar = TopAppBar::new("tasks-bar", "Tasks").large(true).title_weight(FontWeight::BOLD).action("settings", SETTINGS, {
+                let root = Root::weak(cx);
+                move |_, cx| update_root(&root, cx, |root, cx| root.open_settings(cx))
+            });
         if let Some(pill_el) = pill_el {
             bar = bar.lead(pill_el);
         }

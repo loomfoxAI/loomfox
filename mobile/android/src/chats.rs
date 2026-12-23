@@ -14,7 +14,7 @@ use loomfox_link::proto::Request;
 use crate::android::bottom_sheet::BottomSheet;
 use crate::android::top_app_bar::TopAppBar;
 use crate::app::{Net, Root, problem_words, update_root};
-use crate::icons::{ARCHIVE, ARROW_UP, CHECK, CHEVRON_DOWN, CHEVRON_LEFT, CHEVRON_RIGHT, ELLIPSIS, LOADER_CIRCLE, SEARCH, icon};
+use crate::icons::{ARCHIVE, ARROW_UP, CHECK, CHEVRON_DOWN, CHEVRON_LEFT, CHEVRON_RIGHT, ELLIPSIS, LOADER_CIRCLE, SEARCH, SETTINGS, icon};
 use crate::link::Problem;
 use crate::needs::{face, names, offline_state};
 use crate::style::{self, BAD, BUBBLE, BODY, CARD, CARD_EDGE, DIM, FIELD_EDGE, LINE, LINK, MUTED, ON_ORANGE, ORANGE, PAGE, RAISED, RUN, TEXT, color};
@@ -475,7 +475,10 @@ impl Root {
             list.into_any_element()
         };
 
-        let mut bar = TopAppBar::new("chats-bar", "Chats").large(true).title_weight(FontWeight::BOLD);
+        let mut bar = TopAppBar::new("chats-bar", "Chats").large(true).title_weight(FontWeight::BOLD).action("settings", SETTINGS, {
+                let root = Root::weak(cx);
+                move |_, cx| update_root(&root, cx, |root, cx| root.open_settings(cx))
+            });
         if let Some(pill) = pill {
             bar = bar.lead(pill);
         }

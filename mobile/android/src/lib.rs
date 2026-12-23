@@ -23,6 +23,7 @@ mod link;
 mod needs;
 mod pair;
 mod scan;
+mod settings;
 mod style;
 mod taskch;
 mod tasks;

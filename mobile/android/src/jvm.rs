@@ -168,6 +168,16 @@ pub fn alerts_ask() {
     log_err(activity_call(PHONE, jni_str!("askAlerts"), jni_sig!("(Landroid/app/Activity;)V")));
 }
 
+/// Whether Android lets Loomfox post alerts.
+pub fn alerts_allowed() -> bool {
+    activity_call(PHONE, jni_str!("alertsAllowed"), jni_sig!("(Landroid/app/Activity;)Z")).unwrap_or(false)
+}
+
+/// Android's alert settings for Loomfox.
+pub fn alerts_settings() {
+    log_err(activity_call(PHONE, jni_str!("openAlertSettings"), jni_sig!("(Landroid/app/Activity;)V")));
+}
+
 fn log_err(result: Result<bool, String>) {
     if let Err(error) = result {
         log::error!("android: {error}");
