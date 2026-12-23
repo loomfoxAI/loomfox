@@ -494,13 +494,23 @@ fn a_bots_proposed_tasks_show_under_its_answer_are_made_and_refuse_to_start_with
     assert!(made.tasks.iter().all(|task| task.id.is_some() && task.line == "In To do" && task.can_start), "{made:?}");
     assert_eq!(service.tasks(CO).unwrap().len(), 2);
 
-    // Without a session host its run can't start; the press is kept, as on the Mac, and Start
-    // isn't offered again.
+    // With no agent installed, whatever this computer's PATH holds, its run can't start: the
+    // card says why, and Start stays, as on the Mac's card, to press again once it can.
+    no_agents(&f.root);
     let id = made.tasks[0].id.clone().unwrap();
-    assert!(service.start_task(CO, "mira", &id).is_err());
+    let why = service.start_task(CO, "mira", &id).unwrap_err();
+    assert!(why.contains("No agent is installed"), "{why}");
     let after = card(&service);
-    assert!(!after.tasks[0].can_start && after.tasks[1].can_start, "{after:?}");
-    assert!(service.start_task(CO, "mira", &id).is_err(), "pressed once only");
+    assert!(after.tasks[0].line.starts_with("Didn't start: ") && after.tasks[0].can_start && after.tasks[1].can_start, "{after:?}");
+    assert_eq!(service.tasks(CO).unwrap().iter().find(|task| task.id == id).unwrap().status, "todo");
+}
+
+/// Every agent switched off in the fixture's globe: none counts as installed, whatever the PATH
+/// holds, so no test here depends on what this computer has.
+fn no_agents(root: &std::path::Path) {
+    let ids = ["claude", "claude-teams", "codex", "gemini", "cursor-agent", "grok", "opencode", "amp", "aider", "droid", "qwen", "goose", "copilot", "crush", "kiro", "devin", "devin-cloud"];
+    let file: String = ids.iter().map(|id| format!("[[agent]]\nid = \"{id}\"\nenabled = false\n\n")).collect();
+    std::fs::write(root.join("globes/me/agents.toml"), file).unwrap();
 }
 
 #[test]
