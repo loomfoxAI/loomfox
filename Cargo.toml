@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["app", "crates/loomfox-core", "crates/loomfox-agents", "crates/loomfox-term", "crates/loomfox-host", "crates/loomfox-bridge", "crates/loomfox-link", "crates/loomfox-cli", "crates/loomfox-testenv"]
-default-members = ["app", "crates/loomfox-core", "crates/loomfox-agents", "crates/loomfox-term", "crates/loomfox-host", "crates/loomfox-bridge", "crates/loomfox-link", "crates/loomfox-cli", "crates/loomfox-testenv"]
+members = ["app", "crates/loomfox-core", "crates/loomfox-agents", "crates/loomfox-term", "crates/loomfox-host", "crates/loomfox-bridge", "crates/loomfox-link", "crates/loomfox-cli", "crates/loomfox-machine", "crates/loomfox-testenv"]
+default-members = ["app", "crates/loomfox-core", "crates/loomfox-agents", "crates/loomfox-term", "crates/loomfox-host", "crates/loomfox-bridge", "crates/loomfox-link", "crates/loomfox-cli", "crates/loomfox-machine", "crates/loomfox-testenv"]
 
 [workspace.package]
 version = "0.1.6"

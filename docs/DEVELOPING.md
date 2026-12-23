@@ -47,6 +47,9 @@ crates/loomfox-bridge   what a paired phone may see and do (`loomfox bridge`): a
                         and the encrypted phone link (pairing, Noise, listener; see BRIDGE.md)
 crates/loomfox-link     the phone's side of that link: wire format, pairing code, client; no
                         Loomfox or GPUI crates, so the phone apps build it for their targets
+crates/loomfox-machine  `loomfox-machine`, the Cloud computer's entrypoint: enrolls with Cloud, runs
+                        the session host headless, heartbeats while sessions run (not published;
+                        the image is machine/Dockerfile, see machine/README.md)
 crates/loomfox-testenv  a temporary home folder for test binaries (tests only)
 crates/loomfox-cli      package and binary `loomfox`: the command line (see "The `loomfox` command")
 skills/                 the agent skills `loomfox skills install` writes; crates/loomfox-core/skills/ is a

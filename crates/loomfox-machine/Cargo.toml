@@ -1,0 +1,31 @@
+[package]
+name = "loomfox-machine"
+description = "The agent a Loomfox Cloud computer boots into: signs the machine in to Cloud, runs the session host headless and keeps the computer awake while it works."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+# Runs only inside the Cloud computer's image, so it stays off crates.io (and keeps its HTTP
+# and TLS dependencies out of `cargo install loomfox`).
+publish = false
+
+[[bin]]
+name = "loomfox-machine"
+path = "src/main.rs"
+
+[dependencies]
+loomfox-core.workspace = true
+loomfox-host.workspace = true
+serde_json = "1"
+# rustls with ring (already in the workspace), not aws-lc: no cmake or extra C toolchain to build.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+loomfox-testenv.workspace = true
+tempfile = "3"
+tiny_http = "0.12"
