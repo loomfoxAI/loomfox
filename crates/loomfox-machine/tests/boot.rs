@@ -78,6 +78,13 @@ printf '[{"session":1,"agent":"claude","status":"%s"}]' "$(cat "$HOME/status" 2>
     std::fs::write(dir.path().join("etc/enroll_code"), code()).unwrap();
     std::fs::set_permissions(dir.path().join("etc/enroll_code"), std::fs::Permissions::from_mode(0o600)).unwrap();
     let data = dir.path().join("data");
+    // Left on the disk by an earlier boot: a link where the Loomfox folder goes, pointing at a
+    // file that isn't the agent user's to change. The agent must never change it through the link.
+    std::fs::create_dir_all(data.join("home")).unwrap();
+    let guarded = dir.path().join("guarded");
+    std::fs::write(&guarded, "keep").unwrap();
+    std::fs::set_permissions(&guarded, std::fs::Permissions::from_mode(0o640)).unwrap();
+    std::os::unix::fs::symlink(&guarded, data.join("home/loomfox")).unwrap();
 
     let mut agent = Command::new(env!("CARGO_BIN_EXE_loomfox-machine"))
         .env("LOOMFOX_API_URL", &url)
@@ -95,7 +102,9 @@ printf '[{"session":1,"agent":"claude","status":"%s"}]' "$(cat "$HOME/status" 2>
     // Nothing runs as the agent user before the machine is signed in and the code is gone.
     assert!(data.join("loomfox/machine/token").exists(), "signed in before the host started");
     assert!(!dir.path().join("etc/enroll_code").exists(), "the used code is deleted before the host started");
-    assert!(home.join("loomfox").is_dir(), "the Loomfox folder is made for the host");
+    assert!(std::fs::symlink_metadata(home.join("loomfox")).unwrap().file_type().is_symlink(), "the planted link is left alone");
+    assert_eq!(std::fs::metadata(&guarded).unwrap().permissions().mode() & 0o777, 0o640, "its target is unchanged");
+    assert_eq!(std::fs::read_to_string(&guarded).unwrap(), "keep");
     let beats = || paths.lock().unwrap().iter().filter(|p| *p == "/v1/cloud/computer/heartbeat").count();
     // Idle: the agent asks, and sends nothing.
     wait_for("a look at the sessions", Duration::from_secs(10), || home.join("list-env.txt").exists());
@@ -138,4 +147,64 @@ printf '[{"session":1,"agent":"claude","status":"%s"}]' "$(cat "$HOME/status" 2>
     agent.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
     assert!(stderr.contains("enrolled as Cloud computer c-9"), "{stderr}");
     assert!(!stderr.contains(&code()) && !stderr.contains(&token()), "{stderr}");
+}
+
+/// `agent list` that never finishes: it leaves a sleeper holding its output open (and floods
+/// first). The agent gives up on it, keeps going, and still stops promptly.
+#[test]
+fn a_session_list_that_never_ends_doesnt_hang_the_agent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+    std::thread::spawn(move || {
+        for request in server.incoming_requests() {
+            let answer = json!({ "token": token(), "computer_id": "c-9" });
+            let _ = request.respond(tiny_http::Response::from_string(answer.to_string()));
+        }
+    });
+    let stub = dir.path().join("loomfox");
+    std::fs::write(
+        &stub,
+        r#"#!/bin/sh
+if [ "$1" = session-host ]; then
+  trap 'exit 0' TERM
+  while :; do sleep 1; done
+fi
+echo list >> "$HOME/lists.txt"
+head -c 300000 /dev/zero | tr '\0' a
+sleep 1000 &
+sleep 1000
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let data = dir.path().join("data");
+    let mut agent = Command::new(env!("CARGO_BIN_EXE_loomfox-machine"))
+        .env("LOOMFOX_API_URL", &url)
+        .env("LOOMFOX_ENROLL_CODE_FILE", dir.path().join("etc/enroll_code"))
+        .env("LOOMFOX_ENROLL_CODE", code())
+        .env("LOOMFOX_DATA_DIR", &data)
+        .env("LOOMFOX_BIN", &stub)
+        .env("LOOMFOX_HEARTBEAT_SECS", "1")
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let lists = data.join("home/lists.txt");
+    // A first list hangs; within its limit (10 s) the agent gives up and asks again.
+    wait_for("a second look at the sessions", Duration::from_secs(25), || {
+        std::fs::read_to_string(&lists).is_ok_and(|text| text.lines().count() >= 2)
+    });
+    // SAFETY: a signal to our own child.
+    unsafe { libc::kill(agent.id() as libc::pid_t, libc::SIGTERM) };
+    let until = Instant::now() + Duration::from_secs(25);
+    loop {
+        if let Some(status) = agent.try_wait().unwrap() {
+            assert!(status.success(), "{status}");
+            break;
+        }
+        assert!(Instant::now() < until, "the agent didn't stop");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
