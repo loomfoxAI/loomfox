@@ -1,0 +1,170 @@
+//! Tasks a bot's DM answer proposed, for the phone: shown under the answer, made with Make,
+//! started one by one with Start. The same ledger the Mac's chat card keeps
+//! ([`chat_actions::ledger_dir`], in Loomfox's own state folder), so a press on either is seen
+//! on both, and the same checks before a start.
+
+use loomfox_core::Company;
+use loomfox_core::chat_actions::{self, Acted, Action, Ledger, Made, Roster, TaskAsk};
+use loomfox_core::task::TaskStatus;
+use loomfox_core::workflow_chat::Turn;
+use loomfox_link::view::{ProposalView, ProposedTask};
+
+/// The ledger of your DM with bot `fox`.
+pub fn ledger(company: &Company, fox: &str) -> (Option<std::path::PathBuf>, Ledger) {
+    let dir = chat_actions::ledger_dir(&company.path, &format!("dm-{fox}"));
+    let ledger = dir.as_deref().map(Ledger::read).unwrap_or_default();
+    (dir, ledger)
+}
+
+/// What answer `turn` came to: kept with it, or in the ledger by its time.
+pub fn acted(turn: &Turn, ledger: &Ledger) -> Option<Acted> {
+    turn.acted.clone().or_else(|| ledger.acted.get(&turn.ts).cloned())
+}
+
+/// The proposal card for answer `turn`, if it proposed or made tasks.
+pub fn proposal(company: &Company, turn: &Turn, ledger: &Ledger) -> Option<ProposalView> {
+    let acted = acted(turn, ledger)?;
+    let foxes = company.foxes();
+    let name = |id: &str| foxes.iter().find(|fox| fox.id == id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string());
+    let made = ledger.made_for(&turn.ts, &acted);
+    if !made.is_empty() {
+        let live: Vec<loomfox_core::dispatch::Run> = loomfox_core::dispatch::list(company).into_iter().filter(|run| run.ended.is_none()).collect();
+        let tasks = made
+            .iter()
+            .map(|made| {
+                let (title, brief) = ledger.shown(made);
+                let hidden = hides(&title, &brief);
+                let (line, can_start) = standing(company, made, ledger, &live);
+                ProposedTask { id: made.id.clone(), title, assignee: made.assignee.clone(), assignee_name: name(&made.assignee), project: made.project.clone(), line, can_start: can_start && !hidden, hidden }
+            })
+            .collect();
+        return Some(ProposalView { tasks, made: true, error: None });
+    }
+    if acted.proposed.is_empty() {
+        return acted.error.map(|error| ProposalView { error: Some(error), ..ProposalView::default() });
+    }
+    let tasks = acted
+        .proposed
+        .iter()
+        .map(|ask| ProposedTask { id: None, title: ask.title.clone(), assignee: ask.assignee.clone(), assignee_name: name(&ask.assignee), project: ask.project.clone(), line: String::new(), can_start: false, hidden: hides(&ask.title, &ask.brief) })
+        .collect();
+    Some(ProposalView { tasks, made: false, error: acted.error })
+}
+
+/// Said when a task's text holds characters that don't print as themselves.
+const HIDDEN: &str = "A task here has characters that don't show as themselves. Look at it on your computer and act there.";
+
+/// Whether a task's title or brief holds characters that don't print as themselves, which
+/// could hide words the bot would act on: the phone neither makes nor starts it.
+fn hides(title: &str, brief: &str) -> bool {
+    loomfox_link::visible::hides_anything(title) || loomfox_link::visible::hides_anything(brief)
+}
+
+/// Where a made task stands, and whether it may start now: as the Mac's card says it.
+fn standing(company: &Company, made: &Made, ledger: &Ledger, live: &[loomfox_core::dispatch::Run]) -> (String, bool) {
+    let Some(id) = &made.id else {
+        return (format!("Not made: {}", made.error.clone().unwrap_or_default()), false);
+    };
+    let task = view_task(company, made);
+    let status = task.as_ref().map(|task| task.status);
+    let running = live.iter().any(|run| run.task.as_deref() == Some(id.as_str()));
+    // It waits while a task it waits for isn't done.
+    let blocked = made.waits_for.iter().any(|dep| crate::view::find_task(company, dep).is_none_or(|(_, dep)| dep.status != TaskStatus::Done));
+    let start = ledger.starts.get(id);
+    let held = matches!(start, Some(Err(why)) if why.contains(loomfox_host::summon::HELD));
+    let line = match (status, start) {
+        (Some(TaskStatus::Review), _) => "In review".to_string(),
+        (Some(TaskStatus::Done), _) => "Done".to_string(),
+        (Some(TaskStatus::Discarded), _) => "Discarded".to_string(),
+        _ if running => "Doing".to_string(),
+        (_, Some(Err(_))) if held => "Doing · waits for folder access on your Mac".to_string(),
+        (Some(TaskStatus::Doing), _) | (None, Some(Ok(_))) => "Doing".to_string(),
+        (_, Some(Err(why))) => format!("Didn't start: {}", why.trim_end_matches('.')),
+        _ if blocked => format!("Waits for {}", made.waits_for.join(", ")),
+        _ => "In To do".to_string(),
+    };
+    let todo = status.is_none_or(|status| status == TaskStatus::Todo);
+    let starting = made.to_start && start.is_none();
+    let can_start = !running && !held && todo && !blocked && !starting && !matches!((status, start), (None, Some(Ok(_))));
+    (line, can_start)
+}
+
+/// The task a made row names, as the board has it now.
+fn view_task(company: &Company, made: &Made) -> Option<loomfox_core::task::Task> {
+    let id = made.id.as_deref()?;
+    let project = company.projects().into_iter().find(|project| project.id == made.project)?;
+    loomfox_core::task::get(&project, &[], id).ok()
+}
+
+/// Makes the tasks answer `turn` of bot `fox` proposed, checked again against the company as it
+/// is now. Nothing starts.
+pub fn make(company: &Company, fox: &str, turn: &str) -> Result<(), String> {
+    let (dir, ledger) = ledger(company, fox);
+    let dir = dir.ok_or("Loomfox has no state folder here.")?;
+    let answer = loomfox_core::workflow_chat::turns(&company.path, fox).into_iter().find(|each| each.ts == turn && !each.yours()).ok_or("That answer is gone.")?;
+    let acted = acted(&answer, &ledger).ok_or("That answer proposed nothing.")?;
+    if !ledger.made_for(turn, &acted).is_empty() {
+        return Err("Those tasks are made already.".into());
+    }
+    if acted.proposed.is_empty() {
+        return Err("That answer proposed nothing.".into());
+    }
+    if acted.proposed.iter().any(|ask| hides(&ask.title, &ask.brief)) {
+        return Err(HIDDEN.into());
+    }
+    let json = serde_json::json!({ "tasks": acted.proposed.iter().map(|ask: &TaskAsk| serde_json::json!({
+        "title": ask.title, "brief": ask.brief, "assignee": ask.assignee, "project": ask.project, "waits_for": ask.waits_for,
+    })).collect::<Vec<_>>() });
+    let Some(Action::Tasks { tasks }) = chat_actions::parse(&json.to_string(), &Roster::of(company, fox))?.into_iter().next() else {
+        return Err("Those tasks can't be made here any more.".into());
+    };
+    let made = chat_actions::make_tasks(company, fox, &tasks, false);
+    chat_actions::record_made(&dir, turn, &made)
+}
+
+/// Made task `id` from bot `fox`'s DM, if it may still start as its card shows it: there, still
+/// for the same bot, in this company's project, that bot hired and unpaused, and its title and
+/// brief unchanged.
+/// A changed task's live text is kept in the ledger at `dir`: the card shows it next.
+pub fn check(company: &Company, dir: &std::path::Path, ledger: &Ledger, fox: &str, id: &str) -> Result<(Made, loomfox_core::Project, loomfox_core::task::Task), String> {
+    let gone = || "That task is gone.".to_string();
+    let turns = loomfox_core::workflow_chat::turns(&company.path, fox);
+    let made = turns
+        .iter()
+        .filter_map(|turn| acted(turn, ledger).map(|acted| ledger.made_for(&turn.ts, &acted).to_vec()))
+        .flatten()
+        .find(|made| made.id.as_deref() == Some(id))
+        .ok_or_else(gone)?;
+    let roster = Roster::of(company, &made.assignee);
+    if !roster.projects.iter().any(|project| project == &made.project) {
+        return Err(gone());
+    }
+    match roster.bots.iter().find(|bot| bot.id == made.assignee) {
+        Some(bot) if bot.available => {},
+        Some(bot) => return Err(format!("{} is paused.", bot.name)),
+        None => return Err(gone()),
+    }
+    let project = company.projects().into_iter().find(|project| project.id == made.project).ok_or_else(gone)?;
+    let task = loomfox_core::task::get(&project, &[], id)?;
+    if task.fox.as_deref() != Some(made.assignee.as_str()) {
+        return Err("That task is someone else's now.".into());
+    }
+    let (title, brief) = ledger.shown(&made);
+    if hides(&title, &brief) || hides(&task.title, &task.body) {
+        return Err(HIDDEN.into());
+    }
+    match ledger.starts.get(id) {
+        Some(Err(why)) if why.contains(loomfox_host::summon::HELD) => return Err("It starts once you allow its folder on your Mac.".into()),
+        Some(Ok(_)) => return Err("That task has started already.".into()),
+        _ => {},
+    }
+    if task.status != TaskStatus::Todo {
+        return Err("That task isn't in To do any more.".into());
+    }
+    let shown = ledger.shown(&made);
+    if (task.title.trim(), task.body.trim()) != (shown.0.trim(), shown.1.trim()) {
+        chat_actions::record_live(dir, id, &task.title, &task.body)?;
+        return Err("The task changed since. Look at it again, then press Start.".into());
+    }
+    Ok((made, project, task))
+}

@@ -21,6 +21,7 @@ mod camera;
 #[cfg(target_os = "ios")]
 mod keep;
 #[cfg(target_os = "ios")]
+mod chats;
 mod home;
 #[cfg(target_os = "ios")]
 mod needs;

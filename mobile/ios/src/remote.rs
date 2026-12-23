@@ -64,6 +64,10 @@ pub struct Decision {
 
 pub struct Hub {
     pub computers: Vec<Computer>,
+    /// The company Chats and Tasks show: its computer's key and the company's key.
+    pub place: Option<(String, String)>,
+    /// When you last read each channel and DM ([`read_key`]).
+    marks: HashMap<String, u64>,
     keys: Option<Keys>,
     decided: HashMap<String, Decision>,
     portraits: HashMap<(String, String), Option<Arc<Image>>>,
@@ -107,7 +111,7 @@ impl Hub {
                 cx.background_executor().timer(POLL).await;
             }
         });
-        Self { computers: keep::computers().into_iter().map(Computer::new).collect(), keys, decided: HashMap::new(), portraits: HashMap::new(), _poll: poll }
+        Self { computers: keep::computers().into_iter().map(Computer::new).collect(), place: keep::place(), marks: keep::read_marks(), keys, decided: HashMap::new(), portraits: HashMap::new(), _poll: poll }
     }
 
     fn poll(&mut self, round: u32, cx: &mut Context<Self>) -> Vec<Task<()>> {
@@ -164,6 +168,55 @@ impl Hub {
             }));
         }
         asks
+    }
+
+    /// Every company on every computer, with its computer's key.
+    pub fn companies(&self) -> Vec<(String, CompanyView)> {
+        self.computers.iter().flat_map(|computer| computer.companies.iter().map(|company| (computer.paired.key.clone(), company.clone()))).collect()
+    }
+
+    /// The company Chats and Tasks show: the one picked, else the first there is.
+    pub fn current(&self) -> Option<(String, CompanyView)> {
+        let all = self.companies();
+        self.place
+            .as_ref()
+            .and_then(|(computer, key)| all.iter().find(|(at, company)| at == computer && &company.key == key).cloned())
+            .or_else(|| all.into_iter().next())
+    }
+
+    pub fn pick(&mut self, computer: &str, company: &str, cx: &mut Context<Self>) {
+        self.place = Some((computer.to_string(), company.to_string()));
+        keep::set_place(computer, company);
+        cx.notify();
+    }
+
+    /// How many of `arrivals` came after you last read `key`. Seen for the first time, it
+    /// counts as read up to now, so a fresh phone doesn't light up with old messages.
+    pub fn unread(&mut self, key: &str, arrivals: &[u64]) -> usize {
+        let mark = *self.marks.entry(key.to_string()).or_insert_with(|| arrivals.iter().copied().max().unwrap_or(0));
+        arrivals.iter().filter(|at| **at > mark).count()
+    }
+
+    /// Whether you set the proposal `key` aside (Not now).
+    pub fn is_aside(&self, key: &str) -> bool {
+        self.marks.contains_key(key)
+    }
+
+    /// Not now on a proposal: it stays in the conversation, without its card.
+    pub fn set_aside(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.marks.insert(key.to_string(), crate::style::now());
+        keep::set_read_marks(&self.marks);
+        cx.notify();
+    }
+
+    /// You read `key` up to its newest arrival.
+    pub fn mark_read(&mut self, key: &str, arrivals: &[u64], cx: &mut Context<Self>) {
+        let newest = arrivals.iter().copied().max().unwrap_or(0).max(crate::style::now());
+        if self.marks.get(key).is_none_or(|mark| *mark < newest) {
+            self.marks.insert(key.to_string(), newest);
+            keep::set_read_marks(&self.marks);
+            cx.notify();
+        }
     }
 
     pub fn computer(&self, key: &str) -> Option<&Computer> {
@@ -283,6 +336,11 @@ impl Hub {
             Ok(())
         })
     }
+}
+
+/// The key a channel's or DM's last read is kept under.
+pub fn read_key(computer: &str, company: &str, what: &str) -> String {
+    format!("{computer}|{company}|{what}")
 }
 
 /// Why a request got no answer.

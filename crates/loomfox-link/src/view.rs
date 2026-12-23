@@ -291,6 +291,43 @@ pub struct TurnView {
     /// Short answers the bot offers, shown as quick replies. Since 2.
     #[serde(default)]
     pub questions: Vec<String>,
+    /// The tasks this answer proposed, or the ones made from it. Since 3.
+    #[serde(default)]
+    pub proposal: Option<ProposalView>,
+}
+
+/// What a bot's DM answer proposed: tasks you make with `make_tasks` (nothing starts), then
+/// start one by one with `start_task`. Since 3.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalView {
+    pub tasks: Vec<ProposedTask>,
+    /// The tasks are made: each has its id, and Start where it may start.
+    pub made: bool,
+    /// Why the answer's proposal was refused.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// One task in a proposal.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposedTask {
+    /// Its id (OPN-7), once made.
+    pub id: Option<String>,
+    pub title: String,
+    /// The bot it is for: id and name.
+    pub assignee: String,
+    pub assignee_name: String,
+    pub project: String,
+    /// Where it stands once made: `To do`, `Doing`, `In review`, `Done`, `Waits for OPN-7`,
+    /// or why it wasn't made or didn't start.
+    pub line: String,
+    /// It may start now.
+    pub can_start: bool,
+    /// Its title or brief holds characters that don't print as themselves
+    /// ([`crate::visible::hides_anything`]): a phone shows the title with their codes and offers
+    /// neither Make nor Start, which then happen on the computer. Missing reads as true.
+    #[serde(default = "yes")]
+    pub hidden: bool,
 }
 
 /// A task, read only.

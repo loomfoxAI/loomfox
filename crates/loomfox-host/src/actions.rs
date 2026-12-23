@@ -322,20 +322,28 @@ pub fn post(env: &impl Env, company: &Company, name: &str, text: &str, thread: O
 /// its open DM session told) to answer it with its own tools ([`summon::dm_wake`]). It replies
 /// with `loomfox dm reply`, into the same conversation. Words only.
 pub fn dm(env: &impl Env, company: &Company, fox: &str, text: &str) -> Result<summon::DmStart, String> {
+    dm_kept(env, company, fox, text)?
+}
+
+/// [`dm`], telling apart a message not kept (the outer error) from one kept whose bot didn't
+/// start (the inner error): the message is in the DM either way then.
+pub fn dm_kept(env: &impl Env, company: &Company, fox: &str, text: &str) -> Result<Result<summon::DmStart, String>, String> {
     use loomfox_core::workflow_chat;
     let bot = company.foxes().into_iter().find(|each| each.id == fox).ok_or("That bot isn't in the company.")?;
     let mine = workflow_chat::yours(text, &[])?;
-    workflow_chat::keep(&company.path, fox, &mine)?;
-    let turns = workflow_chat::turns(&company.path, fox);
-    let actions = loomfox_core::chat_actions::section_for(&company.path, fox);
-    let prompt = workflow_chat::work_prompt(&company.name, &bot.name, &turns, &actions);
-    let follow_up = workflow_chat::follow_up(&turns);
-    let message = loomfox_core::turn::message_key(&turns);
-    let globe = loomfox_core::worker::globe_of(&company.path).unwrap_or_default();
-    let spec = summon::agent_for(&globe, company, fox)?;
-    let claude_json = env.claude_json().unwrap_or_default();
-    let host = env.host()?;
-    summon::dm_wake(&host, company, fox, prompt, follow_up, message, spec, &claude_json, None)
+    workflow_chat::keep(&company.path, &bot.id, &mine)?;
+    Ok((|| {
+        let turns = workflow_chat::turns(&company.path, &bot.id);
+        let actions = loomfox_core::chat_actions::section_for(&company.path, &bot.id);
+        let prompt = workflow_chat::work_prompt(&company.name, &bot.name, &turns, &actions);
+        let follow_up = workflow_chat::follow_up(&turns);
+        let message = loomfox_core::turn::message_key(&turns);
+        let globe = loomfox_core::worker::globe_of(&company.path).unwrap_or_default();
+        let spec = summon::agent_for(&globe, company, &bot.id)?;
+        let claude_json = env.claude_json().unwrap_or_default();
+        let host = env.host()?;
+        summon::dm_wake(&host, company, &bot.id, prompt, follow_up, message, spec, &claude_json, None)
+    })())
 }
 
 #[cfg(test)]

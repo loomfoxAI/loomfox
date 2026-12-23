@@ -228,6 +228,19 @@ fn build(root: &Path) {
             workflow_chat::keep(&oc, bot, &turn).unwrap();
         }
     }
+    // Mira proposes two tasks; Make on the phone makes them, then Start starts them.
+    workflow_chat::keep(&oc, "mira", &Turn { ts: ago(8), by: GOD.into(), text: "Good. Next, sort out the CLA list so we know which repos we can send PRs to.".into(), ..Turn::default() }).unwrap();
+    let ask = |title: &str, bot: &str| loomfox_core::chat_actions::TaskAsk { title: title.into(), assignee: bot.into(), project: forge.id.clone(), ..Default::default() };
+    let proposed = loomfox_core::chat_actions::Acted {
+        proposed: vec![ask("Check CLA status for the 10 shortlisted repos", "mira"), ask("Draft a note for repos that need a CLA signed", "nadia")],
+        ..Default::default()
+    };
+    let answer = Turn { ts: ago(7), by: "mira".into(), text: "That’s two jobs. I’d make these tasks in Opensource contribution:".into(), acted: Some(proposed), ..Turn::default() };
+    workflow_chat::keep(&oc, "mira", &answer).unwrap();
+    // Reed proposes one, for Edit and Not now.
+    let proposed = loomfox_core::chat_actions::Acted { proposed: vec![ask("Review the contributor guide", "reed")], ..Default::default() };
+    let answer = Turn { ts: ago(80), by: "reed".into(), text: "I can turn the guide review into a task for me.".into(), acted: Some(proposed), ..Turn::default() };
+    workflow_chat::keep(&oc, "reed", &answer).unwrap();
 
     // A command request on the checklist task, and a folder request in Kitsune Studio.
     approval::ask_command(&oc, &approval::NewCommandAsk {

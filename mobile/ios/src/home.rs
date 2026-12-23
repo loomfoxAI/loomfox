@@ -3,7 +3,10 @@
 
 use gpui::{AnyElement, App, Context, Entity, EventEmitter, FontWeight, Render, Subscription, Window, div, prelude::*, px, rgb};
 
+use crate::chats::ChatsPage;
 use crate::icons::{self, icon};
+use crate::ios::sheet::{Detent, Sheet};
+use crate::ios::tab_bar::{Tab, TabBar};
 use crate::ios::alert::{Alert, AlertRole};
 use crate::ios::nav_stack::{NavPage, NavStack};
 use crate::ios::switch::Switch;
@@ -12,17 +15,68 @@ use crate::remote::{Hub, Reach};
 use crate::style::{self, ATTENTION, BAD, CARD_EDGE, DONE, FAINT, LINK, PAGE, TEXT, color};
 use crate::{alerts, keep};
 
+/// A company's square: its initials, ringed in orange when it is the one shown.
+fn company_tile(name: &str, size: f32, on: bool) -> gpui::Div {
+    let initials: String = name.split_whitespace().filter_map(|word| word.chars().next()).take(2).collect::<String>().to_uppercase();
+    div()
+        .flex_none()
+        .size(px(size))
+        .rounded(px(size / 4.0))
+        .bg(rgb(0x141416))
+        .border(px(if on { 1.5 } else { 1.0 }))
+        .border_color(rgb(if on { ATTENTION } else { 0x303032 }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(size * 0.375))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(TEXT))
+        .child(initials)
+}
+
+/// The bar's company switch: the company shown, and a chevron.
+fn company_button(name: &str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id("switch-company")
+        .h(px(44.0))
+        .max_w(px(260.0))
+        .pl(px(10.0))
+        .pr(px(12.0))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .rounded_full()
+        .bg(rgb(style::BUTTON))
+        .cursor_pointer()
+        .text_size(px(14.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(TEXT))
+        .child(company_tile(name, 24.0, true))
+        .child(div().min_w_0().truncate().child(name.to_string()))
+        .child(icon(icons::CHEVRON_DOWN).size(px(14.0)).text_color(rgb(style::MUTED)))
+}
+
 /// This phone signed out of every computer: back to pairing.
 pub struct SignedOut;
+
+/// The tabs, in the bar's order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tabbed {
+    Needs,
+    Chats,
+}
 
 pub struct Home {
     hub: Entity<Hub>,
     needs: Entity<NavStack>,
+    chats: Entity<NavStack>,
+    tab: Tabbed,
+    switching: bool,
     settings: bool,
     confirm_sign_out: bool,
     alerts_on: bool,
     error: Option<String>,
-    _observe: Subscription,
+    _observe: Vec<Subscription>,
 }
 
 impl EventEmitter<SignedOut> for Home {}
@@ -57,8 +111,137 @@ impl Home {
             )
             .tint(color(LINK))
         });
-        let observe = cx.observe(&hub, |_, _, cx| cx.notify());
-        Self { hub, needs, settings: false, confirm_sign_out: false, alerts_on: keep::alerts_on(), error: None, _observe: observe }
+        let chats = Self::chats_stack(hub.clone(), cx);
+        // The tab bar hides while a page is pushed on the tab shown.
+        let observe = vec![cx.observe(&hub, |_, _, cx| cx.notify()), cx.observe(&needs, |_, _, cx| cx.notify()), cx.observe(&chats, |_, _, cx| cx.notify())];
+        Self { hub, needs, chats, tab: Tabbed::Needs, switching: false, settings: false, confirm_sign_out: false, alerts_on: keep::alerts_on(), error: None, _observe: observe }
+    }
+
+    /// Chats: the company switch on the left, Settings on the right.
+    fn chats_stack(hub: Entity<Hub>, cx: &mut Context<Self>) -> Entity<NavStack> {
+        let home = cx.entity().downgrade();
+        cx.new(|cx| {
+            let stack = cx.entity().downgrade();
+            let page = cx.new(|cx| ChatsPage::new(hub.clone(), stack, cx));
+            let (switch_home, gear_home) = (home.clone(), home);
+            NavStack::new(
+                NavPage::new("Chats", page)
+                    .large_title(true)
+                    .leading(move |_, cx| {
+                        let home = switch_home.clone();
+                        let current = home.upgrade().and_then(|home| home.read(cx).hub.read(cx).current());
+                        let name = current.map(|(_, company)| company.name).unwrap_or_default();
+                        company_button(&name)
+                            .on_click(move |_, _, cx| {
+                                home.update(cx, |home, cx| {
+                                    home.switching = true;
+                                    cx.notify();
+                                })
+                                .ok();
+                            })
+                            .into_any_element()
+                    })
+                    .trailing(move |_, _| {
+                        let home = gear_home.clone();
+                        style::bar_button("settings", icons::SETTINGS)
+                            .on_click(move |_, _, cx| {
+                                home.update(cx, |home, cx| {
+                                    home.settings = true;
+                                    cx.notify();
+                                })
+                                .ok();
+                            })
+                            .into_any_element()
+                    }),
+            )
+            .tint(color(LINK))
+        })
+    }
+
+    /// The company sheet (`v1-company-switch`): every company on every computer, with what
+    /// waits on you in each.
+    fn company_sheet(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let hub = self.hub.read(cx);
+        let current = hub.current().map(|(computer, company)| (computer, company.key));
+        let several = hub.computers.len() > 1;
+        let needs = hub.needs();
+        let mut group = style::group();
+        for (ix, (computer, company)) in hub.companies().into_iter().enumerate() {
+            let on = current.as_ref().is_some_and(|(at, key)| *at == computer && *key == company.key);
+            let waiting = needs.iter().filter(|(at, need)| *at == computer && need.company() == company.key && hub.decided(at, need).is_none()).count();
+            let where_ = several.then(|| hub.computer(&computer).map(|each| each.paired.name.clone())).flatten();
+            let (pick_computer, pick_company) = (computer.clone(), company.key.clone());
+            group = group.child(
+                div()
+                    .id(format!("company-{ix}"))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .min_h(px(56.0))
+                    .px(px(14.0))
+                    .cursor_pointer()
+                    .when(ix > 0, |this| this.border_t_1().border_color(rgb(CARD_EDGE)))
+                    .child(company_tile(&company.name, 32.0, on))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().text_size(px(16.0)).child(company.name.clone()))
+                            .children(where_.map(|name| div().text_size(px(13.0)).text_color(rgb(FAINT)).child(name))),
+                    )
+                    .when(waiting > 0, |this| this.child(crate::chats::badge(waiting)))
+                    .child(div().w(px(18.0)).flex().when(on, |this| this.child(icon(icons::CHECK).size(px(18.0)).text_color(rgb(ATTENTION)))))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.hub.update(cx, |hub, cx| hub.pick(&pick_computer, &pick_company, cx));
+                        this.chats.update(cx, |stack, cx| stack.pop_to_root(cx));
+                        this.switching = false;
+                        cx.notify();
+                    })),
+            );
+        }
+        let home = cx.entity().downgrade();
+        let close = home.clone();
+        Sheet::new("companies", self.switching)
+            .detents([Detent::Medium, Detent::Large])
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .text_color(rgb(TEXT))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .pl(px(16.0))
+                            .pr(px(8.0))
+                            .pt(px(8.0))
+                            .pb(px(6.0))
+                            .child(div().flex_1().text_size(px(20.0)).font_weight(FontWeight::BOLD).child("Companies"))
+                            .child(style::bar_button("close-companies", icons::X).on_click(move |_, _, cx| {
+                                close
+                                    .update(cx, |home, cx| {
+                                        home.switching = false;
+                                        cx.notify();
+                                    })
+                                    .ok();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .px(px(16.0))
+                            .pt(px(4.0))
+                            .child(group)
+                            .child(div().px(px(4.0)).pt(px(8.0)).text_size(px(13.0)).line_height(px(18.0)).text_color(rgb(FAINT)).child("Chats and Tasks show the company you pick. Needs you always shows all of them.")),
+                    ),
+            )
+            .on_dismiss(move |_, cx| {
+                home.update(cx, |home, cx| {
+                    home.switching = false;
+                    cx.notify();
+                })
+                .ok();
+            })
+            .into_any_element()
     }
 
     fn sign_out(&mut self, cx: &mut Context<Self>) {
@@ -195,13 +378,51 @@ impl Render for Home {
         let home = cx.entity().downgrade();
         let settings = self.settings.then(|| self.settings_page(window, cx));
         let confirm = self.confirm_sign_out;
+        let shown = match self.tab {
+            Tabbed::Needs => self.needs.clone(),
+            Tabbed::Chats => self.chats.clone(),
+        };
+        // A pushed page (a need, a conversation) has the whole screen, as in Messages.
+        let at_root = shown.read(cx).depth() <= 1;
+        let hub = self.hub.read(cx);
+        let waiting = hub.needs().iter().filter(|(key, need)| hub.decided(key, need).is_none()).count();
+        let needs_tab = Tab::new(icons::INBOX, "Needs you");
+        let needs_tab = if waiting > 0 { needs_tab.badge(waiting.to_string()) } else { needs_tab };
+        let tab_home = cx.entity().downgrade();
+        let tabs = TabBar::new("tabs")
+            .tab(needs_tab)
+            .tab(Tab::new(icons::MESSAGE_CIRCLE, "Chats"))
+            .selected(match self.tab {
+                Tabbed::Needs => 0,
+                Tabbed::Chats => 1,
+            })
+            .tint(color(ATTENTION))
+            .on_select(move |ix, _, cx| {
+                tab_home
+                    .update(cx, |home, cx| {
+                        let tab = if *ix == 0 { Tabbed::Needs } else { Tabbed::Chats };
+                        // The tab you're on again: back to its first page.
+                        if tab == home.tab {
+                            let stack = if tab == Tabbed::Needs { home.needs.clone() } else { home.chats.clone() };
+                            stack.update(cx, |stack, cx| stack.pop_to_root(cx));
+                        }
+                        home.tab = tab;
+                        cx.notify();
+                    })
+                    .ok();
+            });
+        let sheet = self.company_sheet(cx);
         div()
             .size_full()
             .relative()
             .bg(rgb(PAGE))
             .text_color(rgb(TEXT))
             .font_family("Inter")
-            .child(self.needs.clone())
+            .flex()
+            .flex_col()
+            .child(div().flex_1().min_h_0().relative().child(shown))
+            .when(at_root, |this| this.child(tabs))
+            .child(sheet)
             .children(settings)
             .child(
                 Alert::new("sign-out-alert", confirm, "Sign out this phone?")
