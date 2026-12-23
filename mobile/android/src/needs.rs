@@ -13,7 +13,7 @@ use crate::icons::{
 };
 use crate::style::{self, BAD, CARD, CARD_EDGE, DIM, FIELD_EDGE, LINE, MUTED, OK, ON_ORANGE, ORANGE, PAGE, RAISED, SOFT, TEXT, color};
 use crate::touch::safe_area;
-use crate::view::{NeedView, Step};
+use crate::view::{self, NeedView, Step};
 use crate::when;
 
 impl Root {
@@ -379,11 +379,11 @@ impl Root {
                     },
                 };
             },
-            NeedView::Message { from, subject, body: text, choices, company, id, .. } => {
+            NeedView::Message { from, subject, body: text, choices, company, id, channel, thread, .. } => {
                 body = body.child(heading(subject)).child(div().text_size(px(15.5)).line_height(px(22.)).text_color(color(SOFT)).child(text.clone()));
                 if answered.is_none() {
                     for (ix, choice) in choices.iter().enumerate() {
-                        let request = Request::Reply { company: company.clone(), mail: id.clone(), text: choice.clone() };
+                        let request = view::answer_request(company, id, channel, thread, choice.clone());
                         let need_c = need.clone();
                         body = body.child(
                             div()
@@ -418,7 +418,7 @@ impl Root {
                     None => {
                         let text = reply.as_ref().map(|reply| reply.read(cx).text().to_string()).unwrap_or_default();
                         let ready = !text.trim().is_empty() && !busy;
-                        let (company, id, need_s, reply_s) = (company.clone(), id.clone(), need.clone(), reply.clone());
+                        let (company, id, channel, thread, need_s, reply_s) = (company.clone(), id.clone(), channel.clone(), thread.clone(), need.clone(), reply.clone());
                         let send = cx.listener(move |this, _, window, cx| {
                             let Some(input) = reply_s.as_ref() else { return };
                             let text = input.read(cx).text().trim().to_string();
@@ -426,7 +426,7 @@ impl Root {
                                 return;
                             }
                             input.update(cx, |input, cx| input.set_text("", window, cx));
-                            this.answer(computer, need_s.clone(), Request::Reply { company: company.clone(), mail: id.clone(), text }, "answered", cx);
+                            this.answer(computer, need_s.clone(), view::answer_request(&company, &id, &channel, &thread, text), "answered", cx);
                         });
                         vec![
                             div()

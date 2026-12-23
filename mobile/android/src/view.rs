@@ -91,6 +91,11 @@ pub enum NeedView {
         agent: String,
         #[serde(default)]
         choices: Vec<String>,
+        /// A bot calling you in a channel (revision 2): the channel, and the thread to answer in.
+        #[serde(default)]
+        channel: Option<String>,
+        #[serde(default)]
+        thread: Option<String>,
     },
     OnMac {
         company: String,
@@ -165,6 +170,16 @@ pub fn needs(value: Value) -> Vec<NeedView> {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Sent {
     pub line: String,
+}
+
+/// How an answer to a bot's message goes back: a call in a channel is answered in its thread
+/// there, as in the channel itself; anything else is a reply to the mail.
+pub fn answer_request(company: &str, mail: &str, channel: &Option<String>, thread: &Option<String>, text: String) -> loomfox_link::proto::Request {
+    use loomfox_link::proto::Request;
+    match channel {
+        Some(channel) => Request::Post { company: company.to_string(), channel: channel.clone(), text, thread: thread.clone() },
+        None => Request::Reply { company: company.to_string(), mail: mail.to_string(), text },
+    }
 }
 
 /// The bridge's words after a reply was sent, when the answer carries them.
