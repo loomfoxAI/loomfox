@@ -19,7 +19,7 @@ use crate::link::{Mac, Problem};
 use crate::pair::{Done, Pairing};
 use crate::style::{PAGE, TEXT, color};
 use crate::ui::input::{InputEvent, TextInput};
-use crate::view::{self, CompanyView, NeedView};
+use crate::view::{self, CompanyView, NeedExt, NeedView};
 use crate::{jvm, when};
 
 /// How often the screen on show is asked again.
@@ -105,6 +105,18 @@ pub struct Root {
     pub task_open: Option<(String, String)>,
     /// The open task in full, from a computer on revision 2: who made it, its bots and steps.
     pub task_detail: Option<loomfox_link::view::TaskDetail>,
+    /// The sheet that makes the open task's channel.
+    pub make: Option<crate::taskch::MakeSheet>,
+    /// The open channel's menu is up.
+    pub channel_menu: bool,
+    /// The archived channels page is open, and what it lists.
+    pub archived_open: bool,
+    pub archived: crate::taskch::ArchivedList,
+    /// The archived channel you asked to delete, waiting on the dialog.
+    pub delete_ask: Option<loomfox_link::view::ChannelView>,
+    /// A channel is being archived, kept or deleted, and what went wrong last.
+    pub channel_busy: bool,
+    pub channel_error: Option<String>,
     /// The company sheet is open.
     pub switching: bool,
     pub search: Entity<TextInput>,
@@ -155,6 +167,13 @@ impl Root {
             tasks: TaskList::default(),
             task_open: None,
             task_detail: None,
+            make: None,
+            channel_menu: false,
+            archived_open: false,
+            archived: Default::default(),
+            delete_ask: None,
+            channel_busy: false,
+            channel_error: None,
             switching: false,
             search,
             seen,
@@ -238,10 +257,14 @@ impl Root {
             })
             .detach();
         }
+        // An open conversation keeps moving whichever tab it was opened from.
+        if self.thread.is_some() || self.archived_open {
+            self.refresh_chats(cx);
+        }
         match self.tab {
-            Tab::Chats => self.refresh_chats(cx),
+            Tab::Chats if self.thread.is_none() && !self.archived_open => self.refresh_chats(cx),
             Tab::Tasks => self.refresh_tasks(cx),
-            Tab::Needs => {},
+            _ => {},
         }
     }
 
@@ -406,6 +429,18 @@ impl Root {
         let went = if self.switching {
             self.switching = false;
             true
+        } else if self.delete_ask.is_some() {
+            self.delete_ask = None;
+            true
+        } else if self.channel_menu {
+            self.channel_menu = false;
+            true
+        } else if self.make.is_some() {
+            self.make = None;
+            true
+        } else if self.archived_open && self.thread.is_none() {
+            self.archived_open = false;
+            true
         } else {
             self.opened.take().is_some() || self.thread.take().is_some() || self.task_open.take().is_some()
         };
@@ -460,6 +495,8 @@ impl Render for Root {
             self.need_page(window, cx).into_any_element()
         } else if self.thread.is_some() {
             self.thread_page(window, cx).into_any_element()
+        } else if self.archived_open {
+            self.archived_page(window, cx).into_any_element()
         } else if self.task_open.is_some() {
             self.task_page(window, cx).into_any_element()
         } else {

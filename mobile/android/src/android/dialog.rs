@@ -28,7 +28,7 @@ pub struct Dialog {
     icon: Option<&'static [u8]>,
     headline: Option<SharedString>,
     body: Option<SharedString>,
-    actions: Vec<(SharedString, Handler)>,
+    actions: Vec<(SharedString, Handler, bool)>,
     on_dismiss: Option<Handler>,
 }
 
@@ -55,7 +55,13 @@ impl Dialog {
 
     /// A text button at the bottom right. Add the safe choice (Cancel) first.
     pub fn action(mut self, label: impl Into<SharedString>, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        self.actions.push((label.into(), Rc::new(handler)));
+        self.actions.push((label.into(), Rc::new(handler), false));
+        self
+    }
+
+    /// A text button in the error colour, for a choice that erases something for good.
+    pub fn destructive_action(mut self, label: impl Into<SharedString>, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.actions.push((label.into(), Rc::new(handler), true));
         self
     }
 
@@ -135,8 +141,8 @@ impl RenderOnce for Dialog {
                     .flex()
                     .justify_end()
                     .gap(px(8.0))
-                    .children(self.actions.into_iter().enumerate().map(|(ix, (label, handler))| {
-                        text_button(("dialog-action", ix), label, c.primary, move |window, cx| handler(window, cx))
+                    .children(self.actions.into_iter().enumerate().map(|(ix, (label, handler, destructive))| {
+                        text_button(("dialog-action", ix), label, if destructive { c.error } else { c.primary }, move |window, cx| handler(window, cx))
                     })),
             );
 

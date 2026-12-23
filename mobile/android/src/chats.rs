@@ -14,7 +14,7 @@ use loomfox_link::proto::Request;
 use crate::android::bottom_sheet::BottomSheet;
 use crate::android::top_app_bar::TopAppBar;
 use crate::app::{Net, Root, problem_words, update_root};
-use crate::icons::{ARROW_UP, CHECK, CHEVRON_DOWN, CHEVRON_LEFT, LOADER_CIRCLE, SEARCH, icon};
+use crate::icons::{ARCHIVE, ARROW_UP, CHECK, CHEVRON_DOWN, CHEVRON_LEFT, CHEVRON_RIGHT, ELLIPSIS, LOADER_CIRCLE, SEARCH, icon};
 use crate::link::Problem;
 use crate::needs::{face, names, offline_state};
 use crate::style::{self, BAD, BUBBLE, BODY, CARD, CARD_EDGE, DIM, FIELD_EDGE, LINE, LINK, MUTED, ON_ORANGE, ORANGE, PAGE, RAISED, RUN, TEXT, color};
@@ -138,6 +138,9 @@ impl Root {
             self.thread = None;
             self.tasks = crate::tasks::TaskList::default();
             self.task_open = None;
+            self.task_detail = None;
+            self.archived = crate::taskch::ArchivedList::default();
+            self.archived_open = false;
             match self.tab {
                 crate::app::Tab::Tasks => self.refresh_tasks(cx),
                 _ => self.refresh_chats(cx),
@@ -182,6 +185,7 @@ impl Root {
             })
             .detach();
         }
+        self.refresh_archived(cx);
         self.refresh_thread(cx);
     }
 
@@ -442,6 +446,29 @@ impl Root {
             if !dms.is_empty() {
                 list = list.child(group_heading("Direct messages")).child(separated(dms));
             }
+            // Archived channels, read only, under everything else.
+            if !self.archived.items.is_empty() && query.is_empty() {
+                list = list.child(
+                    div()
+                        .id("archived")
+                        .mt(px(16.))
+                        .min_h(px(52.))
+                        .px(px(16.))
+                        .flex()
+                        .items_center()
+                        .gap(px(14.))
+                        .active(|s| s.bg(color(RAISED)))
+                        .child(icon(ARCHIVE).size(px(20.)).text_color(color(DIM)))
+                        .child(div().flex_1().text_size(px(16.)).text_color(color(TEXT)).child("Archived"))
+                        .child(div().text_size(px(15.)).text_color(color(DIM)).child(self.archived.items.len().to_string()))
+                        .child(icon(CHEVRON_RIGHT).size(px(16.)).text_color(color(DIM)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.archived_open = true;
+                            this.refresh_archived(cx);
+                            cx.notify();
+                        })),
+                );
+            }
             if self.chats.loaded && self.chats.channels.is_empty() && self.chats.bots.is_empty() {
                 list = list.child(div().pt(px(100.)).child(style::state(CHECK, MUTED, "No channels or bots yet", "Hire a bot or make a channel in Loomfox on your computer, and it shows up here.")));
             }
@@ -523,9 +550,13 @@ impl Root {
         let Some(thread) = self.thread.as_ref() else { return div() };
         let conv = thread.conv.clone();
         let channel = match &conv {
-            Conv::Channel(name) => self.chats.channels.iter().find(|channel| channel.name == *name).cloned(),
+            Conv::Channel(name) => self.thread_channel(name),
             Conv::Dm { .. } => None,
         };
+        let archived = channel.as_ref().is_some_and(|channel| channel.archived.is_some());
+        // The menu needs a computer that archives channels (revision 2): one that answered
+        // Archived.
+        let menu = channel.is_some() && self.archived.loaded;
         let bot = match &conv {
             Conv::Dm { id, .. } => self.chats.bots.iter().find(|bot| bot.id == *id).cloned(),
             Conv::Channel(_) => None,
@@ -574,13 +605,34 @@ impl Root {
                     .child(tile)
                     .child(
                         div()
+                            .flex_1()
                             .flex()
                             .flex_col()
                             .min_w_0()
                             .child(div().text_size(px(16.)).line_height(px(20.)).font_weight(FontWeight::SEMIBOLD).truncate().child(title))
                             .when(!sub.is_empty(), |s| s.child(div().text_size(px(12.5)).text_color(color(DIM)).truncate().child(sub))),
-                    ),
-            );
+                    )
+                    .when(menu, |s| {
+                        s.child(
+                            div()
+                                .id("channel-menu")
+                                .flex_none()
+                                .size(px(44.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .active(|s| s.bg(color(RAISED)))
+                                .child(icon(ELLIPSIS).size(px(22.)).text_color(color(TEXT)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.channel_menu = true;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .children(channel.as_ref().and_then(|channel| self.channel_task_row(channel, cx)))
+            .when(channel.as_ref().is_some_and(|channel| channel.task.is_some()), |s| s.pb(px(8.)));
 
         // The posts and turns (`.thread`): yours on the right in a bubble with who it reached,
         // the bots' under their name and role.
@@ -655,7 +707,8 @@ impl Root {
                             Conv::Dm { name, .. } => format!("Say hello to {name}."),
                         }))
                     })
-                    .children(items),
+                    .children(items)
+                    .children(channel.as_ref().and_then(|channel| self.archive_offer(channel, cx))),
             );
 
         // The composer (`.cmp`): who answers, the field and send.
@@ -716,7 +769,29 @@ impl Root {
                     ),
             );
 
-        div().size_full().flex().flex_col().bg(color(PAGE)).child(header).child(messages).child(composer)
+        // An archived channel is read only: no composer.
+        let foot = div()
+            .flex_none()
+            .px(px(16.))
+            .pt(px(12.))
+            .pb(bottom + px(12.))
+            .border_t_1()
+            .border_color(color(LINE))
+            .text_center()
+            .text_size(px(13.5))
+            .line_height(px(19.))
+            .text_color(color(DIM))
+            .child("This channel is archived. It’s read-only.");
+        let menu_sheet = self.channel_menu_sheet(channel.as_ref(), cx);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(color(PAGE))
+            .child(header)
+            .child(messages)
+            .map(|s| if archived { s.child(foot) } else { s.child(composer) })
+            .child(menu_sheet)
     }
 }
 
@@ -779,7 +854,7 @@ fn initials_tile(name: &str, size: f32, picked: bool) -> Div {
 }
 
 /// A channel's # tile.
-fn hash_tile(size: f32) -> Div {
+pub fn hash_tile(size: f32) -> Div {
     div()
         .flex_none()
         .size(px(size))

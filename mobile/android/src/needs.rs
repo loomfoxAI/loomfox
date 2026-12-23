@@ -13,7 +13,7 @@ use crate::icons::{
 };
 use crate::style::{self, BAD, CARD, CARD_EDGE, DIM, FIELD_EDGE, LINE, MUTED, OK, ON_ORANGE, ORANGE, PAGE, RAISED, SOFT, TEXT, color};
 use crate::touch::safe_area;
-use crate::view::{self, NeedView, Step};
+use crate::view::{self, NeedExt, NeedView, Step};
 use crate::when;
 
 impl Root {
