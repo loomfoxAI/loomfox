@@ -37,6 +37,7 @@ pub fn answer<E: Env>(service: &Service<E>, request: Request) -> Result<Value, S
         Request::Portrait { company, bot } => json(service.portrait(&company, &bot)?),
         // The listener answers it, knowing which phone asks.
         Request::SignOut {} => Err("Sign out from the phone's own connection.".into()),
+        Request::Alerts { .. } => Err("Alerts are set from the phone's own connection.".into()),
         Request::Task { company, id } => json(service.task(&company, &id)?),
         Request::MakeChannel { company, task, name } => json(service.make_channel(&company, &task, &name)?),
         Request::ArchiveChannel { company, channel } => json(service.archive_channel(&company, &channel)?),

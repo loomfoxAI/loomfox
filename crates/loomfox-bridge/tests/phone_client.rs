@@ -92,6 +92,33 @@ fn a_phone_signs_itself_out_and_is_refused_after() {
 }
 
 #[test]
+fn a_phone_keeps_its_push_token_on_the_computer_until_it_signs_out() {
+    let fixture = fixture();
+    let keys = Keys::generate().unwrap();
+    let (mut link, _) = Link::pair(&code(&fixture), &keys, "Test iPhone").unwrap();
+    assert_eq!(link.call(Request::Alerts { token: Some("ab12cd".into()) }), Ok(serde_json::Value::Null));
+    assert_eq!(fixture.store.alerts(), vec!["ab12cd".to_string()]);
+    // Not a token: refused in words, and the one kept stays.
+    assert!(matches!(link.call(Request::Alerts { token: Some("Mira needs you".into()) }), Err(loomfox_link::CallError::Declined(_))));
+    assert_eq!(fixture.store.alerts(), vec!["ab12cd".to_string()]);
+    assert_eq!(link.call(Request::Alerts { token: None }), Ok(serde_json::Value::Null));
+    assert!(fixture.store.alerts().is_empty());
+    link.call(Request::Alerts { token: Some("ab12cd".into()) }).unwrap();
+    link.call(Request::SignOut {}).unwrap();
+    assert!(fixture.store.alerts().is_empty(), "signed out, its token goes too");
+}
+
+#[test]
+fn a_removed_phones_token_is_never_handed_out() {
+    let fixture = fixture();
+    let keys = Keys::generate().unwrap();
+    let (mut link, _) = Link::pair(&code(&fixture), &keys, "Test iPhone").unwrap();
+    link.call(Request::Alerts { token: Some("ab12cd".into()) }).unwrap();
+    assert!(fixture.store.remove(&store::hex(&keys.public)).unwrap());
+    assert!(fixture.store.alerts().is_empty());
+}
+
+#[test]
 fn used_expired_and_replaced_codes_are_refused() {
     let fixture = fixture();
     let used = code(&fixture);

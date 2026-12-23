@@ -49,6 +49,7 @@ Since revision 3:
 | `make_tasks` | Makes the tasks a bot's DM answer proposed (`turn` is the answer's `at`), checked again against the company as it is now. Nothing starts. Made once: a second press is refused |
 | `set_task_status` | Moves a task from `from` (the status the phone showed: `todo`, `doing`, `review`, `done`) to `to`, as the Mac's status picker does, logged the same way. Refused when the task's status is no longer `from`. Discarding, and Done for a task that merges on approval, stay on the computer |
 | `start_work` | Starts a To do task on its bot (`bot`) from its page, while its `title` and `body` are still what the phone showed: the Mac task page's Start, through the same checks (paused, over budget, folder trust) before it moves to Doing |
+| `alerts` | This phone's Apple push token (hex), or null when you turn alerts off. The computer keeps it beside the phone's record (`seen.json`), drops it when the phone signs out, and gives it only to Loomfox Cloud, whose alert says only who needs you ("Mira needs you") |
 | `start_task` | Starts one task made from a DM proposal, with the checks Start on the Mac's card makes: the task is still there and still for that bot, the bot is hired and unpaused, its title and brief are what the card showed, it is in To do and wasn't started before. A changed task is refused, and the card shows its new text |
 
 Both keep presses in the same ledger the Mac's chat card uses (in Loomfox's state folder, never
@@ -126,7 +127,7 @@ inside it by revision, `loomfox_link::view::REVISION`:
 - Revision 1: the requests in the first table.
 - Revision 2: the second table, and more fields in replies. Every new field has a default, so a
   phone built for revision 2 reads a revision 1 computer's replies, with those fields empty.
-- Revision 3: `make_tasks`, `start_task`, `set_task_status` and `start_work`, and `TurnView::proposal`. A revision 2 computer
+- Revision 3: `make_tasks`, `start_task`, `set_task_status`, `start_work` and `alerts`, and `TurnView::proposal`. A revision 2 computer
   sends no proposal, so the phone shows no card; it never offers Make or Start to one.
   Also `NeedView::Command::needs_review`: the Mac's own rule (`approval::command::
   needs_review`) for a command whose one line would hide something (several lines, long, spaces

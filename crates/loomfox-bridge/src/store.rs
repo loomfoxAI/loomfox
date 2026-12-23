@@ -196,6 +196,10 @@ pub struct Phone {
 struct Seen {
     at: String,
     via: String,
+    /// Its Apple push token, hex, when it has alerts on: kept beside the record, never in it,
+    /// and dropped with the phone. Alerts carry only "Mira needs you".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alert: Option<String>,
 }
 
 /// The record: version 1.
@@ -528,17 +532,25 @@ impl Store {
             let removed = kept.phones.len() != before;
             (removed, removed)
         })?;
+        let mut forgotten = Ok(());
         if removed {
-            // Its last-seen goes too, so pairing it again starts fresh.
-            let _ = self.locked(|| {
+            // Its last-seen goes too, so pairing it again starts fresh. Its push token with it:
+            // a token left behind is said, since alerts() still skips it.
+            let gone = self.locked(|| {
                 let mut seen = self.seen_all();
-                if seen.remove(key).is_some() {
-                    self.put_seen(seen)?;
+                match seen.remove(key) {
+                    Some(each) => match self.put_seen(seen) {
+                        Err(error) if each.alert.is_some() => Err(error),
+                        _ => Ok(()),
+                    },
+                    None => Ok(()),
                 }
-                Ok(())
             });
+            if let Err(error) = gone {
+                forgotten = Err(format!("The phone is removed, but its alert token wasn't: {error}"));
+            }
         }
-        synced.map(|()| removed)
+        synced.and(forgotten).map(|()| removed)
     }
 
     fn put_seen(&self, seen: HashMap<String, Seen>) -> Result<(), String> {
@@ -567,9 +579,40 @@ impl Store {
             }
             let mut seen = self.seen_all();
             seen.retain(|each, _| paired.contains(each));
-            seen.insert(key, Seen { at: loomfox_core::time::now(), via: via.to_string() });
+            let alert = seen.get(&key).and_then(|each| each.alert.clone());
+            seen.insert(key, Seen { at: loomfox_core::time::now(), via: via.to_string(), alert });
             self.put_seen(seen)
         });
+    }
+
+    /// Notes the push token of the phone with `key` (None: alerts off). A phone signed out
+    /// meanwhile keeps none.
+    pub fn set_alert(&self, key: &[u8; 32], token: Option<String>) -> Result<(), String> {
+        let key = hex(key);
+        if token.as_ref().is_some_and(|token| token.is_empty() || token.len() > 200 || !token.bytes().all(|byte| byte.is_ascii_hexdigit())) {
+            return Err("That isn't a push token.".into());
+        }
+        self.locked(|| {
+            let paired: Vec<String> = self.load()?.map(|kept| kept.phones.into_iter().map(|phone| phone.key).collect()).unwrap_or_default();
+            if !paired.contains(&key) {
+                return Ok(());
+            }
+            let mut seen = self.seen_all();
+            seen.entry(key).or_default().alert = token;
+            self.put_seen(seen)
+        })
+    }
+
+    /// The push tokens of the phones with alerts on, for Loomfox Cloud to send "Mira needs you".
+    pub fn alerts(&self) -> Vec<String> {
+        // Only phones still paired: none at all when the record is missing or tampered with.
+        let paired: Vec<String> = match self.load() {
+            Ok(Some(kept)) => kept.phones.into_iter().map(|phone| phone.key).collect(),
+            _ => return Vec::new(),
+        };
+        let mut tokens: Vec<String> = self.seen_all().into_iter().filter(|(key, _)| paired.contains(key)).filter_map(|(_, each)| each.alert).collect();
+        tokens.sort();
+        tokens
     }
 
     /// Remove all phones: deletes the key and the list (tampered or not), like changing a host
@@ -583,13 +626,15 @@ impl Store {
             // Counted first: a pairing that checks after this sees it, even if the delete fails.
             self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let done = self.vault.reset(lock, &marked);
-            match self.seen_file() {
-                Some(file) => {
-                    let _ = std::fs::remove_file(file);
+            // Push tokens are in seen.json: one left behind is said (alerts() skips it anyway).
+            let forgotten = match self.seen_file() {
+                Some(file) => remove(&file).map_err(|error| format!("The phones are removed, but not their alert tokens: {error}")),
+                None => {
+                    self.seen_here.lock().unwrap_or_else(|poison| poison.into_inner()).clear();
+                    Ok(())
                 },
-                None => self.seen_here.lock().unwrap_or_else(|poison| poison.into_inner()).clear(),
-            }
-            done.and(step(Step::Leave).and_then(|()| self.sync()))
+            };
+            done.and(step(Step::Leave).and_then(|()| self.sync())).and(forgotten)
         });
         // Said whatever the files look like now: a pairing under way may yet write old phones back.
         done.map_err(|error| if marked.get() { error } else { format!("{error} {STILL_PAIRED}") })
