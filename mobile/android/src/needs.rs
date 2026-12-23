@@ -166,14 +166,19 @@ impl Root {
 
         match need {
             NeedView::Command { title, call, place, agent, hash, company, n, extra, cwd, cwd_usual, .. } => {
-                card = card.child(ask(title)).child(command_box(call, false));
-                if !extra.is_empty() {
-                    card = card.child(extra_line(extra));
+                card = card.child(ask(title));
+                if call.is_empty() {
+                    card = card.child(unchecked_line());
+                } else {
+                    card = card.child(command_box(call, false));
+                    if !extra.is_empty() {
+                        card = card.child(extra_line(extra));
+                    }
+                    if !cwd_usual {
+                        card = card.child(outside_warning(cwd));
+                    }
+                    card = card.child(tag(FOLDER, format!("{place} · {agent}")).children(on_tag));
                 }
-                if !cwd_usual {
-                    card = card.child(outside_warning(cwd));
-                }
-                card = card.child(tag(FOLDER, format!("{place} · {agent}")).children(on_tag));
                 let (approve, decline) = (
                     Request::AllowCommand { company: company.clone(), n: *n, hash: hash.clone() },
                     Request::DeclineCommand { company: company.clone(), n: *n },
@@ -297,14 +302,18 @@ impl Root {
                 if !why.is_empty() {
                     body = body.child(why_line(why).text_size(px(15.)).line_height(px(21.)));
                 }
-                body = body.child(command_box(call, true));
-                if !extra.is_empty() {
-                    body = body.child(extra_line(extra));
+                if call.is_empty() {
+                    body = body.child(unchecked_line()).child(tag(FOLDER, company_name.clone()));
+                } else {
+                    body = body.child(command_box(call, true));
+                    if !extra.is_empty() {
+                        body = body.child(extra_line(extra));
+                    }
+                    if !cwd_usual {
+                        body = body.child(outside_warning(cwd));
+                    }
+                    body = body.child(tag(FOLDER, format!("{place} · {company_name}")));
                 }
-                if !cwd_usual {
-                    body = body.child(outside_warning(cwd));
-                }
-                body = body.child(tag(FOLDER, format!("{place} · {company_name}")));
                 if let Some(task) = task {
                     body = body.child(task_steps(&format!("{} · {}", task.id, task.title), steps, answered.is_none()));
                 }
@@ -612,6 +621,11 @@ fn command_box(call: &str, large: bool) -> Div {
 /// What else the command does, in full: never shortened, it may be the part that matters.
 fn extra_line(extra: &str) -> Div {
     div().text_size(px(14.)).line_height(px(20.)).text_color(color(SOFT)).child(extra.to_string())
+}
+
+/// A command request the computer has no record of: nothing to show and nothing to approve.
+fn unchecked_line() -> Div {
+    extra_line("The computer has no record of what this would run, so it can only be declined.")
 }
 
 /// A command that runs outside its own project: the folder in full, hard to miss.

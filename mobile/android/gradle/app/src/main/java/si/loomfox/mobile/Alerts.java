@@ -12,8 +12,9 @@ import android.content.Intent;
  * Alerts when a bot needs you. An alert says only who ("Mira needs you"): no command, folder or
  * company. Tapping it opens the app on that need, with Needs you underneath.
  *
- * The push service calls {@link #show} when Loomfox Cloud says a bot needs you. Until the app
- * has its Firebase project, only the debug hook in the app calls it.
+ * The push service calls {@link #show} when Loomfox Cloud says a bot needs you, so the switch in
+ * Settings applies to every alert. Until the app has its Firebase project, only the debug hook
+ * in the app calls it.
  */
 public final class Alerts {
     private Alerts() {}
@@ -28,6 +29,7 @@ public final class Alerts {
     /** Posts "{who} needs you" for need {@code need} on computer {@code computer}. */
     public static void show(Activity activity, String who, String computer, String need) {
         Context context = activity.getApplicationContext();
+        if ("off".equals(Keep.read(context, "alerts"))) return;
         NotificationManager manager = context.getSystemService(NotificationManager.class);
         if (manager == null) return;
         manager.createNotificationChannel(new NotificationChannel(CHANNEL, "When a bot needs you", NotificationManager.IMPORTANCE_HIGH));
