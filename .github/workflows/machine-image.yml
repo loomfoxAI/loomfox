@@ -104,7 +104,8 @@ jobs:
           id=$(docker run -d --network host -e LOOMFOX_API_URL=http://127.0.0.1:18080 loomfox-machine:ci)
           sleep 5
           docker logs "$id" 2>&1 | grep -q "waiting for an enrollment code"
-          ! docker exec "$id" ps -eo user:12,args | grep -E "^loomfox "
+          # Nothing runs as the agent user before the machine is signed in.
+          if docker exec "$id" ps -eo user:12,args | grep -E "^loomfox "; then exit 1; fi
           printf 'lfxe_%s' "$(printf 'k%.0s' $(seq 43))" | docker exec -i -u root "$id" sh -c 'umask 077 && mkdir -p /etc/loomfox && cat > /etc/loomfox/enroll_code'
           sleep 6
           docker logs "$id" 2>&1 | tee boot.log
@@ -122,92 +123,6 @@ jobs:
           test "$(docker inspect -f '{{.State.ExitCode}}' "$id")" = 0
           docker rm "$id"
           kill "$cloud"
-
-  publish:
-        description: Push the image to ghcr.io/loomfoxai/loomfox-machine
-        type: boolean
-        default: false
-
-permissions:
-  contents: read
-
-concurrency:
-  group: machine-image-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
-
-env:
-  IMAGE: ghcr.io/loomfoxai/loomfox-machine
-
-jobs:
-  # The machine agent's own tests on Linux, where it reads sessions from /proc (the PR CI runs
-  # on macOS). Stand-ins only: a local fake Cloud and a shell script for the session host.
-  test:
-    name: machine agent tests (Linux)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup show active-toolchain
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: machine
-      - name: Tests
-        env:
-          CARGO_PROFILE_DEV_DEBUG: "0"
-          CARGO_PROFILE_TEST_DEBUG: "0"
-        run: cargo test --locked -p loomfox-machine
-
-  build:
-    name: build and boot the image
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
-
-      - name: Build id
-        id: meta
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          echo "build_id=${version}+${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-
-      - uses: docker/setup-buildx-action@v3
-
-      - name: Build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: machine/Dockerfile
-          push: false
-          load: true
-          tags: loomfox-machine:ci
-          build-args: LOOMFOX_BUILD_ID=${{ steps.meta.outputs.build_id }}
-          cache-from: type=gha,scope=machine-image
-          cache-to: type=gha,scope=machine-image,mode=max
-
-      # Boots the image with a Cloud address nothing answers at and no enrollment code: the agent
-      # prepares /data, starts the session host as the agent user and waits for a code. Then a
-      # stop must end it cleanly. The agent CLIs are never run.
-      - name: Boot smoke test
-        run: |
-          set -euxo pipefail
-          docker run --rm --entrypoint /usr/local/bin/loomfox loomfox-machine:ci --version
-          id=$(docker run -d -e LOOMFOX_API_URL=http://127.0.0.1:9 loomfox-machine:ci)
-          sleep 8
-          docker logs "$id" 2>&1 | tee boot.log
-          grep -q "waiting for an enrollment code" boot.log
-          docker exec "$id" ps -eo user:12,args | tee ps.txt
-          grep -E "^loomfox +.*loomfox session-host" ps.txt
-          docker exec "$id" stat -c '%U %a %n' /data/home /data/loomfox/host /data/loomfox/machine /etc/loomfox
-          test "$(docker exec "$id" stat -c '%U %a' /data/loomfox/machine)" = "root 700"
-          test "$(docker exec "$id" stat -c '%U' /data/home)" = "loomfox"
-          docker stop -t 30 "$id"
-          test "$(docker inspect -f '{{.State.ExitCode}}' "$id")" = 0
-          docker rm "$id"
 
   publish:
     name: publish the image
