@@ -153,7 +153,9 @@ class Phone:
             tabs = [tab["y"] - tab["h"] // 2 for tab in self.targets(self.frame, "tab-")]
             bottom = min(tabs) if tabs and not sheet and not prefix.startswith("tab-") else self.height - 60
             if 120 < target["y"] < bottom:
+                before = self.frame
                 shell(f"input tap {target['x']} {target['y']}")
+                self.retap_if_ignored(before, target)
                 return target
             frame = self.frame
             if sheet:
@@ -164,6 +166,22 @@ class Phone:
             shell(f"input swipe {self.width // 2} {a} {self.width // 2} {b} 300")
             self.wait_change(frame)
         raise Failed(f"couldn't bring {prefix}{contains or ''} into view")
+
+    def retap_if_ignored(self, before, target, seconds=3.0):
+        """Taps `target` once more if the first tap left the probe file untouched. The emulator
+        sometimes drops a tap (GPUI's touch recogniser can spend one on a fling it thinks is still
+        coasting), and every tap here changes the screen at once: a sheet starts to close, a page
+        to open, a field to take focus. A frame that stays the same for `seconds` (its `seq`
+        counts the writes) means the tap never landed, so tapping again cannot do it twice.
+        Logged, so CI shows how often it happens."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            frame = self.read()
+            if frame and frame.get("seq") != before.get("seq"):
+                return
+            time.sleep(POLL)
+        log(f"  the tap on {target['id']} changed nothing in {seconds:.0f}s: tapping again")
+        shell(f"input tap {target['x']} {target['y']}")
 
     def wait_change(self, before, timeout=5.0):
         """Waits for the frame to differ from `before`, then for it to stop changing."""
