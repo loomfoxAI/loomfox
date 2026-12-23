@@ -508,6 +508,8 @@ impl Render for Root {
         if window.focused(cx).is_none() {
             window.focus(&self.focus, cx);
         }
+        crate::probe::begin();
+        crate::probe::screen(self.screen_id());
         let body = if let Some(pairing) = &self.pairing {
             pairing.clone().into_any_element()
         } else if self.opened.is_some() {
@@ -580,6 +582,61 @@ impl Render for Root {
                 }
             }))
             .child(body)
+            .children(crate::probe::end())
+    }
+}
+
+impl Root {
+    /// The screen on show, for the emulator screen tests (probe.rs). Pairing names its own.
+    fn screen_id(&self) -> String {
+        let page = if self.pairing.is_some() {
+            "pairing".to_string()
+        } else if let Some(opened) = &self.opened {
+            match opened.need {
+                NeedView::Command { .. } => "need-command",
+                NeedView::Folder { .. } => "need-folder",
+                NeedView::Message { .. } => "need-message",
+                NeedView::OnMac { .. } => "need-on-mac",
+            }
+            .to_string()
+        } else if let Some(thread) = &self.thread {
+            match thread.conv {
+                crate::chats::Conv::Channel(_) => "thread-channel",
+                crate::chats::Conv::Dm { .. } => "thread-dm",
+            }
+            .to_string()
+        } else if self.settings_open {
+            "settings".to_string()
+        } else if self.archived_open {
+            "archived".to_string()
+        } else if self.task_open.is_some() {
+            "task".to_string()
+        } else {
+            match self.tab {
+                Tab::Needs => "needs",
+                Tab::Chats => "chats",
+                Tab::Tasks => "tasks",
+            }
+            .to_string()
+        };
+        // A sheet or dialog over the page.
+        let over = if self.switching {
+            Some("company-sheet")
+        } else if self.sign_out_ask {
+            Some("sign-out-dialog")
+        } else if self.delete_ask.is_some() {
+            Some("delete-dialog")
+        } else if self.channel_menu {
+            Some("channel-menu")
+        } else if self.make.is_some() {
+            Some("make-channel")
+        } else {
+            None
+        };
+        match over {
+            Some(over) => format!("{page}+{over}"),
+            None => page,
+        }
     }
 }
 

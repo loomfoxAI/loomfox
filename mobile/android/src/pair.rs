@@ -130,6 +130,13 @@ impl Render for Pairing {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let safe = safe_area(window, cx);
         let page = div().size_full().relative().flex().flex_col().bg(color(PAGE)).text_color(color(TEXT)).font_family("Inter");
+        crate::probe::screen(match self.screen {
+            Screen::Scan if self.pairing => "pair-pairing",
+            Screen::Scan => "pair-scan",
+            Screen::Paired => "pair-paired",
+            Screen::Expired => "pair-expired",
+            Screen::Unreachable => "pair-unreachable",
+        });
         let state = |data, tint, heading: String, line: String| {
             div().flex_1().min_h_0().flex().flex_col().justify_center().pt(safe.top).pb(px(64.)).child(style::state(data, tint, heading, line))
         };
@@ -211,6 +218,8 @@ impl Pairing {
             _ if self.pairing => format!("Pairing with {}…", self.computer).into(),
             _ => "On any of your computers, open Loomfox, go to Settings › Phones and press Show code.".into(),
         };
+        crate::probe::say("Scan the code on your computer");
+        crate::probe::say(&line);
         div()
             .size_full()
             .relative()

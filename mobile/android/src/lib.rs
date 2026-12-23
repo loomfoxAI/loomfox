@@ -23,6 +23,7 @@ mod keep;
 mod link;
 mod needs;
 mod pair;
+mod probe;
 mod scan;
 mod settings;
 mod style;

@@ -14,7 +14,7 @@ use crate::icons::{
 use crate::style::{self, BAD, CARD, CARD_EDGE, DIM, FIELD_EDGE, LINE, MUTED, OK, ON_ORANGE, ORANGE, PAGE, RAISED, SOFT, TEXT, color};
 use crate::touch::safe_area;
 use crate::view::{self, NeedExt, NeedView, Step};
-use crate::when;
+use crate::{probe, when};
 
 impl Root {
     /// The list, its empty state, or why there is nothing to show.
@@ -46,6 +46,7 @@ impl Root {
             };
             (true, format!("{to} · {count}"))
         };
+        probe::say(&line);
         let subtitle = div()
             .px(px(16.))
             .pt(px(2.))
@@ -145,14 +146,18 @@ impl Root {
             .child(face(need.who(), 24.))
             .child(div().flex_none().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(color(TEXT)).child(need.who().to_string()))
             .child(div().min_w_0().truncate().child(need.company_name().to_string()))
+            .children(probe::target(format!("card-{}", need.key())))
             .child(div().ml_auto().flex_none().flex().items_center().gap(px(4.)).child(icon(CLOCK).size(px(12.)).text_color(color(DIM))).child(when::ago(need.asked())));
 
         let open = {
             let need = need.clone();
             cx.listener(move |this, _, window, cx| this.open(computer, need.clone(), window, cx))
         };
+        probe::say(need.who());
+        probe::say(need.company_name());
         let mut card = div()
             .id(SharedString::from(format!("card-{key}")))
+            .relative()
             .bg(color(CARD))
             .border_1()
             .border_color(color(CARD_EDGE))
@@ -279,6 +284,8 @@ impl Root {
         }
         .trim_start_matches(" · ")
         .to_string();
+        probe::say(need.who());
+        probe::say(&byline);
         let who = div()
             .flex()
             .items_center()
@@ -396,14 +403,18 @@ impl Root {
                 };
             },
             NeedView::Message { from, subject, body: text, choices, company, id, channel, thread, .. } => {
+                probe::say(text);
                 body = body.child(heading(subject)).child(div().text_size(px(15.5)).line_height(px(22.)).text_color(color(SOFT)).child(text.clone()));
                 if answered.is_none() {
                     for (ix, choice) in choices.iter().enumerate() {
                         let request = view::answer_request(company, id, channel, thread, choice.clone());
                         let need_c = need.clone();
+                        probe::say(choice);
                         body = body.child(
                             div()
                                 .id(("choice", ix))
+                                .relative()
+                                .children(probe::target(format!("choice-{ix}")))
                                 .flex()
                                 .items_center()
                                 .gap(px(10.))
@@ -454,7 +465,11 @@ impl Root {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(color(DIM))
                                 .child(face(from, 16.))
-                                .child(format!("{from} answers"))
+                                .child({
+                                    let who = format!("{from} answers");
+                                    probe::say(&who);
+                                    who
+                                })
                                 .into_any_element(),
                             div()
                                 .flex()
@@ -587,19 +602,23 @@ pub fn face(name: &str, size: f32) -> Div {
 }
 
 fn ask(text: &str) -> Div {
+    probe::say(text);
     div().text_size(px(16.5)).line_height(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(color(TEXT)).child(text.to_string())
 }
 
 fn heading(text: &str) -> Div {
+    probe::say(text);
     div().mt(px(2.)).text_size(px(22.)).line_height(px(28.)).font_weight(FontWeight::BOLD).child(text.to_string())
 }
 
 fn why_line(text: &str) -> Div {
+    probe::say(text);
     div().text_size(px(14.)).line_height(px(20.)).text_color(color(SOFT)).child(text.to_string())
 }
 
 /// The command as it will run, in the UI font (`.cmd`).
 fn command_box(call: &str, large: bool) -> Div {
+    probe::say(loomfox_link::visible::shown(call));
     div()
         .flex()
         .items_start()
@@ -627,6 +646,7 @@ fn needs_a_look(need: &NeedView) -> bool {
 
 /// What else the command does, in full: never shortened, it may be the part that matters.
 fn extra_line(extra: &str) -> Div {
+    probe::say(loomfox_link::visible::shown(extra));
     div().text_size(px(14.)).line_height(px(20.)).text_color(color(SOFT)).child(loomfox_link::visible::shown(extra))
 }
 
@@ -637,6 +657,7 @@ fn unchecked_line() -> Div {
 
 /// A command that runs outside its own project: the folder in full, hard to miss.
 fn outside_warning(cwd: &str) -> Div {
+    probe::say("Runs outside its project folder");
     div()
         .flex()
         .items_start()
@@ -662,6 +683,7 @@ fn outside_warning(cwd: &str) -> Div {
 
 /// A quiet line led by an icon (`.where`).
 pub fn tag(data: &'static [u8], text: String) -> Div {
+    probe::say(&text);
     div()
         .flex()
         .items_center()
@@ -676,6 +698,7 @@ pub fn tag(data: &'static [u8], text: String) -> Div {
 
 /// The status pill (`.st`).
 pub fn pill(text: &str, tint: u32, data: Option<&'static [u8]>) -> Div {
+    probe::say(text);
     div()
         .flex_none()
         .flex()
@@ -697,6 +720,8 @@ pub fn pill(text: &str, tint: u32, data: Option<&'static [u8]>) -> Div {
 /// The task and its latest steps (`.grp` of `.step`s), oldest first, the newest one current.
 fn task_steps(title: &str, steps: &[Step], waiting: bool) -> Div {
     let count = steps.len();
+    probe::say(title);
+    steps.iter().for_each(|step| probe::say(&step.text));
     div()
         .bg(color(CARD))
         .border_1()
@@ -751,6 +776,7 @@ impl IntoElement for DoneLine {
     type Element = Div;
 
     fn into_element(self) -> Self::Element {
+        probe::say(&self.text);
         div()
             .flex()
             .items_center()
@@ -766,5 +792,6 @@ impl IntoElement for DoneLine {
 }
 
 fn error_line(text: String) -> AnyElement {
+    probe::say(&text);
     div().text_size(px(13.5)).line_height(px(19.)).text_color(color(BAD)).child(text).into_any_element()
 }

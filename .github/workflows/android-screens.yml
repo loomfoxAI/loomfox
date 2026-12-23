@@ -24,6 +24,7 @@ jobs:
   screens:
     name: Android (emulator screens)
     runs-on: ubuntu-latest
+    # About 6 minutes with warm caches; a cold build takes about 10.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -47,6 +48,8 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+          cache: gradle
+          cache-dependency-path: mobile/android/gradle/**/*.gradle.kts
       # The fixture computer and the app build at once: they are separate workspaces.
       - name: Build the fixture and the APK
         run: |
@@ -74,7 +77,11 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
           disable-animations: false
           script: echo "Made the emulator snapshot."
+      # The script leaves screens/ behind as soon as it starts, so a retry happens only when the
+      # emulator never came up. A failed screen is never retried.
       - name: Walk the screens
+        id: walk
+        continue-on-error: true
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: ${{ env.API_LEVEL }}
@@ -83,8 +90,26 @@ jobs:
           profile: pixel_6
           force-avd-creation: false
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
+          emulator-boot-timeout: 300
           disable-animations: true
           script: python3 mobile/android/ci/screens.py --apk mobile/android/gradle/app/build/outputs/apk/debug/app-debug.apk --fixture target/debug/examples/phone_fixture --out screens
+      - name: Walk the screens (the emulator didn't boot the first time)
+        id: walk-again
+        if: steps.walk.outcome == 'failure' && hashFiles('screens/started') == ''
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: ${{ env.API_LEVEL }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          force-avd-creation: false
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
+          emulator-boot-timeout: 300
+          disable-animations: true
+          script: python3 mobile/android/ci/screens.py --apk mobile/android/gradle/app/build/outputs/apk/debug/app-debug.apk --fixture target/debug/examples/phone_fixture --out screens
+      - name: Fail if the screens failed
+        if: steps.walk.outcome == 'failure' && steps.walk-again.outcome != 'success'
+        run: exit 1
       - name: Upload the screenshots
         if: always()
         uses: actions/upload-artifact@v4

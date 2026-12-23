@@ -21,7 +21,7 @@ use crate::style::{self, BAD, BUBBLE, BODY, CARD, CARD_EDGE, DIM, FIELD_EDGE, LI
 use crate::touch::safe_area;
 use crate::ui::input::{InputEvent, TextInput};
 use crate::view::{self, BotView, ChannelView, PostView, Posted, TurnView};
-use crate::{jvm, when};
+use crate::{jvm, probe, when};
 
 /// How many posts or turns a conversation shows.
 const SHOWN: usize = 50;
@@ -343,8 +343,11 @@ impl Root {
     /// The picked company at the top of Chats and Tasks; it opens the company sheet.
     pub fn company_pill(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
         self.company.as_ref().map(|picked| {
+            probe::say(&picked.name);
             div()
                 .id("company-pill")
+                .relative()
+                .children(probe::target("company-pill"))
                 .h(px(40.))
                 .pl(px(8.))
                 .pr(px(12.))
@@ -451,6 +454,8 @@ impl Root {
                 list = list.child(
                     div()
                         .id("archived")
+                        .relative()
+                        .children(probe::target("archived"))
                         .mt(px(16.))
                         .min_h(px(52.))
                         .px(px(16.))
@@ -496,9 +501,15 @@ impl Root {
                 let current = self.company.as_ref() == Some(&picked);
                 let waiting = computer.needs.iter().filter(|need| need.company() == company.key).count();
                 let root = root.clone();
+                let id = SharedString::from(format!("co-{}", picked.company));
+                if self.switching {
+                    probe::say(&company.name);
+                }
                 rows = rows.child(
                     div()
                         .id(SharedString::from(format!("co-{}-{}", picked.computer, picked.company)))
+                        .relative()
+                        .children(self.switching.then(|| probe::target(id)).flatten())
                         .min_h(px(56.))
                         .px(px(12.))
                         .rounded(px(14.))
@@ -584,6 +595,8 @@ impl Root {
                 (name.clone(), sub, face(name, 32.).rounded(px(8.)))
             },
         };
+        probe::say(&title);
+        probe::say(&sub);
         let back = {
             let root = root.clone();
             move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut gpui::App| {
@@ -604,7 +617,7 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().id("thread-back").size(px(44.)).flex().items_center().justify_center().rounded_full().active(|s| s.bg(color(RAISED))).child(icon(CHEVRON_LEFT).size(px(24.)).text_color(color(LINK))).on_click(back))
+                    .child(div().id("thread-back").relative().children(probe::target("thread-back")).size(px(44.)).flex().items_center().justify_center().rounded_full().active(|s| s.bg(color(RAISED))).child(icon(CHEVRON_LEFT).size(px(24.)).text_color(color(LINK))).on_click(back))
                     .child(tile)
                     .child(
                         div()
@@ -619,6 +632,8 @@ impl Root {
                         s.child(
                             div()
                                 .id("channel-menu")
+                                .relative()
+                                .children(probe::target("channel-menu"))
                                 .flex_none()
                                 .size(px(44.))
                                 .flex()
@@ -652,6 +667,13 @@ impl Root {
                     _ => None,
                 };
                 let note = receipt.and_then(|receipt| receipt.note.clone()).filter(|_| ix + 1 == count);
+                probe::say(&line.text);
+                if let Some(under) = &under {
+                    probe::say(under);
+                }
+                if let Some(note) = &note {
+                    probe::say(note);
+                }
                 items.push(
                     div()
                         .flex()
@@ -665,6 +687,8 @@ impl Root {
                 );
             } else {
                 let role = roles.get(&line.by_name).cloned().unwrap_or_default();
+                probe::say(&line.by_name);
+                probe::say(&line.text);
                 items.push(
                     div()
                         .flex()
@@ -705,10 +729,12 @@ impl Root {
                     .pt(px(12.))
                     .pb(px(10.))
                     .when(empty, |s| {
-                        s.child(div().text_center().text_size(px(14.)).line_height(px(20.)).text_color(color(DIM)).child(match &conv {
+                        let hello = match &conv {
                             Conv::Channel(name) => format!("Nothing in #{name} yet."),
                             Conv::Dm { name, .. } => format!("Say hello to {name}."),
-                        }))
+                        };
+                        probe::say(&hello);
+                        s.child(div().text_center().text_size(px(14.)).line_height(px(20.)).text_color(color(DIM)).child(hello))
                     })
                     .children(items)
                     .children(channel.as_ref().and_then(|channel| self.archive_offer(channel, cx))),
@@ -738,6 +764,8 @@ impl Root {
             .children(answer.filter(|answer| !answer.is_empty()).map(|answer| {
                 let verb = if answer.len() == 1 { "answers" } else { "answer" };
                 let refs: Vec<&str> = answer.iter().map(String::as_str).collect();
+                let who = format!("{} {verb}", names(&refs));
+                probe::say(&who);
                 div()
                     .flex()
                     .items_center()
@@ -748,17 +776,19 @@ impl Root {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(color(DIM))
                     .child(div().flex().children(answer.iter().take(4).enumerate().map(|(ix, name)| div().when(ix > 0, |s| s.ml(px(-4.))).child(face(name, 16.).rounded(px(4.)).border_1().border_color(color(PAGE))))))
-                    .child(div().min_w_0().truncate().child(format!("{} {verb}", names(&refs))))
+                    .child(div().min_w_0().truncate().child(who))
             }))
             .child(
                 div()
                     .flex()
                     .items_end()
                     .gap(px(8.))
-                    .child(div().flex_1().min_h(px(40.)).rounded(px(20.)).border_1().border_color(color(FIELD_EDGE)).bg(color(CARD)).px(px(14.)).py(px(8.)).child(input))
+                    .child(div().flex_1().relative().children(probe::target("thread-input")).min_h(px(40.)).rounded(px(20.)).border_1().border_color(color(FIELD_EDGE)).bg(color(CARD)).px(px(14.)).py(px(8.)).child(input))
                     .child(
                         div()
                             .id("thread-send")
+                            .relative()
+                            .children(probe::target(if ready { "thread-send" } else { "thread-send-off" }))
                             .flex_none()
                             .size(px(40.))
                             .rounded_full()
@@ -785,6 +815,9 @@ impl Root {
             .line_height(px(19.))
             .text_color(color(DIM))
             .child("This channel is archived. It’s read-only.");
+        if archived {
+            probe::say("This channel is archived. It’s read-only.");
+        }
         let menu_sheet = self.channel_menu_sheet(channel.as_ref(), cx);
         div()
             .size_full()
@@ -875,6 +908,7 @@ pub fn hash_tile(size: f32) -> Div {
 }
 
 fn group_heading(text: &str) -> Div {
+    probe::say(text);
     div().px(px(16.)).pt(px(18.)).pb(px(6.)).text_size(px(19.)).line_height(px(24.)).font_weight(FontWeight::BOLD).text_color(color(TEXT)).child(text.to_string())
 }
 
@@ -891,8 +925,11 @@ fn separated(rows: Vec<AnyElement>) -> Div {
 fn row(id: SharedString, tile: Div, name: String, time: String, line: Option<Div>, unread: usize) -> gpui::Stateful<Div> {
     let empty = line.is_none();
     let line = line.unwrap_or_else(div);
+    probe::say(&name);
     div()
-        .id(id)
+        .id(id.clone())
+        .relative()
+        .children(probe::target(id))
         .min_h(px(70.))
         .px(px(16.))
         .py(px(10.))
@@ -923,11 +960,13 @@ fn row(id: SharedString, tile: Div, name: String, time: String, line: Option<Div
 }
 
 fn preview_line(text: String) -> Div {
+    probe::say(&text);
     div().truncate().text_size(px(14.5)).line_height(px(20.)).text_color(color(MUTED)).child(text)
 }
 
 /// A bot at work (`.sl.run`).
 fn working_line(text: String) -> Div {
+    probe::say(&text);
     div()
         .flex()
         .items_center()

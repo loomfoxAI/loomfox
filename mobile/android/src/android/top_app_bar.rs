@@ -102,7 +102,11 @@ pub fn icon_button(
 ) -> gpui::Stateful<gpui::Div> {
     let id = id.into();
     let group: SharedString = format!("android-icon-button-{id:?}").into();
+    // Loomfox: noted for the emulator screen tests (debug builds only, see probe.rs).
+    let probe = crate::probe::target(id.to_string());
     div()
+        .relative()
+        .children(probe)
         .id(id)
         .group(group.clone())
         .flex_none()
@@ -128,6 +132,8 @@ pub fn icon_button(
 
 impl RenderOnce for TopAppBar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // Loomfox: noted for the emulator screen tests (debug builds only, see probe.rs).
+        crate::probe::say(&self.title);
         let c = colors(cx);
         let top = safe_area(window, cx).top;
         let page = !self.content.is_empty();

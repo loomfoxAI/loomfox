@@ -93,6 +93,8 @@ impl Root {
         let root = Root::weak(cx);
         let back = div()
             .id("settings-back")
+            .relative()
+            .children(crate::probe::target("settings-back"))
             .ml(px(-8.))
             .h(px(44.))
             .pr(px(10.))
@@ -153,7 +155,7 @@ impl Root {
                     .gap(px(12.))
                     .child(icon(BELL).size(px(20.)).text_color(color(DIM)))
                     .child(div().flex_1().min_w_0().text_size(px(16.)).text_color(color(TEXT)).child("Alerts when a bot needs you"))
-                    .child(toggle),
+                    .child(div().relative().children(crate::probe::target(if wanted && allowed { "alerts-on" } else { "alerts-off" })).child(toggle)),
             )
             .when(wanted && !allowed, |s| {
                 s.child(
@@ -175,8 +177,12 @@ impl Root {
 
         // Sign out: red, alone, with what it means under it.
         let busy = self.sign_out.busy;
+        crate::probe::say("Alerts when a bot needs you");
+        crate::probe::say(if busy { "Signing out…" } else { "Sign out this phone" });
         let sign_out = div()
             .id("sign-out")
+            .relative()
+            .children(crate::probe::target("sign-out"))
             .min_h(px(52.))
             .bg(color(CARD))
             .border_1()
@@ -270,6 +276,8 @@ fn state_line(computer: &Computer) -> String {
 }
 
 fn cell(glyph: &'static [u8], title: String, sub: Option<String>, live: bool, line: bool) -> Div {
+    crate::probe::say(&title);
+    sub.iter().for_each(crate::probe::say);
     div()
         .min_h(px(64.))
         .px(px(14.))
@@ -292,5 +300,7 @@ fn cell(glyph: &'static [u8], title: String, sub: Option<String>, live: bool, li
 }
 
 fn foot(text: impl Into<SharedString>) -> Div {
-    div().px(px(4.)).text_size(px(13.)).line_height(px(18.)).text_color(color(DIM)).child(text.into())
+    let text: SharedString = text.into();
+    crate::probe::say(&text);
+    div().px(px(4.)).text_size(px(13.)).line_height(px(18.)).text_color(color(DIM)).child(text)
 }

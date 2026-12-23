@@ -223,8 +223,15 @@ pub fn text_button(
     color: Hsla,
     handler: impl Fn(&mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
+    // Loomfox: noted for the emulator screen tests (debug builds only, see probe.rs).
+    let label: SharedString = label.into();
+    crate::probe::say(&label);
+    let id: ElementId = id.into();
+    let probe = crate::probe::target(format!("{id}:{label}"));
     div()
-        .id(id.into())
+        .relative()
+        .children(probe)
+        .id(id)
         .flex_none()
         .h(px(40.0))
         .my(px(4.0))
@@ -239,7 +246,7 @@ pub fn text_button(
         .text_color(color)
         .hover(|s| s.bg(color.opacity(0.08)))
         .active(|s| s.bg(color.opacity(0.10)))
-        .child(label.into())
+        .child(label)
         .on_click(move |_, window, cx| handler(window, cx))
 }
 

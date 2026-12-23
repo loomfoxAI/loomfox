@@ -17,7 +17,7 @@ use crate::style::{self, BAD, CARD, CARD_EDGE, DIM, FIELD_EDGE, LINK, MUTED, OK,
 use crate::ui::input::{InputEvent, TextInput};
 use crate::view::{self, ChannelView};
 use loomfox_link::view::TaskDetail;
-use crate::when;
+use crate::{probe, when};
 
 /// The sheet that makes a task's channel (`taskch-1`): its name, who is in it.
 pub struct MakeSheet {
@@ -245,6 +245,7 @@ impl Root {
             format!("Linked to {id}. Posts with no @-mention go to {}.", crate::needs::names(&refs))
         };
         let ready = !make.busy && !make.name.read(cx).text().trim().is_empty();
+        probe::say(&foot);
         sheet = sheet.child(
             div()
                 .px(px(12.))
@@ -297,16 +298,22 @@ impl Root {
         let Some(channel) = channel.cloned() else { return sheet };
         sheet = sheet.title(format!("#{}", channel.name));
         let mut rows = div().pb(px(12.)).flex().flex_col();
+        // Built while closed too, for the sheet's closing slide; only an open one shows.
+        let say = |text: &str| if self.channel_menu { probe::say(text) };
         if let Some(task) = channel.task.clone() {
             let id = task.id.clone();
+            say(&format!("Open {}", task.id));
             rows = rows.child(menu_row("menu-task", CHEVRON_RIGHT, format!("Open {}", task.id), None, TEXT).on_click(cx.listener(move |this, _, _, cx| this.open_task_from_channel(id.clone(), cx))));
         }
         let mut people = vec!["You".to_string()];
         people.extend(if channel.members.is_empty() { channel.answers.clone() } else { channel.members.clone() });
         let refs: Vec<&str> = people.iter().map(String::as_str).collect();
+        say("Members");
+        say(&crate::needs::names(&refs));
         rows = rows.child(menu_row("menu-members", USERS, "Members".into(), Some(crate::needs::names(&refs)), TEXT));
         if channel.archived.is_none() {
             let name = channel.name.clone();
+            say("Archive channel");
             rows = rows.child(menu_row("menu-archive", ARCHIVE, "Archive channel".into(), None, BAD).on_click(cx.listener(move |this, _, _, cx| this.archive_channel(name.clone(), cx))));
         }
         sheet.child(rows)
@@ -327,9 +334,14 @@ impl Root {
         let task = channel.task.clone()?;
         let id = task.id.clone();
         let (word, tint) = status_of(&channel.task_status);
+        probe::say(&task.id);
+        probe::say(&task.title);
+        probe::say(word);
         Some(
             div()
                 .id("channel-task")
+                .relative()
+                .children(probe::target("channel-task"))
                 .flex_none()
                 .mx(px(12.))
                 .mt(px(8.))
@@ -359,6 +371,7 @@ impl Root {
         }
         let id = channel.task.as_ref().map(|task| task.id.clone()).unwrap_or_default();
         let (archive, keep) = (channel.name.clone(), channel.name.clone());
+        probe::say(format!("{id} is done"));
         Some(
             div()
                 .bg(color(CARD))
@@ -388,6 +401,8 @@ impl Root {
         let root = Root::weak(cx);
         let back = div()
             .id("archived-back")
+            .relative()
+            .children(probe::target("archived-back"))
             .ml(px(-8.))
             .h(px(44.))
             .pr(px(10.))
@@ -413,9 +428,13 @@ impl Root {
         for (ix, channel) in self.archived.items.iter().enumerate() {
             let sub = archived_line(channel);
             let (open, ask) = (channel.name.clone(), channel.clone());
+            probe::say(&channel.name);
+            probe::say(&sub);
             list = list.child(
                 div()
                     .id(SharedString::from(format!("archived-{}", channel.name)))
+                    .relative()
+                    .children(probe::target(format!("archived-{}", channel.name)))
                     .min_h(px(64.))
                     .px(px(16.))
                     .flex()
@@ -436,6 +455,8 @@ impl Root {
                     .child(
                         div()
                             .id(SharedString::from(format!("delete-{}", channel.name)))
+                            .relative()
+                            .children(probe::target(format!("delete-{}", channel.name)))
                             .h(px(36.))
                             .px(px(12.))
                             .rounded_full()
@@ -499,6 +520,8 @@ fn you_face(size: f32) -> Div {
 fn menu_row(id: &'static str, glyph: &'static [u8], label: String, value: Option<String>, tint: u32) -> gpui::Stateful<Div> {
     div()
         .id(id)
+        .relative()
+        .children(probe::target(id))
         .min_h(px(52.))
         .px(px(12.))
         .rounded(px(14.))
@@ -513,6 +536,8 @@ fn menu_row(id: &'static str, glyph: &'static [u8], label: String, value: Option
 
 /// Who is in a new channel: a face, the name, and why.
 fn member_row(tile: Div, name: String, sub: Option<String>, line: bool) -> Div {
+    probe::say(&name);
+    sub.iter().for_each(probe::say);
     div()
         .min_h(px(50.))
         .px(px(14.))
@@ -582,8 +607,11 @@ fn delete_words(channel: &ChannelView) -> String {
 
 /// The task page's link to its channel (`taskch-4`).
 pub fn channel_cell(channel: &ChannelView) -> gpui::Stateful<Div> {
+    probe::say(&channel.name);
     div()
         .id("task-channel")
+        .relative()
+        .children(probe::target("task-channel"))
         .min_h(px(56.))
         .px(px(14.))
         .py(px(10.))

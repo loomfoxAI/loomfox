@@ -14,7 +14,7 @@ use crate::style::{self, BODY, CARD, CARD_EDGE, DIM, LINE, LINK, MUTED, OK, ORAN
 use crate::touch::safe_area;
 use crate::view::{self, TaskView};
 use loomfox_link::view::TaskDetail;
-use crate::when;
+use crate::{probe, when};
 
 /// The board's columns, in the order the phone lists them: what moves first.
 const ORDER: [(&str, &str); 4] = [("doing", "Doing"), ("review", "Review"), ("todo", "To do"), ("done", "Done")];
@@ -115,6 +115,7 @@ impl Root {
                 if rows.is_empty() {
                     continue;
                 }
+                probe::say(label);
                 list = list.child(
                     div()
                         .px(px(16.))
@@ -163,6 +164,8 @@ impl Root {
         let root = Root::weak(cx);
         let back = div()
             .id("task-back")
+            .relative()
+            .children(probe::target("task-back"))
             .h(px(44.))
             .pr(px(10.))
             .flex()
@@ -180,6 +183,8 @@ impl Root {
                 })
             });
 
+        probe::say(format!("{} {}", task.id, task.title));
+        probe::say(task.body.trim());
         let (word, tint) = status_word(&task.status);
         let facts = div()
             .flex()
@@ -259,6 +264,8 @@ impl Root {
                         let current = ix == 0 && task.working;
                         let at = step_time(&step.at);
                         let text = if at.is_empty() { step.text.clone() } else { format!("{} · {at}", step.text) };
+                        probe::say(&step.text);
+                        probe::say(step.words.trim());
                         let glyph = if current {
                             icon(LOADER_CIRCLE).size(px(14.)).text_color(color(ORANGE))
                         } else {
@@ -347,11 +354,14 @@ const STEPS: usize = 6;
 
 /// A heading over a part of the task page (`.h2s`).
 fn section(text: &str) -> Div {
+    probe::say(text);
     div().pt(px(6.)).text_size(px(19.)).line_height(px(24.)).font_weight(FontWeight::BOLD).text_color(color(TEXT)).child(text.to_string())
 }
 
 /// A bot on the task (`.cell`): its face, name, what it does there, and its state on the right.
 fn bot_cell(name: &str, sub: &str, state: Div) -> Div {
+    probe::say(name);
+    probe::say(sub);
     div()
         .min_h(px(56.))
         .px(px(14.))
@@ -374,6 +384,7 @@ fn bot_cell(name: &str, sub: &str, state: Div) -> Div {
 
 /// "Working", with the spinner glyph (`.sl.run`).
 fn working_mark(text: &str) -> Div {
+    probe::say(text);
     div()
         .flex()
         .items_center()
@@ -446,8 +457,12 @@ fn task_row(task: &TaskView) -> gpui::Stateful<Div> {
         Some(name) => face(name, 32.).rounded(px(8.)),
         None => div().flex_none().size(px(32.)).rounded(px(8.)).bg(color(CARD)).border_1().border_color(color(CARD_EDGE)),
     };
+    let id = SharedString::from(format!("task-{}-{}", task.project, task.id));
+    probe::say(format!("{} {}", task.id, task.title));
     div()
-        .id(SharedString::from(format!("task-{}-{}", task.project, task.id)))
+        .id(id.clone())
+        .relative()
+        .children(probe::target(id))
         .min_h(px(64.))
         .px(px(16.))
         .py(px(10.))
@@ -480,5 +495,6 @@ fn task_row(task: &TaskView) -> gpui::Stateful<Div> {
 }
 
 fn quiet(text: String, tint: u32) -> Div {
+    probe::say(&text);
     div().truncate().text_size(px(14.)).line_height(px(19.)).text_color(color(tint)).child(text)
 }

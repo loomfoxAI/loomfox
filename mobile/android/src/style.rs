@@ -76,6 +76,9 @@ pub fn medal(data: &'static [u8], tint: u32) -> Div {
 
 /// A result screen's middle (`.state`): the medal, a heading and a line, centred.
 pub fn state(data: &'static [u8], tint: u32, heading: impl Into<SharedString>, line: impl Into<SharedString>) -> Div {
+    let (heading, line): (SharedString, SharedString) = (heading.into(), line.into());
+    crate::probe::say(&heading);
+    crate::probe::say(&line);
     div()
         .flex()
         .flex_col()
@@ -84,8 +87,8 @@ pub fn state(data: &'static [u8], tint: u32, heading: impl Into<SharedString>, l
         .px(px(32.))
         .text_center()
         .child(medal(data, tint))
-        .child(div().text_size(px(22.)).line_height(px(28.)).font_weight(FontWeight::BOLD).text_color(color(TEXT)).child(heading.into()))
-        .child(div().text_size(px(15.5)).line_height(px(22.)).text_color(color(MUTED)).child(line.into()))
+        .child(div().text_size(px(22.)).line_height(px(28.)).font_weight(FontWeight::BOLD).text_color(color(TEXT)).child(heading))
+        .child(div().text_size(px(15.5)).line_height(px(22.)).text_color(color(MUTED)).child(line))
 }
 
 /// The buttons pinned at the bottom (`.botbar`), above Android's navigation bar.
@@ -95,7 +98,9 @@ pub fn bottom_bar(bottom_inset: gpui::Pixels, children: Vec<AnyElement>) -> Div 
 
 /// The quiet line under a group (`.foot`).
 pub fn foot(text: impl Into<SharedString>) -> Div {
-    div().text_size(px(13.)).line_height(px(18.)).text_color(color(DIM)).child(text.into())
+    let text: SharedString = text.into();
+    crate::probe::say(&text);
+    div().text_size(px(13.)).line_height(px(18.)).text_color(color(DIM)).child(text)
 }
 
 /// What a bottom bar stays above: the keyboard while it's up, else the gesture bar.

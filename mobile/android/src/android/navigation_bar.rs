@@ -92,8 +92,13 @@ impl RenderOnce for NavigationBar {
                     let group: SharedString = format!("android-nav-{ix}").into();
                     let on_select = on_select.clone();
                     let pill_fill = c.secondary_container;
+                    // Loomfox: noted for the emulator screen tests (debug builds only, see probe.rs).
+                    crate::probe::say(&item.label);
+                    let probe = crate::probe::target(format!("tab-{}", item.label));
                     div()
                         .id(ix)
+                        .relative()
+                        .children(probe)
                         .group(group.clone())
                         .flex_1()
                         .min_w_0()

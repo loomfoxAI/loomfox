@@ -4,3 +4,4 @@
 /gradle/app/build
 /gradle/app/src/main/jniLibs
 /gradle/local.properties
+/ci/out
