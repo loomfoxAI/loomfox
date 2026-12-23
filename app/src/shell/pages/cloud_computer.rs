@@ -18,7 +18,7 @@ use crate::shell::Shell;
 use crate::shell::atoms::glyphs::Glyph;
 use crate::shell::pages::onboarding::probed;
 use crate::shell::pages::settings_page::SettingsSection;
-use crate::shell::templates::companies::{elapsed, month_name};
+use crate::shell::templates::companies::{elapsed, month_name, probed_wide};
 use crate::tokens::brand;
 use crate::tokens::icons::{ARROW_LEFT, CLOUD, INFO, LOCK, icon};
 use crate::tokens::theme::Theme;
@@ -104,9 +104,18 @@ fn size_line(known: &Known) -> String {
 
 /// The line under the row's name: size, region and what the state means.
 fn meta_line(screen: Screen, known: &Known, stale: bool, now: u64) -> String {
+    let mut parts = vec![size_line(known), region_name(&known.computer.region)];
+    parts.extend(state_phrase(screen, known, now));
+    if stale {
+        parts.push(t!("cloud.stale").into_owned());
+    }
+    parts.join(" · ")
+}
+
+/// What the state means, in a few words ("asleep since 14:20, wakes when work arrives").
+fn state_phrase(screen: Screen, known: &Known, now: u64) -> Option<String> {
     let computer = &known.computer;
-    let mut parts = vec![size_line(known), region_name(&computer.region)];
-    let state = match screen {
+    match screen {
         Screen::SettingUp | Screen::Gone => None,
         Screen::Ready => Some(t!("cloud.ready_line").into_owned()),
         Screen::Asleep => Some(match computer.last_activity_at.as_deref().and_then(loomfox_core::time::parse_rfc3339) {
@@ -125,12 +134,7 @@ fn meta_line(screen: Screen, known: &Known, stale: bool, now: u64) -> String {
             Some(date) => t!("cloud.kept_line", date = date).into_owned(),
             None => t!("cloud.kept_line_undated").into_owned(),
         }),
-    };
-    parts.extend(state);
-    if stale {
-        parts.push(t!("cloud.stale").into_owned());
     }
-    parts.join(" · ")
 }
 
 /// The state's tag: its word in a pill of its colour; a spinner while it works.
@@ -340,7 +344,7 @@ impl Shell {
             Action::Details => ("cloud-details", t!("cloud.details").into(), ButtonVariant::Outline),
             Action::RaiseCap => ("cloud-raise-cap", t!("cloud.raise_cap").into(), ButtonVariant::Default),
             Action::UpdateCard => ("cloud-update-card", t!("cloud.update_card").into(), ButtonVariant::Default),
-            Action::Download => ("cloud-download", t!("cloud.download").into(), ButtonVariant::Default),
+            Action::Download => ("cloud-download", t!("cloud.download_short").into(), ButtonVariant::Default),
             Action::CancelPro => ("cloud-cancel-pro", t!("cloud.cancel_pro").into(), ButtonVariant::Ghost),
             Action::ChangeCap => ("cloud-change-cap", t!("cloud.change").into(), ButtonVariant::Outline),
         };
@@ -375,9 +379,9 @@ impl Shell {
                 .gap(px(8.0))
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(div().w(px(34.0)).flex_none().child(label))
-                .child(div().flex_1().child(bar(fraction, color, 5.0, theme)))
-                .child(div().flex_none().text_color(theme.foreground.opacity(0.8)).child(value))
+                .child(div().w(px(36.0)).flex_none().whitespace_nowrap().child(label))
+                .child(div().flex_1().min_w_0().child(bar(fraction, color, 5.0, theme)))
+                .child(div().w(px(72.0)).flex_none().flex().justify_end().whitespace_nowrap().text_color(theme.foreground.opacity(0.8)).child(value))
         };
         let hours = usage.map(|usage| {
             let past = usage.active_seconds > usage.included_seconds;
@@ -395,9 +399,10 @@ impl Shell {
             t!("cloud.of_gb", used = disk_used(known), total = known.computer.max_disk_gb).into_owned(),
         );
         let actions: Vec<AnyElement> = cc::row_actions(screen).iter().map(|action| self.cloud_button(*action, cx)).collect();
-        probed(
+        probed_wide(
             "cloud-row",
             div()
+                .w_full()
                 .flex()
                 .items_center()
                 .gap(px(14.0))
@@ -415,6 +420,7 @@ impl Shell {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap_2()
                                 .text_sm()
@@ -423,9 +429,9 @@ impl Shell {
                                 .child(pill(None, t!("cloud.pro").into_owned(), brand::review()))
                                 .child(state_tag(screen, theme, cx)),
                         )
-                        .child(div().text_xs().text_color(theme.muted_foreground).child(meta_line(screen, known, stale, now))),
+                        .child(div().min_w_0().text_xs().text_color(theme.muted_foreground).child(meta_line(screen, known, stale, now))),
                 )
-                .child(div().w(px(230.0)).flex_none().flex().flex_col().gap(px(5.0)).children(hours).child(disk))
+                .child(div().w(px(184.0)).flex_none().flex().flex_col().gap(px(5.0)).children(hours).child(disk))
                 .child(div().flex_none().flex().items_center().gap_2().children(actions)),
         )
     }
@@ -446,7 +452,7 @@ impl Shell {
                 .text_color(theme.muted_foreground)
                 .cursor_pointer()
                 .hover(|style| style.text_color(theme.foreground))
-                .child(icon(ARROW_LEFT).size(px(14.0)))
+                .child(icon(ARROW_LEFT).size(px(14.0)).text_color(theme.muted_foreground))
                 .child(t!("devices.title").to_string())
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.cloud.view = CloudView::Row;
@@ -464,6 +470,7 @@ impl Shell {
         let computer = &known.computer;
         let now = loomfox_core::time::now_secs();
         let mut lede = vec![t!("cloud.pro").into_owned(), region_name(&computer.region), size_line(known)];
+        lede.extend(state_phrase(screen, known, now));
         if stale {
             lede.push(t!("cloud.stale").into_owned());
         }
@@ -486,8 +493,7 @@ impl Shell {
                     .flex_col()
                     .gap_1()
                     .child(div().flex().items_center().gap_2().child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(t!("cloud.name").to_string())).child(state_tag(screen, theme, cx)))
-                    .child(div().text_sm().text_color(theme.muted_foreground).child(lede.join(" · ")))
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(meta_line(screen, known, false, now))),
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(lede.join(" · "))),
             )
             .child(div().flex_none().flex().gap_2().children(main));
 
@@ -620,7 +626,7 @@ impl Shell {
             line(
                 lines.len(),
                 t!("cloud.keys").into_owned(),
-                div().flex().items_center().gap_2().child(icon(LOCK).size(px(14.0)).text_color(theme.muted_foreground)).child(t!("cloud.keys_line").to_string()).into_any_element(),
+                div().flex().items_center().gap_2().child(icon(LOCK).size(px(14.0)).flex_none().text_color(theme.muted_foreground)).child(div().flex_1().min_w_0().child(t!("cloud.keys_line").to_string())).into_any_element(),
                 None,
             )
             .into_any_element(),
@@ -804,9 +810,10 @@ fn device_icon(theme: &Theme) -> AnyElement {
 
 /// Cloud didn't answer and no state is known: a row that says so, with no state.
 fn cant_reach_row(theme: &Theme) -> AnyElement {
-    probed(
+    probed_wide(
         "cloud-row",
         div()
+            .w_full()
             .flex()
             .items_center()
             .gap(px(14.0))

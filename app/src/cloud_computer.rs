@@ -201,6 +201,8 @@ impl Fixture {
     /// `capped`, `payment`, `cancelling`, `kept`, `gone`, `none`, and `unreachable` (Cloud down
     /// after reading `working`).
     pub fn named(name: &str) -> Option<Fixture> {
+        // Awake for 18 minutes, as of now.
+        let awake = loomfox_core::time::rfc3339(std::time::SystemTime::now() - std::time::Duration::from_secs(18 * 60));
         let computer = |state| Computer {
             id: "cc_1".into(),
             state,
@@ -249,7 +251,7 @@ impl Fixture {
             ),
             "asleep" => (known(computer(ComputerState::Suspended), usage(120, false)), false),
             "working" => (
-                known(Computer { awake_since: Some("2026-12-23T08:42:00Z".into()), ..computer(ComputerState::Running) }, usage(123, false)),
+                known(Computer { awake_since: Some(awake.clone()), ..computer(ComputerState::Running) }, usage(123, false)),
                 false,
             ),
             "usage" => (known(computer(ComputerState::Suspended), usage(365, false)), false),
@@ -268,7 +270,7 @@ impl Fixture {
             ),
             "gone" => (known(computer(ComputerState::Deleted), usage(0, false)), false),
             "none" => (None, false),
-            "unreachable" => (known(Computer { awake_since: Some("2026-12-23T08:42:00Z".into()), ..computer(ComputerState::Running) }, usage(123, false)), true),
+            "unreachable" => (known(Computer { awake_since: Some(awake.clone()), ..computer(ComputerState::Running) }, usage(123, false)), true),
             _ => return None,
         };
         Some(Fixture { known: Mutex::new(known), unreachable })
