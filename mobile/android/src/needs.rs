@@ -226,7 +226,10 @@ impl Root {
             },
             NeedView::Message { from, kind, subject, body, .. } => {
                 let asked = if kind == "question" { format!("{from} asks: {subject}") } else { format!("{from}: {subject}") };
-                card = card.child(ask(&asked)).child(why_line(body).line_clamp(2)).children(on_tag);
+                // The card shows the start of the message as one paragraph: a clamp of text with
+                // line breaks in it cuts each line at the edge instead of ending in an ellipsis.
+                let preview = body.split_whitespace().collect::<Vec<_>>().join(" ");
+                card = card.child(ask(&asked)).child(why_line(&preview).line_clamp(2).text_ellipsis()).children(on_tag);
                 let need_r = need.clone();
                 card = card.child(
                     style::small(SharedString::from(format!("reply-{key}")), "Reply", true)
