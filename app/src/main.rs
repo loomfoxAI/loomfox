@@ -754,7 +754,7 @@ mod screenshot {
     ///   so other checks never read the user's shell); `=settings` also opens Settings › Setup, `=general` Settings › General,
     ///   and `=0` to `=6` the setup flow at that step. Setup writes only into a home of the
     ///   check's own (`HOME` = `LOOMFOX_SKILLS_HOME`, with `LOOMFOX_BIN_DIR` inside).
-    /// - `LOOMFOX_SCREENSHOT_CLOUD=asleep` (or `setup`, `ready`, `working`, `usage`, `capped`,
+    /// - `LOOMFOX_SCREENSHOT_CLOUD=asleep` (or `setup`, `ready`, `working`, `idle`, `usage`, `capped`,
     ///   `payment`, `cancelling`, `kept`, `gone`, `none`, `unreachable`) shows that made-up Cloud
     ///   computer; `LOOMFOX_SCREENSHOT_SETUP=computers` opens Settings › Computers & phones,
     ///   `=cloud` its page and `=cloud:cancel` the Cancel Pro sheet. Without a Cloud fixture it

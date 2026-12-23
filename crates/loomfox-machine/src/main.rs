@@ -10,8 +10,9 @@
 //! 3. Signs in ([`loomfox_machine::Machine::sign_in`]); the used code file is gone after.
 //! 4. Starts `loomfox session-host` as that user, with only the variables it needs (never the
 //!    code), and starts it again whenever it ends.
-//! 5. Every heartbeat period: while a session is at work (`loomfox --json agent list` shows one
-//!    working), sends a heartbeat; after a 401 drops the sign-in and signs in again.
+//! 5. Every heartbeat period: looks at the CPU and memory counters, and while a session is at
+//!    work (`loomfox --json agent list` shows one working), sends a heartbeat with them; after a
+//!    401 drops the sign-in and signs in again.
 //! 6. On SIGTERM, SIGINT or SIGHUP, stops the session host (its sessions end tidily) and exits.
 
 #[cfg(unix)]
@@ -35,7 +36,7 @@ mod unix {
     use std::time::{Duration, Instant};
 
     use loomfox_core::platform::{catch_stop, stop_requested};
-    use loomfox_machine::{Beat, Config, Machine, any_working, disk_used_gb, own_dir, run_bounded, sleep_unless};
+    use loomfox_machine::{Beat, Config, Machine, any_working, disk_used_gb, load, own_dir, run_bounded, sleep_unless};
 
     /// How long the session host stays up with nothing running: as good as forever. Cloud puts
     /// the computer to sleep, not the host.
@@ -82,15 +83,18 @@ mod unix {
             std::thread::spawn(move || supervise(&config, user, &host_pid))
         };
         let mut not_usable = false;
+        let mut meter = load::Meter::default();
         while !stop() {
             if !sleep_unless(machine.config.heartbeat_every, &stop) {
                 break;
             }
+            // Looked at on every tick, so a beat's CPU share covers only the last tick.
+            let load = meter.load(load::look(), Instant::now());
             let Some(signed_in) = &token else { break };
             if host_pid.load(Ordering::SeqCst) == 0 || !busy(&machine.config, user) {
                 continue;
             }
-            match machine.heartbeat(signed_in, disk_used_gb(&machine.config.data)) {
+            match machine.heartbeat(signed_in, disk_used_gb(&machine.config.data), load) {
                 Beat::Ok => not_usable = false,
                 Beat::NotUsable => {
                     if !not_usable {

@@ -74,6 +74,99 @@ pub struct Computer {
     /// How much of the disk is used, in GB.
     #[serde(default)]
     pub disk_used_gb: Option<f64>,
+    /// CPU and memory in use, from the machine's latest report. None from a server that doesn't
+    /// send it yet, or before the machine has reported.
+    #[serde(default)]
+    pub load: Option<Load>,
+}
+
+/// The `load` of `GET /v1/cloud/computer`: CPU and memory in use on the Cloud computer, as its
+/// machine last reported. The machine reports only while a bot works, so the server marks a
+/// sample `stale` once it is old or the computer isn't running.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Load {
+    /// Share of the computer's CPU in use, 0 to 100.
+    #[serde(default)]
+    pub cpu_percent: Option<f64>,
+    #[serde(default)]
+    pub memory_used_mb: Option<u32>,
+    #[serde(default)]
+    pub memory_total_mb: Option<u32>,
+    pub measured_at: String,
+    /// Missing reads as stale: a number is only shown when the server says it is current.
+    #[serde(default = "stale_unless_said")]
+    pub stale: bool,
+}
+
+fn stale_unless_said() -> bool {
+    true
+}
+
+/// What a CPU or memory meter shows. Never a number that isn't now: no 0% for a computer that
+/// is asleep, idle or out of reach.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Meter {
+    /// In use now, 0 to 100.
+    Percent(f64),
+    /// The computer is asleep.
+    Asleep,
+    /// Awake with no bot at work: the machine sends nothing then, so there is no number.
+    Idle,
+    /// Not known: Cloud can't be reached, the server doesn't send it, or the state has none.
+    Unknown,
+}
+
+/// The CPU meter. `stale` is a reading that is the last one known (Cloud can't be reached).
+pub fn cpu_meter(computer: &Computer, stale: bool) -> Meter {
+    meter(computer, stale, |load| load.cpu_percent)
+}
+
+/// The memory meter: memory in use as a share of the computer's.
+pub fn memory_meter(computer: &Computer, stale: bool) -> Meter {
+    meter(computer, stale, |load| match (load.memory_used_mb, load.memory_total_mb) {
+        (Some(used), Some(total)) if total > 0 => Some(f64::from(used) / f64::from(total) * 100.0),
+        _ => None,
+    })
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+fn meter(computer: &Computer, stale: bool, pick: fn(&Load) -> Option<f64>) -> Meter {
+    if stale {
+        return Meter::Unknown;
+    }
+    match computer.state {
+        ComputerState::Suspended => Meter::Asleep,
+        ComputerState::Running => match computer.load.as_ref() {
+            None => Meter::Unknown,
+            Some(load) if load.stale => Meter::Idle,
+            Some(load) => pick(load).filter(|p| p.is_finite()).map_or(Meter::Unknown, |p| Meter::Percent(p.clamp(0.0, 100.0))),
+        },
+        ComputerState::Provisioning | ComputerState::PausedPayment | ComputerState::Retained | ComputerState::Deleted => Meter::Unknown,
+    }
+}
+
+/// How a meter's bar is coloured: plenty of room, busy, or nearly full.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Health {
+    Room,
+    Busy,
+    Full,
+}
+
+/// From 75% a meter is busy, from 90% nearly full.
+pub fn health(percent: f64) -> Health {
+    if percent >= 90.0 {
+        Health::Full
+    } else if percent >= 75.0 {
+        Health::Busy
+    } else {
+        Health::Room
+    }
+}
+
+/// A percent as shown: whole, rounded, "34%". Never "0%" for a little use: under 1 shows "<1%".
+pub fn percent(p: f64) -> String {
+    if p > 0.0 && p < 0.5 { "<1%".into() } else { format!("{:.0}%", p.round()) }
 }
 
 /// `GET /v1/cloud/computer/usage`: this month's (UTC) active time and what it costs past Pro.
@@ -359,7 +452,54 @@ mod tests {
             plan_price_cents: None,
             enrolled: true,
             disk_used_gb: None,
+            load: None,
         }
+    }
+
+    fn load(stale: bool) -> Load {
+        Load { cpu_percent: Some(34.2), memory_used_mb: Some(3360), memory_total_mb: Some(8192), measured_at: "2026-12-23T05:20:00Z".into(), stale }
+    }
+
+    #[test]
+    fn meters_show_a_number_only_while_awake_with_a_current_sample() {
+        let running = |load| Computer { load, ..computer(ComputerState::Running) };
+        // Awake, a bot at work: the numbers.
+        let awake = running(Some(load(false)));
+        assert_eq!(cpu_meter(&awake, false), Meter::Percent(34.2));
+        assert!(matches!(memory_meter(&awake, false), Meter::Percent(p) if (p - 41.015625).abs() < 1e-9));
+        // Awake with no bot at work: the machine sent nothing lately, so no number.
+        assert_eq!(cpu_meter(&running(Some(load(true))), false), Meter::Idle);
+        assert_eq!(memory_meter(&running(Some(load(true))), false), Meter::Idle);
+        // Asleep: even a sample the server calls current shows no number.
+        let asleep = Computer { load: Some(load(false)), ..computer(ComputerState::Suspended) };
+        assert_eq!((cpu_meter(&asleep, false), memory_meter(&asleep, false)), (Meter::Asleep, Meter::Asleep));
+        // Unknown: Cloud out of reach, a server that sends no load, a first sample with no CPU.
+        assert_eq!((cpu_meter(&awake, true), memory_meter(&awake, true)), (Meter::Unknown, Meter::Unknown));
+        assert_eq!((cpu_meter(&asleep, true), memory_meter(&asleep, true)), (Meter::Unknown, Meter::Unknown));
+        assert_eq!(cpu_meter(&running(None), false), Meter::Unknown);
+        assert_eq!(cpu_meter(&running(Some(Load { cpu_percent: None, ..load(false) })), false), Meter::Unknown);
+        assert_eq!(memory_meter(&running(Some(Load { memory_total_mb: Some(0), ..load(false) })), false), Meter::Unknown);
+        for state in [ComputerState::Provisioning, ComputerState::PausedPayment, ComputerState::Retained, ComputerState::Deleted] {
+            assert_eq!(cpu_meter(&Computer { load: Some(load(false)), ..computer(state) }, false), Meter::Unknown, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn reads_load_and_takes_a_missing_stale_as_stale() {
+        let body = r#"{"id":"c","state":"running","cpus":4,"memory_mb":8192,"disk_gb":20,"max_disk_gb":50,"region":"nrt","created_at":"2026-12-01T00:00:00Z",
+            "load":{"cpu_percent":34.5,"memory_used_mb":3360,"memory_total_mb":8192,"measured_at":"2026-12-23T05:20:00Z","stale":false}}"#;
+        let computer: Computer = serde_json::from_str(body).unwrap();
+        assert_eq!(cpu_meter(&computer, false), Meter::Percent(34.5));
+        let unsaid: Computer = serde_json::from_str(&body.replace(r#","stale":false"#, "")).unwrap();
+        assert_eq!(cpu_meter(&unsaid, false), Meter::Idle);
+        let first: Computer = serde_json::from_str(&body.replace(r#""cpu_percent":34.5,"#, "")).unwrap();
+        assert_eq!(first.load.unwrap().cpu_percent, None);
+    }
+
+    #[test]
+    fn health_and_percent_words() {
+        assert_eq!((health(0.0), health(74.9), health(75.0), health(89.9), health(90.0), health(100.0)), (Health::Room, Health::Room, Health::Busy, Health::Busy, Health::Full, Health::Full));
+        assert_eq!((percent(34.2), percent(0.0), percent(0.3), percent(0.6), percent(99.6)), ("34%".into(), "0%".into(), "<1%".into(), "1%".into(), "100%".into()));
     }
 
     fn usage(capped: bool) -> Usage {

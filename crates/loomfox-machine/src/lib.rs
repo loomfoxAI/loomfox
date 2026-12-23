@@ -16,7 +16,7 @@
 //! the code file is deleted once used.
 //!
 //! While a session is at work ([`any_working`]), the agent sends `POST /v1/cloud/computer/heartbeat` every
-//! [`Config::heartbeat_every`] with the disk in use. Otherwise it sends nothing at all,
+//! [`Config::heartbeat_every`] with the disk, CPU and memory in use ([`load`]). Otherwise it sends nothing at all,
 //! so Cloud's quiet-period sleep (and a provider that sleeps a machine with no outbound
 //! traffic) can put the computer to sleep. A 401 there means the sign-in was revoked: it is
 //! dropped and the agent waits for a new code.
@@ -30,6 +30,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+pub mod load;
 
 /// A Cloud sign-in's prefix.
 pub const TOKEN_PREFIX: &str = "lfx_";
@@ -281,12 +283,19 @@ impl Machine {
         self.beat(self.call("GET", "machine", Some(token), None))
     }
 
-    /// One heartbeat, with the disk in use.
-    pub fn heartbeat(&self, token: &Secret, disk_used_gb: Option<f64>) -> Beat {
-        let body = match disk_used_gb.and_then(clamp_disk) {
-            Some(gb) => json!({ "disk_used_gb": gb }),
-            None => json!({}),
-        };
+    /// One heartbeat, with the disk, CPU and memory in use. What isn't known is left out.
+    pub fn heartbeat(&self, token: &Secret, disk_used_gb: Option<f64>, load: load::Load) -> Beat {
+        let mut body = json!({});
+        if let Some(gb) = disk_used_gb.and_then(clamp_disk) {
+            body["disk_used_gb"] = json!(gb);
+        }
+        if let Some(percent) = load.cpu_percent.filter(|p| p.is_finite()) {
+            body["cpu_percent"] = json!((percent.clamp(0.0, 100.0) * 10.0).round() / 10.0);
+        }
+        if let Some((used, total)) = load.memory_mb.filter(|(_, total)| *total > 0) {
+            body["memory_used_mb"] = json!(used.min(total));
+            body["memory_total_mb"] = json!(total);
+        }
         self.beat(self.call("POST", "heartbeat", Some(token), Some(&body)))
     }
 

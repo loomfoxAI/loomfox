@@ -9,7 +9,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use loomfox_core::cloud_computer::{Computer, ComputerState, Known, Usage};
+use loomfox_core::cloud_computer::{Computer, ComputerState, Known, Load, Usage};
 
 /// Why a read or an action didn't go through.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,7 +221,7 @@ pub struct Fixture {
 }
 
 impl Fixture {
-    /// The fixtures: `setup`, `ready`, `asleep`, `working`, `usage` (past the included hours),
+    /// The fixtures: `setup`, `ready`, `asleep`, `working`, `idle` (awake, no bot at work), `usage` (past the included hours),
     /// `capped`, `payment`, `cancelling`, `kept`, `gone`, `none`, and `unreachable` (Cloud down
     /// after reading `working`).
     pub fn named(name: &str) -> Option<Fixture> {
@@ -245,7 +245,10 @@ impl Fixture {
             plan_price_cents: Some(2_900),
             enrolled: true,
             disk_used_gb: Some(14.0),
+            load: None,
         };
+        // CPU and memory as the machine reports them while a bot works; stale once it stops.
+        let load = |stale| Some(Load { cpu_percent: Some(34.0), memory_used_mb: Some(3360), memory_total_mb: Some(8192), measured_at: awake.clone(), stale });
         let usage = |tenths: i64, capped: bool| {
             let active = tenths * 360;
             let overage = (active - 108_000).max(0);
@@ -274,7 +277,11 @@ impl Fixture {
             ),
             "asleep" => (known(computer(ComputerState::Suspended), usage(120, false)), false),
             "working" => (
-                known(Computer { awake_since: Some(awake.clone()), ..computer(ComputerState::Running) }, usage(123, false)),
+                known(Computer { awake_since: Some(awake.clone()), load: load(false), ..computer(ComputerState::Running) }, usage(123, false)),
+                false,
+            ),
+            "idle" => (
+                known(Computer { awake_since: Some(awake.clone()), load: load(true), ..computer(ComputerState::Running) }, usage(123, false)),
                 false,
             ),
             "usage" => (known(computer(ComputerState::Suspended), usage(365, false)), false),
@@ -293,7 +300,7 @@ impl Fixture {
             ),
             "gone" => (known(computer(ComputerState::Deleted), usage(0, false)), false),
             "none" => (None, false),
-            "unreachable" => (known(Computer { awake_since: Some(awake.clone()), ..computer(ComputerState::Running) }, usage(123, false)), true),
+            "unreachable" => (known(Computer { awake_since: Some(awake.clone()), load: load(false), ..computer(ComputerState::Running) }, usage(123, false)), true),
             _ => return None,
         };
         Some(Fixture { known: Mutex::new(known), unreachable })
@@ -432,6 +439,7 @@ mod tests {
             ("ready", Some(Screen::Ready)),
             ("asleep", Some(Screen::Asleep)),
             ("working", Some(Screen::Working)),
+            ("idle", Some(Screen::Working)),
             ("usage", Some(Screen::Asleep)),
             ("capped", Some(Screen::PausedCap)),
             ("payment", Some(Screen::PausedPayment)),

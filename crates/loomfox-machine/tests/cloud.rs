@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use loomfox_machine::load::Load;
 use loomfox_machine::{Beat, Config, Machine, Secret};
 use serde_json::{Value, json};
 
@@ -315,13 +316,23 @@ fn heartbeats_carry_the_sign_in_and_a_disk_cloud_accepts() {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let m = machine(dir.path(), &cloud, &[], &lines);
     let signed_in = Secret::new(token('t'));
-    assert_eq!(m.heartbeat(&signed_in, Some(3.25)), Beat::Ok);
-    assert_eq!(m.heartbeat(&signed_in, Some(900.0)), Beat::Ok);
-    assert_eq!(m.heartbeat(&signed_in, None), Beat::SignedOut);
-    assert_eq!(m.heartbeat(&signed_in, Some(f64::NAN)), Beat::NotUsable);
+    let busy = Load { cpu_percent: Some(34.04), memory_mb: Some((3360, 8192)) };
+    assert_eq!(m.heartbeat(&signed_in, Some(3.25), busy), Beat::Ok);
+    assert_eq!(m.heartbeat(&signed_in, Some(900.0), Load { cpu_percent: Some(140.0), memory_mb: Some((9000, 8192)) }), Beat::Ok);
+    assert_eq!(m.heartbeat(&signed_in, None, Load::default()), Beat::SignedOut);
+    assert_eq!(m.heartbeat(&signed_in, Some(f64::NAN), Load { cpu_percent: Some(f64::NAN), memory_mb: Some((1, 0)) }), Beat::NotUsable);
     let beats = cloud.on(HEARTBEAT);
     let bodies: Vec<Value> = beats.iter().map(|s| serde_json::from_str(&s.body).unwrap()).collect();
-    assert_eq!(bodies, vec![json!({ "disk_used_gb": 3.25 }), json!({ "disk_used_gb": 50.0 }), json!({}), json!({})]);
+    // The field names Cloud reads; values Cloud would drop are clamped here first.
+    assert_eq!(
+        bodies,
+        vec![
+            json!({ "disk_used_gb": 3.25, "cpu_percent": 34.0, "memory_used_mb": 3360, "memory_total_mb": 8192 }),
+            json!({ "disk_used_gb": 50.0, "cpu_percent": 100.0, "memory_used_mb": 8192, "memory_total_mb": 8192 }),
+            json!({}),
+            json!({}),
+        ]
+    );
     assert!(beats.iter().all(|s| s.method == "POST" && s.auth.as_deref() == Some(format!("Bearer {}", token('t')).as_str())));
 }
 
@@ -335,7 +346,7 @@ fn no_answer_keeps_the_saved_sign_in() {
     m.save_token(&Secret::new(token('s'))).unwrap();
     assert_eq!(m.sign_in(&never), Some(Secret::new(token('s'))));
     assert!(m.config.token_file().exists());
-    assert!(matches!(m.heartbeat(&Secret::new(token('s')), None), Beat::Failed(_)));
+    assert!(matches!(m.heartbeat(&Secret::new(token('s')), None, Load::default()), Beat::Failed(_)));
 }
 
 #[test]
