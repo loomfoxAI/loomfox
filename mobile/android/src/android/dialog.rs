@@ -94,6 +94,8 @@ impl RenderOnce for Dialog {
             return div().id(self.id);
         }
         mark_overlay(cx);
+        // Loomfox: noted for the emulator screen tests (debug builds only, see probe.rs).
+        self.headline.iter().chain(self.body.iter()).for_each(crate::probe::say);
 
         let c = colors(cx);
         let viewport = window.viewport_size();

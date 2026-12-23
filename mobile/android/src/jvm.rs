@@ -192,6 +192,8 @@ fn log_err(result: Result<bool, String>) {
 const ALERTS: &str = "si.loomfox.mobile.Alerts";
 
 /// `Alerts.show`: posts "{who} needs you", which opens need `need` on computer `computer`.
+/// Only debug builds' test alert calls it until the computer pushes alerts.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub fn alert_show(who: &str, computer: &str, need: &str) {
     let shown = with_env(|env| {
         let act = activity(env)?;

@@ -112,6 +112,8 @@ impl RenderOnce for BottomSheet {
             return div().id(self.id);
         }
         mark_overlay(cx);
+        // Loomfox: noted for the emulator screen tests (debug builds only, see probe.rs).
+        self.title.iter().chain(self.subtitle.iter()).for_each(crate::probe::say);
 
         let c = colors(cx);
         let dim = (1.0 - offset / closed.max(1.0)).clamp(0.0, 1.0);

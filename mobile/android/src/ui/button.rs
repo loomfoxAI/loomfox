@@ -390,8 +390,12 @@ impl RenderOnce for Button {
             border: if focus_visible { focus_border } else { border },
         };
 
+        // Loomfox: noted for the emulator screen tests (debug builds only, see probe.rs).
+        crate::probe::say(&self.label);
+        let probe = crate::probe::target(|| self.id.to_string());
         let button = div()
             .id(self.id)
+            .children(probe)
             .when(focusable, |this| this.track_focus(&focus).end_visible_focus_on_press(&focus, cx))
             .map(|this| {
                 let mut shadows = Vec::new();
