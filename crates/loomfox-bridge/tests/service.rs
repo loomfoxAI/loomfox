@@ -593,4 +593,8 @@ fn the_phone_moves_a_task_only_from_what_it_saw_and_starts_one_through_the_macs_
     assert!(service.set_task_status(CO, &id, "review", "someday").is_err());
     assert_eq!(service.set_task_status(CO, &id, "review", "done").unwrap().status, "done");
     assert_eq!(service.set_task_status(CO, &id, "done", "todo").unwrap().status, "todo");
+    // A brief with a bidi override isn't started from a phone, whatever it says.
+    let hidden = loomfox_core::task::create(&project, &loomfox_core::task::NewTask { title: "Tidy".into(), body: "Do it\u{202E}tsuj".into(), fox: Some("mira".into()), ..Default::default() }).unwrap();
+    let hidden_id = hidden.id.clone().unwrap();
+    assert!(service.start_work(CO, &hidden_id, "mira", "Tidy", "Do it\u{202E}tsuj").unwrap_err().contains("don't show"));
 }

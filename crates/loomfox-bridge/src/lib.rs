@@ -226,6 +226,10 @@ impl<E: Env> Service<E> {
     pub fn start_work(&self, company: &str, id: &str, fox: &str, title: &str, body: &str) -> Result<(), String> {
         let company = self.company(company)?;
         let bot = company.foxes().into_iter().find(|each| each.id == fox).ok_or("That bot isn't in the company.")?;
+        // Words that don't show as themselves could hide what the bot is told: not from a phone.
+        if loomfox_link::visible::hides_anything(title) || loomfox_link::visible::hides_anything(body) {
+            return Err(format!("{id} has characters that don't show as themselves. Look at it on your computer and start it there."));
+        }
         actions::start_task(&self.env, &company, id, &bot.id, title, body).map(|_| ())
     }
 

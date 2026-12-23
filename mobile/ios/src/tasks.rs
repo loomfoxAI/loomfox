@@ -213,6 +213,11 @@ pub struct TaskPage {
     name: Entity<TextInput>,
     busy: bool,
     sheet_error: Option<String>,
+    /// The status picker is open.
+    moving: bool,
+    /// A move or a Start under way, and what came of the last one.
+    acting: bool,
+    note: Option<String>,
     _poll: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -232,7 +237,7 @@ impl TaskPage {
                 cx.background_executor().timer(POLL).await;
             }
         });
-        Self { hub, stack, computer, company, id, bots, detail: None, error: None, making: false, name, busy: false, sheet_error: None, _poll: poll, _subscriptions: subscriptions }
+        Self { hub, stack, computer, company, id, bots, detail: None, error: None, making: false, name, busy: false, sheet_error: None, moving: false, acting: false, note: None, _poll: poll, _subscriptions: subscriptions }
     }
 
     fn computer_name(&self, cx: &App) -> String {
@@ -312,10 +317,100 @@ impl TaskPage {
         .detach();
     }
 
+    /// Whether the computer takes moves and Start from a phone (revision 3).
+    fn can_change(&self, cx: &App) -> bool {
+        self.hub.read(cx).computer(&self.computer).and_then(|each| each.revision).is_some_and(|revision| revision >= 3)
+    }
+
+    /// Moves the task from the status shown to `to`, through the computer's checks.
+    fn move_to(&mut self, to: &'static str, cx: &mut Context<Self>) {
+        let Some(detail) = &self.detail else { return };
+        if self.acting {
+            return;
+        }
+        let from = detail.task.status.clone();
+        self.acting = true;
+        self.moving = false;
+        self.note = None;
+        cx.notify();
+        let computer = self.computer_name(cx);
+        let moved = self.hub.update(cx, |hub, cx| hub.call(&self.computer, Request::SetTaskStatus { company: self.company.clone(), task: self.id.clone(), from, to: to.into() }, cx));
+        cx.spawn(async move |this, cx| {
+            let moved = moved.await;
+            this.update(cx, |this, cx| {
+                this.acting = false;
+                this.note = Some(match moved {
+                    Ok(_) => format!("Moved to {}.", status_name(to)),
+                    Err(why) => why.words(&computer),
+                });
+                this.refresh(cx).detach();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Start: its bot's run on it, with the computer's checks (paused, budget, folder access).
+    fn start(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = &self.detail else { return };
+        let Some(bot) = detail.task.bot_id.clone() else { return };
+        if self.acting {
+            return;
+        }
+        let (title, body) = (detail.task.title.clone(), detail.task.body.clone());
+        let name = detail.task.bot.clone().unwrap_or_default();
+        self.acting = true;
+        self.note = None;
+        cx.notify();
+        let computer = self.computer_name(cx);
+        let started = self.hub.update(cx, |hub, cx| hub.call(&self.computer, Request::StartWork { company: self.company.clone(), task: self.id.clone(), bot, title, body }, cx));
+        cx.spawn(async move |this, cx| {
+            let started = started.await;
+            this.update(cx, |this, cx| {
+                this.acting = false;
+                this.note = Some(match started {
+                    Ok(_) => format!("{name} started on it."),
+                    Err(why) => format!("{name} didn’t start: {}", why.words(&computer)),
+                });
+                this.refresh(cx).detach();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The status picker: every status but the one it has. Discarding stays on the computer.
+    fn status_sheet(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let detail = self.detail.as_ref()?;
+        let me = cx.entity().downgrade();
+        let close = me.clone();
+        let mut sheet = crate::ios::action_sheet::ActionSheet::new("task-status", self.moving).message(format!("Move {}", detail.task.id));
+        for to in ["todo", "doing", "review", "done"] {
+            if to == detail.task.status {
+                continue;
+            }
+            let me = me.clone();
+            sheet = sheet.action(status_name(to), move |_, cx| {
+                me.update(cx, |this, cx| this.move_to(to, cx)).ok();
+            });
+        }
+        let sheet = sheet.cancel_label("Cancel").on_dismiss(move |_, cx| {
+            close
+                .update(cx, |this, cx| {
+                    this.moving = false;
+                    cx.notify();
+                })
+                .ok();
+        });
+        Some(style::overlay(window, sheet))
+    }
+
     /// The bar at the bottom: Make a channel while it has none, and where other changes happen.
     pub fn bottom(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(detail) = self.detail.clone() else { return div().into_any_element() };
-        let foot = div().text_size(px(13.0)).line_height(px(18.0)).text_color(rgb(FAINT)).text_center().child("Other changes happen on a computer.");
+        let foot = div().text_size(px(13.0)).line_height(px(18.0)).text_color(rgb(FAINT)).text_center().child("Discarding, and approving work that merges, happen on a computer.");
         let mut bar = div().flex_none().flex().flex_col().gap(px(9.0)).px(px(16.0)).pt(px(14.0)).pb(px(42.0)).border_t_1().border_color(rgb(0x1A1A1C)).bg(rgb(style::PAGE));
         if detail.channel.is_none() {
             let name = detail.channel_name.clone();
@@ -334,8 +429,30 @@ impl TaskPage {
                     })),
             );
         }
+        // Start, for a To do task with a bot, on a computer that takes it from a phone.
+        // Its words could hide what the bot is told: then it starts only from the computer.
+        let hidden = style::hides_anything(&detail.task.title) || style::hides_anything(&detail.task.body);
+        if hidden && detail.task.status == "todo" {
+            bar = bar.child(div().text_size(px(14.0)).line_height(px(20.0)).text_color(rgb(ATTENTION)).text_center().child("Its words have characters that don’t show as themselves, drawn as their codes above. Start it on your computer."));
+        }
+        if !hidden && detail.task.status == "todo" && detail.task.bot_id.is_some() && self.can_change(cx) {
+            let name = detail.task.bot.clone().unwrap_or_default();
+            bar = bar.child(
+                crate::ios::button::Button::new("start", format!("Start {name}"))
+                    .style(crate::ios::button::ButtonStyle::Filled)
+                    .tint(style::color(ATTENTION))
+                    .size(crate::ios::button::ButtonSize::Large)
+                    .grow(true)
+                    .disabled(self.acting)
+                    .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
+            );
+        }
+        if let Some(note) = self.note.clone() {
+            bar = bar.child(div().text_size(px(14.0)).line_height(px(20.0)).text_color(rgb(SOFT)).text_center().child(note));
+        }
         let sheet = self.channel_sheet(&detail, window, cx);
-        bar.child(foot).child(sheet).into_any_element()
+        let status = if self.moving { self.status_sheet(window, cx) } else { None };
+        bar.child(foot).child(sheet).children(status).into_any_element()
     }
 
     /// Make a channel (`v1-taskch-1-make`): its name, who is in it, and who answers.
@@ -462,15 +579,30 @@ impl Render for TaskPage {
         let task = &detail.task;
         let label = |text: &str| div().w(px(96.0)).flex_none().text_color(rgb(FAINT)).child(text.to_string());
         let kv = |name: &str, value: AnyElement| div().flex().items_center().gap(px(10.0)).min_h(px(24.0)).text_size(px(15.0)).child(label(name)).child(value);
-        let made_by = if detail.made_by == "You" {
-            div().flex().items_center().gap(px(8.0)).child(you_mark(18.0)).child("You").into_any_element()
+        let made_by = (!detail.made_by.is_empty()).then(|| div().child(detail.made_by.clone()).into_any_element());
+        // The status opens the picker, where the computer takes moves from a phone.
+        let status = if self.can_change(cx) {
+            div()
+                .id("task-status")
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .child(status_pill(&task.status))
+                .child(icon(icons::CHEVRON_DOWN).size(px(14.0)).text_color(rgb(FAINT)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.moving = true;
+                    cx.notify();
+                }))
+                .into_any_element()
         } else {
-            div().child(detail.made_by.clone()).into_any_element()
+            status_pill(&task.status).into_any_element()
         };
         page = page
             .child({
                 // Its id in grey, then its title, wrapping as one line of text.
-                let text = format!("{} {}", task.id, task.title);
+                // Drawn with every character that doesn't print as itself shown as its code.
+                let text = format!("{} {}", task.id, style::visible(&task.title));
                 let grey = gpui::HighlightStyle { color: Some(style::color(FAINT)), ..Default::default() };
                 div().w_full().text_size(px(26.0)).line_height(px(32.0)).font_weight(FontWeight::BOLD).child(gpui::StyledText::new(text).with_highlights([(0..task.id.len(), grey)]))
             })
@@ -479,12 +611,12 @@ impl Render for TaskPage {
                     .flex()
                     .flex_col()
                     .gap(px(12.0))
-                    .child(kv("Status", status_pill(&task.status).into_any_element()))
+                    .child(kv("Status", status))
                     .child(kv("Project", div().flex().items_center().gap(px(8.0)).child(icon(icons::FOLDER).size(px(16.0)).text_color(rgb(MUTED))).child(task.project.clone()).into_any_element()))
-                    .child(kv("Made by", made_by)),
+                    .children(made_by.map(|made_by| kv("Made by", made_by))),
             );
         if !task.body.trim().is_empty() {
-            page = page.child(div().text_size(px(16.0)).line_height(px(23.0)).text_color(rgb(style::BODY)).child(task.body.trim().to_string()));
+            page = page.child(div().text_size(px(16.0)).line_height(px(23.0)).text_color(rgb(style::BODY)).child(style::visible(task.body.trim())));
         }
         if let Some(channel) = detail.channel.clone() {
             let archived = channel.archived.is_some();
@@ -591,7 +723,13 @@ impl Render for TaskPage {
                         } else {
                             icon(icons::CHECK).size(px(14.0)).text_color(rgb(FAINT)).into_any_element()
                         }))
-                        .child(div().flex_1().child(format!("{} · {}", step.text, style::clock(&step.at)))),
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(format!("{} · {}", step.text, style::clock(&step.at)))
+                                // The bot's own words, apart and quoted as theirs.
+                                .when(!step.words.is_empty(), |this| this.child(div().mt(px(2.0)).text_color(rgb(FAINT)).child(format!("“{}”", style::visible(&step.words))))),
+                        ),
                 );
             }
             page = page.child(heading_in("Latest steps")).child(steps);
@@ -759,5 +897,16 @@ impl Render for ArchivedPage {
                     .ok();
             });
         page.child(style::overlay(window, alert))
+    }
+}
+
+/// A status as the picker names it.
+fn status_name(status: &str) -> &'static str {
+    match status {
+        "todo" => "To do",
+        "doing" => "Doing",
+        "review" => "In review",
+        "done" => "Done",
+        _ => "Other",
     }
 }
