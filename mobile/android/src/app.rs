@@ -22,11 +22,13 @@ use crate::{jvm, when};
 const EVERY: Duration = Duration::from_secs(4);
 
 /// A computer that turns this phone away at least this many times in a row, for at least
-/// `SIGNED_OUT_FOR`, has signed it out. The link can't tell a sign-out from a computer that's
-/// too busy or rate-limiting just now (both end the connection unanswered), so one refusal, or
-/// a short run of them, never forgets a computer.
+/// `SIGNED_OUT_FOR`, has likely signed it out, and the phone offers to forget it. The link can't
+/// tell a sign-out from a computer that's too busy or rate-limiting just now (both end the
+/// connection unanswered), and a refusal isn't signed, so the phone never forgets on its own.
 const SIGNED_OUT_AFTER: u32 = 3;
 const SIGNED_OUT_FOR: Duration = Duration::from_secs(120);
+/// How long a card stays put before Approve on it counts.
+const SETTLE: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Net {
@@ -46,6 +48,9 @@ pub struct Computer {
     pub asking: bool,
     /// The current run of refusals: since when, and how many.
     pub refused: Option<(Instant, u32)>,
+    /// It has refused this phone for a while. A refusal proves nothing about who sent it, so
+    /// the phone asks before it forgets the computer.
+    pub turned_away: bool,
 }
 
 impl Computer {
@@ -64,6 +69,8 @@ pub struct Opened {
     /// The bridge's words after a reply was sent ("Sent. Theo reads it now.").
     pub sent: Option<String>,
     pub reply: Option<Entity<TextInput>>,
+    /// When the page opened: Approve waits a moment after it.
+    pub since: Instant,
 }
 
 pub struct Root {
@@ -74,6 +81,8 @@ pub struct Root {
     /// Needs being answered (`computer:key`), and what went wrong answering one.
     pub busy: Vec<String>,
     pub errors: HashMap<String, String>,
+    /// Where each card in the list sits and since when.
+    pub shown: HashMap<String, (usize, Instant)>,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
@@ -104,6 +113,7 @@ impl Root {
             opened: None,
             busy: Vec::new(),
             errors: HashMap::new(),
+            shown: HashMap::new(),
             _subscriptions: vec![activation],
             _poll: poll,
         };
@@ -136,6 +146,7 @@ impl Root {
                 needs: Vec::new(),
                 asking: false,
                 refused: None,
+                turned_away: false,
             })
             .collect();
         self.refresh(cx);
@@ -196,16 +207,16 @@ impl Root {
             Ok(needs) => {
                 computer.net = Net::Connected;
                 computer.refused = None;
+                computer.turned_away = false;
                 computer.needs = needs;
             },
             Err(Problem::Refused) => {
                 let (since, times) = computer.refused.get_or_insert((Instant::now(), 0));
                 *times += 1;
-                let gone = *times >= SIGNED_OUT_AFTER && since.elapsed() >= SIGNED_OUT_FOR;
-                computer.net = Net::Unreachable;
-                if gone {
-                    self.signed_out(ix, cx);
+                if *times >= SIGNED_OUT_AFTER && since.elapsed() >= SIGNED_OUT_FOR {
+                    computer.turned_away = true;
                 }
+                computer.net = Net::Unreachable;
             },
             Err(Problem::Unreachable) => computer.net = Net::Unreachable,
             Err(Problem::Said(why)) => {
@@ -218,9 +229,12 @@ impl Root {
 
     /// A computer that keeps turning this phone away has signed it out: it is forgotten, and
     /// with none left the phone pairs again.
-    fn signed_out(&mut self, ix: usize, cx: &mut Context<Self>) {
+    pub fn forget(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix >= self.computers.len() {
+            return;
+        }
         let computer = self.computers.remove(ix);
-        log::info!("{} signed this phone out", computer.name());
+        log::info!("forgot {}", computer.name());
         if let Err(error) = keep::forget(&computer.mac.computer.key) {
             log::error!("keep: {error}");
         }
@@ -232,13 +246,35 @@ impl Root {
             opened.computer -= 1;
         }
         if self.computers.is_empty() {
+            // With no computer left the phone's key pair has no use: it goes, and pairing
+            // again makes a new one.
+            jvm::keep_wipe();
             self.show_pairing(None, cx);
         }
+        cx.notify();
     }
 
-    /// The need's key across computers.
-    pub fn need_key(computer: usize, need: &NeedView) -> String {
-        format!("{computer}:{}", need.key())
+    /// The need's key across computers: the computer's pinned key, the need, and for a command
+    /// its hash, so an answer never lands on another computer's need or a changed command.
+    pub fn need_key(&self, computer: usize, need: &NeedView) -> String {
+        let mac = self.computers.get(computer).map(|computer| computer.mac.computer.key.as_str()).unwrap_or("");
+        format!("{mac}:{}:{}", need.key(), need.hash())
+    }
+
+    /// Whether the card under `key` has stayed put long enough to take an Approve: a tap that
+    /// lands just as a card appears or moves was meant for something else.
+    pub fn settled(&self, key: &str) -> bool {
+        self.shown.get(key).is_none_or(|(_, since)| since.elapsed() >= SETTLE)
+    }
+
+    /// Notes where each card is now, and since when it has been there.
+    pub fn place_cards(&mut self, keys: &[String]) {
+        self.shown.retain(|key, _| keys.contains(key));
+        for (at, key) in keys.iter().enumerate() {
+            if self.shown.get(key).map(|(was, _)| *was) != Some(at) {
+                self.shown.insert(key.clone(), (at, Instant::now()));
+            }
+        }
     }
 
     /// Every need on every computer, oldest first.
@@ -250,7 +286,7 @@ impl Root {
 
     /// Answers a need: `request` is the answer, `said` what it is called once done.
     pub fn answer(&mut self, computer: usize, need: NeedView, request: Request, said: &'static str, cx: &mut Context<Self>) {
-        let key = Self::need_key(computer, &need);
+        let key = self.need_key(computer, &need);
         if self.busy.contains(&key) {
             return;
         }
@@ -298,7 +334,7 @@ impl Root {
             self._subscriptions.push(sub);
             input
         });
-        self.opened = Some(Opened { computer, need, answered: None, sent: None, reply });
+        self.opened = Some(Opened { computer, need, answered: None, sent: None, reply, since: Instant::now() });
         cx.notify();
     }
 

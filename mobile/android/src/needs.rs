@@ -58,6 +58,7 @@ impl Root {
             .child(div().flex_none().size(px(7.)).rounded_full().bg(color(if live { OK } else { ORANGE })))
             .child(div().min_w_0().truncate().child(line));
 
+        let away = self.turned_away_cards(cx);
         let content: AnyElement = if self.computers.iter().all(|computer| computer.net == Net::Opening) {
             div().into_any_element()
         } else if reachable.is_empty() {
@@ -87,16 +88,58 @@ impl Root {
                 ))
                 .into_any_element()
         } else {
+            let keys: Vec<String> = all.iter().map(|(ix, need)| self.need_key(*ix, need)).collect();
+            let all: Vec<(usize, NeedView)> = all.into_iter().map(|(ix, need)| (ix, need.clone())).collect();
+            self.place_cards(&keys);
             let cards: Vec<AnyElement> = all.iter().map(|(ix, need)| self.card(*ix, need, several, cx)).collect();
             div().pt(px(14.)).px(px(16.)).pb(px(24.)).flex().flex_col().gap(px(10.)).children(cards).into_any_element()
         };
 
-        TopAppBar::new("needs-bar", "Needs you").large(true).title_weight(FontWeight::BOLD).child(subtitle).child(content)
+        TopAppBar::new("needs-bar", "Needs you")
+            .large(true)
+            .title_weight(FontWeight::BOLD)
+            .child(subtitle)
+            .when(!away.is_empty(), |bar| bar.child(div().pt(px(14.)).px(px(16.)).flex().flex_col().gap(px(10.)).children(away)))
+            .child(content)
+    }
+
+    /// A computer that has turned this phone away for a while: forget it here only if you
+    /// removed the phone there. The phone keeps trying until you do.
+    fn turned_away_cards(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        self.computers
+            .iter()
+            .filter(|computer| computer.turned_away)
+            .map(|computer| {
+                let name = computer.name().to_string();
+                let key = computer.mac.computer.key.clone();
+                div()
+                    .bg(color(CARD))
+                    .border_1()
+                    .border_color(color(CARD_EDGE))
+                    .rounded(px(16.))
+                    .p(px(14.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(ask(&format!("{name} keeps turning this phone away")))
+                    .child(why_line(&format!("If you removed this phone in Settings › Phones on {name}, forget {name} here. If not, it may be busy, and this phone keeps trying.")))
+                    .child(
+                        style::small(SharedString::from(format!("forget-{key}")), format!("Forget {name}"), false)
+                            .full_width()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(at) = this.computers.iter().position(|computer| computer.mac.computer.key == key) {
+                                    this.forget(at, cx);
+                                }
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .collect()
     }
 
     /// One need in the list (`.card`).
     fn card(&self, computer: usize, need: &NeedView, several: bool, cx: &mut Context<Self>) -> AnyElement {
-        let key = Root::need_key(computer, need);
+        let key = self.need_key(computer, need);
         let busy = self.busy.contains(&key);
         let error = self.errors.get(&key).cloned();
         let on = self.computers[computer].name().to_string();
@@ -132,31 +175,42 @@ impl Root {
             .on_click(open);
 
         match need {
-            NeedView::Command { title, call, place, agent, hash, company, n, extra, .. } => {
+            NeedView::Command { title, call, place, agent, hash, company, n, extra, cwd, cwd_usual, .. } => {
                 card = card.child(ask(title)).child(command_box(call, false));
                 if !extra.is_empty() {
-                    card = card.child(div().text_size(px(13.)).line_height(px(18.)).text_color(color(DIM)).child(extra.clone()));
+                    card = card.child(extra_line(extra));
+                }
+                if !cwd_usual {
+                    card = card.child(outside_warning(cwd));
                 }
                 card = card.child(tag(FOLDER, format!("{place} · {agent}")).children(on_tag));
                 let (approve, decline) = (
                     Request::AllowCommand { company: company.clone(), n: *n, hash: hash.clone() },
                     Request::DeclineCommand { company: company.clone(), n: *n },
                 );
-                let (need_a, need_d) = (need.clone(), need.clone());
+                let (need_a, need_d, need_o) = (need.clone(), need.clone(), need.clone());
+                let settle = key.clone();
+                // A command that runs outside its project is approved only from its own page,
+                // where the folder is shown in full.
+                let first = if *cwd_usual {
+                    style::small(SharedString::from(format!("approve-{key}")), "Approve", true)
+                        .full_width()
+                        .disabled(busy || hash.is_empty())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.settled(&settle) {
+                                this.answer(computer, need_a.clone(), approve.clone(), "approved", cx);
+                            }
+                        }))
+                } else {
+                    style::small(SharedString::from(format!("review-{key}")), "Review", true)
+                        .full_width()
+                        .on_click(cx.listener(move |this, _, window, cx| this.open(computer, need_o.clone(), window, cx)))
+                };
                 card = card.child(
                     div()
                         .flex()
                         .gap(px(8.))
-                        .when(!hash.is_empty(), |row| {
-                            row.child(
-                                div().flex_1().child(
-                                    style::small(SharedString::from(format!("approve-{key}")), "Approve", true)
-                                        .full_width()
-                                        .disabled(busy)
-                                        .on_click(cx.listener(move |this, _, _, cx| this.answer(computer, need_a.clone(), approve.clone(), "approved", cx))),
-                                ),
-                            )
-                        })
+                        .child(div().flex_1().child(first))
                         .child(
                             div().flex_1().child(
                                 style::small(SharedString::from(format!("decline-{key}")), "Decline", false)
@@ -208,7 +262,8 @@ impl Root {
         let computer = opened.computer;
         let need = opened.need.clone();
         let on = self.computers.get(computer).map(|computer| computer.name().to_string()).unwrap_or_default();
-        let key = Root::need_key(computer, &need);
+        let key = self.need_key(computer, &need);
+        let since = opened.since;
         let busy = self.busy.contains(&key);
         let error = self.errors.get(&key).cloned();
         let answered = opened.answered.clone();
@@ -251,12 +306,12 @@ impl Root {
                 }
                 body = body.child(command_box(call, true));
                 if !extra.is_empty() {
-                    body = body.child(div().text_size(px(13.)).line_height(px(18.)).text_color(color(DIM)).child(extra.clone()));
+                    body = body.child(extra_line(extra));
+                }
+                if !cwd_usual {
+                    body = body.child(outside_warning(cwd));
                 }
                 body = body.child(tag(FOLDER, format!("{place} · {company_name}")));
-                if !cwd_usual {
-                    body = body.child(tag(TRIANGLE_ALERT, format!("Runs in {cwd}, outside its own project folder")).text_color(color(ORANGE)));
-                }
                 if let Some(task) = task {
                     body = body.child(task_steps(&format!("{} · {}", task.id, task.title), steps, answered.is_none()));
                 }
@@ -270,14 +325,16 @@ impl Root {
                         let decline = Request::DeclineCommand { company: company.clone(), n: *n };
                         let (need_a, need_d) = (need.clone(), need.clone());
                         let mut buttons = Vec::new();
-                        if !hash.is_empty() {
-                            buttons.push(
-                                style::primary("approve", "Approve")
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |this, _, _, cx| this.answer(computer, need_a.clone(), approve.clone(), "approved", cx)))
-                                    .into_any_element(),
-                            );
-                        }
+                        buttons.push(
+                            style::primary("approve", "Approve")
+                                .disabled(busy || hash.is_empty())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if since.elapsed() >= std::time::Duration::from_millis(500) {
+                                        this.answer(computer, need_a.clone(), approve.clone(), "approved", cx);
+                                    }
+                                }))
+                                .into_any_element(),
+                        );
                         buttons.push(
                             style::secondary("decline", "Decline")
                                 .disabled(busy)
@@ -531,6 +588,36 @@ fn command_box(call: &str, large: bool) -> Div {
         .text_color(color(TEXT))
         .child(div().pt(px(2.)).child(icon(TERMINAL).size(px(16.)).text_color(color(DIM))))
         .child(div().flex_1().min_w_0().child(call.to_string()))
+}
+
+/// What else the command does, in full: never shortened, it may be the part that matters.
+fn extra_line(extra: &str) -> Div {
+    div().text_size(px(14.)).line_height(px(20.)).text_color(color(SOFT)).child(extra.to_string())
+}
+
+/// A command that runs outside its own project: the folder in full, hard to miss.
+fn outside_warning(cwd: &str) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(10.))
+        .px(px(12.))
+        .py(px(10.))
+        .rounded(px(11.))
+        .border_1()
+        .border_color(color(ORANGE).opacity(0.6))
+        .bg(color(ORANGE).opacity(0.08))
+        .child(div().pt(px(2.)).child(icon(TRIANGLE_ALERT).size(px(16.)).text_color(color(ORANGE))))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(div().text_size(px(14.5)).line_height(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(color(ORANGE)).child("Runs outside its project folder"))
+                .child(div().text_size(px(14.)).line_height(px(20.)).text_color(color(TEXT)).child(cwd.to_string())),
+        )
 }
 
 /// A quiet line led by an icon (`.where`).

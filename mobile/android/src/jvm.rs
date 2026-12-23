@@ -159,6 +159,11 @@ pub fn keyboard() -> f32 {
     .unwrap_or(0.0)
 }
 
+/// `Keep.wipe(activity)`: every kept file and the Keystore key that sealed them are deleted.
+pub fn keep_wipe() {
+    log_err(activity_call(KEEP, jni_str!("wipe"), jni_sig!("(Landroid/app/Activity;)V")));
+}
+
 pub fn alerts_ask() {
     log_err(activity_call(PHONE, jni_str!("askAlerts"), jni_sig!("(Landroid/app/Activity;)V")));
 }

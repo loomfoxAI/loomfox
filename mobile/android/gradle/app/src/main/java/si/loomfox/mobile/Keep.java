@@ -88,6 +88,24 @@ public final class Keep {
         file(context, name).delete();
     }
 
+    /** Forgets everything kept: every sealed file and the Keystore key that sealed them. */
+    public static void wipe(android.app.Activity activity) {
+        File[] files = new File(activity.getNoBackupFilesDir(), "keep").listFiles();
+        if (files != null) {
+            for (File each : files) {
+                //noinspection ResultOfMethodCallIgnored
+                each.delete();
+            }
+        }
+        try {
+            KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+            store.load(null);
+            store.deleteEntry(ALIAS);
+        } catch (Exception e) {
+            android.util.Log.e(TAG, "wipe", e);
+        }
+    }
+
     private static File file(Context context, String name) {
         File dir = new File(context.getNoBackupFilesDir(), "keep");
         //noinspection ResultOfMethodCallIgnored

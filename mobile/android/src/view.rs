@@ -125,6 +125,14 @@ impl NeedView {
     }
 
     /// Who asks, by name: the bot, or the first of the bots.
+    /// The command's hash, the one it is approved by; empty for anything else.
+    pub fn hash(&self) -> &str {
+        match self {
+            NeedView::Command { hash, .. } => hash,
+            _ => "",
+        }
+    }
+
     pub fn who(&self) -> &str {
         match self {
             NeedView::Command { bot, .. } => bot,
