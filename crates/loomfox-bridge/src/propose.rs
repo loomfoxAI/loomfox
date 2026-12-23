@@ -140,7 +140,7 @@ pub fn make(company: &Company, fox: &str, turn: &str, shown: &[ShownTask]) -> Re
     let proposed: Vec<ShownTask> = acted
         .proposed
         .iter()
-        .map(|ask| ShownTask { title: ask.title.clone(), brief: ask.brief.clone(), assignee: ask.assignee.clone(), project: ask.project.clone() })
+        .map(|ask| ShownTask { title: ask.title.clone(), brief: ask.brief.clone(), assignee: ask.assignee.clone(), project_id: ask.project.clone() })
         .collect();
     if proposed != shown {
         return Err("The suggested tasks changed since. Look at them again, then press Make.".into());
@@ -193,7 +193,7 @@ pub fn check(
     if hides(&title, &brief) || hides(&task.title, &task.body) {
         return Err(HIDDEN.into());
     }
-    let card = ShownTask { title: title.clone(), brief: brief.clone(), assignee: made.assignee.clone(), project: made.project.clone() };
+    let card = ShownTask { title: title.clone(), brief: brief.clone(), assignee: made.assignee.clone(), project_id: made.project.clone() };
     if card != *seen {
         return Err("The task changed since. Look at it again, then press Start.".into());
     }

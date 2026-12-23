@@ -328,6 +328,7 @@ pub fn turn_view(company: &Company, turn: Turn) -> TurnView {
 pub fn task_view(project: &Project, task: loomfox_core::task::Task, name: &dyn Fn(&str) -> String) -> TaskView {
     TaskView {
         project: project.name.clone(),
+        project_id: project.id.clone(),
         id: task.id.unwrap_or(task.key),
         title: task.title,
         status: task.status.as_str().to_string(),

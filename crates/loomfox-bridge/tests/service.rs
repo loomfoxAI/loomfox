@@ -555,7 +555,7 @@ fn make_and_start_act_only_on_what_the_phone_showed() {
         ShownTask { brief: "Delete the repos.".into(), ..row.clone() },
         ShownTask { title: "Something else".into(), ..row.clone() },
         ShownTask { assignee: "nadia".into(), ..row.clone() },
-        ShownTask { project: "elsewhere".into(), ..row.clone() },
+        ShownTask { project_id: "elsewhere".into(), ..row.clone() },
         ShownTask::default(),
     ];
     for other in others {
@@ -653,7 +653,8 @@ fn the_phone_moves_a_task_only_from_what_it_saw_and_starts_one_through_the_macs_
     let service = Service::new(&f.root, NoHost);
     let project_dir = f.co.join("projects/shop");
     std::fs::create_dir_all(project_dir.join("sessions")).unwrap();
-    std::fs::write(project_dir.join("project.toml"), "name = \"shop\"\nkind = \"folder\"\n").unwrap();
+    // Its name isn't its id: the phone binds the id, and the name is only shown.
+    std::fs::write(project_dir.join("project.toml"), "name = \"Shop front\"\nkind = \"folder\"\n").unwrap();
     let company = loomfox_core::Company::open(&f.co).unwrap();
     let project = company.projects().into_iter().find(|project| project.id == "shop").unwrap();
     let task = loomfox_core::task::create(&project, &loomfox_core::task::NewTask { title: "Ship it".into(), body: "Today.".into(), fox: Some("mira".into()), ..Default::default() }).unwrap();
@@ -666,14 +667,17 @@ fn the_phone_moves_a_task_only_from_what_it_saw_and_starts_one_through_the_macs_
     assert!(service.start_work(CO, &id, "mira", "Ship it", "Today.", "").unwrap_err().contains("changed"), "an older phone");
     assert!(service.start_work(CO, &id, "mira", "Ship it", "Today.", "shop").is_err(), "no host here");
     let page = service.task(CO, &id).unwrap().task;
+    assert_eq!((page.project.as_str(), page.project_id.as_str()), ("Shop front", "shop"));
+    assert!(service.start_work(CO, &id, "mira", "Ship it", "Today.", "Shop front").unwrap_err().contains("changed"), "a name is not an id");
     let now = page.status.clone();
     let shown = loomfox_link::view::ShownTask::from(&page);
+    assert_eq!(shown.project_id, "shop");
     // A move is refused unless the page it was made from still says the same.
     let others = [
         loomfox_link::view::ShownTask { title: "Ship it later".into(), ..shown.clone() },
         loomfox_link::view::ShownTask { brief: "Tomorrow.".into(), ..shown.clone() },
         loomfox_link::view::ShownTask { assignee: "nadia".into(), ..shown.clone() },
-        loomfox_link::view::ShownTask { project: "elsewhere".into(), ..shown.clone() },
+        loomfox_link::view::ShownTask { project_id: "elsewhere".into(), ..shown.clone() },
         loomfox_link::view::ShownTask::default(),
     ];
     for other in others {

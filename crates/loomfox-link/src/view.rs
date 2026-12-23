@@ -348,14 +348,15 @@ pub struct ShownTask {
     pub title: String,
     pub brief: String,
     pub assignee: String,
-    pub project: String,
+    /// The project's id, never its name: a name can change, and is for showing only.
+    pub project_id: String,
 }
 
 impl From<&TaskView> for ShownTask {
     /// A task's page as the phone drew it: its body is the brief, its bot the assignee (empty
-    /// when it has none), its project by name.
+    /// when it has none), its project by id.
     fn from(task: &TaskView) -> Self {
-        Self { title: task.title.clone(), brief: task.body.clone(), assignee: task.bot_id.clone().unwrap_or_default(), project: task.project.clone() }
+        Self { title: task.title.clone(), brief: task.body.clone(), assignee: task.bot_id.clone().unwrap_or_default(), project_id: task.project_id.clone() }
     }
 }
 
@@ -381,7 +382,7 @@ impl TaskDetail {
 
 impl From<&ProposedTask> for ShownTask {
     fn from(task: &ProposedTask) -> Self {
-        Self { title: task.title.clone(), brief: task.brief.clone(), assignee: task.assignee.clone(), project: task.project.clone() }
+        Self { title: task.title.clone(), brief: task.brief.clone(), assignee: task.assignee.clone(), project_id: task.project.clone() }
     }
 }
 
@@ -408,6 +409,9 @@ pub struct TaskView {
     /// The newest step, in words. Since 2.
     #[serde(default)]
     pub line: String,
+    /// Its project's id (`project` is the name, for showing). Since 4.
+    #[serde(default)]
+    pub project_id: String,
 }
 
 /// A task in full, for its page. Since 2.
@@ -513,6 +517,7 @@ mod drawn_tests {
             &|d| d.task.bot = Some("Nadia".into()),
             &|d| d.task.bot_id = Some("nadia".into()),
             &|d| d.task.project = "shop".into(),
+            &|d| d.task.project_id = "shop2".into(),
             &|d| d.task.id = "OPN-8".into(),
             &|d| d.made_by = "Reed".into(),
         ]);

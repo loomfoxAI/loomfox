@@ -126,7 +126,7 @@ pub enum Request {
     },
     /// Moves task `task` from `from` (the status the phone showed: todo, doing, review, done)
     /// to `to`, as the Mac's status picker does. Since 3. `shown` is the page as the phone drew
-    /// it (since 4: title, body as `brief`, bot id as `assignee`, project): refused unless the
+    /// it (since 4: title, body as `brief`, bot id as `assignee`, project id): refused unless the
     /// task still says the same.
     SetTaskStatus {
         company: String,
@@ -137,8 +137,8 @@ pub enum Request {
         shown: crate::view::ShownTask,
     },
     /// Starts To do task `task` on bot `bot`, while it still says `title` and `body` (what the
-    /// phone showed), as Start on the Mac's task page does. Since 3. `project` (since 4) is the
-    /// project the page showed: refused unless the task is still in it.
+    /// phone showed), as Start on the Mac's task page does. Since 3. `project_id` (since 4) is
+    /// the id of the project the page showed: refused unless the task is still in it.
     StartWork {
         company: String,
         task: String,
@@ -146,7 +146,7 @@ pub enum Request {
         title: String,
         body: String,
         #[serde(default)]
-        project: String,
+        project_id: String,
     },
     /// This phone's Apple push token (hex), or null when alerts are off. The computer keeps it
     /// for Loomfox Cloud, which sends only "Mira needs you". Since 3.
@@ -238,9 +238,9 @@ mod tests {
             (5, Ok(Request::StartTask { company: "me/co".into(), bot: "mira".into(), task: "OPN-7".into(), shown: Default::default() })),
             "an older phone's Start reads, with nothing shown: the computer refuses it"
         );
-        let make = read_call(br#"{"id":6,"request":{"op":"make_tasks","company":"me/co","bot":"mira","turn":"t","shown":[{"title":"A","brief":"B","assignee":"mira","project":"shop"}]}}"#).1.unwrap();
+        let make = read_call(br#"{"id":6,"request":{"op":"make_tasks","company":"me/co","bot":"mira","turn":"t","shown":[{"title":"A","brief":"B","assignee":"mira","project_id":"shop"}]}}"#).1.unwrap();
         let Request::MakeTasks { shown, .. } = make else { panic!("{make:?}") };
-        assert_eq!(shown, vec![crate::view::ShownTask { title: "A".into(), brief: "B".into(), assignee: "mira".into(), project: "shop".into() }]);
+        assert_eq!(shown, vec![crate::view::ShownTask { title: "A".into(), brief: "B".into(), assignee: "mira".into(), project_id: "shop".into() }]);
     }
 
     #[test]

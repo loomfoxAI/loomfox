@@ -56,10 +56,12 @@ pub struct Work {
 }
 
 impl Work {
-    /// Why `task` may not start as approved: its title or brief isn't what you approved.
+    /// Why `task` may not start as approved: its title or brief isn't what you approved, or it
+    /// is no longer for the bot you approved it for.
     pub fn changed(&self, task: &Task) -> Option<String> {
         let (title, brief) = self.approved.as_ref()?;
-        ((task.title.trim(), task.body.trim()) != (title.trim(), brief.trim())).then(|| "The task changed after you approved it; read it again and press Start.".to_string())
+        let same = (task.title.trim(), task.body.trim()) == (title.trim(), brief.trim()) && task.fox.as_deref() == Some(self.assignee.as_str());
+        (!same).then(|| "The task changed after you approved it; read it again and press Start.".to_string())
     }
 }
 

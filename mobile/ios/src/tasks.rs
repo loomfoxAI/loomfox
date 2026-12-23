@@ -219,6 +219,9 @@ pub struct TaskPage {
     sheet_error: Option<String>,
     /// The status picker is open.
     moving: bool,
+    /// The status and the page as they were when the picker opened: a move sends these, never
+    /// what the page says by the time a status is tapped.
+    picked: Option<(String, loomfox_link::view::ShownTask)>,
     /// A move or a Start under way, and what came of the last one.
     acting: bool,
     note: Option<String>,
@@ -244,7 +247,7 @@ impl TaskPage {
                 cx.background_executor().timer(POLL).await;
             }
         });
-        Self { hub, stack, computer, company, id, bots, detail: None, error: None, making: false, name, busy: false, sheet_error: None, moving: false, acting: false, note: None, drawn: None, _poll: poll, _subscriptions: subscriptions }
+        Self { hub, stack, computer, company, id, bots, detail: None, error: None, making: false, name, busy: false, sheet_error: None, moving: false, picked: None, acting: false, note: None, drawn: None, _poll: poll, _subscriptions: subscriptions }
     }
 
     fn computer_name(&self, cx: &App) -> String {
@@ -261,6 +264,9 @@ impl TaskPage {
                     Ok(detail) if this.detail.as_ref() != Some(&detail) => {
                         this.drawn = Some((detail.drawn(), Instant::now()));
                         this.detail = Some(detail);
+                        // The picker was opened on what the page said before: it closes.
+                        this.moving = false;
+                        this.picked = None;
                         this.error = None;
                         cx.notify();
                     },
@@ -342,12 +348,10 @@ impl TaskPage {
 
     /// Moves the task from the status shown to `to`, through the computer's checks.
     fn move_to(&mut self, to: &'static str, cx: &mut Context<Self>) {
-        if self.acting || !self.settled() {
+        let Some((from, shown)) = self.picked.take() else { return };
+        if self.acting {
             return;
         }
-        let Some(detail) = &self.detail else { return };
-        let from = detail.task.status.clone();
-        let shown = loomfox_link::view::ShownTask::from(&detail.task);
         self.acting = true;
         self.moving = false;
         self.note = None;
@@ -382,13 +386,13 @@ impl TaskPage {
         }
         let Some(detail) = &self.detail else { return };
         let Some(bot) = detail.task.bot_id.clone() else { return };
-        let (title, body, project) = (detail.task.title.clone(), detail.task.body.clone(), detail.task.project.clone());
+        let (title, body, project_id) = (detail.task.title.clone(), detail.task.body.clone(), detail.task.project_id.clone());
         let name = detail.task.bot.clone().unwrap_or_default();
         self.acting = true;
         self.note = None;
         cx.notify();
         let computer = self.computer_name(cx);
-        let started = self.hub.update(cx, |hub, cx| hub.call(&self.computer, Request::StartWork { company: self.company.clone(), task: self.id.clone(), bot, title, body, project }, cx));
+        let started = self.hub.update(cx, |hub, cx| hub.call(&self.computer, Request::StartWork { company: self.company.clone(), task: self.id.clone(), bot, title, body, project_id }, cx));
         cx.spawn(async move |this, cx| {
             let started = started.await;
             let Ok(refreshed) = this.update(cx, |this, cx| {
@@ -413,9 +417,10 @@ impl TaskPage {
         let detail = self.detail.as_ref()?;
         let me = cx.entity().downgrade();
         let close = me.clone();
+        let from = self.picked.as_ref().map(|(from, _)| from.clone()).unwrap_or_else(|| detail.task.status.clone());
         let mut sheet = crate::ios::action_sheet::ActionSheet::new("task-status", self.moving).message(format!("Move {}", detail.task.id));
         for to in ["todo", "doing", "review", "done"] {
-            if to == detail.task.status {
+            if to == from {
                 continue;
             }
             let me = me.clone();
@@ -427,6 +432,7 @@ impl TaskPage {
             close
                 .update(cx, |this, cx| {
                     this.moving = false;
+                    this.picked = None;
                     cx.notify();
                 })
                 .ok();
@@ -618,7 +624,10 @@ impl Render for TaskPage {
                 .child(status_pill(&task.status))
                 .child(icon(icons::CHEVRON_DOWN).size(px(14.0)).text_color(rgb(FAINT)))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    if this.settled() && !this.acting {
+                    if this.settled() && !this.acting
+                        && let Some(detail) = &this.detail
+                    {
+                        this.picked = Some((detail.task.status.clone(), loomfox_link::view::ShownTask::from(&detail.task)));
                         this.moving = true;
                         cx.notify();
                     }
