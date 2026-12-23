@@ -22,7 +22,7 @@ use crate::shell::atoms::glyphs::Glyph;
 use crate::shell::pages::onboarding::probed;
 use crate::shell::pages::settings_page::SettingsSection;
 use crate::shell::templates::companies::{elapsed, month_name, probed_wide};
-use crate::tokens::brand;
+use crate::tokens::{brand, fonts};
 use crate::tokens::icons::{ARROW_LEFT, CLOUD, INFO, LOCK, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
@@ -235,6 +235,37 @@ fn bar(fraction: f32, color: Hsla, height: f32, theme: &Theme) -> gpui::Div {
 /// The wait before the next read: `every`, longer after errors in a row.
 fn cc_backoff(every: Duration, errors: u32) -> Duration {
     loomfox_core::cloud_account::backoff(every, errors, BACKOFF_CAP)
+}
+
+/// A bar's colour by how full it is: room, busy, nearly full.
+fn health_color(health: cc::Health) -> Hsla {
+    match health {
+        cc::Health::Room => brand::success(),
+        cc::Health::Busy => brand::working(),
+        cc::Health::Full => brand::failed(),
+    }
+}
+
+/// A CPU or memory card's value, bar and line. Only a current reading gets a number and a
+/// bar; asleep, idle or unknown get a word and no bar, never a 0% that isn't so.
+fn meter_parts(meter: cc::Meter, theme: &Theme) -> (String, gpui::Div, String) {
+    let (value, line) = meter_words(meter);
+    let bar = match meter {
+        cc::Meter::Percent(p) => bar((p / 100.0) as f32, health_color(cc::health(p)), 8.0, theme),
+        cc::Meter::Asleep | cc::Meter::Idle | cc::Meter::Unknown => div().h(px(8.0)),
+    };
+    (value, bar, line)
+}
+
+/// A meter's value and the line under it.
+fn meter_words(meter: cc::Meter) -> (String, String) {
+    let (value, line) = match meter {
+        cc::Meter::Percent(p) => return (cc::percent(p), t!("cloud.load_live").into_owned()),
+        cc::Meter::Asleep => (t!("cloud.meter_asleep"), t!("cloud.load_asleep_line")),
+        cc::Meter::Idle => (t!("cloud.meter_idle"), t!("cloud.load_idle_line")),
+        cc::Meter::Unknown => (t!("cloud.meter_unknown"), t!("cloud.load_unknown_line")),
+    };
+    (value.into_owned(), line.into_owned())
 }
 
 /// The disk as shown: used if Cloud says, else its size.
@@ -663,15 +694,38 @@ impl Shell {
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_baseline()
                         .gap(px(6.0))
-                        .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child(value))
+                        .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).font_features(fonts::numeric()).child(value))
                         .child(div().text_xs().text_color(theme.muted_foreground).child(of)),
                 )
                 .child(meter)
                 .child(div().text_xs().text_color(theme.muted_foreground).child(line))
         };
+        // CPU, memory and disk on one row; this month's hours and what they cost below.
         let mut cards: Vec<gpui::Div> = Vec::new();
+        for (label, meter, of) in [
+            (t!("cloud.cpu"), cc::cpu_meter(computer, stale), t!("cloud.of_vcpu", cpus = computer.cpus)),
+            (t!("cloud.memory"), cc::memory_meter(computer, stale), t!("cloud.of_memory", gb = computer.memory_mb / 1024)),
+        ] {
+            let (value, bar, line) = meter_parts(meter, theme);
+            let of = if matches!(meter, cc::Meter::Percent(_)) { of.into_owned() } else { String::new() };
+            cards.push(card(label.into_owned(), value, of, bar, line));
+        }
+        let disk_line = if computer.disk_used_gb.is_some() {
+            t!("cloud.disk_now", gb = computer.disk_gb).into_owned()
+        } else {
+            t!("cloud.disk_grows").into_owned()
+        };
+        cards.push(card(
+            t!("cloud.disk").into_owned(),
+            format!("{} GB", cc::gb(disk_used(known))),
+            t!("cloud.disk_of", max = computer.max_disk_gb).into_owned(),
+            bar(disk_fraction(known), health_color(cc::health(f64::from(disk_fraction(known)) * 100.0)), 8.0, theme),
+            disk_line,
+        ));
+        let mut month_cards: Vec<gpui::Div> = Vec::new();
         if let Some(usage) = known.usage.as_ref() {
             let rate = cc::dollars(usage.overage_cents_per_hour);
             let included = cc::fraction(usage.included_seconds, usage.active_seconds.max(usage.included_seconds));
@@ -691,14 +745,14 @@ impl Shell {
             } else {
                 t!("cloud.within_allowance", rate = rate).into_owned()
             };
-            cards.push(card(
+            month_cards.push(card(
                 t!("cloud.hours_in", month = month_name(&usage.period_start)).into_owned(),
                 cc::hours(usage.active_seconds),
                 t!("cloud.of_included", hours = cc::hours(usage.included_seconds)).into_owned(),
                 meter,
                 line,
             ));
-            cards.push(card(
+            month_cards.push(card(
                 t!("cloud.billed").into_owned(),
                 cc::dollars(usage.overage_cents),
                 t!("cloud.of_cap", cap = cc::dollars(usage.monthly_spend_cap_cents)).into_owned(),
@@ -706,18 +760,6 @@ impl Shell {
                 t!("cloud.cap_line").into_owned(),
             ));
         }
-        let disk_line = if computer.disk_used_gb.is_some() {
-            t!("cloud.disk_now", gb = computer.disk_gb).into_owned()
-        } else {
-            t!("cloud.disk_grows").into_owned()
-        };
-        cards.push(card(
-            t!("cloud.disk").into_owned(),
-            format!("{} GB", cc::gb(disk_used(known))),
-            t!("cloud.disk_of", max = computer.max_disk_gb).into_owned(),
-            bar(disk_fraction(known), brand::review(), 8.0, theme),
-            disk_line,
-        ));
 
         // The plan and settings, one per line.
         let line = |ix: usize, label: String, value: AnyElement, button: Option<AnyElement>| {
@@ -786,6 +828,7 @@ impl Shell {
             .child(header)
             .children(error)
             .child(div().flex().gap(px(12.0)).children(cards))
+            .when(!month_cards.is_empty(), |page| page.child(div().flex().gap(px(12.0)).children(month_cards)))
             .child(div().flex().flex_col().rounded_lg().border_1().border_color(theme.border).bg(brand::panel_raised()).overflow_hidden().children(lines))
             .child(div().text_sm().text_color(theme.muted_foreground).child(t!("cloud.snapshots").to_string()))
             .children(self.cloud.cancel_open.then(|| self.cloud_cancel_sheet(known, theme, cx)))
@@ -1010,6 +1053,23 @@ mod tests {
     fn a_stale_row_says_so() {
         assert!(line("working", true).ends_with("can’t reach Loomfox Cloud, showing the last state it sent"));
         assert!(!line("working", false).contains("can’t reach"));
+    }
+
+    // The CPU and memory cards: a number only while awake with a current sample.
+    #[test]
+    fn meter_lines_for_awake_idle_asleep_and_unknown() {
+        let words = |name: &str, stale: bool| {
+            let known = known(name);
+            (meter_words(cc::cpu_meter(&known.computer, stale)).0, meter_words(cc::memory_meter(&known.computer, stale)).0)
+        };
+        assert_eq!(words("working", false), ("34%".to_string(), "41%".to_string()));
+        assert_eq!(words("idle", false), ("Idle".to_string(), "Idle".to_string()));
+        assert_eq!(words("asleep", false), ("Asleep".to_string(), "Asleep".to_string()));
+        // Cloud out of reach: the last state is shown, but no number.
+        assert_eq!(words("working", true), ("—".to_string(), "—".to_string()));
+        assert_eq!(words("payment", false).0, "—");
+        assert_eq!(meter_words(cc::Meter::Idle).1, "No bot is working, so nothing is measured");
+        assert!(["setup", "ready", "asleep", "idle", "payment", "kept"].iter().all(|name| !words(name, false).0.contains('%')), "no made-up 0%");
     }
 
     #[test]

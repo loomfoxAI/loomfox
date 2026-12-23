@@ -2490,8 +2490,11 @@ notice (`dx self-update` would break the match).
   plan, spend cap) and the Cancel Pro sheet. A cap reached or a failed payment is one Needs you
   item and one notification for the account. The screen for each server state is an exhaustive
   match in core; hours, money and disk are the server's numbers, only formatted. A screenshot
-  run shows a fixture with `LOOMFOX_SCREENSHOT_CLOUD=setup|ready|asleep|working|usage|capped|payment|cancelling|kept|gone|none|unreachable`
+  run shows a fixture with `LOOMFOX_SCREENSHOT_CLOUD=setup|ready|asleep|working|idle|usage|capped|payment|cancelling|kept|gone|none|unreachable`
   and `LOOMFOX_SCREENSHOT_SETUP=computers|cloud|cloud:cancel` (the row, its page, the sheet).
+  The page's CPU and memory cards show a number only while the computer is awake and its machine
+  reported in the last 90 seconds (it reports only while a bot works); awake with no bot at work
+  reads Idle, asleep reads Asleep, and anything unknown a dash, never 0%.
   Not sent by the server yet, so not shown: when a cancel takes effect (the Cancelling screen),
   the plan's price and period end, the card's last digits, the companies stored on Cloud, and
   the disk used (the provisioned size shows instead). Move to this computer has no route yet and
