@@ -14,6 +14,7 @@ macro_rules! t {
 mod activity;
 mod app_menu;
 mod commands;
+mod cloud_account;
 mod cloud_computer;
 mod data;
 mod file_drop;
@@ -756,7 +757,9 @@ mod screenshot {
     /// - `LOOMFOX_SCREENSHOT_CLOUD=asleep` (or `setup`, `ready`, `working`, `usage`, `capped`,
     ///   `payment`, `cancelling`, `kept`, `gone`, `none`, `unreachable`) shows that made-up Cloud
     ///   computer; `LOOMFOX_SCREENSHOT_SETUP=computers` opens Settings › Computers & phones,
-    ///   `=cloud` its page and `=cloud:cancel` the Cancel Pro sheet.
+    ///   `=cloud` its page and `=cloud:cancel` the Cancel Pro sheet. Without a Cloud fixture it
+    ///   is signed out; `=cloud:signin`, `=cloud:code` and `=cloud:wrong` open Loomfox Cloud
+    ///   sign-in at its email step, its code step, and after a wrong code.
     /// - `LOOMFOX_SCREENSHOT_NEW_GLOBE=name` opens New globe with `name` typed.
     /// - `LOOMFOX_SCREENSHOT_SKILLS=fox` opens that fox's Skills & memories sheet.
     /// - `LOOMFOX_SCREENSHOT_OPEN=path` opens a file as the Files panel does.
@@ -1014,6 +1017,13 @@ mod screenshot {
                 },
                 Some(name) if name.starts_with("project:") => {
                     let _ = window.update(cx, |shell, window, cx| shell.show_settings_named(name, window, cx));
+                },
+                Some(part @ ("cloud:signin" | "cloud:code" | "cloud:wrong")) => {
+                    let part = part.trim_start_matches("cloud:").to_string();
+                    let _ = window.update(cx, |shell, window, cx| shell.show_cloud_screenshot("row", window, cx));
+                    cx.background_executor().timer(Duration::from_millis(400)).await;
+                    let _ = window.update(cx, |shell, window, cx| shell.show_cloud_sign_in_screenshot(&part, window, cx));
+                    cx.background_executor().timer(Duration::from_millis(400)).await;
                 },
                 Some(part @ ("computers" | "cloud" | "cloud:cancel")) => {
                     let part = part.split(':').nth(1).unwrap_or(if part == "cloud" { "details" } else { "row" }).to_string();

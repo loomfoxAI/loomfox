@@ -3,8 +3,9 @@
 //! Which screen shows, and which buttons, comes from [`loomfox_core::cloud_computer`]; the
 //! numbers are the server's, formatted here.
 //!
-//! There is no paywall: without a Cloud computer (or signed out of Loomfox Cloud) nothing is
-//! drawn. Pro is sold on the website.
+//! There is no paywall: signed out, the section offers Loomfox Cloud sign-in
+//! ([`super::cloud_sign_in`]); signed in without a Cloud computer, it says so in one line. Pro is
+//! sold on the website.
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -13,7 +14,9 @@ use std::time::{Duration, Instant};
 use gpui::{AnyElement, App, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px};
 use loomfox_core::cloud_computer::{self as cc, Action, Alert, Known, Reading, Screen, Shown};
 
-use crate::cloud_computer::{Act, CloudComputerSource, Done};
+use crate::cloud_account::TokenStore;
+use crate::cloud_computer::{Act, CloudComputerSource, Done, SourceError};
+use crate::shell::pages::cloud_sign_in::SignInFlow;
 use crate::shell::Shell;
 use crate::shell::atoms::glyphs::Glyph;
 use crate::shell::pages::onboarding::probed;
@@ -25,10 +28,23 @@ use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::dialog::{Modal, ModalTransition};
 
-/// How long a reading is shown before the page reads again.
+/// How long a reading is shown before the page reads again, and how often it is read while
+/// Computers & phones is open.
 const READ_FOR: Duration = Duration::from_secs(30);
 /// How often the computer is read in the background, for Needs you.
 const WATCH_EVERY: Duration = Duration::from_secs(60);
+/// The longest wait between reads after errors in a row.
+const BACKOFF_CAP: Duration = Duration::from_secs(300);
+
+/// Whether this Mac is signed in to Loomfox Cloud.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum CloudAccount {
+    /// The saved sign-in is being read.
+    Checking,
+    SignedOut,
+    /// Signed in; the email once Cloud has said it.
+    SignedIn(Option<String>),
+}
 
 /// Which part of the Cloud computer is shown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,21 +58,40 @@ pub(in crate::shell) enum CloudView {
 
 /// The Cloud computer's state in the app.
 pub(in crate::shell) struct CloudUi {
-    source: Option<Arc<dyn CloudComputerSource>>,
+    pub(in crate::shell) source: Option<Arc<dyn CloudComputerSource>>,
+    pub(in crate::shell) account: CloudAccount,
+    /// Where the device token is kept, and the Cloud it is for.
+    pub(in crate::shell) store: Arc<dyn TokenStore>,
+    pub(in crate::shell) base: String,
+    /// The email-code steps, while open.
+    pub(in crate::shell) sign_in: Option<SignInFlow>,
+    /// Bumped by each sign-in and sign-out, so only the newest watch keeps reading.
+    watch: u64,
+    /// Reads in a row that failed, for backing off.
+    errors: u32,
     pub reading: Reading,
     pub view: CloudView,
     pub cancel_open: bool,
     caps_open: bool,
     busy: bool,
-    error: Option<String>,
+    pub(in crate::shell) error: Option<String>,
     read_at: Cell<Option<Instant>>,
     reading_now: Cell<bool>,
 }
 
 impl Default for CloudUi {
     fn default() -> Self {
+        let source = crate::cloud_computer::fixture_source();
+        // A screenshot fixture stands for a signed-in account.
+        let account = if source.is_some() { CloudAccount::SignedIn(Some("alex@kitsune.studio".into())) } else { CloudAccount::Checking };
         CloudUi {
-            source: crate::cloud_computer::source(),
+            source,
+            account,
+            store: crate::cloud_account::token_store(),
+            base: crate::cloud_account::cloud_url(),
+            sign_in: None,
+            watch: 0,
+            errors: 0,
             reading: Reading::SignedOut,
             view: CloudView::Row,
             cancel_open: false,
@@ -189,24 +224,71 @@ fn bar(fraction: f32, color: Hsla, height: f32, theme: &Theme) -> gpui::Div {
         .child(div().h_full().w(gpui::relative(fraction)).rounded(px(height / 2.0)).bg(color))
 }
 
+/// The wait before the next read: `every`, longer after errors in a row.
+fn cc_backoff(every: Duration, errors: u32) -> Duration {
+    loomfox_core::cloud_account::backoff(every, errors, BACKOFF_CAP)
+}
+
 /// The disk as shown: used if Cloud says, else its size.
 fn disk_used(known: &Known) -> f64 {
     known.computer.disk_used_gb.unwrap_or(f64::from(known.computer.disk_gb))
 }
 
 impl Shell {
-    /// Reads the computer now and every minute after, so a cap or a failed payment reaches
-    /// Needs you. Nothing runs without a source (signed out of Loomfox Cloud).
+    /// At launch: reads the saved sign-in (off the UI thread, as the Keychain may ask), checks
+    /// it with Cloud, then watches the computer.
     pub(crate) fn start_cloud_watch(&mut self, cx: &mut Context<Self>) {
-        if self.cloud.source.is_none() {
+        if self.cloud.source.is_some() {
+            self.watch_cloud(cx);
             return;
         }
+        let store = self.cloud.store.clone();
+        let base = self.cloud.base.clone();
+        cx.spawn(async move |this, cx| {
+            let checked = cx
+                .background_executor()
+                .spawn(async move {
+                    let token = store.get(&base).ok().flatten()?;
+                    let me = crate::cloud_account::client(&base).me(&token);
+                    Some((base, token, me))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match checked {
+                    None => this.cloud.account = CloudAccount::SignedOut,
+                    // The sign-in was taken back (signed out from another device).
+                    Some((_, _, Err(loomfox_core::cloud_account::SignInError::SignedOut))) => this.forget_cloud_sign_in(cx),
+                    Some((base, token, me)) => {
+                        this.cloud.account = CloudAccount::SignedIn(me.ok().map(|account| account.email));
+                        this.cloud.source = Some(crate::cloud_computer::source_for(&base, &token));
+                        this.watch_cloud(cx);
+                    },
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Reads the computer now and again and again: every 30 seconds while Computers & phones
+    /// is open, else every minute (so a cap or a failed payment reaches Needs you), waiting
+    /// longer after errors in a row. A newer sign-in or a sign-out ends it.
+    pub(in crate::shell) fn watch_cloud(&mut self, cx: &mut Context<Self>) {
+        self.cloud.watch += 1;
+        self.cloud.errors = 0;
+        let watch = self.cloud.watch;
         cx.spawn(async move |this, cx| {
             loop {
-                if this.update(cx, |this, cx| this.refresh_cloud(cx)).is_err() {
-                    break;
-                }
-                cx.background_executor().timer(WATCH_EVERY).await;
+                let wait = this.update(cx, |this, cx| {
+                    if this.cloud.watch != watch || this.cloud.source.is_none() {
+                        return None;
+                    }
+                    this.refresh_cloud(cx);
+                    let open = this.agent_settings.open && this.settings_section() == SettingsSection::Devices;
+                    Some(cc_backoff(if open { READ_FOR } else { WATCH_EVERY }, this.cloud.errors))
+                });
+                let Ok(Some(wait)) = wait else { break };
+                cx.background_executor().timer(wait).await;
             }
         })
         .detach();
@@ -222,6 +304,12 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let read = cx.background_executor().spawn(async move { source.read() }).await;
             let _ = this.update(cx, |this, cx| {
+                if matches!(&read, Err(SourceError::Refused { code, .. }) if code == "unauthorized") {
+                    this.cloud.reading_now.set(false);
+                    this.forget_cloud_sign_in(cx);
+                    return;
+                }
+                this.cloud.errors = if read.is_ok() { 0 } else { this.cloud.errors.saturating_add(1) };
                 let before = std::mem::replace(&mut this.cloud.reading, Reading::SignedOut);
                 this.cloud.reading = match read {
                     Ok(Some(known)) => Reading::Fresh(known),
@@ -314,11 +402,20 @@ impl Shell {
         if self.cloud.source.is_some() && self.cloud.read_at.get().is_none_or(|at| at.elapsed() >= READ_FOR) {
             self.refresh_cloud(cx);
         }
-        let row = match cc::shown(&self.cloud.reading) {
-            Shown::Nothing => return None,
-            Shown::Row { screen, known, stale } => self.cloud_row(screen, known, stale, theme, cx),
-            Shown::CantReach => cant_reach_row(theme),
+        let (row, account) = match &self.cloud.account {
+            CloudAccount::Checking => return None,
+            CloudAccount::SignedOut => (Some(self.cloud_sign_in_row(theme, cx)), None),
+            CloudAccount::SignedIn(email) => {
+                let row = match cc::shown(&self.cloud.reading) {
+                    Shown::Nothing => None,
+                    Shown::Row { screen, known, stale } => Some(self.cloud_row(screen, known, stale, theme, cx)),
+                    Shown::CantReach => Some(cant_reach_row(theme)),
+                };
+                let none = (self.cloud.reading == Reading::NoComputer).then(|| t!("cloud.no_computer").into_owned());
+                (row, Some(self.cloud_account_line(email.as_deref(), none, theme, cx)))
+            },
         };
+        let row = row.map(|row| div().flex().flex_col().rounded_lg().border_1().border_color(theme.border).bg(brand::panel_raised()).overflow_hidden().child(row));
         let error = self.cloud.error.clone().map(|error| div().text_sm().text_color(theme.destructive).child(error));
         Some(
             div()
@@ -333,8 +430,10 @@ impl Shell {
                         .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(t!("cloud.computers").to_string()))
                         .child(div().text_sm().text_color(theme.muted_foreground).child(t!("cloud.computers_line").to_string())),
                 )
-                .child(div().flex().flex_col().rounded_lg().border_1().border_color(theme.border).bg(brand::panel_raised()).overflow_hidden().child(row))
+                .children(row)
+                .children(account)
                 .children(error)
+                .children(self.cloud.sign_in.as_ref().map(|flow| self.cloud_sign_in_dialog(flow, theme, cx)))
                 .into_any_element(),
         )
     }
