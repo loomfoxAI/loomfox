@@ -9,7 +9,7 @@ use loomfox_link::proto::Request;
 use crate::android::top_app_bar::TopAppBar;
 use crate::app::{Net, Root, update_root};
 use crate::icons::{
-    ARROW_LEFT, CHECK, CIRCLE_DOT, CLOCK, FOLDER, LAPTOP, SEND, TERMINAL, TRIANGLE_ALERT, WIFI_OFF, icon,
+    ARROW_LEFT, CHECK, CIRCLE_DOT, CLOCK, FOLDER, LAPTOP, SEND, SETTINGS, TERMINAL, TRIANGLE_ALERT, WIFI_OFF, icon,
 };
 use crate::style::{self, BAD, CARD, CARD_EDGE, DIM, FIELD_EDGE, LINE, MUTED, OK, ON_ORANGE, ORANGE, PAGE, RAISED, SOFT, TEXT, color};
 use crate::touch::safe_area;
@@ -34,7 +34,7 @@ impl Root {
         // The line under the title says the phone is connected, so an empty list isn't taken
         // for a broken link.
         let (live, line) = if reachable.is_empty() && !unreachable.is_empty() {
-            (false, format!("{} · not reachable", names(&unreachable)))
+            (false, if crate::jvm::online() { format!("{} · not reachable", names(&unreachable)) } else { "This phone is offline".to_string() })
         } else {
             let to = if several { format!("Connected to {} of {} computers", reachable.len(), self.computers.len()) } else { format!("Connected to {}", reachable.first().copied().unwrap_or("")) };
             let to = if several && unreachable.is_empty() { format!("Connected to {} computers", self.computers.len()) } else { to };
@@ -82,6 +82,10 @@ impl Root {
         };
 
         TopAppBar::new("needs-bar", "Needs you")
+            .action("settings", SETTINGS, {
+                let root = Root::weak(cx);
+                move |_, cx| update_root(&root, cx, |root, cx| root.open_settings(cx))
+            })
             .large(true)
             .title_weight(FontWeight::BOLD)
             .child(subtitle)
@@ -162,23 +166,28 @@ impl Root {
 
         match need {
             NeedView::Command { title, call, place, agent, hash, company, n, extra, cwd, cwd_usual, .. } => {
-                card = card.child(ask(title)).child(command_box(call, false));
-                if !extra.is_empty() {
-                    card = card.child(extra_line(extra));
+                card = card.child(ask(title));
+                if call.is_empty() {
+                    card = card.child(unchecked_line());
+                } else {
+                    card = card.child(command_box(call, false));
+                    if !extra.is_empty() {
+                        card = card.child(extra_line(extra));
+                    }
+                    if !cwd_usual {
+                        card = card.child(outside_warning(cwd));
+                    }
+                    card = card.child(tag(FOLDER, format!("{place} · {agent}")).children(on_tag));
                 }
-                if !cwd_usual {
-                    card = card.child(outside_warning(cwd));
-                }
-                card = card.child(tag(FOLDER, format!("{place} · {agent}")).children(on_tag));
                 let (approve, decline) = (
                     Request::AllowCommand { company: company.clone(), n: *n, hash: hash.clone() },
                     Request::DeclineCommand { company: company.clone(), n: *n },
                 );
                 let (need_a, need_d, need_o) = (need.clone(), need.clone(), need.clone());
                 let settle = key.clone();
-                // A command that runs outside its project is approved only from its own page,
-                // where the folder is shown in full.
-                let first = if *cwd_usual {
+                // A command whose card can't show all of it (outside its project, more it does,
+                // anything hidden in its text, or no hash) is approved only from its own page.
+                let first = if !needs_a_look(need) {
                     style::small(SharedString::from(format!("approve-{key}")), "Approve", true)
                         .full_width()
                         .disabled(busy || hash.is_empty())
@@ -293,14 +302,18 @@ impl Root {
                 if !why.is_empty() {
                     body = body.child(why_line(why).text_size(px(15.)).line_height(px(21.)));
                 }
-                body = body.child(command_box(call, true));
-                if !extra.is_empty() {
-                    body = body.child(extra_line(extra));
+                if call.is_empty() {
+                    body = body.child(unchecked_line()).child(tag(FOLDER, company_name.clone()));
+                } else {
+                    body = body.child(command_box(call, true));
+                    if !extra.is_empty() {
+                        body = body.child(extra_line(extra));
+                    }
+                    if !cwd_usual {
+                        body = body.child(outside_warning(cwd));
+                    }
+                    body = body.child(tag(FOLDER, format!("{place} · {company_name}")));
                 }
-                if !cwd_usual {
-                    body = body.child(outside_warning(cwd));
-                }
-                body = body.child(tag(FOLDER, format!("{place} · {company_name}")));
                 if let Some(task) = task {
                     body = body.child(task_steps(&format!("{} · {}", task.id, task.title), steps, answered.is_none()));
                 }
@@ -512,12 +525,22 @@ pub fn offline_state(name: &str, cx: &mut Context<Root>) -> Div {
         .flex_col()
         .items_center()
         .gap(px(18.))
-        .child(style::state(
-            WIFI_OFF,
-            ORANGE,
-            format!("Can’t reach {name}"),
-            format!("Your bots keep working on {name}. To see them here, join the same Wi-Fi as {name}, or turn on Tailscale on both."),
-        ))
+        .child(if crate::jvm::online() {
+            style::state(
+                WIFI_OFF,
+                ORANGE,
+                format!("Can’t reach {name}"),
+                format!("Your bots keep working on {name}. To see them here, join the same Wi-Fi as {name}, or turn on Tailscale on both."),
+            )
+        } else {
+            // The phone itself has no network: nothing on the computer is wrong.
+            style::state(
+                WIFI_OFF,
+                ORANGE,
+                "This phone is offline".to_string(),
+                format!("Your bots keep working on {name}. They show up here again once this phone is back on Wi-Fi or mobile data."),
+            )
+        })
         .child(style::small("try-again", "Try again", true).on_click(cx.listener(|this, _, _, cx| this.refresh(cx))))
 }
 
@@ -592,12 +615,24 @@ fn command_box(call: &str, large: bool) -> Div {
         .font_weight(FontWeight::MEDIUM)
         .text_color(color(TEXT))
         .child(div().pt(px(2.)).child(icon(TERMINAL).size(px(16.)).text_color(color(DIM))))
-        .child(div().flex_1().min_w_0().child(call.to_string()))
+        .child(div().flex_1().min_w_0().child(loomfox_link::visible::shown(call)))
+}
+
+/// A command whose details can't all be shown on a card, or can't be checked: it is approved
+/// only from its page, after reading them. The same rule as the iPhone's.
+fn needs_a_look(need: &NeedView) -> bool {
+    matches!(need, NeedView::Command { extra, cwd_usual, hash, needs_review, call, .. }
+        if *needs_review || loomfox_link::visible::hides_anything(call) || !extra.trim().is_empty() || !cwd_usual || hash.is_empty())
 }
 
 /// What else the command does, in full: never shortened, it may be the part that matters.
 fn extra_line(extra: &str) -> Div {
-    div().text_size(px(14.)).line_height(px(20.)).text_color(color(SOFT)).child(extra.to_string())
+    div().text_size(px(14.)).line_height(px(20.)).text_color(color(SOFT)).child(loomfox_link::visible::shown(extra))
+}
+
+/// A command request the computer has no record of: nothing to show and nothing to approve.
+fn unchecked_line() -> Div {
+    extra_line("The computer has no record of what this would run, so it can only be declined.")
 }
 
 /// A command that runs outside its own project: the folder in full, hard to miss.
@@ -621,7 +656,7 @@ fn outside_warning(cwd: &str) -> Div {
                 .flex_col()
                 .gap(px(2.))
                 .child(div().text_size(px(14.5)).line_height(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(color(ORANGE)).child("Runs outside its project folder"))
-                .child(div().text_size(px(14.)).line_height(px(20.)).text_color(color(TEXT)).child(cwd.to_string())),
+                .child(div().text_size(px(14.)).line_height(px(20.)).text_color(color(TEXT)).child(loomfox_link::visible::shown(cwd))),
         )
 }
 

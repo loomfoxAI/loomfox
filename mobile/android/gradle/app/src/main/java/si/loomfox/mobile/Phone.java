@@ -44,4 +44,22 @@ public final class Phone {
         if (Build.VERSION.SDK_INT < 33) return;
         activity.runOnUiThread(() -> activity.requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, 7469));
     }
+
+    /** Whether the phone has any network now: Wi-Fi, mobile data or a VPN such as Tailscale. */
+    public static boolean online(Activity activity) {
+        android.net.ConnectivityManager net = activity.getSystemService(android.net.ConnectivityManager.class);
+        if (net == null) return true;
+        android.net.Network active = net.getActiveNetwork();
+        if (active == null) return false;
+        android.net.NetworkCapabilities caps = net.getNetworkCapabilities(active);
+        return caps != null && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
+    }
+
+    /** Opens Android's alert settings for Loomfox: the only way back once alerts were refused twice. */
+    public static void openAlertSettings(Activity activity) {
+        android.content.Intent intent = new android.content.Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, activity.getPackageName())
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+        activity.runOnUiThread(() -> activity.startActivity(intent));
+    }
 }

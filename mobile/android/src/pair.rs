@@ -146,11 +146,14 @@ impl Render for Pairing {
                 vec![
                     style::primary("alerts", "Turn on alerts")
                         .on_click(cx.listener(|_, _, _, cx| {
-                            jvm::alerts_ask();
+                            crate::settings::set_alerts(true);
                             cx.emit(Done);
                         }))
                         .into_any_element(),
-                    style::quiet("not-now", "Not now").on_click(cx.listener(|_, _, _, cx| cx.emit(Done))).into_any_element(),
+                    style::quiet("not-now", "Not now").on_click(cx.listener(|_, _, _, cx| {
+                        crate::settings::set_alerts(false);
+                        cx.emit(Done);
+                    })).into_any_element(),
                 ],
             )),
             Screen::Expired => page
