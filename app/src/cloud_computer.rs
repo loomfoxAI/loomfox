@@ -40,7 +40,7 @@ pub enum Act {
     CancelPro,
     Download,
     /// Moves a company stored on Cloud back to this computer.
-    MoveCompany(String),
+    MoveToComputer,
 }
 
 /// What an action left to do: nothing, or a page to open in the browser.
@@ -153,7 +153,7 @@ impl<T: Transport> CloudComputerSource for Http<T> {
                 let link: Link = serde_json::from_str(&text).map_err(|error| SourceError::Unreachable(error.to_string()))?;
                 Ok(Done::Open(link.url))
             },
-            Act::MoveCompany(_) => Err(SourceError::Refused { code: "move_not_ready".into(), message: t!("cloud.move_not_ready").into_owned() }),
+            Act::MoveToComputer => Err(SourceError::Refused { code: "move_not_ready".into(), message: t!("cloud.move_not_ready").into_owned() }),
         }
     }
 }
@@ -219,8 +219,7 @@ impl Fixture {
             cancel_at: None,
             period_end: Some("2027-01-23T00:00:00Z".into()),
             plan_price_cents: Some(2_900),
-            card_last4: None,
-            stored_companies: vec!["Kitsune Studio".into()],
+            enrolled: true,
             disk_used_gb: Some(14),
         };
         let usage = |tenths: i64, capped: bool| {
@@ -242,11 +241,11 @@ impl Fixture {
         let known = |computer: Computer, usage: Usage| Some(Known { computer, usage: Some(usage) });
         let (known, unreachable) = match name {
             "setup" => (
-                known(Computer { last_activity_at: None, disk_used_gb: Some(0), stored_companies: Vec::new(), ..computer(ComputerState::Provisioning) }, usage(0, false)),
+                known(Computer { last_activity_at: None, disk_used_gb: Some(0), ..computer(ComputerState::Provisioning) }, usage(0, false)),
                 false,
             ),
             "ready" => (
-                known(Computer { last_activity_at: None, disk_used_gb: Some(1), stored_companies: Vec::new(), ..computer(ComputerState::Suspended) }, usage(0, false)),
+                known(Computer { last_activity_at: None, disk_used_gb: Some(1), ..computer(ComputerState::Suspended) }, usage(0, false)),
                 false,
             ),
             "asleep" => (known(computer(ComputerState::Suspended), usage(120, false)), false),
@@ -257,7 +256,7 @@ impl Fixture {
             "usage" => (known(computer(ComputerState::Suspended), usage(365, false)), false),
             "capped" => (known(computer(ComputerState::Suspended), usage(800, true)), false),
             "payment" => (
-                known(Computer { pause_reason: Some("payment".into()), card_last4: Some("4242".into()), ..computer(ComputerState::PausedPayment) }, usage(120, false)),
+                known(Computer { pause_reason: Some("payment".into()), ..computer(ComputerState::PausedPayment) }, usage(120, false)),
                 false,
             ),
             "cancelling" => (known(Computer { cancel_at: Some("2027-01-23T00:00:00Z".into()), ..computer(ComputerState::Suspended) }, usage(120, false)), false),
@@ -300,7 +299,7 @@ impl CloudComputerSource for Fixture {
                 known.computer.pause_reason = None;
             },
             Act::CancelPro => known.computer.cancel_at = known.computer.period_end.clone(),
-            Act::Download | Act::MoveCompany(_) => {},
+            Act::Download | Act::MoveToComputer => {},
         }
         Ok(Done::Nothing)
     }

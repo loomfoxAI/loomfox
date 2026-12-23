@@ -298,12 +298,7 @@ impl Shell {
                 (who, t!("cloud.need_cap_title", cap = cap, month = month).into_owned(), t!("cloud.need_cap_line", hours = hours).into_owned())
             },
             Alert::Payment => {
-                let mut line = Vec::new();
-                if let Some(last4) = known.and_then(|known| known.computer.card_last4.as_deref()) {
-                    line.push(t!("cloud.need_payment_card", last4 = loomfox_core::visible::escaped(last4)).into_owned());
-                }
-                line.push(t!("cloud.need_payment_line").into_owned());
-                (who, t!("cloud.need_payment_title").into_owned(), line.join(" · "))
+                (who, t!("cloud.need_payment_title").into_owned(), t!("cloud.need_payment_line").into_owned())
             },
         }
     }
@@ -618,10 +613,6 @@ impl Shell {
             let value = div().flex().flex_col().child(t!("cloud.cap_value", cap = cc::dollars(usage.monthly_spend_cap_cents)).to_string()).children(caps).into_any_element();
             lines.push(line(lines.len(), t!("cloud.cap").into_owned(), value, has(Action::ChangeCap).then(|| self.cloud_button(Action::ChangeCap, cx))).into_any_element());
         }
-        if !computer.stored_companies.is_empty() {
-            let names = computer.stored_companies.iter().map(|name| loomfox_core::visible::escaped(name)).collect::<Vec<_>>().join(", ");
-            lines.push(line(lines.len(), t!("cloud.stored").into_owned(), names.into_any_element(), None).into_any_element());
-        }
         lines.push(
             line(
                 lines.len(),
@@ -679,26 +670,20 @@ impl Shell {
                 t!("cloud.cancel_kept").into_owned(),
             ))
             .child(line(2, t!("cloud.cancel_after").into_owned(), t!("cloud.cancel_deleted").into_owned()));
-        // A7: a company kept on Cloud is named, with where to take it.
-        let stored = (!computer.stored_companies.is_empty()).then(|| {
-            let names: Vec<String> = computer.stored_companies.iter().map(|name| loomfox_core::visible::escaped(name)).collect();
-            let joined = names.join(", ");
+        // A7: Cloud doesn't say which companies live on the computer, so the warning covers any.
+        let stored = {
             let warning = match &kept {
-                Some(date) => t!("cloud.cancel_stored", names = joined, date = date).into_owned(),
-                None => t!("cloud.cancel_stored_undated", names = joined).into_owned(),
+                Some(date) => t!("cloud.cancel_stored", date = date).into_owned(),
+                None => t!("cloud.cancel_stored_undated").into_owned(),
             };
-            let moves = names.iter().enumerate().map(|(ix, name)| {
-                let id = format!("cloud-move-{ix}");
-                let company = computer.stored_companies[ix].clone();
-                probed(
-                    id.clone(),
-                    Button::new(SharedString::from(id), t!("cloud.move_here", name = name).to_string())
-                        .variant(ButtonVariant::Outline)
-                        .size(ButtonSize::Sm)
-                        .disabled(self.cloud.busy)
-                        .on_click(cx.listener(move |this, _, _, cx| this.cloud_act(Act::MoveCompany(company.clone()), cx))),
-                )
-            });
+            let moves = probed(
+                "cloud-move",
+                Button::new("cloud-move", t!("cloud.move_here").to_string())
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+                    .disabled(self.cloud.busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.cloud_act(Act::MoveToComputer, cx))),
+            );
             div()
                 .flex()
                 .flex_col()
@@ -711,7 +696,7 @@ impl Shell {
                 .text_sm()
                 .child(div().flex().gap(px(10.0)).child(div().pt(px(2.0)).child(icon(INFO).text_color(brand::apricot()))).child(div().flex_1().min_w_0().child(warning)))
                 .child(
-                    div().flex().flex_wrap().gap_2().children(moves).child(probed(
+                    div().flex().flex_wrap().gap_2().child(moves).child(probed(
                         "cloud-cancel-download",
                         Button::new("cloud-cancel-download", t!("cloud.download").to_string())
                             .variant(ButtonVariant::Outline)
@@ -720,7 +705,7 @@ impl Shell {
                             .on_click(cx.listener(|this, _, _, cx| this.cloud_act(Act::Download, cx))),
                     )),
                 )
-        });
+        };
         let error = self.cloud.error.clone().map(|error| div().text_sm().text_color(theme.destructive).child(error));
         let panel = div()
             .w(px(600.0))
@@ -744,7 +729,7 @@ impl Shell {
                     })),
             )
             .child(lines)
-            .children(stored)
+            .child(stored)
             .children(error)
             .child(
                 div()

@@ -37,8 +37,7 @@ impl ComputerState {
     ];
 }
 
-/// `GET /v1/cloud/computer`. Fields under "not sent yet" are read when the server sends them
-/// and left empty until then.
+/// `GET /v1/cloud/computer`. The optional fields are left empty until the server has them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Computer {
     pub id: String,
@@ -60,20 +59,18 @@ pub struct Computer {
     #[serde(default)]
     pub delete_after: Option<String>,
     pub created_at: String,
-    // Not sent yet.
+    /// Whether the machine has signed in to Cloud once. Until then it isn't a device yet.
+    #[serde(default)]
+    pub enrolled: bool,
     /// When a cancel at the period's end takes effect.
     #[serde(default)]
     pub cancel_at: Option<String>,
     /// The end of the Pro period paid for: when it renews.
     #[serde(default)]
     pub period_end: Option<String>,
+    /// None until the price is set: then no price shows.
     #[serde(default)]
     pub plan_price_cents: Option<i64>,
-    #[serde(default)]
-    pub card_last4: Option<String>,
-    /// The companies whose records are kept on this computer.
-    #[serde(default)]
-    pub stored_companies: Vec<String>,
     /// How much of the disk is used, in GB.
     #[serde(default)]
     pub disk_used_gb: Option<i32>,
@@ -348,8 +345,7 @@ mod tests {
             cancel_at: None,
             period_end: None,
             plan_price_cents: None,
-            card_last4: None,
-            stored_companies: Vec::new(),
+            enrolled: true,
             disk_used_gb: None,
         }
     }
@@ -375,7 +371,7 @@ mod tests {
             "created_at":"2026-12-01T00:00:00Z"}"#;
         let read: Computer = serde_json::from_str(body).unwrap();
         assert_eq!(read.state, ComputerState::PausedPayment);
-        assert_eq!((read.cancel_at, read.stored_companies.len()), (None, 0));
+        assert_eq!((read.cancel_at, read.enrolled), (None, false));
         let usage: Usage = serde_json::from_str(
             r#"{"period_start":"2026-12-01T00:00:00Z","period_end":"2027-01-01T00:00:00Z","active_seconds":131400,
             "included_seconds":108000,"overage_seconds":23400,"overage_cents":260,"overage_cents_per_hour":40,
