@@ -53,6 +53,21 @@ pub fn ago(text: &str) -> String {
     }
 }
 
+/// The date of `seconds` as the boards write it ("3 Dec"), in UTC.
+pub fn date(seconds: u64) -> String {
+    // The civil date from days since 1970 (Howard Hinnant's algorithm, the inverse of `unix`).
+    let z = (seconds / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    format!("{day} {}", MONTHS[(month - 1) as usize])
+}
+
 /// The time of day of `seconds`, as this phone writes it.
 pub fn clock(seconds: u64) -> String {
     jvm::clock(seconds)

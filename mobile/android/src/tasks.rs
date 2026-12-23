@@ -7,7 +7,7 @@ use loomfox_link::proto::Request;
 
 use crate::android::top_app_bar::TopAppBar;
 use crate::app::{Net, Root, problem_words, update_root};
-use crate::icons::{CHECK, CHEVRON_LEFT, CHEVRON_RIGHT, FOLDER, LOADER_CIRCLE, icon};
+use crate::icons::{CHECK, CHEVRON_LEFT, CHEVRON_RIGHT, FOLDER, HASH, LOADER_CIRCLE, icon};
 use crate::link::Problem;
 use crate::needs::{face, offline_state, pill, tag};
 use crate::style::{self, BODY, CARD, CARD_EDGE, DIM, LINE, LINK, MUTED, OK, ORANGE, RAISED, REVIEW, RUN, SOFT, TEXT, color};
@@ -77,7 +77,13 @@ impl Root {
             };
             let _ = this.update(cx, |this, cx| {
                 if this.task_open.as_ref() == Some(&key) && this.company.as_ref() == Some(&picked) {
-                    this.task_detail = detail.filter(|detail| detail.task.project == key.0 && detail.task.id == key.1);
+                    // Opened from a channel, which names the task but not its project: the
+                    // detail says which project it is in.
+                    let detail = detail.filter(|detail| detail.task.id == key.1 && (key.0.is_empty() || detail.task.project == key.0));
+                    if let Some(detail) = detail.as_ref().filter(|_| key.0.is_empty()) {
+                        this.task_open = Some((detail.task.project.clone(), key.1.clone()));
+                    }
+                    this.task_detail = detail;
                     cx.notify();
                 }
             });
@@ -149,7 +155,8 @@ impl Root {
         let top = safe_area(window, cx).top;
         let bottom = safe_area(window, cx).bottom;
         let Some((project, id)) = self.task_open.clone() else { return div() };
-        let Some(task) = self.tasks.items.iter().find(|task| task.project == project && task.id == id).cloned() else { return div() };
+        let listed = self.tasks.items.iter().find(|task| task.project == project && task.id == id).cloned();
+        let Some(task) = listed.or_else(|| self.task_detail.as_ref().filter(|detail| detail.task.id == id).map(|detail| detail.task.clone())) else { return div() };
         let root = Root::weak(cx);
         let back = div()
             .id("task-back")
@@ -208,6 +215,31 @@ impl Root {
         }
         match self.task_detail.clone() {
             Some(detail) => {
+                // Its channel (`taskch-4`), and the offer to archive it once the task is done.
+                if let Some(channel) = detail.channel.clone() {
+                    let name = channel.name.clone();
+                    page = page.child(crate::taskch::channel_cell(&channel).on_click(cx.listener(move |this, _, window, cx| this.open_channel(name.clone(), window, cx))));
+                    if channel.offer_archive && channel.archived.is_none() {
+                        let name = channel.name.clone();
+                        page = page.child(
+                            div()
+                                .bg(color(CARD))
+                                .border_1()
+                                .border_color(color(CARD_EDGE))
+                                .rounded(px(14.))
+                                .px(px(14.))
+                                .py(px(10.))
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(div().flex_1().min_w_0().text_size(px(14.5)).line_height(px(20.)).text_color(color(SOFT)).child(format!("{} is done. Archive its channel?", task.id)))
+                                .child(style::small("task-archive", "Archive", false).disabled(self.channel_busy).on_click(cx.listener(move |this, _, _, cx| this.archive_channel(name.clone(), cx)))),
+                        );
+                    }
+                    if let Some(error) = self.channel_error.clone() {
+                        page = page.child(div().text_size(px(13.5)).text_color(color(style::BAD)).child(error));
+                    }
+                }
                 if !detail.bots.is_empty() {
                     let heading = if detail.bots.len() == 1 { "Bot on it" } else { "Bots on it" };
                     let mut group = div().bg(color(CARD)).border_1().border_color(color(CARD_EDGE)).rounded(px(14.)).flex().flex_col();
@@ -273,6 +305,8 @@ impl Root {
             },
         }
 
+        let can_make = self.task_detail.as_ref().is_some_and(|detail| detail.channel.is_none());
+        let make_sheet = self.make_sheet(cx).into_any_element();
         div()
             .size_full()
             .flex()
@@ -287,12 +321,21 @@ impl Root {
                     .px(px(16.))
                     .pt(px(12.))
                     .pb(bottom + px(12.))
-                    .text_center()
-                    .text_size(px(13.5))
-                    .line_height(px(19.))
-                    .text_color(color(DIM))
-                    .child("Other changes happen on a computer."),
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    // A task with no channel yet can get one (`taskch-1`), on a computer that tells
+                    // the phone the task in full (revision 2).
+                    .when(can_make, |s| {
+                        s.child(
+                            style::secondary("make-a-channel", "Make a channel")
+                                .leading(icon(HASH).size(px(18.)).text_color(color(TEXT)))
+                                .on_click(cx.listener(|this, _, window, cx| this.ask_make_channel(window, cx))),
+                        )
+                    })
+                    .child(div().text_center().text_size(px(13.5)).line_height(px(19.)).text_color(color(DIM)).child("Other changes happen on a computer.")),
             )
+            .child(make_sheet)
     }
 }
 
