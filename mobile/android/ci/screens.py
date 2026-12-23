@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Spike: install, pair, screenshot."""
+import argparse, os, subprocess, time, tempfile, pathlib
+ap = argparse.ArgumentParser(); ap.add_argument("--apk"); ap.add_argument("--fixture"); ap.add_argument("--out")
+a = ap.parse_args()
+out = pathlib.Path(a.out); out.mkdir(parents=True, exist_ok=True)
+scratch = pathlib.Path(tempfile.mkdtemp(prefix="fx-")).resolve()
+(scratch/"home").mkdir(); (scratch/"state").mkdir()
+env = dict(os.environ, HOME=str(scratch/"home"), LOOMFOX_STATE_DIR=str(scratch/"state"), LOOMFOX_COMPUTER_NAME="MacBook Pro")
+fx = subprocess.Popen([a.fixture, str(scratch), "127.0.0.1"], env=env, stdout=subprocess.PIPE, text=True)
+code = fx.stdout.readline().strip()
+print("code ok" if code.startswith("loomfox://") else "no code")
+def adb(*args, **kw): return subprocess.run(["adb", *args], check=True, capture_output=True, **kw)
+adb("install", "-r", "-g", a.apk)
+adb("reverse", "tcp:7468", "tcp:7468")
+adb("shell", "am", "start", "-W", "-n", "si.loomfox.mobile/dev.gpui.mobile.GpuiInputActivity")
+time.sleep(8)
+open(out/"01-scan.png", "wb").write(adb("exec-out", "screencap", "-p").stdout)
+adb("shell", "run-as si.loomfox.mobile sh -c 'cat > files/.code && mv files/.code files/test-pair-code'", input=code.encode())
+time.sleep(8)
+open(out/"02-paired.png", "wb").write(adb("exec-out", "screencap", "-p").stdout)
+print(subprocess.run(["adb", "logcat", "-d", "loomfox:*", "*:S"], capture_output=True, text=True).stdout[-4000:])
+fx.kill()

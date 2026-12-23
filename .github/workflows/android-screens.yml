@@ -1,0 +1,94 @@
+# Opens the Android app in an emulator against the made-up fixture computer and walks its screens
+# (mobile/android/ci/screens.py). Every PR: Linux runners cost nothing for this public repo.
+name: Android screens
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-screens-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  API_LEVEL: 35
+
+jobs:
+  screens:
+    name: Android (emulator screens)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # The emulator needs KVM, which the runner has but doesn't open to its user.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Rust toolchains
+        run: |
+          rustup toolchain install
+          (cd mobile/android && rustup toolchain install)
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            mobile/android -> target
+          shared-key: android-screens
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      # The fixture computer and the app build at once: they are separate workspaces.
+      - name: Build the fixture and the APK
+        run: |
+          cargo build --locked -p loomfox-bridge --example phone_fixture > fixture-build.log 2>&1 &
+          fixture=$!
+          ANDROID_ABI=x86_64 mobile/android/build.sh
+          wait "$fixture" || { cat fixture-build.log; exit 1; }
+      - name: Cache the emulator
+        uses: actions/cache@v4
+        id: avd
+        with:
+          path: |
+            ~/.android/avd/*
+            ~/.android/adb*
+          key: avd-${{ env.API_LEVEL }}-x86_64-google_apis-v1
+      - name: Make the emulator snapshot
+        if: steps.avd.outputs.cache-hit != 'true'
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: ${{ env.API_LEVEL }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          force-avd-creation: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
+          disable-animations: false
+          script: echo "Made the emulator snapshot."
+      - name: Walk the screens
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: ${{ env.API_LEVEL }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          force-avd-creation: false
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
+          disable-animations: true
+          script: python3 mobile/android/ci/screens.py --apk mobile/android/gradle/app/build/outputs/apk/debug/app-debug.apk --fixture target/debug/examples/phone_fixture --out screens
+      - name: Upload the screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-screens
+          path: screens/
+          if-no-files-found: warn
