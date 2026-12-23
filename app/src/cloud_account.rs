@@ -131,7 +131,34 @@ impl<T: Transport> Client<T> {
     pub fn sign_out(&self, token: &str) -> Result<(), SignInError> {
         self.call("POST", "/auth/sign-out", token, Some("{}".into())).map(|_| ())
     }
+
+    /// Signs this Mac out fully: Cloud ends the device's sign-in, then the token leaves `store`.
+    /// The token is the one in `store`, else `held` (the one this run signed in with). It fails,
+    /// and changes nothing, unless both are done: a token that can't be read, ended or removed
+    /// keeps this Mac signed in so Sign out can be tried again.
+    pub fn sign_out_fully(&self, store: &dyn TokenStore, held: Option<&str>) -> Result<(), SignOutFailed> {
+        let stored = store.get(&self.base);
+        let token = match &stored {
+            Ok(Some(token)) => Some(token.as_str()),
+            Ok(None) | Err(_) => held,
+        };
+        match token {
+            // A token Cloud already took back (401) is ended too.
+            Some(token) => match self.sign_out(token) {
+                Ok(()) | Err(SignInError::SignedOut) => {},
+                Err(_) => return Err(SignOutFailed),
+            },
+            // The Keychain couldn't be read and this run holds no token: it may still be there.
+            None if stored.is_err() => return Err(SignOutFailed),
+            None => {},
+        }
+        store.delete(&self.base).map_err(|_| SignOutFailed)
+    }
 }
+
+/// Signing out didn't finish: the token couldn't be read, ended on Cloud, or removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignOutFailed;
 
 #[cfg(test)]
 mod tests {
@@ -195,6 +222,74 @@ mod tests {
         assert_eq!(steps.verify("a@b.c", "K7M2QX", "Mac").err(), Some(SignInError::CodeWrong));
         assert_eq!(steps.verify("a@b.c", "K7M2QX", "Mac").err(), Some(SignInError::CodeExpired));
         assert_eq!(steps.start("a@b.c").err(), Some(SignInError::Unreachable));
+    }
+
+    /// A Keychain that fails what it's told to.
+    struct Broken {
+        get: bool,
+        delete: bool,
+        inner: Memory,
+    }
+
+    impl TokenStore for Broken {
+        fn get(&self, base: &str) -> Result<Option<String>, String> {
+            if self.get { Err("denied".into()) } else { self.inner.get(base) }
+        }
+
+        fn set(&self, base: &str, token: &str) -> Result<(), String> {
+            self.inner.set(base, token)
+        }
+
+        fn delete(&self, base: &str) -> Result<(), String> {
+            if self.delete { Err("denied".into()) } else { self.inner.delete(base) }
+        }
+    }
+
+    fn broken(get: bool, delete: bool, token: Option<&str>) -> Broken {
+        let store = Broken { get, delete, inner: Memory::default() };
+        if let Some(token) = token {
+            store.inner.set("https://cloud.example/", token).unwrap();
+        }
+        store
+    }
+
+    #[test]
+    fn sign_out_ends_the_token_on_cloud_then_removes_it() {
+        let ok = || Ok((200, r#"{"ok":true}"#.into()));
+        let store = broken(false, false, Some("lfx_saved"));
+        let steps = client(vec![ok()]);
+        assert_eq!(steps.sign_out_fully(&store, Some("lfx_held")), Ok(()));
+        assert_eq!(store.inner.get("https://cloud.example/").unwrap(), None);
+        assert_eq!(steps.transport.asked.lock().unwrap()[0].1, "lfx_saved");
+        // Already taken back by Cloud: still a full sign-out.
+        let store = broken(false, false, Some("lfx_saved"));
+        assert_eq!(client(vec![refused(401, "unauthorized")]).sign_out_fully(&store, None), Ok(()));
+        // Nothing saved and nothing held: nothing to end.
+        let steps = client(vec![]);
+        assert_eq!(steps.sign_out_fully(&broken(false, false, None), None), Ok(()));
+        assert!(steps.transport.asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn sign_out_fails_closed() {
+        let ok = || Ok((200, r#"{"ok":true}"#.into()));
+        // The Keychain can't be read: the token this run holds is ended instead.
+        let store = broken(true, false, Some("lfx_saved"));
+        let steps = client(vec![ok()]);
+        assert_eq!(steps.sign_out_fully(&store, Some("lfx_held")), Ok(()));
+        assert_eq!(steps.transport.asked.lock().unwrap()[0].1, "lfx_held");
+        // ...and with no token held, it isn't called signed out.
+        let store = broken(true, false, Some("lfx_saved"));
+        let steps = client(vec![]);
+        assert_eq!(steps.sign_out_fully(&store, None), Err(SignOutFailed));
+        assert!(steps.transport.asked.lock().unwrap().is_empty());
+        // Cloud can't be reached: the token stays, to try again.
+        let store = broken(false, false, Some("lfx_saved"));
+        assert_eq!(client(vec![Err("offline".into())]).sign_out_fully(&store, None), Err(SignOutFailed));
+        assert_eq!(store.inner.get("https://cloud.example/").unwrap().as_deref(), Some("lfx_saved"));
+        // The Keychain won't remove it.
+        let store = broken(false, true, Some("lfx_saved"));
+        assert_eq!(client(vec![ok()]).sign_out_fully(&store, None), Err(SignOutFailed));
     }
 
     #[test]

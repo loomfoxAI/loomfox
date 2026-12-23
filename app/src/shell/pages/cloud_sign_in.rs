@@ -17,7 +17,6 @@ use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::dialog::{Modal, ModalTransition};
 use crate::ui::input::{InputEvent, TextInput};
-use loomfox_core::cloud_computer::Reading;
 
 /// How long "Send a new code" waits after a code is sent.
 const RESEND_AFTER: Duration = Duration::from_secs(45);
@@ -208,10 +207,7 @@ impl Shell {
                 match signed {
                     Ok((email, token)) => {
                         this.cloud.sign_in = None;
-                        this.cloud.account = CloudAccount::SignedIn(Some(email));
-                        this.cloud.reading = Reading::SignedOut;
-                        this.cloud.source = Some(crate::cloud_computer::source_for(&this.cloud.base, &token));
-                        this.watch_cloud(cx);
+                        this.begin_cloud_session(token, Some(email), cx);
                     },
                     Err(error) => {
                         if let Some(flow) = this.cloud.sign_in.as_mut() {
@@ -237,41 +233,54 @@ impl Shell {
         cx.notify();
     }
 
-    /// Sign out: Cloud ends this device's sign-in, and the token leaves the Keychain even if
-    /// Cloud can't be reached.
+    /// Sign out: Cloud ends this device's sign-in, then the token leaves the Keychain. If
+    /// either can't be done this Mac stays signed in and says so, to try again.
     pub(in crate::shell) fn cloud_sign_out(&mut self, cx: &mut Context<Self>) {
+        if self.cloud.busy {
+            return;
+        }
+        self.cloud.busy = true;
+        self.cloud.error = None;
         let store = self.cloud.store.clone();
-        let base = self.cloud.base.clone();
-        let fixture = crate::cloud_computer::fixture_source().is_some();
+        let client = crate::cloud_account::client(&self.cloud.base);
+        let held = self.cloud.token.clone();
+        let session = self.cloud.session;
+        cx.notify();
         cx.spawn(async move |this, cx| {
-            let told = cx
-                .background_executor()
-                .spawn(async move {
-                    let told = match store.get(&base).ok().flatten() {
-                        Some(token) if !fixture => crate::cloud_account::client(&base).sign_out(&token),
-                        _ => Ok(()),
-                    };
-                    let _ = store.delete(&base);
-                    told
-                })
-                .await;
+            let done = cx.background_executor().spawn(async move { client.sign_out_fully(store.as_ref(), held.as_deref()) }).await;
             let _ = this.update(cx, |this, cx| {
-                this.forget_cloud_sign_in(cx);
-                if told.is_err() {
-                    this.cloud.error = Some(t!("cloud_auth.signed_out_here").into_owned());
+                if this.cloud.session != session {
+                    return;
                 }
+                this.finish_cloud_sign_out(done, cx);
             });
         })
         .detach();
     }
 
-    /// This Mac is signed out: the token is gone from the Keychain, nothing is read any more.
+    /// What Sign out leaves: signed out, or still signed in with why.
+    pub(in crate::shell) fn finish_cloud_sign_out(&mut self, done: Result<(), crate::cloud_account::SignOutFailed>, cx: &mut Context<Self>) {
+        match done {
+            Ok(()) => self.forget_cloud_sign_in(cx),
+            Err(_) => {
+                self.cloud.busy = false;
+                self.cloud.error = Some(t!("cloud_auth.sign_out_failed").into_owned());
+                cx.notify();
+            },
+        }
+    }
+
+    /// This Mac is signed out: nothing is read any more, and what was reading or asking under
+    /// the last sign-in is dropped when it lands. Called after a full Sign out, and when Cloud
+    /// says the token was taken back.
     pub(in crate::shell) fn forget_cloud_sign_in(&mut self, cx: &mut Context<Self>) {
+        // A token Cloud took back can't sign in again, so a Keychain that won't remove it
+        // changes nothing; after Sign out it is already removed.
         let _ = self.cloud.store.delete(&self.cloud.base);
+        self.new_cloud_session();
         self.cloud.source = None;
+        self.cloud.token = None;
         self.cloud.account = CloudAccount::SignedOut;
-        self.cloud.reading = Reading::SignedOut;
-        self.cloud.error = None;
         cx.notify();
     }
 
