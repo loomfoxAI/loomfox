@@ -614,10 +614,10 @@ impl Thread {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_size(px(14.0)).line_height(px(19.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(task.title.clone()))
+                            .child(div().text_size(px(14.0)).line_height(px(19.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(style::visible(&task.title)))
                             .child(div().mt(px(4.0)).flex().items_center().gap(px(6.0)).text_size(px(12.5)).text_color(rgb(MUTED)).child(style::face(&task.assignee_name, portrait, 16.0)).child(who)),
                     )
-                    .when(task.can_start, |this| {
+                    .when(task.can_start && !hidden(task), |this| {
                         let id = task.id.clone().unwrap_or_default();
                         let (company, fox) = (self.company.clone(), fox.clone());
                         this.child(
@@ -628,7 +628,12 @@ impl Thread {
             );
         }
         let mut actions = div().flex().items_center().gap(px(8.0)).px(px(12.0)).py(px(10.0));
-        if !proposal.made && error.is_none() && proposal.error.is_none() {
+        // A task whose words could hide what the bot is told is made and started on the computer.
+        let any_hidden = proposal.tasks.iter().any(hidden);
+        if any_hidden {
+            card = card.child(div().px(px(12.0)).pt(px(8.0)).text_size(px(12.5)).line_height(px(17.0)).text_color(rgb(style::ATTENTION)).child("A task here has characters that don’t show as themselves, drawn as their codes. Make and start it on your computer."));
+        }
+        if !any_hidden && !proposal.made && error.is_none() && proposal.error.is_none() {
             let (company, turn) = (self.company.clone(), at.to_string());
             let making = pressing.as_deref() == Some(at);
             let label = if making { "Making".to_string() } else if n == 1 { "Make the task".to_string() } else { format!("Make {n} tasks") };
@@ -647,7 +652,7 @@ impl Thread {
                 })));
             card = card.child(actions).child(div().px(px(12.0)).pb(px(10.0)).text_size(px(12.0)).line_height(px(17.0)).text_color(rgb(FAINT)).child("Making them only adds them to To do. Nothing starts until you press Start."));
         } else if proposal.made {
-            let startable: Vec<ProposedTask> = proposal.tasks.iter().filter(|task| task.can_start).cloned().collect();
+            let startable: Vec<ProposedTask> = proposal.tasks.iter().filter(|task| task.can_start && !hidden(task)).cloned().collect();
             if startable.len() > 1 {
                 let company = self.company.clone();
                 let key = at.to_string();
@@ -882,4 +887,10 @@ impl Render for Thread {
         // Its own scroller, so a new message scrolls into view; newest at the bottom.
         div().id("thread").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(thread)
     }
+}
+
+/// Whether a proposed task's words could hide what its bot is told: the computer says so, and
+/// the phone checks its title too.
+fn hidden(task: &ProposedTask) -> bool {
+    task.hidden || style::hides_anything(&task.title)
 }

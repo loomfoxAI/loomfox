@@ -32,9 +32,10 @@ pub fn proposal(company: &Company, turn: &Turn, ledger: &Ledger) -> Option<Propo
         let tasks = made
             .iter()
             .map(|made| {
-                let (title, _) = ledger.shown(made);
+                let (title, brief) = ledger.shown(made);
+                let hidden = hides(&title, &brief);
                 let (line, can_start) = standing(company, made, ledger, &live);
-                ProposedTask { id: made.id.clone(), title, assignee: made.assignee.clone(), assignee_name: name(&made.assignee), project: made.project.clone(), line, can_start }
+                ProposedTask { id: made.id.clone(), title, assignee: made.assignee.clone(), assignee_name: name(&made.assignee), project: made.project.clone(), line, can_start: can_start && !hidden, hidden }
             })
             .collect();
         return Some(ProposalView { tasks, made: true, error: None });
@@ -45,9 +46,18 @@ pub fn proposal(company: &Company, turn: &Turn, ledger: &Ledger) -> Option<Propo
     let tasks = acted
         .proposed
         .iter()
-        .map(|ask| ProposedTask { id: None, title: ask.title.clone(), assignee: ask.assignee.clone(), assignee_name: name(&ask.assignee), project: ask.project.clone(), line: String::new(), can_start: false })
+        .map(|ask| ProposedTask { id: None, title: ask.title.clone(), assignee: ask.assignee.clone(), assignee_name: name(&ask.assignee), project: ask.project.clone(), line: String::new(), can_start: false, hidden: hides(&ask.title, &ask.brief) })
         .collect();
     Some(ProposalView { tasks, made: false, error: acted.error })
+}
+
+/// Said when a task's text holds characters that don't print as themselves.
+const HIDDEN: &str = "A task here has characters that don't show as themselves. Look at it on your computer and act there.";
+
+/// Whether a task's title or brief holds characters that don't print as themselves, which
+/// could hide words the bot would act on: the phone neither makes nor starts it.
+fn hides(title: &str, brief: &str) -> bool {
+    loomfox_link::visible::hides_anything(title) || loomfox_link::visible::hides_anything(brief)
 }
 
 /// Where a made task stands, and whether it may start now: as the Mac's card says it.
@@ -99,6 +109,9 @@ pub fn make(company: &Company, fox: &str, turn: &str) -> Result<(), String> {
     if acted.proposed.is_empty() {
         return Err("That answer proposed nothing.".into());
     }
+    if acted.proposed.iter().any(|ask| hides(&ask.title, &ask.brief)) {
+        return Err(HIDDEN.into());
+    }
     let json = serde_json::json!({ "tasks": acted.proposed.iter().map(|ask: &TaskAsk| serde_json::json!({
         "title": ask.title, "brief": ask.brief, "assignee": ask.assignee, "project": ask.project, "waits_for": ask.waits_for,
     })).collect::<Vec<_>>() });
@@ -135,6 +148,10 @@ pub fn check(company: &Company, dir: &std::path::Path, ledger: &Ledger, fox: &st
     let task = loomfox_core::task::get(&project, &[], id)?;
     if task.fox.as_deref() != Some(made.assignee.as_str()) {
         return Err("That task is someone else's now.".into());
+    }
+    let (title, brief) = ledger.shown(&made);
+    if hides(&title, &brief) || hides(&task.title, &task.body) {
+        return Err(HIDDEN.into());
     }
     match ledger.starts.get(id) {
         Some(Err(why)) if why.contains(loomfox_host::summon::HELD) => return Err("It starts once you allow its folder on your Mac.".into()),

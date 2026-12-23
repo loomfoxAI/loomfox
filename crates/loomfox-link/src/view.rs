@@ -323,6 +323,11 @@ pub struct ProposedTask {
     pub line: String,
     /// It may start now.
     pub can_start: bool,
+    /// Its title or brief holds characters that don't print as themselves
+    /// ([`crate::visible::hides_anything`]): a phone shows the title with their codes and offers
+    /// neither Make nor Start, which then happen on the computer. Missing reads as true.
+    #[serde(default = "yes")]
+    pub hidden: bool,
 }
 
 /// A task, read only.
