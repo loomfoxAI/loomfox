@@ -156,11 +156,16 @@ fn percent(text: &str) -> String {
 
 /// This computer's name as its owner knows it ("MacBook Pro"), for the pairing code.
 pub fn computer_name() -> String {
+    known_computer_name().unwrap_or_else(|| "your computer".into())
+}
+
+/// This computer's name as its owner knows it, or None when the system doesn't say.
+pub fn known_computer_name() -> Option<String> {
     // Screenshot and phone-fixture runs name a made-up computer: debug builds only, like
     // LOOMFOX_STATE_DIR.
     #[cfg(debug_assertions)]
     if let Some(name) = std::env::var("LOOMFOX_COMPUTER_NAME").ok().filter(|name| !name.trim().is_empty()) {
-        return name;
+        return Some(name);
     }
     #[cfg(target_os = "macos")]
     let named = std::process::Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"]).output().ok().filter(|out| out.status.success()).map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
@@ -168,7 +173,7 @@ pub fn computer_name() -> String {
     let named = std::env::var("COMPUTERNAME").ok();
     #[cfg(not(any(target_os = "macos", windows)))]
     let named = std::fs::read_to_string("/etc/hostname").ok().map(|name| name.trim().to_string());
-    named.filter(|name| !name.is_empty()).unwrap_or_else(|| "your computer".into())
+    named.filter(|name| !name.is_empty())
 }
 
 #[cfg(test)]

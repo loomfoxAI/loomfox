@@ -228,6 +228,21 @@ pub(in crate::shell) fn node_line(fox: &FoxView, company: &CompanyView) -> NodeL
     line(Glyph::Idle, Glyph::Idle.label().to_string())
 }
 
+/// The computer a bot's sessions run on. Every session starts through this computer's session
+/// host, so for now that is this computer: its name as the system gives it, read once (it runs
+/// `scutil` on macOS). None when the system doesn't name it.
+pub(in crate::shell) fn bot_computer() -> Option<&'static str> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(loomfox_bridge::pairing::known_computer_name).as_deref()
+}
+
+/// The quiet line under a bot's role: its computer's name, with ", asleep" while that computer
+/// sleeps. None when the computer isn't known: no line rather than a made-up name.
+pub(in crate::shell) fn computer_line(name: Option<&str>, asleep: bool) -> Option<String> {
+    let name = name.map(str::trim).filter(|name| !name.is_empty())?;
+    Some(if asleep { t!("org.computer_asleep", name = name).into_owned() } else { name.to_string() })
+}
+
 /// "FLD-2 Apply new homepage colors": a task's short id before its title, when it has one.
 fn with_id(id: Option<String>, title: &str) -> String {
     match id.filter(|id| !id.is_empty() && !title.starts_with(id.as_str())) {
@@ -544,7 +559,8 @@ impl Shell {
                     .flex_col()
                     .child(div().text_size(px(18.0)).font_weight(FontWeight::SEMIBOLD).text_color(brand::cream()).truncate().child(fox.name.clone()))
                     .child(muted(who))
-                    .children(agent.map(|agent| muted(t!("org.runs_on", agent = self.agent_label(&agent)).into_owned()))),
+                    .children(agent.map(|agent| muted(t!("org.runs_on", agent = self.agent_label(&agent)).into_owned())))
+                    .children(computer_line(bot_computer(), false).map(|name| muted(t!("org.works_on", name = name).into_owned()))),
             );
         let actions = div()
             .flex()
@@ -880,7 +896,7 @@ mod tests {
     use loomfox_core::workflow::{Step, Who, Workflow};
     use loomfox_core::workflow_run::{Run, Status, StepRun};
 
-    use super::{LiveTask, NodeLine, Standing, live_tasks, node_line, selected_worker, standing_counts, step_cells, strip_glyph, today};
+    use super::{LiveTask, NodeLine, Standing, computer_line, live_tasks, node_line, selected_worker, standing_counts, step_cells, strip_glyph, today};
     use crate::data::{CompanyView, DayRuns, FoxView, ProjectView, RunView, TaskRow, WorktreeRow};
     use crate::shell::atoms::glyphs::Glyph;
 
@@ -1180,5 +1196,19 @@ mod tests {
         assert_eq!(strip_glyph(&declined, &cells), Glyph::of_run(Status::Stopped));
         let never = step_cells(&workflow, None, &company, now);
         assert!(never.iter().all(|cell| cell.glyph == Glyph::Queued && cell.note.is_empty()));
+    }
+
+    #[test]
+    fn a_bot_card_names_its_computer_and_skips_an_unknown_one() {
+        // Awake: only its name.
+        assert_eq!(computer_line(Some("MacBook Pro"), false).as_deref(), Some("MacBook Pro"));
+        // Asleep or offline: the name, then that it sleeps.
+        assert_eq!(computer_line(Some("Office PC"), true).as_deref(), Some("Office PC, asleep"));
+        // The Cloud computer by the name Settings › Computers & phones gives it.
+        let cloud = t!("cloud.name").into_owned();
+        assert_eq!(computer_line(Some(&cloud), false).as_deref(), Some("Loomfox Cloud"));
+        // Unknown: no line, never a made-up name.
+        assert_eq!(computer_line(None, false), None);
+        assert_eq!(computer_line(Some("  "), true), None);
     }
 }
