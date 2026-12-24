@@ -128,7 +128,9 @@ impl ChatsPage {
     }
 
     fn row(&self, id: SharedString, art: AnyElement, name: String, when: String, line: AnyElement, unread: usize) -> gpui::Stateful<gpui::Div> {
+        crate::probe::say(&name);
         div()
+            .children(crate::probe::target(|| id.clone()))
             .id(id)
             .flex()
             .items_center()
@@ -215,9 +217,10 @@ fn working_line(on: &str) -> AnyElement {
 
 impl Render for ChatsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::probe::page("chats");
         let query = self.query.clone();
         let matches = |name: &str| query.is_empty() || name.to_lowercase().contains(&query);
-        let heading = |text: &str| div().px(px(16.0)).pt(px(18.0)).pb(px(6.0)).text_size(px(19.0)).line_height(px(24.0)).font_weight(FontWeight::SEMIBOLD).child(text.to_string());
+        let heading = |text: &str| div().px(px(16.0)).pt(px(18.0)).pb(px(6.0)).text_size(px(19.0)).line_height(px(24.0)).font_weight(FontWeight::SEMIBOLD).child(crate::probe::noted(text).to_string());
         let sep = || div().h(px(1.0)).ml(px(76.0)).bg(rgb(0x1F1F22));
         let mut page = div().flex().flex_col().pb(px(24.0)).child(
             div()
@@ -269,6 +272,7 @@ impl Render for ChatsPage {
                     .child(icon(icons::ARCHIVE).size(px(18.0)).text_color(rgb(MUTED)))
                     .child(div().flex_1().child("Archived"))
                     .child(self.lists.archived.to_string())
+                    .children(crate::probe::target(|| "archived"))
                     .child(icon(icons::CHEVRON_RIGHT).size(px(16.0)).text_color(rgb(FAINT)))
                     .on_click(cx.listener(|this, _, _, cx| this.open_archived(cx))),
             );
@@ -315,7 +319,10 @@ fn lower_first(text: &str) -> String {
 
 /// The card's filled button (`.kpb`).
 fn primary_button(id: String, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+    let label = label.into();
+    crate::probe::say(&label);
     div()
+        .children(crate::probe::target(|| id.clone()))
         .id(SharedString::from(id))
         .h(px(36.0))
         .px(px(16.0))
@@ -327,12 +334,15 @@ fn primary_button(id: String, label: impl Into<SharedString>) -> gpui::Stateful<
         .text_size(px(14.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(ON_ATTENTION))
-        .child(label.into())
+        .child(label)
 }
 
 /// The card's outlined button (`.kgb`).
 fn ghost_button(id: String, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+    let label = label.into();
+    crate::probe::say(&label);
     div()
+        .children(crate::probe::target(|| id.clone()))
         .id(SharedString::from(id))
         .h(px(36.0))
         .px(px(14.0))
@@ -345,7 +355,7 @@ fn ghost_button(id: String, label: impl Into<SharedString>) -> gpui::Stateful<gp
         .text_size(px(14.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(TEXT))
-        .child(label.into())
+        .child(label)
 }
 
 /// A row's Start (`.ksb`).
@@ -682,7 +692,7 @@ impl Thread {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(TEXT))
             .when(proposal.made, |this| this.child(icon(icons::CHECK).size(px(13.0)).text_color(rgb(style::DONE))))
-            .child(if proposal.made { format!("{n} {} made", if n == 1 { "task" } else { "tasks" }) } else { "Suggested tasks".to_string() })
+            .child(crate::probe::noted(if proposal.made { format!("{n} {} made", if n == 1 { "task" } else { "tasks" }) } else { "Suggested tasks".to_string() }))
             .child(div().ml_auto().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(FAINT)).child(if proposal.made {
                 if all_todo { "To do".to_string() } else { String::new() }
             } else {
@@ -705,10 +715,10 @@ impl Thread {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_size(px(14.0)).line_height(px(19.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(style::visible(&task.title)))
+                            .child(div().text_size(px(14.0)).line_height(px(19.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(TEXT)).child(crate::probe::noted(style::visible(&task.title))))
                             // What the bot is told, whole: Make and Start send exactly this back.
-                            .when(!task.brief.trim().is_empty(), |this| this.child(div().mt(px(3.0)).text_size(px(13.0)).line_height(px(18.0)).text_color(rgb(MUTED)).child(style::visible(&task.brief))))
-                            .when(!task.waits_for.is_empty(), |this| this.child(div().mt(px(3.0)).text_size(px(13.0)).line_height(px(18.0)).text_color(rgb(MUTED)).child(format!("Waits for: {}", style::visible(&task.waits_for.join(", "))))))
+                            .when(!task.brief.trim().is_empty(), |this| this.child(div().mt(px(3.0)).text_size(px(13.0)).line_height(px(18.0)).text_color(rgb(MUTED)).child(crate::probe::noted(style::visible(&task.brief)))))
+                            .when(!task.waits_for.is_empty(), |this| this.child(div().mt(px(3.0)).text_size(px(13.0)).line_height(px(18.0)).text_color(rgb(MUTED)).child(crate::probe::noted(format!("Waits for: {}", style::visible(&task.waits_for.join(", ")))))))
                             .child(div().mt(px(4.0)).flex().items_center().gap(px(6.0)).text_size(px(12.5)).text_color(rgb(MUTED)).child(style::face(&task.assignee_name, portrait, 16.0)).child(who)),
                     )
                     .when(checks && task.can_start && !hidden(task), |this| {
@@ -726,7 +736,7 @@ impl Thread {
         // A task whose words could hide what the bot is told is made and started on the computer.
         let any_hidden = proposal.tasks.iter().any(hidden);
         if any_hidden {
-            card = card.child(div().px(px(12.0)).pt(px(8.0)).text_size(px(12.5)).line_height(px(17.0)).text_color(rgb(style::ATTENTION)).child("A task here has characters that don’t show as themselves, drawn as their codes. Make and start it on your computer."));
+            card = card.child(div().px(px(12.0)).pt(px(8.0)).text_size(px(12.5)).line_height(px(17.0)).text_color(rgb(style::ATTENTION)).child(crate::probe::noted("A task here has characters that don’t show as themselves, drawn as their codes. Make and start it on your computer.")));
         }
         if !any_hidden && !checks && !proposal.made && proposal.error.is_none() {
             card = card.child(div().px(px(12.0)).py(px(10.0)).text_size(px(12.5)).line_height(px(17.0)).text_color(rgb(FAINT)).child(format!("Update Loomfox on {on} to make these from your phone.")));
@@ -817,6 +827,9 @@ impl Thread {
     /// The channel's menu: open its task, who is in it, archive it (`v1-taskch-5-menu`).
     fn menu_sheet(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let Talk::Channel(channel) = &self.talk else { return None };
+        if self.menu {
+            crate::probe::over("channel-menu");
+        }
         let me = cx.entity().downgrade();
         let close = me.clone();
         let mut sheet = crate::ios::action_sheet::ActionSheet::new("channel-menu", self.menu).message(format!("Members: {}", members_line(channel).replacen(" and ", ", ", usize::from(channel.answers.len() > 1))));
@@ -871,8 +884,8 @@ impl Thread {
                     .flex()
                     .flex_col()
                     .min_w_0()
-                    .child(div().truncate().text_size(px(16.0)).line_height(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(name))
-                    .child(div().truncate().text_size(px(12.5)).text_color(rgb(FAINT)).child(line)),
+                    .child(div().truncate().text_size(px(16.0)).line_height(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(crate::probe::noted(name)))
+                    .child(div().truncate().text_size(px(12.5)).text_color(rgb(FAINT)).child(crate::probe::noted(line))),
             )
             .into_any_element()
     }
@@ -960,9 +973,9 @@ impl Thread {
             .border_t_1()
             .border_color(rgb(0x1A1A1C))
             .bg(rgb(PAGE))
-            .children(self.error.clone().map(|error| div().px(px(4.0)).pb(px(6.0)).text_size(px(13.5)).text_color(rgb(style::BAD)).child(error)))
-            .children(self.sent_line.clone().map(|line| div().px(px(4.0)).pb(px(6.0)).text_size(px(12.5)).text_color(rgb(FAINT)).child(line)))
-            .child(div().flex().items_center().gap(px(6.0)).px(px(4.0)).pb(px(6.0)).text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(rgb(FAINT)).child(div().flex().children(faces)).child(who))
+            .children(self.error.clone().map(|error| div().px(px(4.0)).pb(px(6.0)).text_size(px(13.5)).text_color(rgb(style::BAD)).child(crate::probe::noted(error))))
+            .children(self.sent_line.clone().map(|line| div().px(px(4.0)).pb(px(6.0)).text_size(px(12.5)).text_color(rgb(FAINT)).child(crate::probe::noted(line))))
+            .child(div().flex().items_center().gap(px(6.0)).px(px(4.0)).pb(px(6.0)).text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(rgb(FAINT)).child(div().flex().children(faces)).child(crate::probe::noted(who)))
             .child(
                 div()
                     .flex()
@@ -982,7 +995,7 @@ impl Thread {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(div().flex_1().min_w_0().child(self.input.clone()))
+                            .child(div().flex_1().min_w_0().child(self.input.clone()).children(crate::probe::target(|| "thread-input")))
                             // Dictation is the keyboard's own: the mic opens the keyboard on the field.
                             .child(
                                 div()
@@ -1010,7 +1023,7 @@ impl Thread {
                             .justify_center()
                             .bg(rgb(if ready { ATTENTION } else { BUTTON }))
                             .child(icon(icons::ARROW_UP).size(px(20.0)).text_color(rgb(if ready { ON_ATTENTION } else { 0x5F5E63 })))
-                            .when(ready, |this| this.cursor_pointer().on_click(cx.listener(|this, _, _, cx| this.send(cx)))),
+                            .when(ready, |this| this.children(crate::probe::target(|| "send")).cursor_pointer().on_click(cx.listener(|this, _, _, cx| this.send(cx)))),
                     ),
             )
             .into_any_element()
@@ -1019,6 +1032,10 @@ impl Thread {
 
 impl Render for Thread {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::probe::page(match &self.talk {
+            Talk::Channel(_) => "thread-channel",
+            Talk::Dm(_) => "thread-dm",
+        });
         let lines = self.lines();
         // Proposal cards are keyed by place and time: two answers can share a time.
         let keys: Vec<String> = lines.iter().enumerate().filter(|(_, line)| line.proposal.is_some()).map(|(ix, line)| card_key(ix, &line.at)).collect();
@@ -1029,7 +1046,7 @@ impl Render for Thread {
                 Talk::Channel(channel) => format!("Nothing in #{} yet.", channel.name),
                 Talk::Dm(bot) => format!("Say hello to {}. DMs are for asking and exploring; tasks live in Tasks.", bot.name),
             };
-            thread = thread.child(div().text_size(px(14.5)).text_color(rgb(FAINT)).text_center().child(empty));
+            thread = thread.child(div().text_size(px(14.5)).text_color(rgb(FAINT)).text_center().child(crate::probe::noted(empty)));
         }
         for (ix, line) in lines.into_iter().enumerate() {
             if line.mine {
@@ -1039,9 +1056,9 @@ impl Render for Thread {
                         .flex_col()
                         .items_end()
                         .gap(px(5.0))
-                        .child(div().max_w(px(300.0)).bg(rgb(0x1E1E21)).rounded(px(18.0)).px(px(14.0)).py(px(9.0)).text_size(px(16.0)).line_height(px(22.0)).child(line.text))
+                        .child(div().max_w(px(300.0)).bg(rgb(0x1E1E21)).rounded(px(18.0)).px(px(14.0)).py(px(9.0)).text_size(px(16.0)).line_height(px(22.0)).child(crate::probe::noted(line.text)))
                         .children(line.reached.map(|reached| {
-                            div().flex().items_center().gap(px(5.0)).text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(rgb(FAINT)).child(icon(icons::CHECK).size(px(12.0)).text_color(rgb(FAINT))).child(reached)
+                            div().flex().items_center().gap(px(5.0)).text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(rgb(FAINT)).child(icon(icons::CHECK).size(px(12.0)).text_color(rgb(FAINT))).child(crate::probe::noted(reached))
                         })),
                 );
             } else {
@@ -1064,7 +1081,7 @@ impl Render for Thread {
                                 .child(line.role)
                                 .child(div().ml_auto().child(style::clock(&line.at))),
                         )
-                        .child(div().text_size(px(16.0)).line_height(px(23.0)).text_color(rgb(style::BODY)).child(line.text))
+                        .child(div().text_size(px(16.0)).line_height(px(23.0)).text_color(rgb(style::BODY)).child(crate::probe::noted(line.text)))
                         .children(card),
                 );
             }
@@ -1094,14 +1111,15 @@ impl Render for Thread {
                     .items_center()
                     .gap(px(10.0))
                     .cursor_pointer()
-                    .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(FAINT)).child(task.id.clone()))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(14.5)).child(task.title.clone()))
+                    .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(FAINT)).child(crate::probe::noted(task.id.clone())))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(14.5)).child(crate::probe::noted(task.title.clone())))
                     .child(crate::tasks::status_pill(&status))
+                    .children(crate::probe::target(|| "channel-task"))
                     .child(icon(icons::CHEVRON_RIGHT).size(px(16.0)).text_color(rgb(FAINT)))
                     .on_click(cx.listener(move |this, _, _, cx| this.open_task(&id, cx))),
             );
             thread = div().flex().flex_col().gap(px(18.0)).child(div().flex().justify_center().pt(px(4.0)).child(
-                div().flex().items_center().gap(px(5.0)).text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(rgb(FAINT)).child(icon(icons::HASH).size(px(12.0)).text_color(rgb(FAINT))).child(format!("This channel is for {}", task.id)),
+                div().flex().items_center().gap(px(5.0)).text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(rgb(FAINT)).child(icon(icons::HASH).size(px(12.0)).text_color(rgb(FAINT))).child(crate::probe::noted(format!("This channel is for {}", task.id))),
             )).child(thread).min_h_full().justify_end();
             if offer {
                 // Its task is done: archive the channel, or keep it (`v1-taskch-3-done`).

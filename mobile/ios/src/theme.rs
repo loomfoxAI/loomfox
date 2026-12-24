@@ -159,6 +159,8 @@ impl Global for OverlayHost {}
 /// Called by overlay components each frame they are showing.
 pub fn mark_overlay(cx: &mut App) {
     cx.default_global::<OverlayCount>().0 += 1;
+    // Loomfox: noted for the Simulator screen tests (debug builds only, see probe.rs).
+    crate::probe::overlay();
 }
 
 /// Where the toasts drew this frame, in window coordinates. Apps can ignore it. A host like the

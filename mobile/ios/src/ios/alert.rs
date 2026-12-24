@@ -116,7 +116,17 @@ impl RenderOnce for Alert {
             }
         }
         let count = buttons.len();
+        // Loomfox: noted for the Simulator screen tests.
+        if moving {
+            crate::probe::moving();
+        }
+        crate::probe::say(&self.title);
+        if let Some(message) = &self.message {
+            crate::probe::say(message);
+        }
         let buttons = buttons.into_iter().enumerate().map(|(ix, button)| {
+            crate::probe::say(&button.label);
+            let probe = crate::probe::target(|| format!("alert-{}", button.label));
             let dismiss = dismiss.clone();
             let color = if button.role == AlertRole::Destructive { system::red() } else { system::tint() };
             let handler = button.handler.clone();
@@ -141,6 +151,7 @@ impl RenderOnce for Alert {
                 .text_color(color)
                 .when(button.role == AlertRole::Cancel, |this| this.font_weight(FontWeight::SEMIBOLD))
                 .child(button.label)
+                .children(probe)
                 .on_click(move |_, window, cx| {
                     if let Some(handler) = &handler {
                         handler(window, cx);

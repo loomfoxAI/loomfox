@@ -115,7 +115,19 @@ impl RenderOnce for ActionSheet {
         let count = self.actions.len();
         let has_heading = self.title.is_some() || self.message.is_some();
 
+        // Loomfox: noted for the Simulator screen tests.
+        if moving {
+            crate::probe::moving();
+        }
+        if let Some(text) = &self.title {
+            crate::probe::say(text);
+        }
+        if let Some(text) = &self.message {
+            crate::probe::say(text);
+        }
         let button = |id: ElementId, label: SharedString, color, bold: bool, handler: Handler| {
+            crate::probe::say(&label);
+            let probe = crate::probe::target(|| format!("action-{label}"));
             div()
                 .id(id)
                 .h(px(57.0))
@@ -129,6 +141,7 @@ impl RenderOnce for ActionSheet {
                 .when(bold, |this| this.font_weight(FontWeight::SEMIBOLD))
                 .active(move |style| style.bg(press))
                 .child(label)
+                .children(probe)
                 .on_click(move |_, window, cx| handler(window, cx))
         };
         let close = {

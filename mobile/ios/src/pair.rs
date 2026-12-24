@@ -107,6 +107,8 @@ impl Pairing {
             let mut feed = self.feed.lock().unwrap_or_else(|poison| poison.into_inner());
             (feed.frame.take(), feed.code.take())
         };
+        // The Simulator screen tests hand over codes too (debug builds only).
+        let code = code.or_else(crate::probe::take_code);
         if let Some(frame) = frame {
             self.frame = Some(frame);
             cx.notify();
@@ -170,6 +172,13 @@ impl Pairing {
 
 impl Render for Pairing {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::probe::page(match self.screen {
+            Screen::Scan if self.pairing => "pair-pairing",
+            Screen::Scan => "pair-scan",
+            Screen::Paired => "pair-paired",
+            Screen::Expired => "pair-expired",
+            Screen::Unreachable => "pair-unreachable",
+        });
         let page = div().size_full().relative().bg(rgb(PAGE)).text_color(rgb(TEXT)).font_family("Inter");
         match self.screen {
             Screen::Scan => page.child(self.scan()),
@@ -223,6 +232,7 @@ impl Render for Pairing {
 
 impl Pairing {
     fn scan(&self) -> Div {
+        crate::probe::say("Scan the code on your Mac");
         // The camera fills the screen behind the viewfinder; until its first frame (or on the
         // Simulator, which has none) the page shows the camera's dark.
         let camera = match &self.frame {
@@ -294,6 +304,8 @@ fn viewfinder() -> Div {
 
 /// A result screen: a medal, a heading and a line, and its buttons at the bottom.
 fn state(icon: &'static str, tint: u32, heading: String, line: String, buttons: Vec<AnyElement>) -> Div {
+    crate::probe::say(&heading);
+    crate::probe::say(&line);
     div()
         .size_full()
         .relative()
@@ -331,6 +343,7 @@ fn state(icon: &'static str, tint: u32, heading: String, line: String, buttons: 
 }
 
 fn primary(id: &'static str, icon: Option<&'static str>, label: &'static str) -> Stateful<Div> {
+    crate::probe::say(label);
     div()
         .id(id)
         .h(px(50.))
@@ -346,9 +359,11 @@ fn primary(id: &'static str, icon: Option<&'static str>, label: &'static str) ->
         .gap(px(6.))
         .children(icon.map(|icon| svg().path(icon).size(px(20.)).text_color(rgb(ON_ATTENTION))))
         .child(label)
+        .children(crate::probe::target(|| id))
 }
 
 fn quiet(id: &'static str, label: &'static str) -> Stateful<Div> {
+    crate::probe::say(label);
     div()
         .id(id)
         .h(px(44.))
@@ -361,4 +376,5 @@ fn quiet(id: &'static str, label: &'static str) -> Stateful<Div> {
         .items_center()
         .justify_center()
         .child(label)
+        .children(crate::probe::target(|| id))
 }

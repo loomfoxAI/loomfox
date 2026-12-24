@@ -1,0 +1,72 @@
+# Opens the iPhone app in the iOS Simulator against the made-up fixture computer and walks its
+# screens (mobile/ios/ci/screens.py), the twin of android-screens.yml. macOS runners are slow to
+# start, so it runs only when the app, the bridge it talks to or the screen scripts change.
+name: iOS screens
+
+on:
+  pull_request:
+    paths:
+      - "mobile/ios/**"
+      - "mobile/android/ci/screens.py"
+      - "crates/loomfox-bridge/**"
+      - "crates/loomfox-link/**"
+      - ".github/workflows/ios-screens.yml"
+  push:
+    branches: [main]
+    paths:
+      - "mobile/ios/**"
+      - "mobile/android/ci/screens.py"
+      - "crates/loomfox-bridge/**"
+      - "crates/loomfox-link/**"
+      - ".github/workflows/ios-screens.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-screens-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  screens:
+    name: iOS (simulator screens)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchains
+        run: |
+          rustup toolchain install
+          (cd mobile/ios && rustup toolchain install)
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            mobile/ios -> target
+          shared-key: ios-screens
+      # The fixture computer and the app build at once: they are separate workspaces.
+      - name: Build the fixture and the app
+        run: |
+          cargo build --locked -p loomfox-bridge --example phone_fixture > fixture-build.log 2>&1 &
+          fixture=$!
+          (cd mobile/ios && IPHONEOS_DEPLOYMENT_TARGET=15.0 cargo build --locked --target aarch64-apple-ios-sim)
+          wait "$fixture" || { cat fixture-build.log; exit 1; }
+          app=mobile/ios/target/Loomfox.app
+          mkdir -p "$app"
+          cp mobile/ios/target/aarch64-apple-ios-sim/debug/loomfox_ios mobile/ios/app/Info.plist "$app/"
+          codesign --force --sign - "$app"
+      # With no --udid the script boots the newest iPhone simulator the runner has.
+      - name: Walk the screens
+        run: python3 mobile/ios/ci/screens.py --app mobile/ios/target/Loomfox.app --fixture target/debug/examples/phone_fixture --out screens
+      - name: Upload the screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-screens
+          path: screens/
+          if-no-files-found: warn

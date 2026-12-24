@@ -238,6 +238,7 @@ impl NavStack {
                                 .text_color(tint)
                                 .child(icon(CHEVRON_LEFT).size(px(26.0)).text_color(tint))
                                 .child(label)
+                                .children(crate::probe::target(|| "nav-back"))
                                 .on_click(cx.listener(|this, _, _, cx| this.pop(cx)))
                         })).children(heading),
                     )
@@ -312,6 +313,11 @@ impl Render for NavStack {
         let p = self.progress.value();
         let top = self.pages.len() - 1;
         let transitioning = top > 0 && p < 1.0;
+        // Loomfox: noted for the Simulator screen tests.
+        if moving || transitioning {
+            crate::probe::moving();
+        }
+        crate::probe::say(&self.pages[top].title);
 
         div()
             .id("nav-stack")

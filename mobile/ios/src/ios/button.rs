@@ -143,6 +143,9 @@ impl RenderOnce for Button {
             ButtonSize::Large => (50.0, 20.0, text::BODY, 25.0, 20.0),
         };
         let interactive = !self.disabled && self.on_click.is_some();
+        // Loomfox: noted for the Simulator screen tests; a disabled button's id ends in ~off.
+        crate::probe::say(&self.label);
+        let probe = crate::probe::target(|| if interactive { self.id.to_string() } else { format!("{}~off", self.id) });
 
         div()
             .id(self.id)
@@ -165,6 +168,7 @@ impl RenderOnce for Button {
             .when(interactive, |this| this.cursor_pointer().active(|style| style.opacity(0.6)))
             .children(self.icon.map(|data| icon(data).size(px(icon_size)).text_color(fg)))
             .child(self.label)
+            .children(probe)
             .when_some(self.on_click.filter(|_| interactive), |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
             })

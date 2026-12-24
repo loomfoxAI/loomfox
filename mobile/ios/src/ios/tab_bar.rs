@@ -85,8 +85,11 @@ impl RenderOnce for TabBar {
             .children(self.tabs.into_iter().enumerate().map(|(ix, tab)| {
                 let color = if ix == self.selected { tint } else { idle };
                 let handler = self.on_select.clone();
+                // Loomfox: noted for the Simulator screen tests, by the tab's first word.
+                let probe = crate::probe::target(|| format!("tab-{}", tab.label.split_whitespace().next().unwrap_or_default()));
                 div()
                     .id(ix)
+                    .children(probe)
                     .flex_1()
                     .h(px(49.0))
                     .pt(px(7.0))

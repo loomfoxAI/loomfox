@@ -55,3 +55,43 @@ What it can't check:
 - Android's Back key. After a field has been typed in, the emulator's Back goes to the field's
   input view and the page stays. So the script uses the on-screen back buttons there. Check Back on
   a phone.
+
+## iOS screen tests
+
+`ios/ci/screens.py` is the iPhone twin of the Android script: it opens the app in the iOS
+Simulator and walks the same v1 screens against the same made-up computer, with the same checks,
+and saves a screenshot of each screen. It borrows the Android script's helpers. CI runs it when the
+iOS app, the bridge or either screen script changes (the "iOS (simulator screens)" job in
+`.github/workflows/ios-screens.yml`), and the screenshots are the run's `ios-screens` artifact.
+
+Run it locally on a Mac with Xcode, with at most one simulator booted:
+
+```sh
+python3 mobile/ios/ci/screens.py
+```
+
+- It builds the debug app for the Simulator (bundled as `ios/run-simulator.sh` does) and the
+  `phone_fixture` example of `loomfox-bridge`. Pass `--app` and `--fixture` to use ones already
+  built.
+- It uses the booted simulator, else boots the newest iPhone. With more than one booted, pass
+  `--udid` or set `SIMULATOR`.
+- Screenshots go to `ios/ci/out` (`--out` to change).
+- The fixture runs with HOME and LOOMFOX_STATE_DIR in a scratch folder and a bare PATH, on a free
+  port. The Simulator shares the Mac's network, so the app reaches it on 127.0.0.1. No agent runs.
+- The script reinstalls the app and resets the simulator's Keychain, so its paired computers are
+  lost.
+
+How it reads the screen and taps:
+
+- Debug builds write what each frame shows to `Library/test-screen` in the app's data container
+  (`ios/src/probe.rs`), in the Android format: the screen's id, its words, and where its buttons,
+  rows and cards are.
+- `xcrun simctl` has no taps, so the script writes commands to `Library/test-command` and the app
+  plays them through GPUI as touches, scrolls and typed text. The pairing code goes the same way,
+  since the Simulator has no camera.
+- Release builds compile none of it.
+
+What it can't check:
+
+- A real camera scan, real alerts on a lock screen, the on-screen keyboard and swipe gestures (the
+  edge swipe back): these need a phone.

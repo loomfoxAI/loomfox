@@ -52,8 +52,9 @@ fn company_button(name: &str) -> gpui::Stateful<gpui::Div> {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(TEXT))
         .child(company_tile(name, 24.0, true))
-        .child(div().min_w_0().truncate().child(name.to_string()))
+        .child(div().min_w_0().truncate().child(crate::probe::noted(name).to_string()))
         .child(icon(icons::CHEVRON_DOWN).size(px(14.0)).text_color(rgb(style::MUTED)))
+        .children(crate::probe::target(|| "switch-company"))
 }
 
 /// This phone signed out of every computer: back to pairing.
@@ -247,9 +248,13 @@ impl Home {
             let waiting = needs.iter().filter(|(at, need)| *at == computer && need.company() == company.key && hub.decided(at, need).is_none()).count();
             let where_ = several.then(|| hub.computer(&computer).map(|each| each.paired.name.clone())).flatten();
             let (pick_computer, pick_company) = (computer.clone(), company.key.clone());
+            if self.switching {
+                crate::probe::say(&company.name);
+            }
             group = group.child(
                 div()
                     .id(format!("company-{ix}"))
+                    .children(crate::probe::target(|| format!("co-{}", company.key)))
                     .flex()
                     .items_center()
                     .gap(px(12.0))
@@ -278,6 +283,10 @@ impl Home {
         }
         let home = cx.entity().downgrade();
         let close = home.clone();
+        if self.switching {
+            crate::probe::over("company-sheet");
+            crate::probe::say("Companies");
+        }
         Sheet::new("companies", self.switching)
             .detents([Detent::Medium, Detent::Large])
             .child(
@@ -366,6 +375,8 @@ impl Home {
                 Reach::Refused => ("Doesn’t know this phone any more".to_string(), Some(BAD)),
             };
             let line = if computer.outdated() { format!("{line} · update Loomfox there") } else { line };
+            crate::probe::say(&computer.paired.name);
+            crate::probe::say(&line);
             computers = computers.child(
                 cell()
                     .min_h(px(64.0))
@@ -376,6 +387,10 @@ impl Home {
             );
         }
         let alerts_on = self.alerts_on;
+        crate::probe::cover("settings");
+        for text in ["Settings", "Alerts when a bot needs you", "Sign out this phone"] {
+            crate::probe::say(text);
+        }
         div()
             .absolute()
             .inset_0()
@@ -397,6 +412,7 @@ impl Home {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(LINK))
                         .child("Done")
+                        .children(crate::probe::target(|| "done"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.settings = false;
                             cx.notify();
@@ -443,6 +459,7 @@ impl Home {
                                         .cursor_pointer()
                                         .text_color(rgb(BAD))
                                         .child("Sign out this phone")
+                                        .children(crate::probe::target(|| "sign-out"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.confirm_sign_out = true;
                                             cx.notify();
@@ -499,6 +516,9 @@ impl Render for Home {
                     .ok();
             });
         let sheet = self.company_sheet(cx);
+        if confirm {
+            crate::probe::over("sign-out-dialog");
+        }
         div()
             .size_full()
             .relative()

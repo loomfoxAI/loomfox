@@ -152,6 +152,10 @@ impl RenderOnce for Sheet {
             return div().id(self.id);
         }
         mark_overlay(cx);
+        // Loomfox: noted for the Simulator screen tests.
+        if moving {
+            crate::probe::moving();
+        }
 
         let theme = cx.theme();
         let dim = ((closed - offset) / (closed - open_at).max(1.0)).clamp(0.0, 1.0);
