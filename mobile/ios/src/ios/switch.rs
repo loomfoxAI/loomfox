@@ -59,6 +59,8 @@ impl RenderOnce for Switch {
         let (width, height, thumb, inset) = (px(51.0), px(31.0), px(27.0), px(2.0));
         let travel = width - thumb - inset * 2.0;
 
+        // Loomfox: noted for the Simulator screen tests.
+        let probe = crate::probe::target(|| format!("{}-{}", self.id, if on { "on" } else { "off" }));
         div()
             .id(self.id)
             .flex_none()
@@ -101,6 +103,7 @@ impl RenderOnce for Switch {
                         )
                     }),
             )
+            .children(probe)
             .when_some(self.on_toggle.filter(|_| !self.disabled), |this, handler| {
                 this.cursor_pointer().on_click(move |_, window, cx| handler(&!on, window, cx))
             })

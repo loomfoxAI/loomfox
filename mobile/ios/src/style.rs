@@ -80,6 +80,8 @@ impl Tone {
 
 /// A status pill ("Waiting for you", "Doing").
 pub fn pill(label: impl Into<SharedString>, tone: Tone, mark: Option<&'static [u8]>) -> Div {
+    let label = label.into();
+    crate::probe::say(&label);
     let tint = color(tone.hex());
     div()
         .flex_none()
@@ -96,12 +98,13 @@ pub fn pill(label: impl Into<SharedString>, tone: Tone, mark: Option<&'static [u
         .font_weight(FontWeight::MEDIUM)
         .text_color(tint)
         .children(mark.map(|mark| icon(mark).size(px(12.0)).text_color(tint)))
-        .child(label.into())
+        .child(label)
 }
 
 /// A card in a list.
 pub fn card(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
-    div().id(id.into()).flex().flex_col().gap(px(10.0)).p(px(14.0)).rounded(px(16.0)).bg(rgb(CARD)).border_1().border_color(rgb(CARD_EDGE))
+    let id = id.into();
+    div().children(crate::probe::target(|| id.to_string())).id(id).flex().flex_col().gap(px(10.0)).p(px(14.0)).rounded(px(16.0)).bg(rgb(CARD)).border_1().border_color(rgb(CARD_EDGE))
 }
 
 /// A grouped box (`.grp`).
@@ -112,6 +115,8 @@ pub fn group() -> Div {
 /// A command as the agent would run it (`.cmd`). The command is shown in the UI font, like
 /// every other label around it.
 pub fn command(text: impl Into<SharedString>, large: bool) -> Div {
+    let text = visible(&text.into());
+    crate::probe::say(&text);
     div()
         .flex()
         .items_start()
@@ -126,7 +131,7 @@ pub fn command(text: impl Into<SharedString>, large: bool) -> Div {
         .line_height(px(if large { 22.0 } else { 20.0 }))
         .font_weight(FontWeight::MEDIUM)
         .child(div().pt(px(2.0)).child(icon(icons::SQUARE_TERMINAL).text_color(rgb(FAINT))))
-        .child(div().flex_1().min_w_0().child(visible(&text.into())))
+        .child(div().flex_1().min_w_0().child(text))
 }
 
 /// Whether `text` holds anything that would not show as itself, by the Mac's own rule.
@@ -142,6 +147,8 @@ pub fn visible(text: &str) -> SharedString {
 
 /// A small grey line with an icon (`.where`).
 pub fn where_line(mark: &'static [u8], text: impl Into<SharedString>) -> Div {
+    let text = text.into();
+    crate::probe::say(&text);
     div()
         .flex()
         .items_center()
@@ -150,7 +157,7 @@ pub fn where_line(mark: &'static [u8], text: impl Into<SharedString>) -> Div {
         .line_height(px(18.0))
         .text_color(rgb(FAINT))
         .child(icon(mark).size(px(14.0)).text_color(rgb(FAINT)))
-        .child(text.into())
+        .child(text)
 }
 
 /// The round icon button in a bar (`.ib`): the Settings gear.
@@ -165,10 +172,14 @@ pub fn bar_button(id: &'static str, mark: &'static [u8]) -> Stateful<Div> {
         .justify_center()
         .cursor_pointer()
         .child(icon(mark).size(px(19.0)).text_color(rgb(TEXT)))
+        .children(crate::probe::target(|| id))
 }
 
 /// A centred empty or problem state (`.state`): a medal, a heading and a line.
 pub fn state(mark: &'static [u8], tint: u32, heading: impl Into<SharedString>, line: impl Into<SharedString>) -> Div {
+    let (heading, line) = (heading.into(), line.into());
+    crate::probe::say(&heading);
+    crate::probe::say(&line);
     div()
         .flex_1()
         .flex()
@@ -190,12 +201,14 @@ pub fn state(mark: &'static [u8], tint: u32, heading: impl Into<SharedString>, l
                 .justify_center()
                 .child(icon(mark).size(px(28.0)).text_color(rgb(tint))),
         )
-        .child(div().text_size(px(22.0)).line_height(px(28.0)).font_weight(FontWeight::BOLD).text_center().child(heading.into()))
-        .child(div().text_size(px(15.5)).line_height(px(22.0)).text_color(rgb(MUTED)).text_center().child(line.into()))
+        .child(div().text_size(px(22.0)).line_height(px(28.0)).font_weight(FontWeight::BOLD).text_center().child(heading))
+        .child(div().text_size(px(15.5)).line_height(px(22.0)).text_color(rgb(MUTED)).text_center().child(line))
 }
 
 /// The line under a large title (`.lsub`), with its dot.
 pub fn subtitle(dot: u32, text: impl Into<SharedString>) -> Div {
+    let text = text.into();
+    crate::probe::say(&text);
     div()
         .flex()
         .items_center()
@@ -206,7 +219,7 @@ pub fn subtitle(dot: u32, text: impl Into<SharedString>) -> Div {
         .line_height(px(20.0))
         .text_color(rgb(MUTED))
         .child(div().flex_none().size(px(7.0)).rounded_full().bg(rgb(dot)))
-        .child(div().truncate().child(text.into()))
+        .child(div().truncate().child(text))
 }
 
 /// Seconds since the epoch, now.

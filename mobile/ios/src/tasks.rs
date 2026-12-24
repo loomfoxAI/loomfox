@@ -48,7 +48,7 @@ fn heading(text: &str, count: Option<usize>) -> gpui::Div {
         .line_height(px(24.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(TEXT))
-        .child(text.to_string())
+        .child(crate::probe::noted(text).to_string())
         .children(count.map(|count| div().text_size(px(17.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(FAINT)).child(count.to_string())))
 }
 
@@ -135,9 +135,10 @@ impl TasksPage {
 
 impl Render for TasksPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::probe::page("tasks");
         let mut page = div().flex().flex_col().pb(px(24.0));
         if let Some(error) = self.error.clone() {
-            page = page.child(div().px(px(16.0)).pt(px(8.0)).text_size(px(14.0)).text_color(rgb(BAD)).child(error));
+            page = page.child(div().px(px(16.0)).pt(px(8.0)).text_size(px(14.0)).text_color(rgb(BAD)).child(crate::probe::noted(error)));
         }
         let Some((computer, company)) = self.of.clone() else { return page };
         if self.tasks.is_empty() {
@@ -152,6 +153,8 @@ impl Render for TasksPage {
             for (ix, task) in tasks.into_iter().enumerate() {
                 let portrait = task.bot_id.as_deref().and_then(|bot| self.hub.update(cx, |hub, cx| hub.portrait(&computer, &company, bot, cx)));
                 let (line, tint, working) = task_line(&task);
+                crate::probe::say(format!("{} {}", task.id, task.title));
+                crate::probe::say(&line);
                 let (hub, stack, bots, id) = (self.hub.clone(), self.stack.clone(), self.bots.clone(), task.id.clone());
                 let (at, key) = (computer.clone(), company.clone());
                 page = page.when(ix > 0, |this| this.child(div().h(px(1.0)).ml(px(76.0)).bg(rgb(0x1F1F22)))).child(
@@ -194,6 +197,7 @@ impl Render for TasksPage {
                                 ),
                         )
                         .child(icon(icons::CHEVRON_RIGHT).size(px(16.0)).text_color(rgb(FAINT)))
+                        .children(crate::probe::target(|| format!("task-{}", task.id)))
                         .on_click(move |_, _, cx| push_task(&stack, &hub, at.clone(), key.clone(), id.clone(), bots.clone(), cx)),
                 );
             }
@@ -415,6 +419,7 @@ impl TaskPage {
     /// The status picker: every status but the one it has. Discarding stays on the computer.
     fn status_sheet(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let detail = self.detail.as_ref()?;
+        crate::probe::over("task-status");
         let me = cx.entity().downgrade();
         let close = me.clone();
         let from = self.picked.as_ref().map(|(from, _)| from.clone()).unwrap_or_else(|| detail.task.status.clone());
@@ -443,7 +448,7 @@ impl TaskPage {
     /// The bar at the bottom: Make a channel while it has none, and where other changes happen.
     pub fn bottom(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(detail) = self.detail.clone() else { return div().into_any_element() };
-        let foot = div().text_size(px(13.0)).line_height(px(18.0)).text_color(rgb(FAINT)).text_center().child("Discarding, and approving work that merges, happen on a computer.");
+        let foot = div().text_size(px(13.0)).line_height(px(18.0)).text_color(rgb(FAINT)).text_center().child(crate::probe::noted("Discarding, and approving work that merges, happen on a computer."));
         let mut bar = div().flex_none().flex().flex_col().gap(px(9.0)).px(px(16.0)).pt(px(14.0)).pb(px(42.0)).border_t_1().border_color(rgb(0x1A1A1C)).bg(rgb(style::PAGE));
         if detail.channel.is_none() {
             let name = detail.channel_name.clone();
@@ -466,7 +471,7 @@ impl TaskPage {
         // Its words could hide what the bot is told: then it starts only from the computer.
         let hidden = style::hides_anything(&detail.task.title) || style::hides_anything(&detail.task.body);
         if hidden && detail.task.status == "todo" {
-            bar = bar.child(div().text_size(px(14.0)).line_height(px(20.0)).text_color(rgb(ATTENTION)).text_center().child("Its words have characters that don’t show as themselves, drawn as their codes above. Start it on your computer."));
+            bar = bar.child(div().text_size(px(14.0)).line_height(px(20.0)).text_color(rgb(ATTENTION)).text_center().child(crate::probe::noted("Its words have characters that don’t show as themselves, drawn as their codes above. Start it on your computer.")));
         }
         if !hidden && detail.task.status == "todo" && detail.task.bot_id.is_some() && self.can_change(cx) {
             let name = detail.task.bot.clone().unwrap_or_default();
@@ -481,7 +486,7 @@ impl TaskPage {
             );
         }
         if let Some(note) = self.note.clone() {
-            bar = bar.child(div().text_size(px(14.0)).line_height(px(20.0)).text_color(rgb(SOFT)).text_center().child(note));
+            bar = bar.child(div().text_size(px(14.0)).line_height(px(20.0)).text_color(rgb(SOFT)).text_center().child(crate::probe::noted(note)));
         }
         let sheet = self.channel_sheet(&detail, window, cx);
         let status = if self.moving { self.status_sheet(window, cx) } else { None };
@@ -501,6 +506,11 @@ impl TaskPage {
         } else {
             format!("Linked to {}. Posts with no @-mention go to {}.", detail.task.id, style::and_list(&names))
         };
+        if self.making {
+            crate::probe::over("make-channel");
+            crate::probe::say("Make a channel");
+            crate::probe::say(&answer);
+        }
         let me = cx.entity().downgrade();
         let close = me.clone();
         let make = me.clone();
@@ -554,7 +564,8 @@ impl TaskPage {
                                             .items_center()
                                             .gap(px(4.0))
                                             .child(div().text_size(px(16.0)).text_color(rgb(FAINT)).child("#"))
-                                            .child(div().flex_1().min_w_0().child(self.name.clone())),
+                                            .child(div().flex_1().min_w_0().child(self.name.clone()))
+                                            .children(crate::probe::target(|| "channel-name")),
                                     ),
                             )
                             .child(div().flex().flex_col().gap(px(6.0)).child(div().text_size(px(13.0)).text_color(rgb(FAINT)).child("Members")).child(members).child(div().px(px(4.0)).text_size(px(13.0)).line_height(px(18.0)).text_color(rgb(FAINT)).child(answer)))
@@ -604,9 +615,10 @@ fn you_mark(size: f32) -> gpui::Div {
 
 impl Render for TaskPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::probe::page("task");
         let mut page = div().flex().flex_col().px(px(16.0)).pt(px(8.0)).pb(px(24.0)).gap(px(14.0));
         if let Some(error) = self.error.clone() {
-            page = page.child(div().text_size(px(14.0)).text_color(rgb(BAD)).child(error));
+            page = page.child(div().text_size(px(14.0)).text_color(rgb(BAD)).child(crate::probe::noted(error)));
         }
         let Some(detail) = self.detail.clone() else { return page };
         let task = &detail.task;
@@ -623,6 +635,7 @@ impl Render for TaskPage {
                 .cursor_pointer()
                 .child(status_pill(&task.status))
                 .child(icon(icons::CHEVRON_DOWN).size(px(14.0)).text_color(rgb(FAINT)))
+                .children(crate::probe::target(|| "task-status"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     if this.settled() && !this.acting
                         && let Some(detail) = &this.detail
@@ -640,7 +653,7 @@ impl Render for TaskPage {
             .child({
                 // Its id in grey, then its title, wrapping as one line of text.
                 // Drawn with every character that doesn't print as itself shown as its code.
-                let text = format!("{} {}", task.id, style::visible(&task.title));
+                let text = crate::probe::noted(format!("{} {}", task.id, style::visible(&task.title)));
                 let grey = gpui::HighlightStyle { color: Some(style::color(FAINT)), ..Default::default() };
                 div().w_full().text_size(px(26.0)).line_height(px(32.0)).font_weight(FontWeight::BOLD).child(gpui::StyledText::new(text).with_highlights([(0..task.id.len(), grey)]))
             })
@@ -654,7 +667,7 @@ impl Render for TaskPage {
                     .children(made_by.map(|made_by| kv("Made by", made_by))),
             );
         if !task.body.trim().is_empty() {
-            page = page.child(div().text_size(px(16.0)).line_height(px(23.0)).text_color(rgb(style::BODY)).child(style::visible(task.body.trim())));
+            page = page.child(div().text_size(px(16.0)).line_height(px(23.0)).text_color(rgb(style::BODY)).child(crate::probe::noted(style::visible(task.body.trim()))));
         }
         if let Some(channel) = detail.channel.clone() {
             let archived = channel.archived.is_some();
@@ -670,8 +683,9 @@ impl Render for TaskPage {
                         .px(px(14.0))
                         .cursor_pointer()
                         .child(icon(icons::HASH).size(px(18.0)).text_color(rgb(MUTED)))
-                        .child(div().flex_1().min_w_0().child(div().truncate().text_size(px(16.0)).child(channel.name.clone())).child(div().text_size(px(13.0)).text_color(rgb(FAINT)).child(if archived { "This task’s channel · archived" } else { "This task’s channel" })))
+                        .child(div().flex_1().min_w_0().child(div().truncate().text_size(px(16.0)).child(crate::probe::noted(channel.name.clone()))).child(div().text_size(px(13.0)).text_color(rgb(FAINT)).child(crate::probe::noted(if archived { "This task’s channel · archived" } else { "This task’s channel" }))))
                         .child(icon(icons::CHEVRON_RIGHT).size(px(16.0)).text_color(rgb(FAINT)))
+                        .children(crate::probe::target(|| "task-channel"))
                         .on_click(cx.listener(move |this, _, _, cx| this.open_channel(open.clone(), cx))),
                 ),
             );
@@ -726,7 +740,7 @@ impl Render for TaskPage {
                         .px(px(14.0))
                         .when(ix > 0, |this| this.border_t_1().border_color(rgb(CARD_EDGE)))
                         .child(style::face(&bot.name, portrait, 32.0))
-                        .child(div().flex_1().min_w_0().text_size(px(16.0)).child(bot.name.clone()).child(div().truncate().text_size(px(13.0)).text_color(rgb(FAINT)).child(line)))
+                        .child(div().flex_1().min_w_0().text_size(px(16.0)).child(crate::probe::noted(bot.name.clone())).child(div().truncate().text_size(px(13.0)).text_color(rgb(FAINT)).child(line)))
                         .child(
                             div()
                                 .flex()
@@ -778,6 +792,7 @@ impl Render for TaskPage {
 
 /// A heading inside a page's padding (`.h2s`).
 fn heading_in(text: &str) -> gpui::Div {
+    crate::probe::say(text);
     div().pt(px(8.0)).text_size(px(19.0)).line_height(px(24.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(text.to_string())
 }
 
@@ -843,6 +858,10 @@ impl ArchivedPage {
 
 impl Render for ArchivedPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::probe::page("archived");
+        if self.deleting.is_some() {
+            crate::probe::over("delete-dialog");
+        }
         let mut page = div().flex().flex_col().pb(px(24.0)).child(div().px(px(16.0)).pb(px(8.0)).text_size(px(13.0)).line_height(px(18.0)).text_color(rgb(FAINT)).child("Archived channels are read-only. Tap one to read it."));
         if let Some(error) = self.error.clone() {
             page = page.child(div().px(px(16.0)).pb(px(8.0)).text_size(px(14.0)).text_color(rgb(BAD)).child(error));
@@ -881,7 +900,8 @@ impl Render for ArchivedPage {
                             .text_color(rgb(MUTED))
                             .child("#"),
                     )
-                    .child(div().flex_1().min_w_0().child(div().truncate().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).child(channel.name.clone())).child(div().truncate().text_size(px(14.5)).text_color(rgb(MUTED)).child(line)))
+                    .child(div().flex_1().min_w_0().child(div().truncate().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).child(crate::probe::noted(channel.name.clone()))).child(div().truncate().text_size(px(14.5)).text_color(rgb(MUTED)).child(crate::probe::noted(line))))
+                    .children(crate::probe::target(|| format!("archived-{}", channel.name)))
                     .child(
                         div()
                             .id(SharedString::from(format!("delete-{}", channel.name)))
@@ -894,6 +914,7 @@ impl Render for ArchivedPage {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(BAD))
                             .child("Delete")
+                            .children(crate::probe::target(|| format!("delete-{}", channel.name)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.deleting = Some(delete.clone());

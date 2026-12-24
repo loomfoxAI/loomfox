@@ -29,6 +29,8 @@ mod needs;
 mod push;
 #[cfg(target_os = "ios")]
 mod pair;
+// What each frame shows, for the Simulator screen tests (debug builds only).
+mod probe;
 #[cfg(target_os = "ios")]
 mod remote;
 #[cfg(target_os = "ios")]
@@ -84,7 +86,8 @@ impl gpui::Render for Root {
             Shown::Pairing(pairing) => pairing.clone().into_any_element(),
             Shown::Home(home) => home.clone().into_any_element(),
         };
-        gpui::div().size_full().font_family("Inter").child(shown)
+        probe::begin();
+        gpui::div().size_full().font_family("Inter").child(shown).children(probe::end())
     }
 }
 
@@ -107,7 +110,10 @@ fn main() {
         load_fonts(cx);
         theme::init(cx);
         gpui_platform_ios::ios::set_status_bar_style(gpui_platform_ios::StatusBarContentStyle::Light);
-        cx.open_window(WindowOptions::default(), |_, cx| cx.new(Root::new)).detach_and_log_err(cx);
+        cx.open_window(WindowOptions::default(), |window, cx| {
+            probe::listen(window, cx);
+            cx.new(Root::new)
+        }).detach_and_log_err(cx);
         cx.activate(true);
         if let Some(mtm) = objc2::MainThreadMarker::new() {
             push::start(mtm);

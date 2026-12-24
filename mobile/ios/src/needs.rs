@@ -60,7 +60,7 @@ fn command_warnings(need: &NeedView, on: &str) -> Vec<gpui::Div> {
             .line_height(px(20.0))
             .text_color(rgb(TEXT))
             .child(icon(icons::TRIANGLE_ALERT).flex_none().mt(px(1.0)).size(px(16.0)).text_color(rgb(ATTENTION)))
-            .child(div().flex_1().min_w_0().child(text))
+            .child(div().flex_1().min_w_0().child(crate::probe::noted(text)))
     };
     let mut out = Vec::new();
     if hash.is_empty() {
@@ -245,6 +245,8 @@ impl NeedsPage {
         let hub = self.hub.read(cx);
         let on = hub.computer(computer).map(|each| each.paired.name.clone()).unwrap_or_default();
         let (name, _) = asker(need);
+        crate::probe::say(&name);
+        crate::probe::say(company_name(need));
         let face = asker_face(&self.hub, computer, need, 24.0, cx);
         let who = div()
             .flex()
@@ -275,8 +277,8 @@ impl NeedsPage {
                 .child(icon(icons::MONITOR).size(px(13.0)).text_color(rgb(FAINT)))
                 .child(format!("on {on}"))
         };
-        let ask = div().text_size(px(16.5)).line_height(px(22.0)).font_weight(FontWeight::SEMIBOLD).child(ask_line(need));
-        let why = |text: String| div().text_size(px(14.0)).line_height(px(20.0)).text_color(rgb(SOFT)).child(text);
+        let ask = div().text_size(px(16.5)).line_height(px(22.0)).font_weight(FontWeight::SEMIBOLD).child(crate::probe::noted(ask_line(need)));
+        let why = |text: String| div().text_size(px(14.0)).line_height(px(20.0)).text_color(rgb(SOFT)).child(crate::probe::noted(text));
         let (open_computer, open_need) = (computer.to_string(), need.clone());
         let mut card = style::card(id("need")).cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.open(open_computer.clone(), open_need.clone(), cx))).child(who).child(ask);
         let target = (computer.to_string(), need.clone());
@@ -334,7 +336,7 @@ impl NeedsPage {
                                 .text_size(px(14.0))
                                 .text_color(rgb(SOFT))
                                 .child(icon(icons::MONITOR).size(px(14.0)).text_color(rgb(SOFT)))
-                                .child(format!("Allow this on {on}")),
+                                .child(crate::probe::noted(format!("Allow this on {on}"))),
                         )
                         .child(button("not-now", "Not now", ButtonStyle::Bordered, Act::NotNow, cx).grow(false)),
                 );
@@ -381,6 +383,7 @@ fn hub_name(hub: &Entity<Hub>, computer: &str, cx: &App) -> String {
 
 impl Render for NeedsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::probe::page("needs");
         let hub = self.hub.read(cx);
         let many = hub.computers.len() > 1;
         let needs: Vec<(String, NeedView)> = hub.needs().into_iter().filter(|(key, need)| hub.decided(key, need).is_none()).collect();
@@ -525,8 +528,8 @@ impl NeedDetail {
         let on = self.computer_name(cx);
         let (bot, _) = asker(&self.need);
         let bar = div().flex_none().flex().flex_col().gap(px(10.0)).px(px(16.0)).pt(px(12.0)).pb(px(34.0)).bg(rgb(PAGE));
-        let foot = |text: String| div().text_size(px(13.0)).line_height(px(18.0)).text_color(rgb(FAINT)).child(text);
-        let error = self.error.clone().map(|error| div().text_size(px(14.0)).text_color(rgb(style::BAD)).child(error));
+        let foot = |text: String| div().text_size(px(13.0)).line_height(px(18.0)).text_color(rgb(FAINT)).child(crate::probe::noted(text));
+        let error = self.error.clone().map(|error| div().text_size(px(14.0)).text_color(rgb(style::BAD)).child(crate::probe::noted(error)));
         if let Some(decision) = decided {
             let next = match (&self.need, decision.word) {
                 (_, "approved") => format!("{bot} goes on now. You’ll see the next step in the task."),
@@ -634,7 +637,7 @@ impl NeedDetail {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(FAINT))
                     .child(face)
-                    .child(format!("{bot} answers")),
+                    .child(crate::probe::noted(format!("{bot} answers"))),
             )
             .child(
                 div()
@@ -655,7 +658,7 @@ impl NeedDetail {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(div().flex_1().min_w_0().child(input))
+                            .child(div().flex_1().min_w_0().child(input).children(crate::probe::target(|| "reply-input")))
                             // Dictation is the keyboard's own: the mic opens the keyboard on the field.
                             .child(
                                 div()
@@ -684,7 +687,7 @@ impl NeedDetail {
                             .bg(rgb(if ready { ATTENTION } else { style::BUTTON }))
                             .child(icon(icons::ARROW_UP).size(px(20.0)).text_color(rgb(if ready { style::ON_ATTENTION } else { 0x5F5E63 })))
                             .when(ready, |this| {
-                                this.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                this.children(crate::probe::target(|| "send")).cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
                                     let text = this.reply.as_ref().map(|input| input.read(cx).text().to_string()).unwrap_or_default();
                                     this.send(text, cx);
                                 }))
@@ -705,6 +708,13 @@ impl Render for NeedDetail {
         let settled_elsewhere = decided.is_none() && !still_listed && hub.computer(&self.computer).is_some_and(|each| each.reach == Reach::Connected);
         let on = self.computer_name(cx);
         let (bot, _) = asker(&self.need);
+        crate::probe::page(match &self.need {
+            NeedView::Command { .. } => "need-command",
+            NeedView::Folder { .. } => "need-folder",
+            NeedView::Message { .. } => "need-message",
+            NeedView::OnMac { .. } => "need-on-mac",
+        });
+        crate::probe::say(&bot);
         let face = asker_face(&self.hub, &self.computer, &self.need, 32.0, cx);
         let agent = match &self.need {
             NeedView::Command { agent, .. } | NeedView::Folder { agent, .. } | NeedView::Message { agent, .. } => agent.clone(),
@@ -733,8 +743,8 @@ impl Render for NeedDetail {
             .child(face)
             .child(div().flex().flex_col().child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(bot.clone())).child(byline))
             .child(div().ml_auto().child(pill));
-        let heading = |text: String| div().mt(px(2.0)).text_size(px(22.0)).line_height(px(28.0)).font_weight(FontWeight::BOLD).child(text);
-        let why = |text: String| div().text_size(px(15.0)).line_height(px(21.0)).text_color(rgb(SOFT)).child(text);
+        let heading = |text: String| div().mt(px(2.0)).text_size(px(22.0)).line_height(px(28.0)).font_weight(FontWeight::BOLD).child(crate::probe::noted(text));
+        let why = |text: String| div().text_size(px(15.0)).line_height(px(21.0)).text_color(rgb(SOFT)).child(crate::probe::noted(text));
         let mut body = div().flex().flex_col().gap(px(14.0)).px(px(16.0)).pt(px(4.0)).pb(px(24.0)).child(who);
         match &self.need {
             NeedView::Command { title, why: reason, call, place, company_name, task, steps, .. } => {
@@ -784,7 +794,7 @@ impl Render for NeedDetail {
             },
             NeedView::Message { body: text, subject, choices, .. } => {
                 let (first, rest) = split_question(text);
-                body = body.child(heading(if first.is_empty() { subject.clone() } else { first })).children((!rest.is_empty()).then(|| div().text_size(px(15.5)).line_height(px(23.0)).text_color(rgb(SOFT)).child(rest)));
+                body = body.child(heading(if first.is_empty() { subject.clone() } else { first })).children((!rest.is_empty()).then(|| div().text_size(px(15.5)).line_height(px(23.0)).text_color(rgb(SOFT)).child(crate::probe::noted(rest))));
                 let open = decided.is_none() && !self.sending;
                 for (ix, choice) in choices.iter().enumerate() {
                     let text = choice.clone();
@@ -816,7 +826,8 @@ impl Render for NeedDetail {
                                     .text_color(rgb(MUTED))
                                     .child(format!("{}", ix + 1)),
                             )
-                            .child(choice.clone())
+                            .child(crate::probe::noted(choice.clone()))
+                            .children(crate::probe::target(|| format!("choice-{ix}")))
                             .when(open, |this| this.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.send(text.clone(), cx)))),
                     );
                 }
