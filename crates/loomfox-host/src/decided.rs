@@ -144,7 +144,8 @@ pub fn reach(
 
 /// Starts `work` (a task you asked for from a chat) the way an approved step's task starts:
 /// [`summon::refusal`] (paused, over budget, not hired), the folder trust, the task moved to
-/// Doing, then [`summon::start`]. `host` is asked for only once the checks pass.
+/// Doing, then [`summon::start`]; a run that doesn't start moves it back. `host` is asked for
+/// only once the checks pass, and before the task moves.
 pub fn start_task(
     host: impl FnOnce() -> Result<Arc<Host>, String>,
     claude_json: &Path,
@@ -173,13 +174,27 @@ fn start_work(
     if let Some(why) = work.changed(&work.task) {
         return Err(why);
     }
-    let task = if work.task.started() && work.task.status == TaskStatus::Doing {
-        work.task.clone()
-    } else {
-        loomfox_core::task::start(&work.project, &work.task)?
-    };
+    // Asked for before the task moves: no host leaves it where it was.
+    let host = connect()?;
+    let already = work.task.started() && work.task.status == TaskStatus::Doing;
+    // Started by the one who asked (you, or the bot whose step you approved).
+    let by = work.by.as_deref().unwrap_or(loomfox_core::fox::GOD);
+    let task = if already { work.task.clone() } else { loomfox_core::task::start_as(&work.project, &work.task, by)? };
+    let started = launch(&host, company, spec, work, &task, claude_json);
+    // A run that didn't start takes the move to Doing back, unless something moved it since.
+    if started.is_err()
+        && !already
+        && let Err(error) = loomfox_core::task::unstart(&work.project, &task, work.task.status, by)
+    {
+        eprintln!("loomfox: {} stays in Doing: {error}", task.title);
+    }
+    started
+}
+
+/// [`start_work`]'s run on `task`, once it is in Doing.
+fn launch(host: &Arc<Host>, company: &Company, spec: AgentSpec, work: &Work, task: &loomfox_core::task::Task, claude_json: &Path) -> Result<u32, String> {
     // What the run is told is what you approved: checked again on the task as it now stands.
-    if let Some(why) = work.changed(&task) {
+    if let Some(why) = work.changed(task) {
         return Err(why);
     }
     let mut ask = if task.body.trim().is_empty() { task.title.clone() } else { format!("{}\n\n{}", task.title, task.body.trim()) };
@@ -187,12 +202,11 @@ fn start_work(
     if let Some(note) = loomfox_core::land::bot_note(&work.project) {
         ask = format!("{ask}\n\n{note}");
     }
-    let host = connect()?;
-    summon::start(&host, company, spec, Start {
+    summon::start(host, company, spec, Start {
         project: &work.project,
         worker: &work.assignee,
         prompt: format!("{ask}\n\n{}", loomfox_core::dispatch::FINISH),
-        task: Some(&task),
+        task: Some(task),
         by: work.by.clone(),
         goal: task.goal,
         channel: work.channel.as_deref(),
@@ -455,6 +469,59 @@ mod tests {
         let same = Work { approved: Some(("Budget".into(), String::new())), ..work(&made[2]) };
         assert!(start_task(|| Ok(host.clone()), &dir.join("claude.json"), &company, &same, |_| Ok(stub())).is_ok());
         assert_eq!(dispatch::list(&company).len(), 2);
+    }
+
+    /// A start that gets no run going leaves the task where it was: no host, nothing moves and
+    /// no "started" line is written; an agent that can't be launched takes the move to Doing back.
+    /// A task already in Doing stays there.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_that_fails_leaves_the_task_where_it_was() {
+        let (_tmp, dir, host, company) = fixture();
+        let project = company.projects().remove(0);
+        let made = task::create(&project, &task::NewTask { title: "Write the guide".into(), fox: Some("theo".into()), ..task::NewTask::default() }).unwrap();
+        let id = made.id.clone().unwrap();
+        let work = || Work {
+            project: project.clone(),
+            task: task::get(&project, &[], &id).unwrap(),
+            assignee: "theo".into(),
+            by: Some(loomfox_core::fox::GOD.into()),
+            channel: None,
+            approved: None,
+        };
+        let status = || task::get(&project, &[], &id).unwrap().status;
+        let started_lines = || loomfox_core::activity::recent(&company.path, usize::MAX).iter().filter(|event| event.verb == loomfox_core::activity::verb::STARTED).count();
+
+        let no_host = start_task(|| Err("The session host isn't running".into()), &dir.join("claude.json"), &company, &work(), |_| Ok(stub()));
+        assert_eq!(no_host.unwrap_err(), "The session host isn't running");
+        assert_eq!(status(), task::TaskStatus::Todo);
+        assert_eq!(started_lines(), 0, "nothing said it started");
+
+        // The run can't be set up (no session file can be made): the move is taken back.
+        let sessions = project.sessions_dir();
+        let unusable = || {
+            std::fs::remove_dir_all(&sessions).unwrap();
+            std::fs::write(&sessions, "not a folder").unwrap();
+        };
+        let usable = || {
+            std::fs::remove_file(&sessions).unwrap();
+            std::fs::create_dir_all(&sessions).unwrap();
+        };
+        unusable();
+        let failed = start_task(|| Ok(host.clone()), &dir.join("claude.json"), &company, &work(), |_| Ok(stub()));
+        assert!(failed.is_err(), "{failed:?}");
+        assert_eq!(status(), task::TaskStatus::Todo, "the move to Doing is taken back");
+        usable();
+
+        // Started again: it goes to Doing, and a later failed start of the same Doing task
+        // leaves it there.
+        start_task(|| Ok(host.clone()), &dir.join("claude.json"), &company, &work(), |_| Ok(stub())).unwrap();
+        assert_eq!(status(), task::TaskStatus::Doing);
+        let line = loomfox_core::activity::recent(&company.path, usize::MAX).into_iter().find(|event| event.verb == loomfox_core::activity::verb::STARTED).unwrap();
+        assert_eq!((line.by.as_str(), line.fox.as_deref()), (loomfox_core::fox::GOD, Some("theo")), "started by you, on its bot");
+        unusable();
+        assert!(start_task(|| Ok(host.clone()), &dir.join("claude.json"), &company, &work(), |_| Ok(stub())).is_err());
+        assert_eq!(status(), task::TaskStatus::Doing, "a task already in Doing isn't moved back");
     }
 
     /// The bug: "Please do this task now." in a To do task's chat was answered from the

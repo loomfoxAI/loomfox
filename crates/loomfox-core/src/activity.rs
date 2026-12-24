@@ -68,6 +68,10 @@ pub mod verb {
     pub const UNDELETED: &str = "undeleted";
 }
 
+/// The `detail` of a status line you made from your phone. Bots can write this file too, so it
+/// is for display only: nothing decides anything on a line's `by` or `detail`.
+pub const PHONE: &str = "phone";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub ts: String,

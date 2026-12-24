@@ -341,7 +341,12 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
     makes two. The assignee starts on it through `summon::start` (its refusals, trust and hooks).
     A change asked, a decline, a note, or a step nobody can take (no assignee, a bot gone or
     not hired, no one project) goes to the asker as mail, once (`told`); an asker with no run
-    going is woken with it. A run that couldn't start says why in `not_started`. The approval
+    going is woken with it. A run that couldn't start says why in `not_started`. A start
+    asks for the session host before its task moves to Doing, and a run that still doesn't
+    start (it can't be set up, held for folder trust or a macOS block, changed since you
+    approved it) moves the task back where it was (`task::unstart`, only while it is still in
+    Doing); Allow on a held start moves it to Doing again. An agent that starts and exits at
+    once still counts as started: the task stays in Doing with a Failed session. The approval
     page's outcome says only what these fields hold ("Reed made CON-5 and gave it to Theo").
   - A connector ask (`loomfox connector request ID --access read|ask|write --why …` from a
     bot, or from your own session or shell as you with `--for BOT`: connectors go to bots, and
@@ -2353,7 +2358,11 @@ notice (`dx self-update` would break the match).
     runs show in their task's row; there is no separate Working now card. Recent activity's
     Full log → opens Activity (`Page::Activity`, Home stays lit in the sidebar): every event in
     the company's `activity.jsonl`, newest first, read off the UI thread on opening and on each
-    refresh, in Home's row style. Left out: Reconnect (Loomfox can't tell that a connector's
+    refresh, in Home's row style. A status move you made (`by` GOD, given by its caller in the
+    process: the status picker, Start, the phone's `set_task_status`) names you: "You sent
+    OPN-5 for review", "You started Mira on OPN-5", and with `detail` `phone` "You moved OPN-5
+    to Review from your phone". A bot's own move names the bot. Bots can write that file too,
+    so this is only how a line reads: nothing decides on a line's `by`. Left out: Reconnect (Loomfox can't tell that a connector's
     sign-in ran out) and the connectors count in Waiting on you. Needs you lists an approval as
     the board does: its kind's chip (Approve, Hire, Budget; a decision has none), what it is
     (a hire: its approval's words without "Hire", "A Translator bot"), who asks, by when, and

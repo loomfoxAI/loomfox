@@ -775,9 +775,9 @@ fn banner_button(
 }
 
 /// The Properties status picker's move: to `status` as it stands, from any status (Done
-/// included), logged with that status's verb.
+/// included), logged with that status's verb, as yours: you pressed it here.
 pub(in crate::shell) fn move_to(project: &loomfox_core::Project, task: &Task, status: TaskStatus) -> Result<Task, String> {
-    task::set_status(project, task, status)
+    task::set_status_as(project, task, status, GOD, None)
 }
 
 /// Approve: the task moves to Done as it stands, which logs "done" as `loomfox task move <task>

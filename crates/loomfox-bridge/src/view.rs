@@ -353,9 +353,11 @@ pub fn find_task(company: &Company, id: &str) -> Option<(Project, loomfox_core::
 
 /// The newest `limit` steps of task `id`, in words, newest first, from its activity lines.
 ///
-/// Bots can write those lines, so a step never says you did anything: a line by you, by no one
-/// or about no bot reads without a name ("OPN-3 was made"). Decided approvals aren't steps
-/// either: their status is in the company folder too. A bot's own words ride in `words`, apart.
+/// A status move by you (`by` GOD) names you: "You sent OPN-3 for review", "You moved OPN-3 to
+/// Review from your phone". Bots can write those lines too, so that is only how a step reads:
+/// nothing decides on it. Other lines by you, by no one or about no bot read without a name
+/// ("OPN-3 was made"). Decided approvals aren't steps either: their status is in the company
+/// folder too. A bot's own words ride in `words`, apart.
 pub fn task_steps(company: &Company, id: &str, limit: usize) -> Vec<Step> {
     let named = |who: Option<&str>| match who {
         None | Some("") | Some(GOD) => None,
@@ -368,7 +370,23 @@ pub fn task_steps(company: &Company, id: &str, limit: usize) -> Vec<Step> {
             let by = named(Some(&event.by));
             let bot = named(event.fox.as_deref()).or_else(|| by.clone());
             let mut words = String::new();
+            let yours = event.by == GOD;
+            let status = match event.verb.as_str() {
+                "started" => Some("Doing"),
+                "review" => Some("Review"),
+                "done" => Some("Done"),
+                "todo" => Some("To do"),
+                _ => None,
+            };
+            if yours
+                && event.detail.as_deref() == Some(loomfox_core::activity::PHONE)
+                && let Some(status) = status
+            {
+                return Some(Step { text: format!("You moved {id} to {status} from your phone"), at: event.ts, words });
+            }
             let text = match (event.verb.as_str(), &by, &bot) {
+                ("started", _, Some(bot)) if yours => format!("You started {bot} on {id}"),
+                ("review", ..) if yours => format!("You sent {id} for review"),
                 ("created", Some(by), _) => format!("{by} made {id}"),
                 ("created", None, _) => format!("{id} was made"),
                 ("edited", Some(by), _) => format!("{by} edited {id}"),
