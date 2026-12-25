@@ -70,7 +70,8 @@ pub(in crate::shell) enum ItemId {
     Budget(String),
     Setup(PathBuf),
     Cloud(loomfox_core::cloud_computer::Alert),
-    Terminal,
+    /// A move from the command line, by its move id.
+    Terminal(String),
 }
 
 /// Needs you's own state.
@@ -92,6 +93,9 @@ pub(in crate::shell) struct NyUi {
     pub notice: Option<String>,
     /// Open's chip: which kind of item the list shows.
     pub filter: NyFilter,
+    /// The move from the command line the settle delay last started for: Yes and Not me wait
+    /// until it has stood selected and unchanged that long.
+    pub terminal_seen: Option<loomfox_core::activity::Event>,
 }
 
 /// Open's filter chips: everything, or only access requests, decisions or replies.
@@ -219,16 +223,16 @@ pub(in crate::shell) struct Row {
     pub page_label: SharedString,
     /// Which approval kind it is, for the keys that differ (R: Request changes).
     pub approval: Option<Kind>,
-    /// Moves from the command line: Yes and Not me, drawn only in the wide window's detail,
-    /// beside every move in full. The row's own button only opens it.
+    /// A move from the command line: Yes and Not me, drawn only in the wide window's detail,
+    /// beside the move in full. The row's own button only opens it.
     pub terminal: Option<TerminalAnswer>,
 }
 
-/// What the detail shows for moves from the command line, and its two answers. Built only by
+/// What the detail shows for a move from the command line, and its two answers. Built only by
 /// `terminal_row`: nothing else can say a move was you.
 #[derive(Clone)]
 pub(in crate::shell) struct TerminalAnswer {
-    pub moves: Vec<loomfox_core::activity::Event>,
+    pub shown: TerminalMove,
     pub yes: Btn,
     pub no: Btn,
 }
@@ -244,7 +248,7 @@ impl Need<'_> {
             Need::Budget(fox) => ItemId::Budget(fox.id.clone()),
             Need::Setup(failed) => ItemId::Setup(failed.path.clone()),
             Need::Cloud(alert) => ItemId::Cloud(*alert),
-            Need::Terminal(_) => ItemId::Terminal,
+            Need::Terminal(event) => ItemId::Terminal(event.mv.clone().unwrap_or_default()),
         }
     }
 
@@ -786,66 +790,88 @@ fn status_word(name: &str) -> String {
     .into_owned()
 }
 
-/// The task a move is about, by its short id, else its title.
-fn move_task(event: &loomfox_core::activity::Event) -> String {
-    event.task.clone().or_else(|| event.title.clone()).unwrap_or_default()
+/// The task a move from the command line is about, from the company's loaded records: the
+/// worktree row (its bot) and the task. None when its record doesn't have the line's title and
+/// bot: such a move isn't asked about at all.
+pub(in crate::shell) fn terminal_task<'a>(company: &'a CompanyView, event: &loomfox_core::activity::Event) -> Option<(&'a crate::data::WorktreeRow, &'a TaskRow)> {
+    let id = event.task.as_deref()?;
+    company
+        .task_rows()
+        .find_map(|row| row.task.as_ref().filter(|task| task.id.as_deref() == Some(id)).map(|task| (row, task)))
+        .filter(|(row, task)| event.title.as_deref() == Some(task.title.as_str()) && event.fox == row.fox)
 }
 
-/// What moves from the command line ask, as `(title, line, yes)`: "OPN-5 moved to Done from
-/// Terminal. Was this you?", what moved from what to what and when, and the Yes button's words.
-pub(in crate::shell) fn terminal_words(moves: &[loomfox_core::activity::Event], now: u64) -> (String, String, String) {
-    let lines: Vec<String> = moves.iter().map(|event| terminal_line(event, now)).collect();
-    match moves {
-        [one] => (
-            t!("needs.terminal_one", task = move_task(one), to = status_word(&one.verb)).into_owned(),
-            lines.join(""),
-            t!("needs.terminal_yes_one").into_owned(),
-        ),
-        _ => (
-            t!("needs.terminal_many", count = moves.len()).into_owned(),
-            lines.join(" · "),
-            t!("needs.terminal_yes_many").into_owned(),
-        ),
+/// What a move shows, every part from the task's record and escaped by the shared rule: its
+/// short id, title, bot (name and portrait), the status it left → the one it reached, and when.
+#[derive(Clone)]
+pub(in crate::shell) struct TerminalMove {
+    pub event: loomfox_core::activity::Event,
+    pub id: String,
+    pub title: String,
+    pub bot: Option<(String, Option<PathBuf>)>,
+    pub moved: String,
+    pub to: String,
+    pub at: Option<u64>,
+}
+
+impl TerminalMove {
+    pub(in crate::shell) fn of(company: &CompanyView, event: &loomfox_core::activity::Event) -> Option<Self> {
+        let (row, task) = terminal_task(company, event)?;
+        let shown = loomfox_core::visible::escaped;
+        let bot = row.fox.as_deref().map(|fox| match company.profile(fox) {
+            Some(profile) => (shown(&profile.name), profile.portrait.clone()),
+            None => (shown(fox), None),
+        });
+        Some(Self {
+            event: event.clone(),
+            id: shown(task.id.as_deref().unwrap_or_default()),
+            title: shown(&task.title),
+            bot,
+            moved: format!("{} → {}", status_word(event.from.as_deref().unwrap_or_default()), status_word(&event.verb)),
+            to: status_word(&event.verb),
+            at: loomfox_core::time::parse_rfc3339(&event.ts),
+        })
+    }
+
+    /// "4m ago", or "just now".
+    fn ago(&self, now: u64) -> String {
+        match self.at {
+            Some(at) if now.saturating_sub(at) >= 60 => t!("time.ago", age = loomfox_core::time::age(at, now)).into_owned(),
+            _ => t!("time.just_now").into_owned(),
+        }
     }
 }
 
-/// "OPN-5 Ship it: Review → Done, 4m ago".
-fn terminal_line(event: &loomfox_core::activity::Event, now: u64) -> String {
-    let when = match loomfox_core::time::parse_rfc3339(&event.ts) {
-        Some(at) if now.saturating_sub(at) >= 60 => t!("time.ago", age = loomfox_core::time::age(at, now)).into_owned(),
-        _ => t!("time.just_now").into_owned(),
-    };
-    let title = if event.task.is_some() { event.title.clone().unwrap_or_default() } else { String::new() };
-    t!(
-        "needs.terminal_move",
-        task = move_task(event),
-        title = title,
-        from = status_word(event.from.as_deref().unwrap_or_default()),
-        to = status_word(&event.verb),
-        when = when
-    )
-    .into_owned()
+/// What a move from the command line asks, as `(title, line)`: "OPN-5 moved to Done from
+/// Terminal. Was this you?", and its task, bot, statuses and when.
+pub(in crate::shell) fn terminal_words(shown: &TerminalMove, now: u64) -> (String, String) {
+    let title = t!("needs.terminal_one", task = shown.id, to = shown.to).into_owned();
+    let mut line = t!("needs.terminal_move", task = shown.id, title = shown.title, from_to = shown.moved, when = shown.ago(now)).into_owned();
+    if let Some((bot, _)) = &shown.bot {
+        line = format!("{line} · {bot}");
+    }
+    (title, line)
 }
 
-/// Every move in full, as plain text (never Markdown: a bot can write the fields): its task,
-/// the status it left → the one it reached, and when, then why Loomfox asks.
-fn terminal_moves(moves: &[loomfox_core::activity::Event], now: u64, theme: &Theme) -> AnyElement {
-    let list = moves.iter().enumerate().map(|(ix, event)| {
-        let at = loomfox_core::time::parse_rfc3339(&event.ts);
-        let when = match at {
-            Some(at) if now.saturating_sub(at) >= 60 => format!("{} · {}", clock(at, now), t!("time.ago", age = loomfox_core::time::age(at, now))),
-            Some(at) => format!("{} · {}", clock(at, now), t!("time.just_now")),
-            None => String::new(),
-        };
-        let title = if event.task.is_some() { event.title.clone().unwrap_or_default() } else { String::new() };
-        let moved = format!("{} → {}", status_word(event.from.as_deref().unwrap_or_default()), status_word(&event.verb));
-        probed_wide(
-            format!("ny-pv-move-{ix}"),
+/// The move in full, as plain text (never Markdown): its task and bot, from → to and when, then
+/// why Loomfox asks.
+fn terminal_card(shown: &TerminalMove, now: u64, theme: &Theme) -> AnyElement {
+    let when = match shown.at {
+        Some(at) => format!("{} · {}", clock(at, now), shown.ago(now)),
+        None => String::new(),
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .max_w(px(620.0))
+        .child(probed_wide(
+            "ny-pv-move",
             div()
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(6.0))
                 .px(px(14.0))
                 .py(px(10.0))
                 .rounded(px(10.0))
@@ -858,37 +884,35 @@ fn terminal_moves(moves: &[loomfox_core::activity::Event], now: u64, theme: &The
                         .gap(px(8.0))
                         .text_size(px(14.0))
                         .line_height(px(21.0))
-                        .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(move_task(event)))
-                        .child(div().flex_1().min_w_0().child(title)),
+                        .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(shown.id.clone()))
+                        .child(div().flex_1().min_w_0().child(shown.title.clone())),
                 )
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
+                        .items_center()
                         .gap(px(8.0))
                         .text_size(px(12.5))
                         .text_color(theme.muted_foreground)
-                        .child(div().font_weight(FontWeight::MEDIUM).text_color(theme.foreground).child(moved))
-                        .child(when),
+                        .child(div().font_weight(FontWeight::MEDIUM).text_color(theme.foreground).child(shown.moved.clone()))
+                        .child(when)
+                        .when_some(shown.bot.clone(), |this, (name, portrait)| {
+                            this.child("·").child(fox_badge(&name, portrait.as_ref(), 16.0)).child(name)
+                        }),
                 ),
-        )
-    });
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .max_w(px(620.0))
-        .children(list)
+        ))
         .child(div().pt(px(4.0)).text_size(px(13.0)).line_height(px(20.0)).text_color(theme.muted_foreground).child(t!("needs.terminal_why").into_owned()))
         .into_any_element()
 }
 
-/// Moves from the command line. The row only opens (selects) the item; Yes and Not me are in
-/// `terminal`, which only the wide window's detail draws, beside each move in full.
-fn terminal_row(need: &Need, moves: &[loomfox_core::activity::Event], parts: NeedParts, now: u64) -> Row {
-    let asked_at = moves.first().and_then(|event| loomfox_core::time::parse_rfc3339(&event.ts));
-    let (_, _, yes) = terminal_words(moves, now);
-    Row {
+/// A move from the command line, one item each. The row only opens (selects) it; Yes and Not
+/// me are in `terminal`, which only the wide window's detail draws, beside the move in full.
+fn terminal_row(company: &CompanyView, need: &Need, event: &loomfox_core::activity::Event, parts: NeedParts, now: u64) -> Option<Row> {
+    let shown = TerminalMove::of(company, event)?;
+    let asked_at = shown.at;
+    let open = NeedAction::OpenTerminal(event.mv.clone().unwrap_or_default());
+    Some(Row {
         id: need.id(),
         key: need.key(),
         group: Group::Waiting,
@@ -897,20 +921,20 @@ fn terminal_row(need: &Need, moves: &[loomfox_core::activity::Event], parts: Nee
         portrait: None,
         ask: parts.title.clone(),
         kind: t!("needs.kind_terminal").into_owned(),
-        // Each move names its task in the line already.
+        // The line names the task already.
         task_id: None,
         detail: parts.line.clone(),
         held: None,
         wait: asked_at.map(|at| loomfox_core::time::age(at, now)).unwrap_or_default(),
         asked_at,
         snippet: None,
-        primary: btn(t!("needs.open"), Act::Do(NeedAction::OpenTerminal)),
+        primary: btn(t!("needs.open"), Act::Do(open.clone())),
         secondary: None,
         inline: None,
         page: parts.open,
-        open: NeedAction::OpenTerminal,
+        open,
         head: t!("needs.kind_terminal").into_owned(),
-        // The moves are drawn from `terminal` as plain text, never as Markdown.
+        // The move is drawn from `terminal` as plain text, never as Markdown.
         body: String::new(),
         quote: None,
         card: Card::None,
@@ -919,11 +943,11 @@ fn terminal_row(need: &Need, moves: &[loomfox_core::activity::Event], parts: Nee
         page_label: t!("needs.open_it").into(),
         approval: None,
         terminal: Some(TerminalAnswer {
-            moves: moves.to_vec(),
-            yes: btn(yes, Act::Do(NeedAction::ConfirmTerminal(moves.to_vec()))),
-            no: btn(t!("needs.terminal_no"), Act::Do(NeedAction::DeclineTerminal(moves.to_vec()))),
+            yes: btn(t!("needs.terminal_yes_one"), Act::Do(NeedAction::ConfirmTerminal(event.clone()))),
+            no: btn(t!("needs.terminal_no"), Act::Do(NeedAction::DeclineTerminal(event.clone()))),
+            shown,
         }),
-    }
+    })
 }
 
 /// The rows of everything waiting on you: "Waiting on you" first, oldest first (what has no
@@ -932,12 +956,12 @@ fn terminal_row(need: &Need, moves: &[loomfox_core::activity::Event], parts: Nee
 pub(in crate::shell) fn rows(company: &CompanyView, needs: &[Need], now: u64, parts: &dyn Fn(&Need) -> NeedParts) -> Vec<Row> {
     let mut rows: Vec<Row> = needs
         .iter()
-        .map(|need| match need {
-            Need::Approval(item) => approval_row(company, item, parts(need), now),
-            Need::Question(run) => run_row(company, run, parts(need), now),
-            Need::Mail(mail) => mail_row(company, mail, parts(need), now),
-            Need::Terminal(moves) => terminal_row(need, moves, parts(need), now),
-            _ => other_row(need, parts(need)),
+        .filter_map(|need| match need {
+            Need::Approval(item) => Some(approval_row(company, item, parts(need), now)),
+            Need::Question(run) => Some(run_row(company, run, parts(need), now)),
+            Need::Mail(mail) => Some(mail_row(company, mail, parts(need), now)),
+            Need::Terminal(event) => terminal_row(company, need, event, parts(need), now),
+            _ => Some(other_row(need, parts(need))),
         })
         .collect();
     // Stable: the list's own order breaks ties.
@@ -1040,26 +1064,43 @@ pub(in crate::shell) fn answer_text(options: &[String], picked: Option<usize>, n
 }
 
 impl Shell {
-    /// Yes (`yours`) or Not me on moves from the command line, as Needs you showed them. Only
-    /// this click answers: each move is checked, now, against its line ([`loomfox_core::activity::confirm_terminal`]),
-    /// and one that changed or was answered already is left as it is.
-    pub(in crate::shell) fn answer_terminal(&mut self, moves: &[loomfox_core::activity::Event], yours: bool, cx: &mut Context<Self>) {
+    /// Yes (`yours`) or Not me on a move from the command line, as Needs you's detail showed
+    /// it. Only this click answers, and only once the move has stood selected and unchanged for
+    /// the settle delay ([`Self::ny_settle_terminal`]); then it is checked, now, against its
+    /// line ([`loomfox_core::activity::confirm_terminal`]), and left as it is if that changed or
+    /// was answered already.
+    pub(in crate::shell) fn answer_terminal(&mut self, event: &loomfox_core::activity::Event, yours: bool, cx: &mut Context<Self>) {
         let Some(company) = self.current_company().map(|company| company.path.clone()) else { return };
+        let now_ms = crate::shell::pages::approval_detail::now_ms();
+        if self.co.ny.terminal_seen.as_ref() != Some(event) {
+            // Not the move the delay ran for: it starts for this one now.
+            self.ny_settle_terminal(cx);
+            return;
+        }
+        if !self.co.nyd.decisions.ready(now_ms) {
+            return;
+        }
         let now = loomfox_core::time::now_secs();
-        let refused = moves
-            .iter()
-            .filter(|event| {
-                let answered = if yours {
-                    loomfox_core::activity::confirm_terminal(&company, event, now)
-                } else {
-                    loomfox_core::activity::decline_terminal(&company, event, now)
-                };
-                answered.is_err()
-            })
-            .count();
-        self.co.ny.notice = (refused > 0).then(|| t!("needs.terminal_changed").into_owned());
+        let answered = if yours { loomfox_core::activity::confirm_terminal(&company, event, now) } else { loomfox_core::activity::decline_terminal(&company, event, now) };
+        self.co.ny.notice = answered.is_err().then(|| t!("needs.terminal_changed").into_owned());
+        // The move that takes its place waits the delay too.
+        self.co.nyd.decisions.settle(now_ms);
         self.reload(cx);
         cx.notify();
+    }
+
+    /// Restarts the settle delay when the selected item is a move from the command line it
+    /// hasn't run for: newly selected, or its line changed. Runs on every selection and every
+    /// read shown while Needs you is open.
+    pub(in crate::shell) fn ny_settle_terminal(&mut self, cx: &mut Context<Self>) {
+        let rows = self.ny_rows(cx);
+        let shown = self.ny_selected_ix(&rows).and_then(|ix| rows[ix].terminal.as_ref()).map(|terminal| terminal.shown.event.clone());
+        if shown != self.co.ny.terminal_seen {
+            if shown.is_some() {
+                self.co.nyd.decisions.settle(crate::shell::pages::approval_detail::now_ms());
+            }
+            self.co.ny.terminal_seen = shown;
+        }
     }
 
     /// Everything waiting on you as rows.
@@ -1101,11 +1142,12 @@ impl Shell {
             let input = cx.new(|cx| TextInput::new(cx).multi_line(3).bare().placeholder(placeholder));
             *self.co.ny.input.borrow_mut() = Some((row.id.clone(), input));
         }
+        self.ny_settle_terminal(cx);
     }
 
-    /// Open on moves from the command line (the row, ⌘↵, Home, a toast or a banner): Needs you
-    /// with them selected. It answers nothing.
-    pub(in crate::shell) fn ny_open_terminal(&mut self, cx: &mut Context<Self>) {
+    /// Open on a move from the command line (the row, ⌘↵, Home, a toast or a banner): Needs
+    /// you with it selected. It answers nothing.
+    pub(in crate::shell) fn ny_open_terminal(&mut self, mv: String, cx: &mut Context<Self>) {
         if self.co.page != Page::Inbox {
             self.go(Page::Inbox, cx);
         }
@@ -1113,7 +1155,7 @@ impl Shell {
         if !matches!(self.co.ny.filter, NyFilter::All | NyFilter::Decisions) {
             self.co.ny.filter = NyFilter::All;
         }
-        self.ny_select(ItemId::Terminal, cx);
+        self.ny_select(ItemId::Terminal(mv), cx);
     }
 
     fn ny_select(&mut self, id: ItemId, cx: &mut Context<Self>) {
@@ -1801,7 +1843,7 @@ impl Shell {
             })
             .children(card)
             .children(quote)
-            .children(row.terminal.as_ref().map(|terminal| terminal_moves(&terminal.moves, now, theme)));
+            .children(row.terminal.as_ref().map(|terminal| terminal_card(&terminal.shown, now, theme)));
         // A question: its options as cards, then the answer box.
         if let Some(inline) = &row.inline {
             for (n, option) in inline.options.iter().enumerate() {
@@ -2199,33 +2241,6 @@ fn ny_chip(text: impl Into<SharedString>, theme: &Theme) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    /// A move from the command line asks exactly what it would name you for: the task, the
-    /// statuses it left and reached, and when.
-    #[test]
-    fn terminal_moves_say_what_moved_and_ask_once() {
-        let at = loomfox_core::time::parse_rfc3339("2026-12-25T10:00:00Z").unwrap();
-        let event = |task: &str, verb: &str, from: &str| loomfox_core::activity::Event {
-            ts: "2026-12-25T10:00:00Z".into(),
-            by: GOD.into(),
-            verb: verb.into(),
-            task: Some(task.into()),
-            title: Some("Ship it".into()),
-            detail: Some(loomfox_core::activity::TERMINAL.into()),
-            mv: Some("ab".into()),
-            from: Some(from.into()),
-            ..Default::default()
-        };
-        let (title, line, yes) = terminal_words(&[event("OPN-5", "done", "review")], at + 240);
-        assert_eq!(title, "OPN-5 moved to Done from Terminal. Was this you?");
-        assert_eq!(line, "OPN-5 Ship it: Review → Done, 4m ago");
-        assert_eq!(yes, "Yes, it was me");
-        let (title, line, yes) = terminal_words(&[event("OPN-5", "done", "review"), event("OPN-6", "started", "todo")], at + 240);
-        assert_eq!(title, "2 moves from Terminal. Were these you?");
-        assert_eq!(line, "OPN-5 Ship it: Review → Done, 4m ago · OPN-6 Ship it: To do → Doing, 4m ago");
-        assert_eq!(yes, "Yes, these were me");
-        assert!(!format!("{title}{line}").contains('\u{2014}'), "no em dashes");
-    }
-
     use super::*;
 
     const REPLY: &str = "m18f0a0126e63e9889b37";
@@ -2513,9 +2528,28 @@ mod tests {
         assert_eq!(answer_text(&options, None, ""), "");
     }
 
-    /// A company with task OPN-1 in a folder project, and one move of it to Done from the
-    /// command line, waiting: (dir, root, company).
-    fn terminal_root() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    const MV: &str = "0123456789abcdef0123456789abcdef";
+    const MV2: &str = "fedcba9876543210fedcba9876543210";
+
+    /// A move of task `id` ("Ship it", Mira's) from the command line, as `loomfox` writes it.
+    fn cli_move(id: &str, mv: &str, verb: &str, from: &str) -> loomfox_core::activity::Event {
+        loomfox_core::activity::Event {
+            ts: loomfox_core::time::now(),
+            by: GOD.into(),
+            verb: verb.into(),
+            task: Some(id.into()),
+            title: Some("Ship it".into()),
+            fox: Some("mira".into()),
+            detail: Some(loomfox_core::activity::TERMINAL.into()),
+            mv: Some(mv.into()),
+            from: Some(from.into()),
+            ..Default::default()
+        }
+    }
+
+    /// A company with Mira (named `mira_name`) and her task OPN-1 "Ship it" in a folder
+    /// project, and the moves `lines` makes of it from the command line: (dir, root, company).
+    fn terminal_root_with(mira_name: &str, lines: &dyn Fn(&str) -> Vec<loomfox_core::activity::Event>) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         // Kept moves go to the app's state folder: the test's own.
         loomfox_core::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
@@ -2525,23 +2559,21 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         write(root.join("globes/demo/globe.toml"), "name = \"demo\"\n");
         write(co.join("company.toml"), "name = \"Opensource\"\nprefix = \"OPN\"\n");
+        write(co.join("foxes/mira/fox.toml"), &format!("name = \"{mira_name}\"\nrole = \"\"\nreports_to = \"GOD\"\nmodel = \"\"\n"));
         write(folder.join("project.toml"), "name = \"forge\"\nkind = \"folder\"\n");
         let project = loomfox_core::Project::open(folder);
-        let made = loomfox_core::task::create(&project, &loomfox_core::task::NewTask { title: "Ship it".into(), ..Default::default() }).unwrap();
-        let event = loomfox_core::activity::Event {
-            ts: loomfox_core::time::now(),
-            by: GOD.into(),
-            verb: loomfox_core::activity::verb::DONE.into(),
-            task: made.id.clone(),
-            title: Some("Ship it".into()),
-            detail: Some(loomfox_core::activity::TERMINAL.into()),
-            mv: Some("0123456789abcdef0123456789abcdef".into()),
-            from: Some("todo".into()),
-            ..Default::default()
-        };
-        loomfox_core::activity::append(&co, &event);
-        assert_eq!(waiting(&co), 1, "asked about");
+        let made = loomfox_core::task::create(&project, &loomfox_core::task::NewTask { title: "Ship it".into(), fox: Some("mira".into()), ..Default::default() }).unwrap();
+        for event in lines(made.id.as_deref().unwrap()) {
+            loomfox_core::activity::append(&co, &event);
+        }
         (dir, root, co)
+    }
+
+    /// One move of OPN-1 to Done, waiting.
+    fn terminal_root() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let made = terminal_root_with("Mira", &|id| vec![cli_move(id, MV, loomfox_core::activity::verb::DONE, "todo")]);
+        assert_eq!(waiting(&made.2), 1, "asked about");
+        made
     }
 
     fn waiting(co: &std::path::Path) -> usize {
@@ -2567,30 +2599,92 @@ mod tests {
         cx.run_until_parked();
     }
 
-    /// The row's button and ⌘↵ only open the moves; Yes is in the wide detail alone, under
-    /// each move drawn in full as plain text, and only its click keeps them as yours.
+    /// Past the settle delay.
+    fn settle() {
+        std::thread::sleep(std::time::Duration::from_millis(crate::shell::pages::approval_detail::DECIDE_GUARD_MS + 50));
+    }
+
+    fn terminal_rows(shell: &gpui::Entity<Shell>, cx: &mut gpui::VisualTestContext) -> Vec<Row> {
+        shell.read_with(cx, |shell, cx| shell.ny_rows(cx)).into_iter().filter(|row| row.terminal.is_some()).collect()
+    }
+
+    /// The row's button and ⌘↵ only open the move; Yes is in the wide detail alone, under the
+    /// move drawn in full as plain text, with its bot from the task's record.
     #[gpui::test]
-    fn only_the_detail_beside_every_move_can_say_yes(cx: &mut gpui::TestAppContext) {
+    fn only_the_detail_beside_the_move_can_say_yes(cx: &mut gpui::TestAppContext) {
         let (_dir, root, co) = terminal_root();
         let (shell, cx) = open_inbox(cx, root, 1440.0);
         assert!(cx.debug_bounds("ny-secondary-0").is_none(), "no Not me on the row");
         click(cx, "ny-primary-0");
         assert_eq!(waiting(&co), 1, "Open answers nothing");
-        assert_eq!(shell.read_with(cx, |shell, _| shell.co.ny.selected.clone()), Some(ItemId::Terminal));
+        assert_eq!(shell.read_with(cx, |shell, _| shell.co.ny.selected.clone()), Some(ItemId::Terminal(MV.into())));
+        settle();
         shell.update_in(cx, |shell, window, cx| shell.ny_run_key(NyKey::Main, window, cx));
         cx.run_until_parked();
         assert_eq!(waiting(&co), 1, "⌘↵ answers nothing");
-        let rows = shell.read_with(cx, |shell, cx| shell.ny_rows(cx));
-        let row = rows.iter().find(|row| row.id == ItemId::Terminal).unwrap();
-        assert!(row.body.is_empty(), "no Markdown built from what a bot can write");
-        assert!(cx.debug_bounds("ny-pv-move-0").is_some(), "the move in full");
+        let rows = terminal_rows(&shell, cx);
+        assert!(rows[0].body.is_empty(), "no Markdown built from what a bot can write");
+        assert_eq!(rows[0].ask, "OPN-1 moved to Done from Terminal. Was this you?");
+        assert!(rows[0].detail.starts_with("OPN-1 Ship it: To do → Done, ") && rows[0].detail.ends_with(" · Mira"), "{}", rows[0].detail);
+        assert!(cx.debug_bounds("ny-pv-move").is_some(), "the move in full");
         assert!(cx.debug_bounds("ny-pv-terminal-no").is_some());
+        settle();
         click(cx, "ny-pv-terminal-yes");
         assert_eq!(waiting(&co), 0);
         assert!(loomfox_core::activity::recent(&co, 1).remove(0).yours, "kept as yours");
     }
 
-    /// A narrow window has no detail: the moves can be opened, never answered.
+    /// Two moves are two items, each with its own Yes and Not me: no answer covers a move
+    /// that isn't on screen.
+    #[gpui::test]
+    fn each_move_is_its_own_item(cx: &mut gpui::TestAppContext) {
+        let (_dir, root, co) = terminal_root_with("Mira", &|id| {
+            vec![cli_move(id, MV, loomfox_core::activity::verb::REVIEW, "todo"), cli_move(id, MV2, loomfox_core::activity::verb::DONE, "review")]
+        });
+        let (shell, cx) = open_inbox(cx, root, 1440.0);
+        let rows = terminal_rows(&shell, cx);
+        let ids: Vec<ItemId> = rows.iter().map(|row| row.id.clone()).collect();
+        assert_eq!(ids, [ItemId::Terminal(MV.into()), ItemId::Terminal(MV2.into())]);
+        for row in &rows {
+            let shown = &row.terminal.as_ref().unwrap().shown.event;
+            let only = |act: &Act| matches!(act, Act::Do(NeedAction::ConfirmTerminal(event) | NeedAction::DeclineTerminal(event)) if event == shown);
+            let answer = row.terminal.as_ref().unwrap();
+            assert!(only(&answer.yes.act) && only(&answer.no.act), "its own move only");
+        }
+        shell.update_in(cx, |shell, _, cx| shell.ny_open_terminal(MV.into(), cx));
+        settle();
+        click(cx, "ny-pv-terminal-yes");
+        assert_eq!(loomfox_core::activity::pending_terminal(&co, loomfox_core::time::now_secs()).iter().filter_map(|event| event.mv.clone()).collect::<Vec<_>>(), [MV2.to_string()]);
+    }
+
+    /// Yes waits the settle delay after the move is selected, and again when its line changes
+    /// under it.
+    #[gpui::test]
+    fn yes_waits_until_the_move_has_stood_still(cx: &mut gpui::TestAppContext) {
+        let (_dir, root, co) = terminal_root();
+        let (shell, cx) = open_inbox(cx, root, 1440.0);
+        shell.update_in(cx, |shell, _, cx| shell.ny_open_terminal(MV.into(), cx));
+        cx.run_until_parked();
+        click(cx, "ny-pv-terminal-yes");
+        assert_eq!(waiting(&co), 1, "too soon after it was selected");
+        // The line is rewritten in place (same move id, a new time): the delay starts again.
+        settle();
+        let file = co.join("activity.jsonl");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let line = text.lines().find(|line| line.contains(MV)).unwrap().to_string();
+        let mut event: loomfox_core::activity::Event = serde_json::from_str(&line).unwrap();
+        event.ts = loomfox_core::time::rfc3339(std::time::SystemTime::now() - std::time::Duration::from_secs(120));
+        std::fs::write(&file, text.replace(&line, &serde_json::to_string(&event).unwrap())).unwrap();
+        shell.update(cx, |shell, cx| shell.reload(cx));
+        cx.run_until_parked();
+        click(cx, "ny-pv-terminal-yes");
+        assert_eq!(waiting(&co), 1, "too soon after it changed");
+        settle();
+        click(cx, "ny-pv-terminal-yes");
+        assert_eq!(waiting(&co), 0);
+    }
+
+    /// A narrow window has no detail: the move can be opened, never answered.
     #[gpui::test]
     fn a_narrow_window_only_opens_the_moves(cx: &mut gpui::TestAppContext) {
         let (_dir, root, co) = terminal_root();
@@ -2609,6 +2703,7 @@ mod tests {
     fn home_and_notices_only_open_the_moves(cx: &mut gpui::TestAppContext) {
         let (_dir, root, co) = terminal_root();
         let (shell, cx) = open_inbox(cx, root, 1440.0);
+        settle();
         shell.update_in(cx, |shell, window, cx| {
             shell.go(Page::Home, cx);
             let now = loomfox_core::time::now_secs();
@@ -2616,17 +2711,43 @@ mod tests {
             let needs = crate::shell::templates::companies::needs(company, now);
             let need = needs.iter().find(|need| matches!(need, Need::Terminal(_))).expect("asked about");
             let parts = shell.need_parts(company, need, now);
-            assert!(matches!(parts.act, NeedAction::OpenTerminal));
+            assert!(matches!(&parts.act, NeedAction::OpenTerminal(mv) if mv == MV));
             assert_eq!(parts.action.as_ref(), t!("needs.open").as_ref());
             shell.need_action(parts.act, window, cx);
         });
         cx.run_until_parked();
         assert_eq!(waiting(&co), 1);
-        assert_eq!(shell.read_with(cx, |shell, _| (shell.co.page.clone(), shell.co.ny.selected.clone())), (Page::Inbox, Some(ItemId::Terminal)));
-        let rows = shell.read_with(cx, |shell, cx| shell.ny_rows(cx));
-        let row = rows.iter().find(|row| row.id == ItemId::Terminal).unwrap();
+        assert_eq!(shell.read_with(cx, |shell, _| (shell.co.page.clone(), shell.co.ny.selected.clone())), (Page::Inbox, Some(ItemId::Terminal(MV.into()))));
+        let rows = terminal_rows(&shell, cx);
         let answers = |act: &Act| matches!(act, Act::Do(NeedAction::ConfirmTerminal(_) | NeedAction::DeclineTerminal(_)));
-        assert!(!answers(&row.primary.act) && row.secondary.as_ref().is_none_or(|btn| !answers(&btn.act)));
-        assert!(!matches!(row.open, NeedAction::ConfirmTerminal(_) | NeedAction::DeclineTerminal(_)));
+        assert!(!answers(&rows[0].primary.act) && rows[0].secondary.as_ref().is_none_or(|btn| !answers(&btn.act)));
+        assert!(!matches!(rows[0].open, NeedAction::ConfirmTerminal(_) | NeedAction::DeclineTerminal(_)));
+    }
+
+    /// What is shown comes from the records and through the shared escape: a bot's name that
+    /// hides characters shows them; a task whose own title hides them isn't asked about.
+    #[test]
+    fn what_a_move_shows_prints_as_itself() {
+        let (_dir, root, _) = terminal_root_with("Mi\u{200b}ra\u{202e}", &|id| vec![cli_move(id, MV, loomfox_core::activity::verb::DONE, "todo")]);
+        let company = load(&root);
+        let event = company.home.terminal_moves.first().expect("asked about").clone();
+        let shown = TerminalMove::of(&company, &event).unwrap();
+        assert_eq!(shown.bot.as_ref().map(|(name, _)| name.as_str()), Some("Mi\\u{200b}ra\\u{202e}"));
+        assert_eq!((shown.id.as_str(), shown.title.as_str(), shown.moved.as_str()), ("OPN-1", "Ship it", "To do → Done"));
+        // The line says another bot than the task's record: not asked about.
+        let (_dir, root, co) = terminal_root_with("Mira", &|id| vec![loomfox_core::activity::Event { fox: Some("reed".into()), ..cli_move(id, MV, loomfox_core::activity::verb::DONE, "todo") }]);
+        assert_eq!(waiting(&co), 0);
+        assert!(load(&root).home.terminal_moves.is_empty());
+        for hidden in ["\u{202e}", "\u{200b}", "\u{2028}"] {
+            let (_dir, root, co) = terminal_root_with("Mira", &|id| vec![cli_move(id, MV, loomfox_core::activity::verb::DONE, "todo")]);
+            let folder = co.join("projects/forge");
+            let project = loomfox_core::Project::open(folder);
+            let task = loomfox_core::task::list(&project, &[], &|id: &str| id.to_string()).remove(0);
+            let title = format!("Ship{hidden} it");
+            loomfox_core::task::edit(&project, &task, Some(&title), None, None, GOD).unwrap();
+            loomfox_core::activity::append(&co, &loomfox_core::activity::Event { title: Some(title), ..cli_move("OPN-1", MV2, loomfox_core::activity::verb::DONE, "todo") });
+            assert_eq!(waiting(&co), 0, "{hidden:?}");
+            assert!(load(&root).home.terminal_moves.is_empty());
+        }
     }
 }

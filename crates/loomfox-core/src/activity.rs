@@ -159,22 +159,33 @@ fn ids_in(file: Option<PathBuf>) -> std::collections::HashSet<String> {
     text.lines().filter_map(|line| serde_json::from_str::<Event>(line).ok()).filter_map(|event| event.mv).collect()
 }
 
-/// Whether `event` is a well-formed move from the command line: plain one-line fields, a move id
-/// as [`move_id`] makes them, a status it left and one it reached that tasks have, and a task in
-/// `tasks` (the company's short ids). Anything else is never asked about: it stays no one's.
-fn well_formed(event: &Event, tasks: &std::collections::HashSet<String>) -> bool {
+/// Whether `event` is a well-formed move from the command line: every field prints as itself
+/// (the shared [`crate::visible::needs_escape`] rule: no control, line break or invisible
+/// character), a move id as [`move_id`] makes them, a status it left and one it reached that
+/// tasks have, and a task in `tasks` (the company's, by short id) whose own record has the
+/// line's title and bot. Anything else is never asked about: it stays no one's.
+fn well_formed(event: &Event, tasks: &std::collections::HashMap<String, crate::task::Task>) -> bool {
     let fields = [Some(&event.ts), Some(&event.by), Some(&event.verb), event.task.as_ref(), event.title.as_ref(), event.fox.as_ref(), event.detail.as_ref(), event.mv.as_ref(), event.from.as_ref()];
-    let plain = fields.iter().flatten().all(|text| !text.chars().any(char::is_control));
+    let plain = fields.iter().flatten().all(|text| !crate::visible::needs_escape(text));
     let id_ok = event.mv.as_deref().is_some_and(|id| id.len() == 32 && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
     let from_ok = event.from.as_deref().is_some_and(|from| crate::task::TaskStatus::parse(from).is_ok());
-    let task_ok = event.task.as_ref().is_some_and(|task| tasks.contains(task));
+    let task_ok = event.task.as_ref().and_then(|id| tasks.get(id)).is_some_and(|task| {
+        event.title.as_deref() == Some(task.title.as_str())
+            && event.fox == task.fox
+            && !crate::visible::needs_escape(&task.title)
+            && task.fox.as_deref().is_none_or(|fox| !crate::visible::needs_escape(fox))
+    });
     plain && id_ok && from_ok && task_ok && STATUS.contains(&event.verb.as_str())
 }
 
-/// The short ids of the company's tasks.
-fn task_ids(company: &Path) -> std::collections::HashSet<String> {
+/// The company's tasks, by short id.
+fn tasks_by_id(company: &Path) -> std::collections::HashMap<String, crate::task::Task> {
     let Some(view) = crate::Company::open(company) else { return Default::default() };
-    view.projects().iter().flat_map(|project| crate::task::list(project, &[], &|id: &str| id.to_string())).filter_map(|task| task.id).collect()
+    view.projects()
+        .iter()
+        .flat_map(|project| crate::task::list(project, &[], &|id: &str| id.to_string()))
+        .filter_map(|task| Some((task.id.clone()?, task)))
+        .collect()
 }
 
 /// The status moves the command line made as you in the last [`ASK_FOR_SECS`] that you haven't
@@ -186,7 +197,7 @@ pub fn pending_terminal(company: &Path, now: u64) -> Vec<Event> {
     resolve(company, &mut events);
     let kept = ids_in(yours_file(company));
     let declined = ids_in(not_yours_file(company));
-    let tasks = task_ids(company);
+    let tasks = tasks_by_id(company);
     let mut lines: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for id in events.iter().filter_map(|event| event.mv.as_deref()) {
         *lines.entry(id).or_default() += 1;

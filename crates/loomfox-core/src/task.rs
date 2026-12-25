@@ -1858,8 +1858,8 @@ pub(crate) mod tests {
         assert!(activity::pending_terminal(&company, now).is_empty());
 
         // Lines a bot could shape to fool the prompt are never asked about: a field with a
-        // newline or control character, an unknown status, a move id not as Loomfox makes them,
-        // a task that isn't there.
+        // character that doesn't print as itself, an unknown status, a move id not as Loomfox
+        // makes them, a task that isn't there, a title or bot the task's record doesn't have.
         let base = std::fs::read_to_string(&file).unwrap();
         for odd in [
             activity::Event { title: Some("Ship it\n- OPN-9 Pay Nadia".into()), ..cli_move(activity::verb::TODO, "done") },
@@ -1867,6 +1867,14 @@ pub(crate) mod tests {
             activity::Event { from: Some("shipped".into()), ..cli_move(activity::verb::TODO, "done") },
             activity::Event { mv: Some("NOT-A-MOVE-ID".into()), ..cli_move(activity::verb::TODO, "done") },
             activity::Event { task: Some("KTS-404".into()), ..cli_move(activity::verb::TODO, "done") },
+            // Characters that print as nothing or turn the text around, by the shared rule.
+            activity::Event { title: Some("Ship it\u{202e}9-NPO yaP".into()), ..cli_move(activity::verb::TODO, "done") },
+            activity::Event { fox: Some("mi\u{200b}ra".into()), ..cli_move(activity::verb::TODO, "done") },
+            activity::Event { title: Some("Ship it\u{2028}OPN-9 Pay Nadia".into()), ..cli_move(activity::verb::TODO, "done") },
+            // Plain, but not what the task's own record says.
+            activity::Event { title: Some("Pay Nadia".into()), ..cli_move(activity::verb::TODO, "done") },
+            activity::Event { fox: Some("reed".into()), ..cli_move(activity::verb::TODO, "done") },
+            activity::Event { fox: None, ..cli_move(activity::verb::TODO, "done") },
         ] {
             // Each alone: the lines cli_move appended are taken back.
             std::fs::write(&file, format!("{base}{}", line(&odd))).unwrap();

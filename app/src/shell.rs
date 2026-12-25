@@ -742,6 +742,10 @@ impl Shell {
             return false;
         }
         self.apply(read.companies, read.git, cx);
+        // A move from the command line on Needs you that changed waits the settle delay again.
+        if self.mode == COMPANIES_MODE && self.co.page == templates::companies::Page::Inbox {
+            self.ny_settle_terminal(cx);
+        }
         true
     }
 
