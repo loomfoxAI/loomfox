@@ -784,7 +784,7 @@ pub fn step(
         let spec = agent_for(globe, company, worker)?;
         let home = company.projects().into_iter().find(|candidate| candidate.id == *project && !candidate.removed).ok_or_else(|| format!("There is no project {project}."))?;
         let found = loomfox_core::orchestrate::find_task(&home, &[], task)?;
-        let found = if found.started() && found.status == loomfox_core::task::TaskStatus::Doing { found } else { loomfox_core::task::start(&home, &found)? };
+        let found = if found.started() && found.status == loomfox_core::task::TaskStatus::Doing { found } else { loomfox_core::task::start_as(&home, &found, worker)? };
         let host = host()?;
         let claude_json = folder_trust::user_claude_json().unwrap_or_default();
         start(&host, company, spec, Start {
@@ -1118,7 +1118,7 @@ fn start_held(host: Result<Arc<Host>, String>, globe: &Path, company: &Company, 
             let task = match &ask.task {
                 Some(key) => {
                     let found = loomfox_core::orchestrate::find_task(&project, &[], key)?;
-                    Some(if found.started() { found } else { loomfox_core::task::start(&project, &found)? })
+                    Some(if found.started() && found.status == loomfox_core::task::TaskStatus::Doing { found } else { loomfox_core::task::start(&project, &found)? })
                 },
                 None => None,
             };

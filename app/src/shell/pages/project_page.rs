@@ -635,7 +635,8 @@ impl Shell {
             let dot = crate::shell::atoms::glyphs::Glyph::of(&run.state).tint();
             rows.push(line(dot, name, portrait, format!("{what} · {state} · {}", dollars(run.usd)), "now".into()));
         }
-        for event in company.home.activity.iter().filter(|event| event.task.as_ref().is_some_and(|id| task_ids.contains(id))).take(events) {
+        // A move that only says it is yours names no one ([`loomfox_core::activity::Event::shown`]).
+        for event in company.home.activity.iter().filter(|event| event.task.as_ref().is_some_and(|id| task_ids.contains(id))).take(events).map(|event| event.shown()) {
             let (label, flow) = match event.verb.as_str() {
                 verb::DONE => ("finished", Flow::Done),
                 verb::REVIEW => ("sent for review", Flow::Review),

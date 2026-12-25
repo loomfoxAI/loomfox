@@ -775,9 +775,9 @@ fn banner_button(
 }
 
 /// The Properties status picker's move: to `status` as it stands, from any status (Done
-/// included), logged with that status's verb.
+/// included), logged with that status's verb, as yours: you pressed it here.
 pub(in crate::shell) fn move_to(project: &loomfox_core::Project, task: &Task, status: TaskStatus) -> Result<Task, String> {
-    task::set_status(project, task, status)
+    task::set_status_as(project, task, status, GOD, None)
 }
 
 /// Approve: the task moves to Done as it stands, which logs "done" as `loomfox task move <task>
@@ -2823,17 +2823,20 @@ impl Shell {
         let name_of = |id: &str| if id == GOD { t!("common.you").into_owned() } else { company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string()) };
         let filter = self.tp.history;
         // (when, who, what): who is a bot id or GOD, for the face beside the line.
+        // A move that only says it is yours names no one ([`loomfox_core::activity::Event::shown`]).
         let mut history: Vec<(u64, Option<String>, String)> = company
             .home
             .activity
             .iter()
             .filter(|event| !id.is_empty() && event.task.as_deref() == Some(id.as_str()))
+            .map(|event| event.shown())
             .filter(|_| filter != 2)
             .filter_map(|event| {
                 let when = loomfox_core::time::parse_rfc3339(&event.ts)?;
                 let who = name_of(&event.by);
                 let line = match event.verb.as_str() {
                     verb::CREATED => t!("task.h_created", who = who).into_owned(),
+                    verb::STARTED if event.by.is_empty() => t!("task.h_started_none").into_owned(),
                     verb::STARTED => t!("task.h_started", who = who).into_owned(),
                     verb::REVIEW => t!("task.h_review").into_owned(),
                     verb::DONE => t!("task.h_done").into_owned(),
@@ -2845,7 +2848,7 @@ impl Shell {
                     },
                     _ => return None,
                 };
-                Some((when, Some(event.by.clone()), line))
+                Some((when, Some(event.by.clone()).filter(|by| !by.is_empty()), line))
             })
             .collect();
         if filter != 2 {

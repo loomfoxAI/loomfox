@@ -507,7 +507,7 @@ pub fn create(project: &Project, new: &NewTask) -> Result<Task, String> {
         match create_file(&dir, &stem, &text) {
             Ok(file) => {
                 let made = task_from(project, n, stem, meta, new.body.trim().to_string(), file);
-                log_by(project, &made, activity::verb::CREATED, made.by.as_deref());
+                log_by(project, &made, activity::verb::CREATED, made.by.as_deref(), None);
                 return Ok(made);
             },
             // Someone else took this number a moment ago.
@@ -541,6 +541,17 @@ fn update_with_body(project: &Project, task: &Task, change: impl FnOnce(&mut Met
 
 /// [`update_with_body`], written only when `change` says it changed something.
 fn update_if(project: &Project, task: &Task, change: impl FnOnce(&mut Meta, &mut String) -> bool) -> Result<Task, String> {
+    update_if_by(project, task, None, change)
+}
+
+/// [`update_if`], its status line said to be by `by` (a fox id or GOD, with a detail such as
+/// [`activity::PHONE`]) rather than whoever runs this.
+fn update_if_by(
+    project: &Project,
+    task: &Task,
+    by: Option<(&str, Option<&str>)>,
+    change: impl FnOnce(&mut Meta, &mut String) -> bool,
+) -> Result<Task, String> {
     let (n, stem, file) = match &task.file {
         Some(file) => (task.n.unwrap_or(0), task.stem.clone(), file.clone()),
         None => take_over(project, task)?,
@@ -568,7 +579,10 @@ fn update_if(project: &Project, task: &Task, change: impl FnOnce(&mut Meta, &mut
             TaskStatus::Done => activity::verb::DONE,
             TaskStatus::Discarded => activity::verb::DISCARDED,
         };
-        log(project, &task, verb);
+        match by {
+            Some((by, detail)) => log_by(project, &task, verb, Some(by), detail),
+            None => log(project, &task, verb),
+        }
     }
     if changed_fox {
         log(project, &task, activity::verb::ASSIGNED);
@@ -626,16 +640,24 @@ pub(crate) fn company_of(project: &Project) -> Option<PathBuf> {
 }
 
 fn log(project: &Project, task: &Task, verb: &str) {
-    log_by(project, task, verb, None);
+    log_by(project, task, verb, None, None);
 }
 
-/// [`log`], said to be done by `by` (a fox id or GOD) rather than whoever runs this.
-fn log_by(project: &Project, task: &Task, verb: &str, by: Option<&str>) {
+/// [`log`], said to be done by `by` (a fox id or GOD) rather than whoever runs this, with
+/// `detail` when given.
+fn log_by(project: &Project, task: &Task, verb: &str, by: Option<&str>, detail: Option<&str>) {
     if let Some(company) = company_of(project) {
         let id = task.id.clone().or_else(|| task.n.map(|n| n.to_string()));
         let mut event = activity::Event::new(verb).task(id.clone(), &task.title).fox(task.fox.as_deref());
         if let Some(by) = by {
             event.by = by.to_string();
+        }
+        if let Some(detail) = detail {
+            event = event.detail(detail);
+        }
+        // Said to be yours by a caller here, in this process: kept where bots can't write.
+        if by == Some(crate::fox::GOD) {
+            activity::keep_yours(&company, &mut event);
         }
         activity::append(&company, &event);
         // Channels that take task updates hear of it starting, going to review and being done.
@@ -752,6 +774,28 @@ pub fn set_status(project: &Project, task: &Task, status: TaskStatus) -> Result<
     update(project, task, |meta| meta.status = status)
 }
 
+/// [`set_status`], logged as done by `by` (a fox id or GOD), with `detail` ([`activity::PHONE`]):
+/// for a move whose caller knows in-process who asked for it.
+pub fn set_status_as(project: &Project, task: &Task, status: TaskStatus, by: &str, detail: Option<&str>) -> Result<Task, String> {
+    update_if_by(project, task, Some((by, detail)), |meta, _| {
+        meta.status = status;
+        true
+    })
+}
+
+/// Takes back a start that didn't get a run going: the task goes from Doing back to `back_to`,
+/// only while its record, read under its lock, is still in Doing (anything that moved it since
+/// stays). Its folder and branch stay, for the next start. Logged as done by `by`.
+pub fn unstart(project: &Project, task: &Task, back_to: TaskStatus, by: &str) -> Result<Task, String> {
+    update_if_by(project, task, Some((by, None)), |meta, _| {
+        if meta.status != TaskStatus::Doing || back_to == TaskStatus::Doing {
+            return false;
+        }
+        meta.status = back_to;
+        true
+    })
+}
+
 /// What someone was shown of a task when they asked to change it: a change goes through only
 /// while the task still says this.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -763,11 +807,20 @@ pub struct Seen {
 
 /// Moves the task from `from` to `status`, only while its file, read under its lock, is still
 /// in `from` and still has the title, body and bot in `seen`: the check and the write see the
-/// same record, so nothing can change it in between.
-pub fn set_status_seen(project: &Project, task: &Task, from: TaskStatus, status: TaskStatus, seen: &Seen) -> Result<Task, String> {
+/// same record, so nothing can change it in between. Logged as done by `by` (a fox id or GOD),
+/// with `detail` ([`activity::PHONE`]).
+pub fn set_status_seen(
+    project: &Project,
+    task: &Task,
+    from: TaskStatus,
+    status: TaskStatus,
+    seen: &Seen,
+    by: &str,
+    detail: Option<&str>,
+) -> Result<Task, String> {
     let id = task.id.clone().unwrap_or_else(|| task.key.clone());
     let mut refused = None;
-    let moved = update_if(project, task, |meta, body| {
+    let moved = update_if_by(project, task, Some((by, detail)), |meta, body| {
         if meta.status != from {
             refused = Some(format!("{id} is {} now, not {}. Look again before you move it.", meta.status.as_str(), from.as_str()));
             return false;
@@ -1221,20 +1274,33 @@ pub fn start_noting(project: &Project, task: &Task) -> Result<(Task, Option<Stri
     if let Some(why) = waits_refusal(project, task) {
         return Err(why);
     }
-    start_unchecked(project, task)
+    start_unchecked(project, task, None)
 }
 
-/// [`start`] even though tasks it waits for aren't done: only for an explicit "start anyway"
-/// (`loomfox task start --anyway`).
-pub fn start_anyway(project: &Project, task: &Task) -> Result<Task, String> {
-    let (task, note) = start_unchecked(project, task)?;
+/// [`start`], its "started" line said to be by `by` (a fox id or GOD): for a start whose caller
+/// knows in-process who asked for it.
+pub fn start_as(project: &Project, task: &Task, by: &str) -> Result<Task, String> {
+    if let Some(why) = waits_refusal(project, task) {
+        return Err(why);
+    }
+    let (task, note) = start_unchecked(project, task, Some(by))?;
     if let Some(note) = note {
         eprintln!("loomfox: {note}");
     }
     Ok(task)
 }
 
-fn start_unchecked(project: &Project, task: &Task) -> Result<(Task, Option<String>), String> {
+/// [`start`] even though tasks it waits for aren't done: only for an explicit "start anyway"
+/// (`loomfox task start --anyway`).
+pub fn start_anyway(project: &Project, task: &Task) -> Result<Task, String> {
+    let (task, note) = start_unchecked(project, task, None)?;
+    if let Some(note) = note {
+        eprintln!("loomfox: {note}");
+    }
+    Ok(task)
+}
+
+fn start_unchecked(project: &Project, task: &Task, by: Option<&str>) -> Result<(Task, Option<String>), String> {
     let mut note = None;
     let mut base = task.base.clone();
     let mut branch = task.branch.clone();
@@ -1265,13 +1331,14 @@ fn start_unchecked(project: &Project, task: &Task) -> Result<(Task, Option<Strin
         base = Some(from);
         branch = Some(name);
     }
-    let task = update(project, task, |meta| {
+    let task = update_if_by(project, task, by.map(|by| (by, None)), |meta, _| {
         meta.status = TaskStatus::Doing;
         meta.base = base;
         meta.branch = branch;
         if meta.started.is_none() {
             meta.started = Some(time::now());
         }
+        true
     })?;
     Ok((task, note))
 }
@@ -1674,14 +1741,75 @@ pub(crate) mod tests {
         let seen = Seen { title: "Ship it".into(), body: "Today.".into(), fox: Some("mira".into()) };
         // Changed on disk after the caller read it: the stale copy and what was seen both lose.
         edit(&project, &made, Some("Ship it later"), None, None, "mira").unwrap();
-        let refused = set_status_seen(&project, &made, TaskStatus::Todo, TaskStatus::Review, &seen).unwrap_err();
+        let refused = set_status_seen(&project, &made, TaskStatus::Todo, TaskStatus::Review, &seen, GOD_ID, None).unwrap_err();
         assert!(refused.contains("changed"), "{refused}");
         assert_eq!(get(&project, &[], &made.key).unwrap().status, TaskStatus::Todo, "nothing written");
         let other_bot = Seen { title: "Ship it later".into(), fox: Some("nadia".into()), ..seen.clone() };
-        assert!(set_status_seen(&project, &made, TaskStatus::Todo, TaskStatus::Review, &other_bot).is_err());
-        assert!(set_status_seen(&project, &made, TaskStatus::Doing, TaskStatus::Review, &Seen { title: "Ship it later".into(), ..seen.clone() }).unwrap_err().contains("not doing"));
-        let moved = set_status_seen(&project, &made, TaskStatus::Todo, TaskStatus::Review, &Seen { title: "Ship it later".into(), ..seen }).unwrap();
+        assert!(set_status_seen(&project, &made, TaskStatus::Todo, TaskStatus::Review, &other_bot, GOD_ID, None).is_err());
+        assert!(set_status_seen(&project, &made, TaskStatus::Doing, TaskStatus::Review, &Seen { title: "Ship it later".into(), ..seen.clone() }, GOD_ID, None).unwrap_err().contains("not doing"));
+        let moved = set_status_seen(&project, &made, TaskStatus::Todo, TaskStatus::Review, &Seen { title: "Ship it later".into(), ..seen }, GOD_ID, Some(activity::PHONE)).unwrap();
         assert_eq!(moved.status, TaskStatus::Review);
+        let logged = activity::recent(&company_of(&project).unwrap(), 1).remove(0);
+        assert_eq!((logged.verb.as_str(), logged.by.as_str(), logged.detail.as_deref()), (activity::verb::REVIEW, GOD_ID, Some(activity::PHONE)), "who asked, as the caller said");
+    }
+
+    #[test]
+    fn unstart_moves_back_only_from_doing() {
+        let (_dir, project) = setup();
+        let made = create(&project, &NewTask { title: "Ship it".into(), fox: Some("mira".into()), ..NewTask::default() }).unwrap();
+        let doing = set_status(&project, &made, TaskStatus::Doing).unwrap();
+        assert_eq!(unstart(&project, &doing, TaskStatus::Todo, GOD_ID).unwrap().status, TaskStatus::Todo);
+        // Moved on meanwhile (its bot sent it for review): that stays.
+        let review = set_status(&project, &doing, TaskStatus::Review).unwrap();
+        assert_eq!(unstart(&project, &doing, TaskStatus::Todo, GOD_ID).unwrap().status, TaskStatus::Review);
+        assert_eq!(get(&project, &[], &review.key).unwrap().status, TaskStatus::Review);
+    }
+
+    #[test]
+    fn a_move_said_to_be_yours_is_logged_as_yours_and_a_bots_as_the_bots() {
+        let (_dir, project) = setup();
+        let company = company_of(&project).unwrap();
+        let made = create(&project, &NewTask { title: "Ship it".into(), fox: Some("mira".into()), ..NewTask::default() }).unwrap();
+        let last = || activity::recent(&company, 1).remove(0);
+        let moved = set_status_as(&project, &made, TaskStatus::Review, GOD_ID, None).unwrap();
+        assert_eq!((last().verb.as_str(), last().by.as_str(), last().detail), (activity::verb::REVIEW, GOD_ID, None));
+        assert!(last().yours && last().mv.is_some(), "kept as yours where bots can't write");
+        set_status_as(&project, &moved, TaskStatus::Done, "mira", None).unwrap();
+        assert_eq!((last().verb.as_str(), last().by.as_str(), last().fox.as_deref()), (activity::verb::DONE, "mira", Some("mira")));
+        assert!(!last().yours && last().mv.is_none(), "a bot's move isn't yours");
+    }
+
+    /// Only the first line carrying a kept move id, with every field the same, is yours, worked
+    /// out over the whole file: a forged line, one with another bot or title, and copies of a
+    /// genuine line before or after it are no one's, in a view of the newest few too.
+    #[test]
+    fn a_line_is_yours_only_as_kept_and_only_once() {
+        let (_dir, project) = setup();
+        let company = company_of(&project).unwrap();
+        let made = create(&project, &NewTask { title: "Ship it".into(), fox: Some("mira".into()), ..NewTask::default() }).unwrap();
+        set_status_seen(&project, &made, TaskStatus::Todo, TaskStatus::Review, &Seen { title: "Ship it".into(), fox: Some("mira".into()), ..Seen::default() }, GOD_ID, Some(activity::PHONE)).unwrap();
+        let genuine = activity::recent(&company, 1).remove(0);
+        assert!(genuine.yours);
+        let line = |event: &activity::Event| format!("{}\n", serde_json::to_string(event).unwrap());
+        let file = activity::file(&company);
+        let text = std::fs::read_to_string(&file).unwrap();
+        let (before, original) = text.rsplit_once(&line(&genuine)).map(|(before, _)| (before.to_string(), line(&genuine))).unwrap();
+        let forged = activity::Event { mv: None, ts: "2026-12-25T10:00:00Z".into(), ..genuine.clone() };
+        let other_bot = activity::Event { fox: Some("nadia".into()), ..genuine.clone() };
+        let other_title = activity::Event { title: Some("Pay Nadia".into()), ..genuine.clone() };
+        // A copy of the genuine line before it, then the line, then a copy after it, then the rest.
+        let rewritten = format!("{before}{copy}{original}{copy}{}{}{}", line(&forged), line(&other_bot), line(&other_title), copy = line(&genuine));
+        std::fs::write(&file, rewritten).unwrap();
+        let all = activity::recent(&company, usize::MAX);
+        let review: Vec<&activity::Event> = all.iter().filter(|event| event.verb == activity::verb::REVIEW).collect();
+        assert_eq!(review.len(), 6);
+        assert_eq!(review.iter().filter(|event| event.yours).count(), 1, "one line is yours");
+        assert!(review.last().unwrap().yours, "the first in the file, which the copy before it is");
+        for event in &review[..5] {
+            assert_eq!((event.shown().by.as_str(), event.shown().detail), ("", None), "{event:?}");
+        }
+        // The newest few only: none of them is the one that counts, so none says it is yours.
+        assert!(activity::recent(&company, 4).iter().all(|event| !event.yours && event.shown().by.is_empty()));
     }
 
     #[test]

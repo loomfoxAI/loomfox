@@ -338,9 +338,29 @@ pub(in crate::shell) fn event_words(event: &Event, name_of: &dyn Fn(&str) -> Str
         let key = format!("act.{verb}");
         (t!(&key, by = by, worker = worker, detail = detail, extra = extra).into_owned(), None, String::new())
     };
+    // Moves you made (`by` GOD) name you, not the bot. `event` is as `Event::shown` gives it: a
+    // line that says it is yours but isn't kept as yours has no `by`, and names no one.
+    let yours = event.by == GOD;
+    let nobodys = event.by.is_empty();
+    let status_word = match event.verb.as_str() {
+        verb::STARTED => Some(t!("act.status_doing")),
+        verb::REVIEW => Some(t!("act.status_review")),
+        verb::DONE => Some(t!("act.status_done")),
+        verb::TODO => Some(t!("act.status_todo")),
+        _ => None,
+    };
+    if yours && event.detail.as_deref() == Some(loomfox_core::activity::PHONE)
+        && let Some(status) = status_word
+    {
+        return around("moved_phone", task, &status);
+    }
     match event.verb.as_str() {
         verb::CREATED => around("created", task, ""),
+        verb::STARTED if yours && fox.is_some() => around("started_by", task, ""),
+        verb::STARTED if nobodys => around("started_none", task, ""),
         verb::STARTED => around("started", task, ""),
+        verb::REVIEW if yours => around("review_by", task, ""),
+        verb::REVIEW if nobodys => around("review_none", task, ""),
         verb::REVIEW => around("review", task, ""),
         verb::DONE => around("done", task, ""),
         verb::DISCARDED => around("discarded", task, ""),
@@ -1232,7 +1252,7 @@ impl Shell {
             .iter()
             .enumerate()
             .map(|(ix, event)| {
-                let (head, task, tail) = event_words(event, &name_of);
+                let (head, task, tail) = event_words(&event.shown(), &name_of);
                 let when = loomfox_core::time::parse_rfc3339(&event.ts).map(|then| loomfox_core::time::age(then, now)).unwrap_or_default();
                 probed_wide(
                     format!("{probe}-{ix}"),
@@ -1442,9 +1462,21 @@ mod tests {
     fn events_read_as_sentences() {
         let name = |id: &str| if id == GOD { "You".to_string() } else { id.to_uppercase() };
         let event = Event { verb: verb::STARTED.into(), by: GOD.into(), task: Some("ALX-4".into()), fox: Some("sam".into()), ..Event::default() };
+        assert_eq!(event_words(&event, &name), ("You started SAM on ".into(), Some("ALX-4".into()), String::new()), "you started it, on its bot");
+        let event = Event { verb: verb::STARTED.into(), by: "sam".into(), task: Some("ALX-4".into()), fox: Some("sam".into()), ..Event::default() };
         assert_eq!(event_words(&event, &name), ("SAM started ".into(), Some("ALX-4".into()), String::new()));
         let event = Event { verb: verb::REVIEW.into(), by: "reed".into(), task: Some("ALX-3".into()), fox: Some("reed".into()), ..Event::default() };
-        assert_eq!(event_words(&event, &name).2, " for your review");
+        assert_eq!(event_words(&event, &name), ("REED sent ".into(), Some("ALX-3".into()), " for your review".into()), "a bot's own move names the bot");
+        let event = Event { verb: verb::REVIEW.into(), by: GOD.into(), task: Some("ALX-3".into()), fox: Some("reed".into()), ..Event::default() };
+        assert_eq!(event_words(&event, &name), ("You sent ".into(), Some("ALX-3".into()), " for review".into()), "yours names you, not its bot");
+        let event = Event { detail: Some(loomfox_core::activity::PHONE.into()), ..event };
+        assert_eq!(event_words(&event, &name), ("You moved ".into(), Some("ALX-3".into()), " to Review from your phone".into()));
+        // Not found yours by `activity::resolve` (`Event::shown` takes its `by`): names no one,
+        // not even its bot.
+        let forged = event.shown();
+        assert_eq!(event_words(&forged, &name), (String::new(), Some("ALX-3".into()), " went to review".into()));
+        let forged = Event { verb: verb::STARTED.into(), ..event }.shown();
+        assert_eq!(event_words(&forged, &name), (String::new(), Some("ALX-3".into()), " moved to Doing".into()));
         let event = Event { verb: verb::HIRE_PROPOSED.into(), by: "reed".into(), detail: Some("Rio".into()), ..Event::default() };
         assert_eq!(event_words(&event, &name).0, "REED proposed hiring Rio");
         let event = Event { verb: verb::BUDGET_PAUSED.into(), by: GOD.into(), fox: Some("wren".into()), detail: Some("$60".into()), ..Event::default() };

@@ -380,10 +380,12 @@ pub fn move_task(
             return Err(format!("Approving {id} merges it into {branch}: approve it on your computer, where you can see the change."));
         }
     }
+    // You asked for it, here in this process: the line says so (and from where).
+    let (by, detail) = (loomfox_core::fox::GOD, (caller == Caller::Phone).then_some(loomfox_core::activity::PHONE));
     match seen {
         Some((project_id, _)) if project.id != project_id => Err(format!("{id} changed since you saw it. Look again before you move it.")),
-        Some((_, seen)) => loomfox_core::task::set_status_seen(&project, &task, from, to, seen),
-        None => loomfox_core::task::set_status(&project, &task, to),
+        Some((_, seen)) => loomfox_core::task::set_status_seen(&project, &task, from, to, seen, by, detail),
+        None => loomfox_core::task::set_status_as(&project, &task, to, by, detail),
     }
 }
 

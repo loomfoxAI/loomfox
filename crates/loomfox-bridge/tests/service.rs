@@ -723,6 +723,7 @@ fn the_phone_moves_a_task_only_from_what_it_saw_and_starts_one_through_the_macs_
     let page = service.task(CO, &id).unwrap().task;
     assert_eq!((page.project.as_str(), page.project_id.as_str()), ("Shop front", "shop"));
     assert!(service.start_work(CO, &id, "mira", "Ship it", "Today.", "Shop front").unwrap_err().contains("changed"), "a name is not an id");
+    assert_eq!(page.status, "todo", "a start that got no run going leaves it in To do");
     let now = page.status.clone();
     let shown = loomfox_link::view::ShownTask::from(&page);
     assert_eq!(shown.project_id, "shop");
@@ -745,6 +746,19 @@ fn the_phone_moves_a_task_only_from_what_it_saw_and_starts_one_through_the_macs_
     assert!(service.set_task_status(CO, &id, "review", "someday", &shown).is_err());
     assert_eq!(service.set_task_status(CO, &id, "review", "done", &shown).unwrap().status, "done");
     assert_eq!(service.set_task_status(CO, &id, "done", "todo", &shown).unwrap().status, "todo");
+    // The steps say you moved it, from your phone; a move its bot made names the bot.
+    let bots_move = loomfox_core::task::get(&project, &[], &id).unwrap();
+    loomfox_core::task::set_status_as(&project, &bots_move, loomfox_core::task::TaskStatus::Review, "mira", None).unwrap();
+    let steps: Vec<String> = service.task(CO, &id).unwrap().steps.into_iter().map(|step| step.text).collect();
+    for want in [format!("You moved {id} to Review from your phone"), format!("You moved {id} to Done from your phone"), format!("Mira sent {id} for review")] {
+        assert!(steps.contains(&want), "{want} in {steps:?}");
+    }
+    assert!(!steps.iter().any(|step| step.contains("was started") || step.contains("started on")), "nothing said it started: {steps:?}");
+    // A line a bot appends saying you moved it from your phone isn't kept as yours: no one's.
+    let forged = serde_json::json!({ "ts": "2099-01-01T00:00:00Z", "by": loomfox_core::fox::GOD, "verb": "done", "task": id, "fox": "mira", "detail": "phone" });
+    loomfox_core::fs::append_line(&loomfox_core::activity::file(&f.co), format!("{forged}\n").as_bytes()).unwrap();
+    let steps: Vec<String> = service.task(CO, &id).unwrap().steps.into_iter().map(|step| step.text).collect();
+    assert_eq!(steps[0], format!("{id} moved to Done"), "{steps:?}");
     // A brief with a bidi override isn't started from a phone, whatever it says.
     let hidden = loomfox_core::task::create(&project, &loomfox_core::task::NewTask { title: "Tidy".into(), body: "Do it\u{202E}tsuj".into(), fox: Some("mira".into()), ..Default::default() }).unwrap();
     let hidden_id = hidden.id.clone().unwrap();
