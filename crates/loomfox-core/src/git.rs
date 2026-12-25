@@ -505,26 +505,97 @@ pub fn keeps_credentials_where_they_go(dir: &Path) -> bool {
     })
 }
 
-/// The credential helpers the user's git has outside any repository (system, the installer's
-/// own such as Apple's osxkeychain, global), in order: `git config --get-all credential.helper`
-/// in an empty folder of its own, which no repository's settings reach.
-fn user_remote() -> UserRemote {
-    let first = |key| user_config(key).pop().unwrap_or_default();
-    UserRemote {
-        helpers: user_config("credential.helper"),
-        proxy: first("http.proxy"),
-        ca_info: first("http.sslCAInfo"),
-        ca_path: first("http.sslCAPath"),
-    }
+/// What the user's git has outside any repository (system, the installer's own such as Apple's
+/// osxkeychain, global) for `url`, the destination Loomfox resolved itself: its credential
+/// helpers ([`user_helpers`]), and the `http.` proxy and CA certificates git would use for that
+/// URL (`git config --get-urlmatch`, so `[http "https://github.com"]` counts), read in an empty
+/// folder of its own, which no repository's settings reach.
+fn user_remote(url: &str) -> UserRemote {
+    let first = |key| user_config(&["--get-urlmatch", key, url]).map(|out| out.lines().last().unwrap_or_default().to_string()).unwrap_or_default();
+    UserRemote { helpers: user_helpers(url), proxy: first("http.proxy"), ca_info: first("http.sslCAInfo"), ca_path: first("http.sslCAPath") }
 }
 
-/// Every value of `key` in the user's own settings (system and global), read in an empty folder
-/// outside any repository; the last is the one git uses.
-fn user_config(key: &str) -> Vec<String> {
-    let Ok(neutral) = tempfile::Builder::new().prefix("loomfox-git").tempdir() else { return Vec::new() };
+/// The credential helpers git itself would run for `url` from the user's own settings, in
+/// git's order: every `credential.helper` and every `credential.<pattern>.helper` whose pattern
+/// matches the URL (`gh auth setup-git` writes `[credential "https://github.com"]`), each empty
+/// value clearing the ones before it. Whether a pattern matches is git's to say
+/// (`--get-urlmatch` on a file naming each pattern once); a pattern that isn't a URL
+/// (`credential.github.com.helper`) matches by host, as git's own fallback does.
+fn user_helpers(url: &str) -> Vec<String> {
+    let Some(listing) = user_config(&["--list", "-z"]) else { return Vec::new() };
+    let entries: Vec<(Option<&str>, &str)> = listing
+        .split('\0')
+        .filter_map(|entry| {
+            let (key, value) = entry.split_once('\n')?;
+            let rest = key.strip_prefix("credential.")?;
+            match rest.rsplit_once('.') {
+                Some((pattern, "helper")) => Some((Some(pattern), value)),
+                None if rest == "helper" => Some((None, value)),
+                _ => None,
+            }
+        })
+        .collect();
+    let mut patterns: Vec<&str> = Vec::new();
+    for (pattern, _) in &entries {
+        if let Some(pattern) = pattern
+            && !patterns.contains(pattern)
+        {
+            patterns.push(pattern);
+        }
+    }
+    let matched = matching_patterns(&patterns, url);
+    let mut helpers = Vec::new();
+    for (pattern, value) in entries {
+        if pattern.is_some_and(|pattern| !matched.contains(&pattern)) {
+            continue;
+        }
+        if value.is_empty() {
+            helpers.clear();
+        } else {
+            helpers.push(value.to_string());
+        }
+    }
+    helpers
+}
+
+/// Which of `patterns` (`credential.<pattern>` subsections) git matches against `url`.
+fn matching_patterns<'a>(patterns: &[&'a str], url: &str) -> Vec<&'a str> {
+    if patterns.is_empty() {
+        return Vec::new();
+    }
+    let host = url.split_once("://").map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default());
+    let host = host.map(|host| host.rsplit_once('@').map_or(host, |(_, host)| host));
+    let mut matched: Vec<&str> = patterns
+        .iter()
+        .filter(|pattern| !pattern.contains("://") && !pattern.contains(['/', '@']) && host.is_some_and(|host| host.eq_ignore_ascii_case(pattern)))
+        .copied()
+        .collect();
+    let Ok(file) = tempfile::NamedTempFile::new() else { return matched };
+    let escape = |pattern: &str| pattern.replace('\\', "\\\\").replace('"', "\\\"");
+    let listed: String = patterns.iter().enumerate().map(|(ix, pattern)| format!("[credential \"{}\"]\n\tm{ix} = 1\n", escape(pattern))).collect();
+    if std::fs::write(file.path(), listed).is_err() {
+        return matched;
+    }
+    let Some(found) = user_config(&["-f", &file.path().to_string_lossy(), "--get-urlmatch", "credential", url]) else { return matched };
+    for line in found.lines() {
+        let index = line.strip_prefix("credential.m").and_then(|rest| rest.split(' ').next()).and_then(|ix| ix.parse::<usize>().ok());
+        if let Some(pattern) = index.and_then(|ix| patterns.get(ix))
+            && !matched.contains(pattern)
+        {
+            matched.push(pattern);
+        }
+    }
+    matched
+}
+
+/// `git config <args>` over the user's own settings (system and global), read in an empty
+/// folder outside any repository: its output, None when git fails or nothing is set.
+fn user_config(args: &[&str]) -> Option<String> {
+    let neutral = tempfile::Builder::new().prefix("loomfox-git").tempdir().ok()?;
     let mut command = crate::platform::command("git");
     command
-        .args(["config", "--get-all", key])
+        .arg("config")
+        .args(args)
         .current_dir(neutral.path())
         .env("GIT_CEILING_DIRECTORIES", neutral.path().parent().unwrap_or(neutral.path()))
         .env_remove("GIT_DIR")
@@ -538,9 +609,9 @@ fn user_config(key: &str) -> Vec<String> {
     if let Some(global) = TEST_GLOBAL_CONFIG.with(|global| global.borrow().clone()) {
         command.env("GIT_CONFIG_GLOBAL", global).env("GIT_CONFIG_NOSYSTEM", "1");
     }
-    let Ok(output) = command.output() else { return Vec::new() };
+    let output = command.output().ok()?;
     // Status 1: not set.
-    String::from_utf8_lossy(&output.stdout).lines().filter(|line| !line.is_empty()).map(str::to_string).collect()
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// The subcommand's index and name: the first argument not part of a leading `-c key=value`.
@@ -1139,7 +1210,7 @@ fn push_refspec(dir: &Path, refspec: &str, upstream: bool, lease: Option<&str>) 
         // As before: by name, with no credential helper.
         return by_name(&[]).map(|_| false).map_err(|error| format!("{error}\n{REDIRECTS_CREDENTIALS}"));
     };
-    let helpers = Credentials::User(user_remote());
+    let helpers = Credentials::User(user_remote(&url));
     let mut args = vec!["push"];
     args.extend_from_slice(&fixed);
     args.extend_from_slice(&["--end-of-options", &url, refspec]);
@@ -1920,7 +1991,7 @@ pub fn fetch_branch(repo: &Path, branch: &str, timeout: std::time::Duration) -> 
             Some(repo),
             &["fetch", "--quiet", "--no-tags", "--upload-pack=git-upload-pack", "--end-of-options", url, &refspec],
             Hooks::Off,
-            Some(Credentials::User(user_remote())),
+            Some(Credentials::User(user_remote(url))),
         )?,
         None => command(
             Some(repo),
@@ -2771,7 +2842,7 @@ pub(crate) mod tests {
                 Some(&repo),
                 &["push", "--end-of-options", "https://github.com/kitsune/booking.git", "refs/heads/main:refs/heads/main"],
                 Hooks::User,
-                Some(Credentials::User(user_remote())),
+                Some(Credentials::User(user_remote("https://github.com/kitsune/booking.git"))),
             )
             .unwrap();
             command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
@@ -2798,7 +2869,7 @@ pub(crate) mod tests {
             Some(&repo),
             &["push", "--end-of-options", "https://github.com/kitsune/booking.git", "refs/heads/main:refs/heads/main"],
             Hooks::User,
-            Some(Credentials::User(user_remote())),
+            Some(Credentials::User(user_remote("https://github.com/kitsune/booking.git"))),
         )
         .unwrap();
         assert!(pinned.get_envs().any(|(key, value)| key == "GIT_CONFIG_VALUE_0" && value.is_some_and(|value| value == "http://proxy.corp.example:3128")));
@@ -2882,6 +2953,105 @@ pub(crate) mod tests {
         let args: Vec<String> =
             command(Some(&repo), &["status"], Hooks::Off).unwrap().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         assert!(args.iter().any(|arg| arg == "credential.helper=") && !args.iter().any(|arg| arg.contains("touch")), "{args:?}");
+    }
+
+    #[test]
+    fn the_users_helpers_are_the_ones_git_runs_for_the_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.gitconfig");
+        TEST_GLOBAL_CONFIG.with(|config| *config.borrow_mut() = Some(global.clone()));
+        let github = "https://github.com/kitsune/booking.git";
+        let helpers = |config: &str| {
+            std::fs::write(&global, config).unwrap();
+            user_helpers(github)
+        };
+        // `gh auth setup-git`: the reset, then gh's own, only for github.com.
+        let gh = "[credential \"https://github.com\"]\n\thelper =\n\thelper = !/opt/homebrew/bin/gh auth git-credential\n";
+        assert_eq!(helpers(gh), ["!/opt/homebrew/bin/gh auth git-credential"]);
+        // A helper for every host before it is cleared by the reset; one after it stays.
+        assert_eq!(helpers(&format!("[credential]\n\thelper = osxkeychain\n{gh}")), ["!/opt/homebrew/bin/gh auth git-credential"]);
+        assert_eq!(
+            helpers(&format!("{gh}[credential]\n\thelper = cache\n")),
+            ["!/opt/homebrew/bin/gh auth git-credential", "cache"]
+        );
+        // A global helper plus one for github.com: both, in order.
+        assert_eq!(
+            helpers("[credential]\n\thelper = osxkeychain\n[credential \"https://github.com\"]\n\thelper = store\n"),
+            ["osxkeychain", "store"]
+        );
+        // Another host's never answers for github.com, nor does its reset clear anything.
+        assert_eq!(
+            helpers("[credential]\n\thelper = osxkeychain\n[credential \"https://gitlab.com\"]\n\thelper =\n\thelper = glab\n[credential \"https://*.github.com\"]\n\thelper = enterprise\n"),
+            ["osxkeychain"]
+        );
+        // As git matches them: a path prefix, any case, a bare host; not another path or user.
+        assert_eq!(
+            helpers(concat!(
+                "[credential \"https://github.com/kitsune\"]\n\thelper = owner\n",
+                "[credential \"https://github.com/someone-else\"]\n\thelper = other\n",
+                "[credential \"HTTPS://GitHub.com/\"]\n\thelper = cased\n",
+                "[credential \"github.com\"]\n\thelper = host\n",
+                "[credential \"https://me@github.com\"]\n\thelper = user\n",
+            )),
+            ["owner", "cased", "host"]
+        );
+        // A plain reset clears everything before it, whatever the URL.
+        assert_eq!(helpers(&format!("{gh}[credential]\n\thelper =\n")), Vec::<String>::new());
+        // The proxy and CA certificates git would use for github.com, the URL's own first.
+        std::fs::write(
+            &global,
+            "[http]\n\tproxy = http://all:1\n\tsslCAInfo = /etc/all.pem\n[http \"https://github.com\"]\n\tproxy = http://gh:2\n[http \"https://gitlab.com\"]\n\tsslCAPath = /etc/gitlab\n",
+        )
+        .unwrap();
+        let user = user_remote(github);
+        assert_eq!((user.proxy.as_str(), user.ca_info.as_str(), user.ca_path.as_str()), ("http://gh:2", "/etc/all.pem", ""));
+        // Over SSH no helper is asked for; nothing URL-scoped matches.
+        std::fs::write(&global, gh).unwrap();
+        assert!(user_helpers("git@github.com:kitsune/booking.git").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_push_asks_the_helper_gh_set_up_for_github() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run(&repo, &["init", "-q", "-b", "main"]);
+        run(&repo, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "start"]);
+        run(&repo, &["remote", "add", "origin", "https://github.com/kitsune/booking.git"]);
+        let (gh_marker, other_marker) = (dir.path().join("gh-helper-ran"), dir.path().join("gitlab-helper-ran"));
+        let global = dir.path().join("global.gitconfig");
+        std::fs::write(
+            &global,
+            format!(
+                "[credential \"https://github.com\"]\n\thelper =\n\thelper = \"!touch {}\"\n[credential \"https://gitlab.com\"]\n\thelper = \"!touch {}\"\n",
+                gh_marker.display(),
+                other_marker.display()
+            ),
+        )
+        .unwrap();
+        TEST_GLOBAL_CONFIG.with(|config| *config.borrow_mut() = Some(global.clone()));
+        let url = "https://github.com/kitsune/booking.git";
+        let args: Vec<String> = command_with(
+            Some(&repo),
+            &["push", "--end-of-options", url, "refs/heads/main:refs/heads/main"],
+            Hooks::User,
+            Some(Credentials::User(user_remote(url))),
+        )
+        .unwrap()
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+        // The list is emptied, then exactly gh's helper is given.
+        let helpers: Vec<&str> = args.iter().filter(|arg| arg.starts_with("credential.helper")).map(String::as_str).collect();
+        assert_eq!(helpers, ["credential.helper=".to_string(), format!("credential.helper=!touch {}", gh_marker.display())]);
+        // And git asks it: a push to a server that answers "log in".
+        let (server, _) = asks_for_a_login();
+        TEST_STAND_IN.with(|stand_in| *stand_in.borrow_mut() = Some(format!("{server}/")));
+        untrust(&repo).unwrap();
+        assert!(push_branch(&repo, "main").is_err(), "nothing to log in with");
+        assert!(gh_marker.exists(), "gh's helper for github.com wasn't asked");
+        assert!(!other_marker.exists(), "gitlab.com's helper was asked for github.com");
     }
 
     #[test]
