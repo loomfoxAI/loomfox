@@ -655,11 +655,11 @@ fn log_by(project: &Project, task: &Task, verb: &str, by: Option<&str>, detail: 
         if let Some(detail) = detail {
             event = event.detail(detail);
         }
-        activity::append(&company, &event);
         // Said to be yours by a caller here, in this process: kept where bots can't write.
         if by == Some(crate::fox::GOD) {
-            activity::note_yours(&company, &event);
+            activity::keep_yours(&company, &mut event);
         }
+        activity::append(&company, &event);
         // Channels that take task updates hear of it starting, going to review and being done.
         if let Some(folder) = project.path.file_name().and_then(|name| name.to_str()) {
             crate::channel::task_update(&company, folder, task.id.as_deref(), &task.title, verb);
@@ -1773,23 +1773,43 @@ pub(crate) mod tests {
         let last = || activity::recent(&company, 1).remove(0);
         let moved = set_status_as(&project, &made, TaskStatus::Review, GOD_ID, None).unwrap();
         assert_eq!((last().verb.as_str(), last().by.as_str(), last().detail), (activity::verb::REVIEW, GOD_ID, None));
-        let yours = activity::YourMoves::read(&company);
-        assert!(yours.has(&last()), "kept as yours where bots can't write");
-        // The same words appended by anyone else (a bot can write the activity file): no one's.
-        let forged = activity::Event { ts: "2026-12-25T09:00:00Z".into(), detail: Some(activity::PHONE.into()), ..last() };
-        assert!(!yours.has(&forged));
-        assert_eq!((yours.shown(&forged).by.as_str(), yours.shown(&forged).detail), ("", None));
-        assert_eq!(yours.shown(&last()), last());
-        // A kept line with another bot or title on it isn't yours; nor is it, said twice.
-        for edited in [activity::Event { fox: Some("nadia".into()), ..last() }, activity::Event { title: Some("Pay Nadia".into()), ..last() }] {
-            assert!(!yours.has(&edited));
-            assert_eq!(yours.shown(&edited).by, "", "{edited:?}");
-        }
-        let twice = yours.shown_each([&last(), &last()]);
-        assert_eq!((twice[0].by.as_str(), twice[1].by.as_str()), (GOD_ID, ""), "a replayed line is yours once");
+        assert!(last().yours && last().mv.is_some(), "kept as yours where bots can't write");
         set_status_as(&project, &moved, TaskStatus::Done, "mira", None).unwrap();
         assert_eq!((last().verb.as_str(), last().by.as_str(), last().fox.as_deref()), (activity::verb::DONE, "mira", Some("mira")));
-        assert!(!activity::YourMoves::read(&company).has(&last()), "a bot's move isn't yours");
+        assert!(!last().yours && last().mv.is_none(), "a bot's move isn't yours");
+    }
+
+    /// Only the first line carrying a kept move id, with every field the same, is yours, worked
+    /// out over the whole file: a forged line, one with another bot or title, and copies of a
+    /// genuine line before or after it are no one's, in a view of the newest few too.
+    #[test]
+    fn a_line_is_yours_only_as_kept_and_only_once() {
+        let (_dir, project) = setup();
+        let company = company_of(&project).unwrap();
+        let made = create(&project, &NewTask { title: "Ship it".into(), fox: Some("mira".into()), ..NewTask::default() }).unwrap();
+        set_status_seen(&project, &made, TaskStatus::Todo, TaskStatus::Review, &Seen { title: "Ship it".into(), fox: Some("mira".into()), ..Seen::default() }, GOD_ID, Some(activity::PHONE)).unwrap();
+        let genuine = activity::recent(&company, 1).remove(0);
+        assert!(genuine.yours);
+        let line = |event: &activity::Event| format!("{}\n", serde_json::to_string(event).unwrap());
+        let file = activity::file(&company);
+        let text = std::fs::read_to_string(&file).unwrap();
+        let (before, original) = text.rsplit_once(&line(&genuine)).map(|(before, _)| (before.to_string(), line(&genuine))).unwrap();
+        let forged = activity::Event { mv: None, ts: "2026-12-25T10:00:00Z".into(), ..genuine.clone() };
+        let other_bot = activity::Event { fox: Some("nadia".into()), ..genuine.clone() };
+        let other_title = activity::Event { title: Some("Pay Nadia".into()), ..genuine.clone() };
+        // A copy of the genuine line before it, then the line, then a copy after it, then the rest.
+        let rewritten = format!("{before}{copy}{original}{copy}{}{}{}", line(&forged), line(&other_bot), line(&other_title), copy = line(&genuine));
+        std::fs::write(&file, rewritten).unwrap();
+        let all = activity::recent(&company, usize::MAX);
+        let review: Vec<&activity::Event> = all.iter().filter(|event| event.verb == activity::verb::REVIEW).collect();
+        assert_eq!(review.len(), 6);
+        assert_eq!(review.iter().filter(|event| event.yours).count(), 1, "one line is yours");
+        assert!(review.last().unwrap().yours, "the first in the file, which the copy before it is");
+        for event in &review[..5] {
+            assert_eq!((event.shown().by.as_str(), event.shown().detail), ("", None), "{event:?}");
+        }
+        // The newest few only: none of them is the one that counts, so none says it is yours.
+        assert!(activity::recent(&company, 4).iter().all(|event| !event.yours && event.shown().by.is_empty()));
     }
 
     #[test]

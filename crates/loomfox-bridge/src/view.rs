@@ -355,7 +355,7 @@ pub fn find_task(company: &Company, id: &str) -> Option<(Project, loomfox_core::
 ///
 /// Bots can write those lines, so a status move reads as yours ("You sent OPN-3 for review",
 /// "You moved OPN-3 to Review from your phone") only when Loomfox kept it as yours where bots
-/// can't write ([`loomfox_core::activity::YourMoves`]); one that only says so names no one.
+/// can't write ([`loomfox_core::activity::resolve`]); one that only says so names no one.
 /// Other lines by you, by no one or about no bot read without a name ("OPN-3 was made"). Decided approvals aren't steps either: their status is in the company
 /// folder too. A bot's own words ride in `words`, apart.
 pub fn task_steps(company: &Company, id: &str, limit: usize) -> Vec<Step> {
@@ -363,11 +363,10 @@ pub fn task_steps(company: &Company, id: &str, limit: usize) -> Vec<Step> {
         None | Some("") | Some(GOD) => None,
         Some(bot) => Some(names(company, &[bot.to_string()]).remove(0)),
     };
-    let yours = loomfox_core::activity::YourMoves::read(&company.path);
-    let events: Vec<_> = loomfox_core::activity::recent(&company.path, usize::MAX).into_iter().filter(|event| event.task.as_deref() == Some(id)).collect();
-    let mut steps: Vec<Step> = yours
-        .shown_each(&events)
+    let mut steps: Vec<Step> = loomfox_core::activity::recent(&company.path, usize::MAX)
         .into_iter()
+        .filter(|event| event.task.as_deref() == Some(id))
+        .map(|event| event.shown())
         .filter_map(|event| {
             let by = named(Some(&event.by));
             // A line with no one's name on it (or one only saying it is yours) names no bot.

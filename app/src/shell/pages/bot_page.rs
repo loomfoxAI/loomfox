@@ -2785,6 +2785,7 @@ mod tests {
             title: None,
             fox: Some(fox.into()),
             detail: None,
+            ..activity::Event::default()
         }
     }
 

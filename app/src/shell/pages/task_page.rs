@@ -2823,11 +2823,13 @@ impl Shell {
         let name_of = |id: &str| if id == GOD { t!("common.you").into_owned() } else { company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string()) };
         let filter = self.tp.history;
         // (when, who, what): who is a bot id or GOD, for the face beside the line.
-        // A move that only says it is yours (or says it again) names no one
-        // ([`loomfox_core::activity::YourMoves`]).
-        let shown = company.home.yours.shown_each(company.home.activity.iter().filter(|event| !id.is_empty() && event.task.as_deref() == Some(id.as_str())));
-        let mut history: Vec<(u64, Option<String>, String)> = shown
-            .into_iter()
+        // A move that only says it is yours names no one ([`loomfox_core::activity::Event::shown`]).
+        let mut history: Vec<(u64, Option<String>, String)> = company
+            .home
+            .activity
+            .iter()
+            .filter(|event| !id.is_empty() && event.task.as_deref() == Some(id.as_str()))
+            .map(|event| event.shown())
             .filter(|_| filter != 2)
             .filter_map(|event| {
                 let when = loomfox_core::time::parse_rfc3339(&event.ts)?;

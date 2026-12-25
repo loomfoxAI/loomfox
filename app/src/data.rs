@@ -132,8 +132,6 @@ pub struct HomeView {
     pub activity: Vec<loomfox_core::activity::Event>,
     /// More of them, for the top bar's notifications (newest first).
     pub feed: Vec<loomfox_core::activity::Event>,
-    /// Your own status moves, kept where bots can't write: only these lines may say "You".
-    pub yours: loomfox_core::activity::YourMoves,
     /// The id the next task gets (`ALX-9`).
     pub next_id: String,
     /// Mail to you not yet read, oldest first, and the latest read, newest first.
@@ -1383,7 +1381,6 @@ fn home(
         goals: loomfox_core::goal::list(company),
         activity: feed.iter().take(20).cloned().collect(),
         feed,
-        yours: loomfox_core::activity::YourMoves::read(company),
         next_id: task::peek_id(company),
         month,
         mail: loomfox_core::mail::waiting(company, &loomfox_core::mail::Mailbox::God),

@@ -2362,9 +2362,11 @@ notice (`dx self-update` would break the match).
     process: the status picker, Start, the phone's `set_task_status`) names you: "You sent
     OPN-5 for review", "You started Mira on OPN-5", and with `detail` `phone` "You moved OPN-5
     to Review from your phone". A bot's own move names the bot. Bots can write that file too,
-    so the same move is also kept in the app's own state folder (`your-moves/`, under
-    `LOOMFOX_STATE_DIR`: `activity::YourMoves`, the whole line), and a line reads as yours
-    only when it is there, every field the same, once per time it was kept. One that only says it is yours names no one ("OPN-5 went to review"), on the Mac and
+    so the same move gets a random move id (`mv`) and is kept, whole, in the app's own state
+    folder (`your-moves/`, under `LOOMFOX_STATE_DIR`). `activity::recent` works out once, over
+    the whole file in its order, which lines are yours (`activity::resolve`: the first line
+    with a kept id and every field the same), and every view shows events as that left them
+    (`Event::shown`). One that only says it is yours names no one ("OPN-5 went to review"), on the Mac and
     on the phone. Nothing decides anything on a line's `by`. Left out: Reconnect (Loomfox can't tell that a connector's
     sign-in ran out) and the connectors count in Waiting on you. Needs you lists an approval as
     the board does: its kind's chip (Approve, Hire, Budget; a decision has none), what it is

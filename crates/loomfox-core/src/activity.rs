@@ -69,93 +69,74 @@ pub mod verb {
 }
 
 /// The `detail` of a status line you made from your phone. Bots can write this file too, so a
-/// line saying it is yours counts only when [`YourMoves`] has it.
+/// line saying it is yours counts only when [`resolve`] finds it kept as yours.
 pub const PHONE: &str = "phone";
 
 /// The verbs of a task's status moves.
 const STATUS: [&str; 5] = [verb::STARTED, verb::REVIEW, verb::DONE, verb::TODO, verb::DISCARDED];
 
-/// Your own status moves, as Loomfox wrote them in-process when you made them (the status
-/// picker, Start, the phone): kept in the app's own state folder (`LOOMFOX_STATE_DIR`), never
-/// a folder a bot works in, so a line a bot appends to `activity.jsonl` can't pass for yours.
-/// A kept move is the whole line, every field of it, and counts once: a line changed in any
-/// field, or the same line written again, isn't yours.
-#[derive(Clone, Debug, Default)]
-pub struct YourMoves(std::collections::HashMap<String, usize>);
-
-/// The whole of `event`, as one key.
-fn whole(event: &Event) -> String {
-    serde_json::to_string(event).unwrap_or_default()
-}
-
-impl YourMoves {
-    pub fn read(company: &Path) -> Self {
-        let text = yours_file(company).and_then(|file| crate::read_regular(&file)).unwrap_or_default();
-        let mut kept = std::collections::HashMap::new();
-        for event in text.lines().filter_map(|line| serde_json::from_str::<Event>(line).ok()) {
-            *kept.entry(whole(&event)).or_insert(0) += 1;
-        }
-        Self(kept)
-    }
-
-    /// Whether `event` is a status move you made, as Loomfox wrote it.
-    pub fn has(&self, event: &Event) -> bool {
-        event.by == crate::fox::GOD && self.0.get(&whole(event)).is_some_and(|count| *count > 0)
-    }
-
-    /// `event` as it may be shown alone ([`YourMoves::shown_each`]).
-    pub fn shown(&self, event: &Event) -> Event {
-        self.shown_each([event]).remove(0)
-    }
-
-    /// `events` as they may be shown together: a status move that says it is yours but isn't
-    /// kept (or is kept fewer times than it is shown) is made no one's (`by` empty, no phone),
-    /// since a bot may have written it.
-    pub fn shown_each<'a>(&self, events: impl IntoIterator<Item = &'a Event>) -> Vec<Event> {
-        let mut left = self.0.clone();
-        events
-            .into_iter()
-            .map(|event| {
-                let mut shown = event.clone();
-                if event.by == crate::fox::GOD && STATUS.contains(&event.verb.as_str()) {
-                    match left.get_mut(&whole(event)).filter(|count| **count > 0) {
-                        Some(count) => *count -= 1,
-                        None => {
-                            shown.by = String::new();
-                            if shown.detail.as_deref() == Some(PHONE) {
-                                shown.detail = None;
-                            }
-                        },
-                    }
-                }
-                shown
-            })
-            .collect()
-    }
-}
-
-/// Where [`YourMoves`] for `company` are kept: one file per company folder.
+/// Where your own status moves are kept, as Loomfox wrote them in-process when you made them
+/// (the status picker, Start, the phone): the app's own state folder (`LOOMFOX_STATE_DIR`),
+/// never a folder a bot works in. Each is its whole line, with its own random `mv` id.
 fn yours_file(company: &Path) -> Option<PathBuf> {
     // FNV-1a: stable across runs, unlike the std hasher.
     let hash = company.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
     Some(crate::git::state_file("your-moves")?.join(format!("{hash:016x}.jsonl")))
 }
 
-/// Keeps `event`, a status move of yours written in this process, in [`YourMoves`]. Best effort,
-/// as the line itself is.
-pub(crate) fn note_yours(company: &Path, event: &Event) {
+/// A fresh move id: random, so a bot can't guess the next one.
+fn move_id() -> Option<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Gives `event`, a status move of yours written in this process, a move id and keeps it where
+/// bots can't write, before it goes into `activity.jsonl`. Best effort, as the line itself is:
+/// a move that can't be kept is written without an id, and reads as no one's.
+pub(crate) fn keep_yours(company: &Path, event: &mut Event) {
     if event.by != crate::fox::GOD || !STATUS.contains(&event.verb.as_str()) {
         return;
     }
-    let Some(file) = yours_file(company) else { return };
-    let Ok(mut line) = serde_json::to_string(event) else { return };
-    line.push('\n');
-    if let Some(dir) = file.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    let (Some(file), Some(id)) = (yours_file(company), move_id()) else { return };
+    event.mv = Some(id);
+    let kept = serde_json::to_string(event).ok().and_then(|mut line| {
+        line.push('\n');
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        crate::fs::append_line(&file, line.as_bytes()).ok()
+    });
+    if kept.is_none() {
+        event.mv = None;
     }
-    let _ = crate::fs::append_line(&file, line.as_bytes());
 }
 
+/// Works out once, over `events` in file order (the whole of `activity.jsonl`), which status
+/// lines are yours: a line by GOD counts only when it carries a move id kept as yours with
+/// every field the same, and only the first such line of each id. Every view shows events as
+/// this left them ([`Event::shown`]) and never decides it again.
+pub fn resolve(company: &Path, events: &mut [Event]) {
+    let text = yours_file(company).and_then(|file| crate::read_regular(&file)).unwrap_or_default();
+    let mut kept: std::collections::HashMap<String, Event> = std::collections::HashMap::new();
+    for event in text.lines().filter_map(|line| serde_json::from_str::<Event>(line).ok()) {
+        if let Some(id) = event.mv.clone() {
+            kept.entry(id).or_insert(event);
+        }
+    }
+    for event in events.iter_mut() {
+        event.yours = false;
+        if event.by != crate::fox::GOD || !STATUS.contains(&event.verb.as_str()) {
+            continue;
+        }
+        if let Some(id) = &event.mv
+            && kept.get(id).is_some_and(|mine| mine == event)
+        {
+            kept.remove(id.as_str());
+            event.yours = true;
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
@@ -173,6 +154,12 @@ pub struct Event {
     /// A few more words: a percentage, a month.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// A status move of yours: its id, as kept where bots can't write ([`keep_yours`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mv: Option<String>,
+    /// Set by [`resolve`] only, never read from the file: the line is a status move of yours.
+    #[serde(skip)]
+    pub yours: bool,
 }
 
 impl Event {
@@ -194,6 +181,19 @@ impl Event {
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
         self
+    }
+
+    /// This event as a view shows it: a status move that says it is yours but that [`resolve`]
+    /// didn't find yours is no one's (`by` empty, no phone), since a bot may have written it.
+    pub fn shown(&self) -> Event {
+        let mut shown = self.clone();
+        if self.by == crate::fox::GOD && STATUS.contains(&self.verb.as_str()) && !self.yours {
+            shown.by = String::new();
+            if shown.detail.as_deref() == Some(PHONE) {
+                shown.detail = None;
+            }
+        }
+        shown
     }
 }
 
@@ -220,7 +220,10 @@ pub fn append(company: &Path, event: &Event) {
 /// The latest `limit` events, newest first. Lines that don't parse are skipped.
 pub fn recent(company: &Path, limit: usize) -> Vec<Event> {
     let text = crate::read_regular(&file(company)).unwrap_or_default();
-    text.lines().rev().filter_map(|line| serde_json::from_str(line).ok()).take(limit).collect()
+    // Which lines are yours is worked out over the whole file, in its order, before any is left out.
+    let mut events: Vec<Event> = text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    resolve(company, &mut events);
+    events.into_iter().rev().take(limit).collect()
 }
 
 /// Whether an event with `verb` about `fox` was written at or after `since` (RFC 3339).
