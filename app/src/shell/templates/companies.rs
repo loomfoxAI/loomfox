@@ -1216,8 +1216,9 @@ impl Shell {
                 (t!("co.setup").into_owned(), None, t!("notify.setup_failed", task = failed.task).into_owned(), line, t!("needs.open_tab").into())
             },
             Need::Terminal(moves) => {
-                let (title, line, action) = crate::shell::pages::needs_you::terminal_words(moves, now);
-                (t!("common.you").into_owned(), None, title, line, action.into())
+                // Open only: the moves are answered on Needs you's detail, where each is shown in full.
+                let (title, line, _) = crate::shell::pages::needs_you::terminal_words(moves, now);
+                (t!("common.you").into_owned(), None, title, line, t!("needs.open").into())
             },
             Need::Cloud(alert) => {
                 let (who, title, line) = self.cloud_need_words(*alert);
@@ -1272,8 +1273,9 @@ impl Shell {
             Need::Setup(failed) => (Page::Home, NeedAction::OpenTab(failed.path.clone(), failed.pane, failed.ix)),
             // Its row opens the computer's page in Settings (see `open_need`).
             Need::Cloud(alert) => (Page::Home, NeedAction::Cloud(*alert)),
-            // Answered on Needs you only: the item carries the very lines it shows.
-            Need::Terminal(moves) => (Page::Inbox, NeedAction::ConfirmTerminal(moves.to_vec())),
+            // Only opens Needs you: Home, toasts and banners can't answer it. Yes and Not me are
+            // built in `needs_you::terminal_row` alone.
+            Need::Terminal(_) => (Page::Inbox, NeedAction::OpenTerminal),
             Need::Budget(fox) if fox.budget.is_some_and(|budget| budget.on_limit == loomfox_core::usage::OnLimit::Ask) => {
                 (Page::Worker(fox.id.clone()), NeedAction::Allow(fox.id.clone()))
             },
@@ -1355,7 +1357,8 @@ impl Shell {
             | NeedAction::Reply(_)
             | NeedAction::Read(_)
             | NeedAction::Settle(_)
-            | NeedAction::OpenTab(..) => self.need_action(act, window, cx),
+            | NeedAction::OpenTab(..)
+            | NeedAction::OpenTerminal => self.need_action(act, window, cx),
             NeedAction::Cloud(_) => self.open_cloud_details(window, cx),
             _ => {
                 if matches!(open, Page::Worker(_)) {
@@ -1471,6 +1474,7 @@ impl Shell {
             },
             NeedAction::MarkDone(run) => self.mark_run_done(&run, cx),
             NeedAction::Cloud(alert) => self.cloud_need_action(alert, cx),
+            NeedAction::OpenTerminal => self.ny_open_terminal(cx),
             NeedAction::ConfirmTerminal(moves) => self.answer_terminal(&moves, true, cx),
             NeedAction::DeclineTerminal(moves) => self.answer_terminal(&moves, false, cx),
             NeedAction::ReadFirst(n) => {
@@ -2306,7 +2310,9 @@ pub(in crate::shell) enum NeedAction {
     ReadFirst(u32),
     /// Raise the Cloud computer's cap, or update the card.
     Cloud(loomfox_core::cloud_computer::Alert),
-    /// "Yes, it was me" on moves from the command line, as Needs you showed them: each is kept
+    /// Open the moves from the command line on Needs you, selected. Answers nothing.
+    OpenTerminal,
+    /// "Yes, it was me" on moves from the command line, as Needs you's detail showed them: each is kept
     /// as yours only while its line still reads exactly so ([`activity::confirm_terminal`]).
     ConfirmTerminal(Vec<activity::Event>),
     /// "Not me": they stay no one's and stop asking.

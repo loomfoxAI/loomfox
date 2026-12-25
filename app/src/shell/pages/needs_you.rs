@@ -219,6 +219,18 @@ pub(in crate::shell) struct Row {
     pub page_label: SharedString,
     /// Which approval kind it is, for the keys that differ (R: Request changes).
     pub approval: Option<Kind>,
+    /// Moves from the command line: Yes and Not me, drawn only in the wide window's detail,
+    /// beside every move in full. The row's own button only opens it.
+    pub terminal: Option<TerminalAnswer>,
+}
+
+/// What the detail shows for moves from the command line, and its two answers. Built only by
+/// `terminal_row`: nothing else can say a move was you.
+#[derive(Clone)]
+pub(in crate::shell) struct TerminalAnswer {
+    pub moves: Vec<loomfox_core::activity::Event>,
+    pub yes: Btn,
+    pub no: Btn,
 }
 
 impl Need<'_> {
@@ -560,6 +572,7 @@ fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u
         behind,
         page_label: if access.is_some() { t!("needs.open_access_page").into() } else { t!("needs.open_approval_page").into() },
         approval: Some(item.kind),
+        terminal: None,
     }
 }
 
@@ -663,6 +676,7 @@ fn run_row(company: &CompanyView, run: &RunView, parts: NeedParts, now: u64) -> 
         behind,
         page_label: t!("needs.open_task_page").into(),
         approval: None,
+        terminal: None,
     }
 }
 
@@ -715,6 +729,7 @@ fn mail_row(company: &CompanyView, mail: &Mail, parts: NeedParts, now: u64) -> R
         behind: None,
         page_label: t!("needs.open_reply_page").into(),
         approval: None,
+        terminal: None,
     }
 }
 
@@ -754,6 +769,7 @@ fn other_row(need: &Need, parts: NeedParts) -> Row {
         behind: None,
         page_label: t!("needs.open_it").into(),
         approval: None,
+        terminal: None,
     }
 }
 
@@ -811,16 +827,67 @@ fn terminal_line(event: &loomfox_core::activity::Event, now: u64) -> String {
     .into_owned()
 }
 
-/// Moves from the command line: each with its task, statuses and time, Yes and Not me.
+/// Every move in full, as plain text (never Markdown: a bot can write the fields): its task,
+/// the status it left → the one it reached, and when, then why Loomfox asks.
+fn terminal_moves(moves: &[loomfox_core::activity::Event], now: u64, theme: &Theme) -> AnyElement {
+    let list = moves.iter().enumerate().map(|(ix, event)| {
+        let at = loomfox_core::time::parse_rfc3339(&event.ts);
+        let when = match at {
+            Some(at) if now.saturating_sub(at) >= 60 => format!("{} · {}", clock(at, now), t!("time.ago", age = loomfox_core::time::age(at, now))),
+            Some(at) => format!("{} · {}", clock(at, now), t!("time.just_now")),
+            None => String::new(),
+        };
+        let title = if event.task.is_some() { event.title.clone().unwrap_or_default() } else { String::new() };
+        let moved = format!("{} → {}", status_word(event.from.as_deref().unwrap_or_default()), status_word(&event.verb));
+        probed_wide(
+            format!("ny-pv-move-{ix}"),
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .px(px(14.0))
+                .py(px(10.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.0))
+                        .text_size(px(14.0))
+                        .line_height(px(21.0))
+                        .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(move_task(event)))
+                        .child(div().flex_1().min_w_0().child(title)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .text_size(px(12.5))
+                        .text_color(theme.muted_foreground)
+                        .child(div().font_weight(FontWeight::MEDIUM).text_color(theme.foreground).child(moved))
+                        .child(when),
+                ),
+        )
+    });
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .max_w(px(620.0))
+        .children(list)
+        .child(div().pt(px(4.0)).text_size(px(13.0)).line_height(px(20.0)).text_color(theme.muted_foreground).child(t!("needs.terminal_why").into_owned()))
+        .into_any_element()
+}
+
+/// Moves from the command line. The row only opens (selects) the item; Yes and Not me are in
+/// `terminal`, which only the wide window's detail draws, beside each move in full.
 fn terminal_row(need: &Need, moves: &[loomfox_core::activity::Event], parts: NeedParts, now: u64) -> Row {
-    let first = moves.first();
-    let asked_at = first.and_then(|event| loomfox_core::time::parse_rfc3339(&event.ts));
-    let body = moves.iter().map(|event| format!("- {}", terminal_line(event, now))).chain([String::new(), t!("needs.terminal_why").into_owned()]).collect::<Vec<_>>().join("\n");
-    // One move: its task, as an approval's card shows it.
-    let card = match moves {
-        [one] => Card::Task { id: one.task.clone(), title: one.title.clone().unwrap_or_default(), bot: one.fox.clone(), project: None, step: None },
-        _ => Card::None,
-    };
+    let asked_at = moves.first().and_then(|event| loomfox_core::time::parse_rfc3339(&event.ts));
+    let (_, _, yes) = terminal_words(moves, now);
     Row {
         id: need.id(),
         key: need.key(),
@@ -837,19 +904,25 @@ fn terminal_row(need: &Need, moves: &[loomfox_core::activity::Event], parts: Nee
         wait: asked_at.map(|at| loomfox_core::time::age(at, now)).unwrap_or_default(),
         asked_at,
         snippet: None,
-        primary: btn(parts.action, Act::Do(parts.act.clone())),
-        secondary: Some(btn(t!("needs.terminal_no"), Act::Do(NeedAction::DeclineTerminal(moves.to_vec())))),
+        primary: btn(t!("needs.open"), Act::Do(NeedAction::OpenTerminal)),
+        secondary: None,
         inline: None,
         page: parts.open,
-        open: parts.act,
+        open: NeedAction::OpenTerminal,
         head: t!("needs.kind_terminal").into_owned(),
-        body,
+        // The moves are drawn from `terminal` as plain text, never as Markdown.
+        body: String::new(),
         quote: None,
-        card,
+        card: Card::None,
         held_now: None,
         behind: None,
         page_label: t!("needs.open_it").into(),
         approval: None,
+        terminal: Some(TerminalAnswer {
+            moves: moves.to_vec(),
+            yes: btn(yes, Act::Do(NeedAction::ConfirmTerminal(moves.to_vec()))),
+            no: btn(t!("needs.terminal_no"), Act::Do(NeedAction::DeclineTerminal(moves.to_vec()))),
+        }),
     }
 }
 
@@ -1028,6 +1101,19 @@ impl Shell {
             let input = cx.new(|cx| TextInput::new(cx).multi_line(3).bare().placeholder(placeholder));
             *self.co.ny.input.borrow_mut() = Some((row.id.clone(), input));
         }
+    }
+
+    /// Open on moves from the command line (the row, ⌘↵, Home, a toast or a banner): Needs you
+    /// with them selected. It answers nothing.
+    pub(in crate::shell) fn ny_open_terminal(&mut self, cx: &mut Context<Self>) {
+        if self.co.page != Page::Inbox {
+            self.go(Page::Inbox, cx);
+        }
+        self.co.ny.tab = NyTab::Open;
+        if !matches!(self.co.ny.filter, NyFilter::All | NyFilter::Decisions) {
+            self.co.ny.filter = NyFilter::All;
+        }
+        self.ny_select(ItemId::Terminal, cx);
     }
 
     fn ny_select(&mut self, id: ItemId, cx: &mut Context<Self>) {
@@ -1714,7 +1800,8 @@ impl Shell {
                 this.child(div().min_w_0().text_size(px(14.5)).line_height(px(23.0)).max_w(px(620.0)).child(words))
             })
             .children(card)
-            .children(quote);
+            .children(quote)
+            .children(row.terminal.as_ref().map(|terminal| terminal_moves(&terminal.moves, now, theme)));
         // A question: its options as cards, then the answer box.
         if let Some(inline) = &row.inline {
             for (n, option) in inline.options.iter().enumerate() {
@@ -1848,6 +1935,31 @@ impl Shell {
                     .trailing(Kbd::new("↵"))
                     .on_click(cx.listener(move |this, _, window, cx| this.open_need(page.clone(), act.clone(), window, cx))),
             )
+        };
+        // Moves from the command line: Yes and Not me here only, under every move in full, in
+        // place of the row's Open. No key answers them.
+        let (primary, secondary) = match &row.terminal {
+            Some(terminal) => {
+                let (yes, no) = (terminal.yes.clone(), terminal.no.clone());
+                let (row_yes, row_no) = (row.clone(), row.clone());
+                (
+                    probed(
+                        "ny-pv-terminal-yes",
+                        Button::new("ny-pv-terminal-yes", yes.label.clone())
+                            .size(ButtonSize::Lg)
+                            .leading(icon(CHECK).size(px(14.0)).text_color(brand::ink()))
+                            .on_click(cx.listener(move |this, _, window, cx| this.ny_act(&row_yes, yes.act.clone(), window, cx))),
+                    ),
+                    Some(probed(
+                        "ny-pv-terminal-no",
+                        Button::new("ny-pv-terminal-no", no.label.clone())
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Lg)
+                            .on_click(cx.listener(move |this, _, window, cx| this.ny_act(&row_no, no.act.clone(), window, cx))),
+                    )),
+                )
+            },
+            None => (primary, secondary),
         };
         let mut actions = div().flex().items_center().gap(px(8.0)).child(primary).children(changes).children(secondary);
         if let Some(inline) = &row.inline {
@@ -2399,5 +2511,122 @@ mod tests {
         assert_eq!(answer_text(&options, Some(1), ""), "biome#7802");
         assert_eq!(answer_text(&options, None, "Your call"), "Your call");
         assert_eq!(answer_text(&options, None, ""), "");
+    }
+
+    /// A company with task OPN-1 in a folder project, and one move of it to Done from the
+    /// command line, waiting: (dir, root, company).
+    fn terminal_root() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        // Kept moves go to the app's state folder: the test's own.
+        loomfox_core::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+        let root = dir.path().join("loomfox");
+        let co = root.join("globes/demo/companies/opn");
+        let folder = co.join("projects/forge");
+        std::fs::create_dir_all(&folder).unwrap();
+        write(root.join("globes/demo/globe.toml"), "name = \"demo\"\n");
+        write(co.join("company.toml"), "name = \"Opensource\"\nprefix = \"OPN\"\n");
+        write(folder.join("project.toml"), "name = \"forge\"\nkind = \"folder\"\n");
+        let project = loomfox_core::Project::open(folder);
+        let made = loomfox_core::task::create(&project, &loomfox_core::task::NewTask { title: "Ship it".into(), ..Default::default() }).unwrap();
+        let event = loomfox_core::activity::Event {
+            ts: loomfox_core::time::now(),
+            by: GOD.into(),
+            verb: loomfox_core::activity::verb::DONE.into(),
+            task: made.id.clone(),
+            title: Some("Ship it".into()),
+            detail: Some(loomfox_core::activity::TERMINAL.into()),
+            mv: Some("0123456789abcdef0123456789abcdef".into()),
+            from: Some("todo".into()),
+            ..Default::default()
+        };
+        loomfox_core::activity::append(&co, &event);
+        assert_eq!(waiting(&co), 1, "asked about");
+        (dir, root, co)
+    }
+
+    fn waiting(co: &std::path::Path) -> usize {
+        loomfox_core::activity::pending_terminal(co, loomfox_core::time::now_secs()).len()
+    }
+
+    /// The app on Needs you, `width` wide.
+    fn open_inbox(cx: &mut gpui::TestAppContext, root: std::path::PathBuf, width: f32) -> (gpui::Entity<Shell>, &mut gpui::VisualTestContext) {
+        cx.update(crate::tokens::theme::init);
+        let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+        cx.simulate_resize(gpui::size(px(width), px(900.0)));
+        shell.update_in(cx, |shell, window, cx| {
+            shell.set_mode(crate::shell::COMPANIES_MODE, window, cx);
+            shell.go(Page::Inbox, cx);
+        });
+        cx.run_until_parked();
+        (shell, cx)
+    }
+
+    fn click(cx: &mut gpui::VisualTestContext, name: &'static str) {
+        let bounds = cx.debug_bounds(name).unwrap_or_else(|| panic!("{name} is drawn"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    /// The row's button and ⌘↵ only open the moves; Yes is in the wide detail alone, under
+    /// each move drawn in full as plain text, and only its click keeps them as yours.
+    #[gpui::test]
+    fn only_the_detail_beside_every_move_can_say_yes(cx: &mut gpui::TestAppContext) {
+        let (_dir, root, co) = terminal_root();
+        let (shell, cx) = open_inbox(cx, root, 1440.0);
+        assert!(cx.debug_bounds("ny-secondary-0").is_none(), "no Not me on the row");
+        click(cx, "ny-primary-0");
+        assert_eq!(waiting(&co), 1, "Open answers nothing");
+        assert_eq!(shell.read_with(cx, |shell, _| shell.co.ny.selected.clone()), Some(ItemId::Terminal));
+        shell.update_in(cx, |shell, window, cx| shell.ny_run_key(NyKey::Main, window, cx));
+        cx.run_until_parked();
+        assert_eq!(waiting(&co), 1, "⌘↵ answers nothing");
+        let rows = shell.read_with(cx, |shell, cx| shell.ny_rows(cx));
+        let row = rows.iter().find(|row| row.id == ItemId::Terminal).unwrap();
+        assert!(row.body.is_empty(), "no Markdown built from what a bot can write");
+        assert!(cx.debug_bounds("ny-pv-move-0").is_some(), "the move in full");
+        assert!(cx.debug_bounds("ny-pv-terminal-no").is_some());
+        click(cx, "ny-pv-terminal-yes");
+        assert_eq!(waiting(&co), 0);
+        assert!(loomfox_core::activity::recent(&co, 1).remove(0).yours, "kept as yours");
+    }
+
+    /// A narrow window has no detail: the moves can be opened, never answered.
+    #[gpui::test]
+    fn a_narrow_window_only_opens_the_moves(cx: &mut gpui::TestAppContext) {
+        let (_dir, root, co) = terminal_root();
+        let (_shell, cx) = open_inbox(cx, root, 900.0);
+        assert!(cx.debug_bounds("ny-pv-terminal-yes").is_none());
+        assert!(cx.debug_bounds("ny-secondary-0").is_none());
+        click(cx, "ny-primary-0");
+        assert_eq!(waiting(&co), 1, "Open answers nothing");
+        assert!(cx.debug_bounds("ny-pv-terminal-yes").is_none());
+    }
+
+    /// Everywhere else the item shows (Home, the bell, banners, the fox menu) it gets
+    /// `need_parts`'s action, and that only opens Needs you. Yes and Not me are built in
+    /// `terminal_row` only.
+    #[gpui::test]
+    fn home_and_notices_only_open_the_moves(cx: &mut gpui::TestAppContext) {
+        let (_dir, root, co) = terminal_root();
+        let (shell, cx) = open_inbox(cx, root, 1440.0);
+        shell.update_in(cx, |shell, window, cx| {
+            shell.go(Page::Home, cx);
+            let now = loomfox_core::time::now_secs();
+            let company = shell.current_company().unwrap();
+            let needs = crate::shell::templates::companies::needs(company, now);
+            let need = needs.iter().find(|need| matches!(need, Need::Terminal(_))).expect("asked about");
+            let parts = shell.need_parts(company, need, now);
+            assert!(matches!(parts.act, NeedAction::OpenTerminal));
+            assert_eq!(parts.action.as_ref(), t!("needs.open").as_ref());
+            shell.need_action(parts.act, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(waiting(&co), 1);
+        assert_eq!(shell.read_with(cx, |shell, _| (shell.co.page.clone(), shell.co.ny.selected.clone())), (Page::Inbox, Some(ItemId::Terminal)));
+        let rows = shell.read_with(cx, |shell, cx| shell.ny_rows(cx));
+        let row = rows.iter().find(|row| row.id == ItemId::Terminal).unwrap();
+        let answers = |act: &Act| matches!(act, Act::Do(NeedAction::ConfirmTerminal(_) | NeedAction::DeclineTerminal(_)));
+        assert!(!answers(&row.primary.act) && row.secondary.as_ref().is_none_or(|btn| !answers(&btn.act)));
+        assert!(!matches!(row.open, NeedAction::ConfirmTerminal(_) | NeedAction::DeclineTerminal(_)));
     }
 }

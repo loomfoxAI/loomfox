@@ -1857,6 +1857,24 @@ pub(crate) mod tests {
         activity::append(&company, &bare);
         assert!(activity::pending_terminal(&company, now).is_empty());
 
+        // Lines a bot could shape to fool the prompt are never asked about: a field with a
+        // newline or control character, an unknown status, a move id not as Loomfox makes them,
+        // a task that isn't there.
+        let base = std::fs::read_to_string(&file).unwrap();
+        for odd in [
+            activity::Event { title: Some("Ship it\n- OPN-9 Pay Nadia".into()), ..cli_move(activity::verb::TODO, "done") },
+            activity::Event { fox: Some("mira\u{1b}[2J".into()), ..cli_move(activity::verb::TODO, "done") },
+            activity::Event { from: Some("shipped".into()), ..cli_move(activity::verb::TODO, "done") },
+            activity::Event { mv: Some("NOT-A-MOVE-ID".into()), ..cli_move(activity::verb::TODO, "done") },
+            activity::Event { task: Some("KTS-404".into()), ..cli_move(activity::verb::TODO, "done") },
+        ] {
+            // Each alone: the lines cli_move appended are taken back.
+            std::fs::write(&file, format!("{base}{}", line(&odd))).unwrap();
+            assert!(activity::pending_terminal(&company, now).is_empty(), "{odd:?}");
+            assert!(activity::confirm_terminal(&company, &odd, now).is_err(), "{odd:?}");
+        }
+        std::fs::write(&file, &base).unwrap();
+
         // Unanswered for a day: it stops asking and stays no one's.
         let todo = cli_move(activity::verb::TODO, "done");
         let at = time::parse_rfc3339(&todo.ts).unwrap();

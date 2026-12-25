@@ -2372,9 +2372,14 @@ notice (`dx self-update` would break the match).
     bots run the same command as the same user: `task::log_by` gives its line a fresh move id,
     the status it left (`from`) and the `terminal` detail, and keeps nothing. It reads as no
     one's until you answer on Needs you, where one item lists the moves of the last day
-    (`activity::pending_terminal`: a move id on one line only, neither kept nor declined):
-    "OPN-5 moved to Done from Terminal. Was this you?" with Yes, it was me (Yes, these were me
-    for several) and Not me. Only that click answers, never a toast, a banner or the phone:
+    (`activity::pending_terminal`: a move id on one line only, neither kept nor declined, every
+    field one plain line, a real status left, an id as Loomfox makes them and a task the
+    company has): "OPN-5 moved to Done from Terminal. Was this you?". Its row, ⌘↵, Home, the
+    bell, banners and the fox menu only open it (`NeedAction::OpenTerminal`). Yes, it was me
+    (Yes, these were me for several) and Not me are built in `needs_you::terminal_row` alone
+    and drawn only in the wide window's detail, under each move in full (task, from → to,
+    time) as plain text, never Markdown; a narrow window can open it but not answer. Only
+    that click answers, never a toast, a banner or the phone:
     `activity::confirm_terminal` checks, at the click, that the line it showed is still in the
     file exactly so and still waits, then keeps it in `your-moves/` as an in-app move is kept,
     and it reads "You moved OPN-5 to Done from Terminal". Not me writes it to the
