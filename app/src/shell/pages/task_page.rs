@@ -2829,11 +2829,14 @@ impl Shell {
             .iter()
             .filter(|event| !id.is_empty() && event.task.as_deref() == Some(id.as_str()))
             .filter(|_| filter != 2)
+            // A move that only says it is yours names no one ([`loomfox_core::activity::YourMoves`]).
+            .map(|event| company.home.yours.shown(event))
             .filter_map(|event| {
                 let when = loomfox_core::time::parse_rfc3339(&event.ts)?;
                 let who = name_of(&event.by);
                 let line = match event.verb.as_str() {
                     verb::CREATED => t!("task.h_created", who = who).into_owned(),
+                    verb::STARTED if event.by.is_empty() => t!("task.h_started_none").into_owned(),
                     verb::STARTED => t!("task.h_started", who = who).into_owned(),
                     verb::REVIEW => t!("task.h_review").into_owned(),
                     verb::DONE => t!("task.h_done").into_owned(),
@@ -2845,7 +2848,7 @@ impl Shell {
                     },
                     _ => return None,
                 };
-                Some((when, Some(event.by.clone()), line))
+                Some((when, Some(event.by.clone()).filter(|by| !by.is_empty()), line))
             })
             .collect();
         if filter != 2 {

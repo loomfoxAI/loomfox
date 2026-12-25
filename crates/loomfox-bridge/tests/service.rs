@@ -413,12 +413,11 @@ fn a_tasks_steps_never_say_you_decided_from_lines_bots_can_write() {
     std::fs::write(&file, text).unwrap();
     let steps = loomfox_bridge::view::task_steps(&loomfox_core::Company::open(&f.co).unwrap(), &id, 50);
     assert!(steps.len() >= 8, "{steps:?}");
-    // Only a status move reads as yours ("You sent … for review"): display, never a decision.
-    for step in steps.iter().filter(|step| !step.text.starts_with("You sent ")) {
+    for step in &steps {
         assert!(!step.text.starts_with("You") && !step.text.contains(" you"), "{}", step.text);
     }
     let texts: Vec<&str> = steps.iter().map(|step| step.text.as_str()).collect();
-    for want in [format!("{id} was made"), format!("{id} was edited"), format!("{id} was started"), format!("You sent {id} for review")] {
+    for want in [format!("{id} was made"), format!("{id} was edited"), format!("{id} was started"), format!("{id} went to review")] {
         assert!(texts.contains(&want.as_str()), "{want} in {texts:?}");
     }
     let question = steps.iter().find(|step| !step.words.is_empty()).expect("the bot's words, apart");
@@ -755,6 +754,11 @@ fn the_phone_moves_a_task_only_from_what_it_saw_and_starts_one_through_the_macs_
         assert!(steps.contains(&want), "{want} in {steps:?}");
     }
     assert!(!steps.iter().any(|step| step.contains("was started") || step.contains("started on")), "nothing said it started: {steps:?}");
+    // A line a bot appends saying you moved it from your phone isn't kept as yours: no one's.
+    let forged = serde_json::json!({ "ts": "2099-01-01T00:00:00Z", "by": loomfox_core::fox::GOD, "verb": "done", "task": id, "fox": "mira", "detail": "phone" });
+    loomfox_core::fs::append_line(&loomfox_core::activity::file(&f.co), format!("{forged}\n").as_bytes()).unwrap();
+    let steps: Vec<String> = service.task(CO, &id).unwrap().steps.into_iter().map(|step| step.text).collect();
+    assert_eq!(steps[0], format!("{id} moved to Done"), "{steps:?}");
     // A brief with a bidi override isn't started from a phone, whatever it says.
     let hidden = loomfox_core::task::create(&project, &loomfox_core::task::NewTask { title: "Tidy".into(), body: "Do it\u{202E}tsuj".into(), fox: Some("mira".into()), ..Default::default() }).unwrap();
     let hidden_id = hidden.id.clone().unwrap();

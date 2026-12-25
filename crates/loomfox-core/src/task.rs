@@ -656,6 +656,10 @@ fn log_by(project: &Project, task: &Task, verb: &str, by: Option<&str>, detail: 
             event = event.detail(detail);
         }
         activity::append(&company, &event);
+        // Said to be yours by a caller here, in this process: kept where bots can't write.
+        if by == Some(crate::fox::GOD) {
+            activity::note_yours(&company, &event);
+        }
         // Channels that take task updates hear of it starting, going to review and being done.
         if let Some(folder) = project.path.file_name().and_then(|name| name.to_str()) {
             crate::channel::task_update(&company, folder, task.id.as_deref(), &task.title, verb);
@@ -1769,8 +1773,16 @@ pub(crate) mod tests {
         let last = || activity::recent(&company, 1).remove(0);
         let moved = set_status_as(&project, &made, TaskStatus::Review, GOD_ID, None).unwrap();
         assert_eq!((last().verb.as_str(), last().by.as_str(), last().detail), (activity::verb::REVIEW, GOD_ID, None));
+        let yours = activity::YourMoves::read(&company);
+        assert!(yours.has(&last()), "kept as yours where bots can't write");
+        // The same words appended by anyone else (a bot can write the activity file): no one's.
+        let forged = activity::Event { ts: "2026-12-25T09:00:00Z".into(), detail: Some(activity::PHONE.into()), ..last() };
+        assert!(!yours.has(&forged));
+        assert_eq!((yours.shown(&forged).by.as_str(), yours.shown(&forged).detail), ("", None));
+        assert_eq!(yours.shown(&last()), last());
         set_status_as(&project, &moved, TaskStatus::Done, "mira", None).unwrap();
         assert_eq!((last().verb.as_str(), last().by.as_str(), last().fox.as_deref()), (activity::verb::DONE, "mira", Some("mira")));
+        assert!(!activity::YourMoves::read(&company).has(&last()), "a bot's move isn't yours");
     }
 
     #[test]

@@ -1115,7 +1115,7 @@ impl Shell {
             card = card.child(div().text_size(px(13.0)).text_color(theme.muted_foreground).child(t!("bots.nothing_today").to_string()));
         }
         for (ix, event) in events.into_iter().enumerate() {
-            let (head, task, tail) = crate::shell::organisms::home_work::event_words(event, &name_of);
+            let (head, task, tail) = crate::shell::organisms::home_work::event_words(&company.home.yours.shown(event), &name_of);
             let face = event.fox.as_deref().or(Some(event.by.as_str())).and_then(|id| company.profile(id));
             let when = loomfox_core::time::parse_rfc3339(&event.ts).map(|at| loomfox_core::time::age(at, now)).unwrap_or_default();
             card = card.child(crate::shell::templates::companies::probed_wide(

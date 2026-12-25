@@ -2362,7 +2362,10 @@ notice (`dx self-update` would break the match).
     process: the status picker, Start, the phone's `set_task_status`) names you: "You sent
     OPN-5 for review", "You started Mira on OPN-5", and with `detail` `phone` "You moved OPN-5
     to Review from your phone". A bot's own move names the bot. Bots can write that file too,
-    so this is only how a line reads: nothing decides on a line's `by`. Left out: Reconnect (Loomfox can't tell that a connector's
+    so the same move is also kept in the app's own state folder (`your-moves/`, under
+    `LOOMFOX_STATE_DIR`: `activity::YourMoves`), and a line reads as yours only when it is
+    there. One that only says it is yours names no one ("OPN-5 went to review"), on the Mac and
+    on the phone. Nothing decides anything on a line's `by`. Left out: Reconnect (Loomfox can't tell that a connector's
     sign-in ran out) and the connectors count in Waiting on you. Needs you lists an approval as
     the board does: its kind's chip (Approve, Hire, Budget; a decision has none), what it is
     (a hire: its approval's words without "Hire", "A Translator bot"), who asks, by when, and

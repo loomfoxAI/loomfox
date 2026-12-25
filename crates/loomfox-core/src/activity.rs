@@ -68,9 +68,87 @@ pub mod verb {
     pub const UNDELETED: &str = "undeleted";
 }
 
-/// The `detail` of a status line you made from your phone. Bots can write this file too, so it
-/// is for display only: nothing decides anything on a line's `by` or `detail`.
+/// The `detail` of a status line you made from your phone. Bots can write this file too, so a
+/// line saying it is yours counts only when [`YourMoves`] has it.
 pub const PHONE: &str = "phone";
+
+/// The verbs of a task's status moves.
+const STATUS: [&str; 5] = [verb::STARTED, verb::REVIEW, verb::DONE, verb::TODO, verb::DISCARDED];
+
+/// Your own status moves, as Loomfox wrote them in-process when you made them (the status
+/// picker, Start, the phone): kept in the app's own state folder (`LOOMFOX_STATE_DIR`), never
+/// a folder a bot works in, so a line a bot appends to `activity.jsonl` can't pass for yours.
+#[derive(Clone, Debug, Default)]
+pub struct YourMoves(std::collections::HashSet<String>);
+
+#[derive(Serialize, Deserialize)]
+struct Move {
+    ts: String,
+    verb: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+impl Move {
+    fn of(event: &Event) -> Self {
+        Self { ts: event.ts.clone(), verb: event.verb.clone(), task: event.task.clone(), detail: event.detail.clone() }
+    }
+
+    fn key(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+}
+
+impl YourMoves {
+    pub fn read(company: &Path) -> Self {
+        let text = yours_file(company).and_then(|file| crate::read_regular(&file)).unwrap_or_default();
+        Self(text.lines().filter_map(|line| serde_json::from_str::<Move>(line).ok()).map(|item| item.key()).collect())
+    }
+
+    /// Whether `event` is a status move you made, as Loomfox wrote it.
+    pub fn has(&self, event: &Event) -> bool {
+        event.by == crate::fox::GOD && self.0.contains(&Move::of(event).key())
+    }
+}
+
+/// Where [`YourMoves`] for `company` are kept: one file per company folder.
+fn yours_file(company: &Path) -> Option<PathBuf> {
+    // FNV-1a: stable across runs, unlike the std hasher.
+    let hash = company.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+    Some(crate::git::state_file("your-moves")?.join(format!("{hash:016x}.jsonl")))
+}
+
+/// Keeps `event`, a status move of yours written in this process, in [`YourMoves`]. Best effort,
+/// as the line itself is.
+pub(crate) fn note_yours(company: &Path, event: &Event) {
+    if event.by != crate::fox::GOD || !STATUS.contains(&event.verb.as_str()) {
+        return;
+    }
+    let Some(file) = yours_file(company) else { return };
+    let Ok(mut line) = serde_json::to_string(&Move::of(event)) else { return };
+    line.push('\n');
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = crate::fs::append_line(&file, line.as_bytes());
+}
+
+impl YourMoves {
+    /// `event` as it may be shown: a status move that says it is yours but isn't in here is
+    /// made no one's (`by` empty, no phone), since a bot may have written it.
+    pub fn shown(&self, event: &Event) -> Event {
+        let mut shown = event.clone();
+        if event.by == crate::fox::GOD && STATUS.contains(&event.verb.as_str()) && !self.has(event) {
+            shown.by = String::new();
+            if shown.detail.as_deref() == Some(PHONE) {
+                shown.detail = None;
+            }
+        }
+        shown
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {

@@ -338,9 +338,10 @@ pub(in crate::shell) fn event_words(event: &Event, name_of: &dyn Fn(&str) -> Str
         let key = format!("act.{verb}");
         (t!(&key, by = by, worker = worker, detail = detail, extra = extra).into_owned(), None, String::new())
     };
-    // Moves you made (`by` GOD) name you, not the bot. Bots can write these lines too: this is
-    // only how one reads, never proof of who did it.
+    // Moves you made (`by` GOD) name you, not the bot. `event` is as `YourMoves::shown` gives
+    // it: a line that says it is yours but isn't kept as yours has no `by`, and names no one.
     let yours = event.by == GOD;
+    let nobodys = event.by.is_empty();
     let status_word = match event.verb.as_str() {
         verb::STARTED => Some(t!("act.status_doing")),
         verb::REVIEW => Some(t!("act.status_review")),
@@ -356,8 +357,10 @@ pub(in crate::shell) fn event_words(event: &Event, name_of: &dyn Fn(&str) -> Str
     match event.verb.as_str() {
         verb::CREATED => around("created", task, ""),
         verb::STARTED if yours && fox.is_some() => around("started_by", task, ""),
+        verb::STARTED if nobodys => around("started_none", task, ""),
         verb::STARTED => around("started", task, ""),
         verb::REVIEW if yours => around("review_by", task, ""),
+        verb::REVIEW if nobodys => around("review_none", task, ""),
         verb::REVIEW => around("review", task, ""),
         verb::DONE => around("done", task, ""),
         verb::DISCARDED => around("discarded", task, ""),
@@ -1249,7 +1252,7 @@ impl Shell {
             .iter()
             .enumerate()
             .map(|(ix, event)| {
-                let (head, task, tail) = event_words(event, &name_of);
+                let (head, task, tail) = event_words(&company.home.yours.shown(event), &name_of);
                 let when = loomfox_core::time::parse_rfc3339(&event.ts).map(|then| loomfox_core::time::age(then, now)).unwrap_or_default();
                 probed_wide(
                     format!("{probe}-{ix}"),
@@ -1468,6 +1471,11 @@ mod tests {
         assert_eq!(event_words(&event, &name), ("You sent ".into(), Some("ALX-3".into()), " for review".into()), "yours names you, not its bot");
         let event = Event { detail: Some(loomfox_core::activity::PHONE.into()), ..event };
         assert_eq!(event_words(&event, &name), ("You moved ".into(), Some("ALX-3".into()), " to Review from your phone".into()));
+        // Not kept as yours (`YourMoves::shown` takes its `by`): names no one, not even its bot.
+        let forged = loomfox_core::activity::YourMoves::default().shown(&event);
+        assert_eq!(event_words(&forged, &name), (String::new(), Some("ALX-3".into()), " went to review".into()));
+        let forged = loomfox_core::activity::YourMoves::default().shown(&Event { verb: verb::STARTED.into(), ..event });
+        assert_eq!(event_words(&forged, &name), (String::new(), Some("ALX-3".into()), " moved to Doing".into()));
         let event = Event { verb: verb::HIRE_PROPOSED.into(), by: "reed".into(), detail: Some("Rio".into()), ..Event::default() };
         assert_eq!(event_words(&event, &name).0, "REED proposed hiring Rio");
         let event = Event { verb: verb::BUDGET_PAUSED.into(), by: GOD.into(), fox: Some("wren".into()), detail: Some("$60".into()), ..Event::default() };
