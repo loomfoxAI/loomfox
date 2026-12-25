@@ -86,12 +86,17 @@ pub fn change(here: &Here, target: Target, names: &[String], add: bool, copy: bo
     {
         let by = session.as_ref().and_then(|session| session.fox.clone());
         let run = session.as_ref().and_then(|session| loomfox_core::dispatch::for_session(&here.company, &session.file)).map(|run| run.n);
+        // A session with no bot is named by its run, or as unregistered: never as Loomfox,
+        // which only the app speaks as. The channel shows who it was from trusted state.
         let (by, by_name) = match by {
             Some(id) => {
                 let name = here.fox_name(&id);
                 (id, name)
             },
-            None => (channel::LOOMFOX.to_string(), "Loomfox".to_string()),
+            None => match run {
+                Some(n) => (format!("dispatch:{n}"), String::new()),
+                None => (loomfox_core::orchestrate::UNREGISTERED_HANDLE.to_string(), String::new()),
+            },
         };
         let change = SkillChange {
             to: to.clone(),

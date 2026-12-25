@@ -3836,7 +3836,8 @@ impl Shell {
         let name = if you {
             { let you = self.user_label(); if you == "You" { t!("common.you").into_owned() } else { you } }
         } else {
-            fox.map(|fox| fox.name.clone()).unwrap_or_else(|| if post.by_name.is_empty() { post.by.clone() } else { post.by_name.clone() })
+            // Resolved by `channel::posts` from trusted state only.
+            post.by_name.clone()
         };
         let face = if you { self.user_avatar(28.0, theme) } else { crate::shell::molecules::foxes::fox_avatar(&name, fox.and_then(|fox| fox.portrait.as_ref()), 28.0) };
         // A bot's face and name open its page; the rest of the row opens the thread.

@@ -1926,6 +1926,27 @@ pub(crate) mod tests {
         assert!(activity::recent(&company, 4).iter().all(|event| !event.yours && event.shown().by.is_empty()));
     }
 
+    /// A company made again at the same path (removed, a globe trashed and remade) starts with
+    /// no moves kept: its old activity lines, copied in, are no one's.
+    #[test]
+    fn a_move_kept_for_a_company_never_vouches_for_one_made_again_at_its_path() {
+        let (_dir, project) = setup();
+        let company = company_of(&project).unwrap();
+        let made = create(&project, &NewTask { title: "Ship it".into(), fox: Some("mira".into()), ..NewTask::default() }).unwrap();
+        set_status_as(&project, &made, TaskStatus::Review, GOD_ID, None).unwrap();
+        assert!(activity::recent(&company, 1)[0].yours);
+        let lines = std::fs::read_to_string(activity::file(&company)).unwrap();
+        // The old folder is moved aside (so its inode stays taken), and a new one made in its place.
+        let aside = company.with_extension("old");
+        std::fs::rename(&company, &aside).unwrap();
+        let file = activity::file(&company);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, lines).unwrap();
+        let replayed = activity::recent(&company, 1).remove(0);
+        assert_eq!(replayed.verb, activity::verb::REVIEW);
+        assert!(!replayed.yours && replayed.shown().by.is_empty(), "{replayed:?}");
+    }
+
     #[test]
     fn editing_a_task_keeps_its_other_fields_and_tells_the_activity_log() {
         let (_dir, project) = setup();

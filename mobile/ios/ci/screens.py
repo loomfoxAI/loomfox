@@ -42,6 +42,7 @@ _spec.loader.exec_module(android)
 Failed, log, with_part, free_port, WAIT, POLL = android.Failed, android.log, android.with_part, android.free_port, android.WAIT, android.POLL
 # What the composer says when no bot would get a post: never right while bots are hired.
 NEVER = android.NEVER + ["Loomfox keeps it for the bots"]
+RAW, ROOTS = android.RAW, ("needs", "chats", "tasks")
 
 
 def simctl(*args, check=True):
@@ -76,7 +77,19 @@ class Phone(android.Phone):
                 if never in text:
                     self.frame = frame
                     raise Failed(f"{frame['screen']} shows “{text}” while the company has hired bots")
+            for raw in RAW:
+                if raw in text:
+                    self.frame = frame
+                    raise Failed(f"{frame['screen']} shows the id “{raw}” where a name belongs: “{text}”")
         self.frame = frame
+        return frame
+
+    def wait(self, screen=None, *args, **kwargs):
+        """As on Android; besides, a tab's first page has its tab bar in the first frame that
+        settles, as after Back (no redraw asked for, and none from a refresh waited for)."""
+        frame = super().wait(screen, *args, **kwargs)
+        if screen in ROOTS and not self.targets(frame, "tab-"):
+            raise Failed(f"{screen} has no tab bar")
         return frame
 
     @staticmethod
@@ -106,14 +119,6 @@ class Phone(android.Phone):
 
     def tap(self, prefix, contains=None):
         """Taps the target, scrolling it into view first (up to a few scrolls)."""
-        if prefix.startswith("tab-") and not self.targets(self.frame, "tab-"):
-            # Back to a tab's first page leaves the tab bar undrawn until the app next redraws
-            # (Home decides before the stack finishes its pop). A user's next touch or the next
-            # refresh brings it back; here a redraw does.
-            log("  the tab bar is missing after Back: asking the app to redraw")
-            before = self.frame
-            self.send("redraw")
-            self.wait_change(before)
         for _ in range(8):
             target = self.find(prefix, contains)
             if target["shown"]:
@@ -214,7 +219,7 @@ def walk(phone, code, fixture):
 
     # Nothing listens on port 1.
     phone.give_code(with_part(code, "at", "127.0.0.1%3A1"))
-    phone.wait("pair-unreachable", texts=["Can’t reach your Mac", "aren’t on the same Wi-Fi"], targets=["try-again", "scan-new"])
+    phone.wait("pair-unreachable", texts=["Can’t reach MacBook Pro", "This phone and MacBook Pro aren’t on the same Wi-Fi"], targets=["try-again", "scan-new"])
     phone.shot("pair-unreachable")
     phone.tap("scan-new")
     phone.wait("pair-scan")
@@ -228,12 +233,10 @@ def walk(phone, code, fixture):
     phone.tap("scan-again")
     phone.wait("pair-scan")
 
-    # After a wrong code the computer turns this address away for a second (the listener's
-    # backoff), and the app would read that as another expired code. The Simulator is fast
-    # enough to scan again inside it, so this one wait is on the computer's clock.
-    time.sleep(1.5)
+    # Straight after the wrong code: the computer turns this address away for a second, unread.
+    # The app waits that out, and never calls the good code expired.
     phone.give_code(code)
-    phone.wait("pair-paired", texts=["Paired with MacBook Pro", "Mira needs you"], targets=["alerts", "not-now"])
+    phone.wait("pair-paired", texts=["Paired with MacBook Pro", "Mira needs you"], targets=["alerts", "not-now"], what="pairing right after a wrong code")
     phone.shot("pair-paired")
     # Not now: Turn on alerts would put iOS's own prompt over every later screen.
     phone.tap("not-now")
@@ -435,26 +438,24 @@ def walk(phone, code, fixture):
     phone.back()
     phone.wait("chats")
 
-    # Settings.
+    # Settings. It covers the page and takes every touch inside it: a tap where #general's row
+    # is under it, then Sign out and Done, leave Chats as it was.
     log("Settings")
+    under = phone.find("channel-general")
     phone.tap("settings")
     phone.wait("settings", texts=["MacBook Pro", "Connected over Wi-Fi or Tailscale", "Alerts when a bot needs you", "Sign out this phone"], targets=["alerts-off", "sign-out", "done"])
     phone.shot("settings")
+    phone.tap_at(under["x"], under["y"])
+    phone.stays("settings", 1.5, "a tap inside Settings")
     phone.tap("sign-out")
     phone.wait("settings+sign-out-dialog", texts=["Sign out this phone?", "MacBook Pro forgets this phone."], targets=["alert-Cancel", "alert-Sign out"])
     phone.shot("settings-sign-out")
     phone.tap("alert-Cancel")
     phone.wait("settings")
-    # Settings is drawn over the page without taking its taps, so a tap on it also lands on
-    # what is under it (an app bug: on a phone too). Done is tapped clear of the gear under it,
-    # which would open Settings again, and a page the Sign out tap opened underneath is closed.
-    done = phone.find("done")
-    phone.tap_at(done["x"] - done["w"] / 2 + 4, done["y"])
+    phone.tap("done")
     frame = phone.wait(gone=["Alerts when a bot needs you"], what="Settings to close")
     if frame["screen"] != "chats":
-        log(f"  the tap on Sign out also opened {frame['screen']} under Settings: going back")
-        phone.back()
-        phone.wait("chats")
+        raise Failed(f"a tap inside Settings reached the page under it: {frame['screen']} opened")
 
     # Offline: the computer goes away, so nothing answers at all.
     log("Offline")
@@ -462,6 +463,9 @@ def walk(phone, code, fixture):
     phone.wait("needs", texts=["MacBook Pro · "])
     fixture.stop()
     phone.wait("needs", texts=["Can’t reach MacBook Pro", "Your bots keep working there"], targets=["try-again"], timeout=40.0, what="the offline state")
+    titles = phone.frame["texts"].count("Needs you")
+    if titles != 1:
+        raise Failed(f"the offline page shows its title {titles} times, not once")
     phone.shot("offline")
     fixture.start()
     phone.tap("try-again")

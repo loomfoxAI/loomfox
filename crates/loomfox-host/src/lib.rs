@@ -867,3 +867,11 @@ mod testenv {
         loomfox_testenv::assert_temporary([crate::dir(), crate::data_root(), crate::shims::dir(), loomfox_core::platform::state_dir()]);
     }
 }
+
+/// Tests stand in for the app, which vouches for what it writes as you or Loomfox; set before
+/// any test runs, so none depends on another having run first.
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn vouch_in_tests() {
+    loomfox_core::channel::vouch_for_own_posts();
+}

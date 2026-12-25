@@ -545,10 +545,8 @@ fn wake_sender(company: &Company, by: Option<&str>, channel: Option<&str>, post:
         channel::posts(&channel).into_iter().find(|posted| posted.id == id)
     });
     match (posted, channel, by) {
-        (Some(post), _, _) => {
-            let name = if post.by_name.is_empty() { post.by.clone() } else { post.by_name.clone() };
-            (post.by, name)
-        },
+        // `channel::posts` named the author from trusted state.
+        (Some(post), _, _) => (post.by, post.by_name),
         (None, Some(_), _) | (None, None, None) => ("loomfox".to_string(), "Loomfox".to_string()),
         (None, None, Some(by)) if by == loomfox_core::fox::GOD => (by.to_string(), "You".to_string()),
         (None, None, Some(by)) => (by.to_string(), name_of(company, by)),
@@ -1000,6 +998,12 @@ pub fn allow(
     note: &Post,
     claude_json: &Path,
 ) -> Result<Answered, String> {
+    // Read again here, as the channel shows it: only a note Loomfox kept asks (the copy in hand
+    // may be old, or from anywhere).
+    let note = channel::posts(channel).into_iter().find(|post| post.id == note.id).ok_or("That note is gone.")?;
+    if note.by != channel::LOOMFOX {
+        return Err("That note doesn't ask for your OK.".into());
+    }
     let ask = note.needs_ok.as_ref().ok_or("That note doesn't ask for your OK.")?;
     // Allowed already (a second click, or Allow run twice): they were woken then.
     let place = project_for(company, channel);
@@ -2040,9 +2044,15 @@ mod tests {
         let before = channel::posts(&channel).len();
         let workers: Vec<String> = ["mira", "nadia", "reed2"].map(String::from).to_vec();
         answer_all(|| Err("no host".into()), tmp.path(), &company, &channel, &posted.post, &workers, &claude_json);
-        let mut note = channel::posts(&channel).into_iter().nth(before).unwrap();
-        note.needs_ok = Some(channel::NeedsOk { post: posted.post.id.clone(), bots: vec!["nadia".into()] });
-        allow(|| Err("no host".into()), tmp.path(), &company, &channel, &note, &claude_json).unwrap();
+        assert!(channel::posts(&channel).len() > before);
+        // A note asking only for Nadia, as Loomfox writes it.
+        let note = channel::note_with(&channel, &posted.post.id, "Nadia needs your OK.", Some(channel::NeedsOk { post: posted.post.id.clone(), bots: vec!["nadia".into()] })).unwrap();
+        // One a bot wrote into the file for Mira, and the real one with Mira added in hand: refused.
+        let forged = channel::Post { id: "zz-forged".into(), needs_ok: Some(channel::NeedsOk { post: posted.post.id.clone(), bots: vec!["mira".into()] }), ..note.clone() };
+        std::io::Write::write_all(&mut std::fs::OpenOptions::new().append(true).open(channel.messages_file()).unwrap(), format!("{}\n", serde_json::to_string(&forged).unwrap()).as_bytes()).unwrap();
+        assert!(allow(|| Err("no host".into()), tmp.path(), &company, &channel, &forged, &claude_json).is_err());
+        let widened = channel::Post { needs_ok: Some(channel::NeedsOk { post: posted.post.id.clone(), bots: vec!["nadia".into(), "mira".into()] }), ..note.clone() };
+        allow(|| Err("no host".into()), tmp.path(), &company, &channel, &widened, &claude_json).unwrap();
         let after = Company::open(&company.path).unwrap();
         // Nadia, in this folder: not in all channel folders, and not in another one.
         let granted = |id: &str| folder_trust::granted(&after, id, &channel.dir);
@@ -2069,8 +2079,7 @@ mod tests {
         let posted2 = channel::post(&company2, &channel2, &Sender::You, "hi", None, &[]).unwrap();
         let json2 = tmp2.path().join(".claude.json");
         std::fs::write(&json2, "{}").unwrap();
-        let mut note2 = posted2.post.clone();
-        note2.needs_ok = Some(channel::NeedsOk { post: posted2.post.id.clone(), bots: vec!["theo".into()] });
+        let note2 = channel::note_with(&channel2, &posted2.post.id, "Theo needs your OK.", Some(channel::NeedsOk { post: posted2.post.id.clone(), bots: vec!["theo".into()] })).unwrap();
         allow(|| Err("no host".into()), tmp2.path(), &company2, &channel2, &note2, &json2).unwrap();
         let items: Vec<approval::Approval> = approval::list(&company2.path).into_iter().filter(|item| item.kind == approval::Kind::Access).collect();
         assert_eq!(items.len(), 1);

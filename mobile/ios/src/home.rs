@@ -391,9 +391,12 @@ impl Home {
         for text in ["Settings", "Alerts when a bot needs you", "Sign out this phone"] {
             crate::probe::say(text);
         }
+        // Drawn over the tabs: it takes every touch inside it, so none reaches the page under it.
         div()
+            .id("settings-page")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(rgb(PAGE))
             .text_color(rgb(TEXT))
             .flex()

@@ -285,11 +285,43 @@ pub fn validate_display_name(name: &str, others: &[String]) -> Result<String, St
     if name.chars().any(char::is_control) {
         return Err("The name can't have line breaks or control characters.".into());
     }
-    let lower = name.to_lowercase();
-    if others.iter().any(|other| other.trim().to_lowercase() == lower) {
+    if is_reserved_name(name) {
+        return Err(format!("{name} is a name Loomfox keeps for itself. Pick another."));
+    }
+    let key = name_key(name);
+    if others.iter().any(|other| name_key(other) == key) {
         return Err(format!("There is already a bot called {name}."));
     }
     Ok(name.to_string())
+}
+
+/// A name as people read it, for telling names apart: compatibility forms folded (NFKC),
+/// characters that print as nothing dropped, every blank one space, lower case, and letters
+/// that look alike made one (the Unicode confusables skeleton). "Ｌoomfox", "Loοmfox" with a
+/// Greek omicron and "Loom\u{200B}fox" all read as "loomfox".
+pub fn name_key(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let plain: String = name.nfkc().filter_map(|c| if c.is_whitespace() { Some(' ') } else if c.is_control() || loomfox_link::visible::invisible(c) { None } else { Some(c) }).collect();
+    // Folded before and after lower case: "I" looks like "l", and "і" (Cyrillic) like "i".
+    let once = unicode_security::skeleton(&plain).collect::<String>().to_lowercase();
+    let folded = unicode_security::skeleton(&once).collect::<String>().to_lowercase();
+    folded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether `name` (a bot's name or id) reads as one Loomfox shows for someone else: you, Loomfox,
+/// an unverified post, a run with no bot or an unregistered session; or one with bidi controls.
+pub fn is_reserved_name(name: &str) -> bool {
+    // Bidi controls can make one name read as another ("\u{202E}xofmooL" reads "Loomfox").
+    if name.chars().any(|c| matches!(c as u32, 0x61C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069)) {
+        return true;
+    }
+    static RESERVED: std::sync::OnceLock<(Vec<String>, [String; 3])> = std::sync::OnceLock::new();
+    let (words, [run, dispatch, no_bot]) = RESERVED.get_or_init(|| {
+        let words = ["you", "god", "loomfox", crate::channel::UNVERIFIED_NAME, "an unregistered agent session", "agent (unregistered)", "loomfox:note", "loomfox:unverified", "agent:unregistered"];
+        (words.iter().map(|word| name_key(word)).collect(), [name_key("run #"), name_key("dispatch:"), name_key("(no bot)")])
+    });
+    let key = name_key(name);
+    key.is_empty() || words.contains(&key) || key.starts_with(run.as_str()) || key.starts_with(dispatch.as_str()) || key.contains(no_bot.as_str())
 }
 
 /// The id a display name suggests: lowercase ASCII letters and digits, with `-` for anything
@@ -1149,5 +1181,17 @@ mod tests {
         assert!(set_budget_alert(company, "wren", 0).is_err());
         assert!(set_budget_alert(company, "wren", 101).is_err());
         assert!(set_on_limit(company, "nobody", OnLimit::Pause).is_err());
+    }
+
+    /// No bot can be named as you, Loomfox or a post Loomfox can't vouch for, nor pass as one
+    /// with look-alike letters, invisible characters or odd blanks, nor as another bot.
+    #[test]
+    fn a_bot_cant_be_named_as_someone_else() {
+        for name in ["You", "GOD", "Loomfox", "LOOMFOX", "Ｌｏｏｍｆｏｘ", "Lo\u{03BF}mfox", "Loom\u{200B}fox", "\u{202E}xofmooL\u{202C}", "Unverified  note", "Unverified\u{00A0}note", "Run #7 (no bot)", "An unregistered agent session", "Y\u{043E}u"] {
+            assert!(validate_display_name(name, &[]).is_err(), "{name:?}");
+        }
+        assert!(validate_display_name("M\u{0456}ra", &["Mira".to_string()]).is_err(), "a Cyrillic і");
+        assert!(validate_display_name("Mira", &["Nadia".to_string()]).is_ok());
+        assert!(validate_display_name("Younes", &[]).is_ok() && validate_display_name("Runner", &[]).is_ok());
     }
 }

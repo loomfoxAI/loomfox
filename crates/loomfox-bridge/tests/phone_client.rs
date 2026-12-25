@@ -125,6 +125,8 @@ fn used_expired_and_replaced_codes_are_refused() {
     Link::pair(&used, &Keys::generate().unwrap(), "First").unwrap();
     assert_eq!(Link::pair(&used, &Keys::generate().unwrap(), "Second").err(), Some(Failure::Refused));
 
+    // A refusal costs the address a wait, so each case gets a computer of its own.
+    let fixture = self::fixture();
     let replaced = code(&fixture);
     let _shown = code(&fixture);
     assert_eq!(Link::pair(&replaced, &Keys::generate().unwrap(), "Third").err(), Some(Failure::Refused));
@@ -142,6 +144,21 @@ fn used_expired_and_replaced_codes_are_refused() {
 }
 
 #[test]
+fn a_good_code_right_after_a_wrong_one_waits_and_is_never_called_expired() {
+    let fixture = fixture();
+    let good = code(&fixture);
+    let wrong = PairCode { token: "A".repeat(good.token.len()), ..good.clone() };
+    assert_eq!(Link::pair(&wrong, &Keys::generate().unwrap(), "Guess").err(), Some(Failure::Refused));
+    // Within the wait the computer turns the address away unread: busy, not refused, and the
+    // wait doesn't grow with each try.
+    assert_eq!(Link::pair(&good, &Keys::generate().unwrap(), "Test iPhone").err(), Some(Failure::Busy));
+    assert_eq!(Link::pair(&good, &Keys::generate().unwrap(), "Test iPhone").err(), Some(Failure::Busy));
+    std::thread::sleep(Duration::from_millis(1100));
+    Link::pair(&good, &Keys::generate().unwrap(), "Test iPhone").expect("the code still works after the wait");
+    assert_eq!(fixture.store.list().unwrap().len(), 1);
+}
+
+#[test]
 fn a_computer_that_stopped_listening_is_unreachable() {
     let fixture = fixture();
     let code = code(&fixture);
@@ -153,4 +170,11 @@ fn a_computer_that_stopped_listening_is_unreachable() {
 fn tests_never_use_your_home_folder() {
     state();
     loomfox_testenv::assert_temporary([loomfox_host::dir(), loomfox_host::shims::dir()]);
+}
+
+/// The bridge runs in the app, which vouches for what it writes as you or Loomfox; set before any
+/// test runs, so none depends on another having run first.
+#[ctor::ctor(unsafe)]
+fn vouch() {
+    loomfox_core::channel::vouch_for_own_posts();
 }

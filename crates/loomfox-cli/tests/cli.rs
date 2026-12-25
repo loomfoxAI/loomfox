@@ -1660,6 +1660,8 @@ fn approvals_are_requested_by_agents_and_decided_only_by_you() {
 #[test]
 fn a_direct_reply_names_the_message_it_answers() {
     use loomfox_core::workflow_chat;
+    // Your messages here are written in this process, standing in for the app.
+    loomfox_core::channel::vouch_for_own_posts();
     let env = Env::new();
     env.booking();
     let company = loomfox_core::Company::open(&env.company()).unwrap();
@@ -1914,12 +1916,16 @@ fn dispatches_mail_each_other_and_done_merges_memory() {
     let asked = env.json(&["channel", "post", "standup", "--body", "@kit a banner for this?"]);
     assert!(asked["calls"][0]["waiting"].as_str().is_some_and(|why| why.contains("needs your OK")), "{asked}");
     let posts = env.json(&["channel", "read", "standup"])["posts"].as_array().unwrap().clone();
-    let note = posts.iter().find(|post| post["needs_ok"].is_object()).cloned().unwrap_or_else(|| panic!("{posts:?}"));
-    assert_eq!(note["needs_ok"]["bots"], serde_json::json!(["kit"]));
-    let refused = env.cmd(&["channel", "allow", "standup", note["id"].as_str().unwrap()]).env("LOOMFOX_SESSION", &ren_file).output().unwrap();
+    // The note is the CLI's, which can't vouch for Loomfox's notes: it asks for nothing, and its
+    // Folder access item in Needs you is the Allow.
+    let note = posts.iter().find(|post| post["text"].as_str().is_some_and(|text| text.contains("needs your OK"))).cloned().unwrap_or_else(|| panic!("{posts:?}"));
+    assert!(note["by"] == "loomfox:unverified" && note["needs_ok"].is_null(), "{note}");
+    assert!(env.fails(&["channel", "allow", "standup", note["id"].as_str().unwrap()], 1).contains("doesn't ask for your OK"));
+    let item = env.json(&["approval", "list"]).as_array().unwrap().iter().find(|item| item["kind"] == "access").cloned().unwrap();
+    let refused = env.cmd(&["approval", "approve", &item["number"].to_string()]).env("LOOMFOX_SESSION", &ren_file).output().unwrap();
     assert!(!refused.status.success(), "a bot allowed itself");
-    let woke = env.json(&["channel", "allow", "standup", note["id"].as_str().unwrap()]);
-    let n = woke["calls"][0]["woke"].as_u64().unwrap_or_else(|| panic!("{woke}"));
+    env.ok(&["approval", "approve", &item["number"].to_string()]);
+    let n = env.json(&["dispatch", "list"])["dispatches"].as_array().unwrap().iter().filter(|run| run["worker"] == "kit").filter_map(|run| run["n"].as_u64()).max().unwrap();
     let trusted: Value = serde_json::from_str(&std::fs::read_to_string(&claude_json).unwrap()).unwrap();
     let key = standup.canonicalize().unwrap().to_string_lossy().into_owned();
     assert_eq!(trusted["projects"][key.as_str()]["hasTrustDialogAccepted"], true, "{trusted}");
@@ -1999,11 +2005,14 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
         .as_array()
         .unwrap()
         .iter()
-        .filter(|post| post["by"] == "loomfox:note")
+        .filter(|post| post["text"].as_str().is_some_and(|text| text.contains("need your OK")))
         .cloned()
         .collect();
+    // Written from the CLI, which can't vouch for Loomfox's notes (nor your posts): it shows as
+    // unverified and asks for nothing (the Allow is the Folder access item's).
+    assert_eq!(notes[0]["by"], "loomfox:unverified", "{notes:?}");
     assert_eq!(notes.len(), 1, "{notes:?}");
-    assert_eq!(notes[0]["needs_ok"]["bots"], serde_json::json!(["kit", "ren", "sora"]), "{notes:?}");
+    assert!(notes[0]["needs_ok"].is_null(), "{notes:?}");
     assert!(notes[0]["text"].as_str().unwrap().starts_with("Kit Tanaka, Ren and Sora need your OK to work in #contribution's folder"), "{notes:?}");
     assert!(std::fs::read_dir(&env.home).unwrap().flatten().all(|entry| !entry.file_name().to_string_lossy().contains('-')), "nothing started");
     assert_eq!(std::fs::read_to_string(&claude_json).unwrap(), original);
@@ -2052,9 +2061,10 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     assert!(text.starts_with("{\n  \"projects\": {") && text.ends_with("\n  \"numStartups\": 7,\n  \"theme\": \"dark\"\n}\n"), "{text}");
     assert!(std::fs::read_to_string(env.company().join("foxes/mira/fox.toml")).unwrap().contains("trust_folders = true"));
 
-    // Allow on the note: Kit, Ren and Sora wake for your post and answer in the folder.
-    let allowed = env.json(&["channel", "allow", "contribution", notes[0]["id"].as_str().unwrap()]);
-    assert_eq!(allowed["calls"].as_array().unwrap().iter().filter(|call| call["woke"].is_u64()).count(), 3, "{allowed}");
+    // Allow on their Folder access item (the note, written from the CLI, asks for nothing): Kit,
+    // Ren and Sora wake for your post and answer in the folder.
+    assert!(env.fails(&["channel", "allow", "contribution", notes[0]["id"].as_str().unwrap()], 1).contains("doesn't ask for your OK"));
+    env.ok(&["approval", "approve", &number]);
     for bot in ["ren", "kit", "sora"] {
         wait_for(&format!("answered-{bot}"));
         assert!(!std::fs::read_to_string(env.company().join(format!("foxes/{bot}/fox.toml"))).unwrap().contains("trust_folders"), "{bot} is let in this folder, not all of them");
@@ -2064,15 +2074,15 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     for bot in ["ren", "kit", "sora"] {
         assert!(access["folders"].as_array().unwrap().iter().any(|grant| grant["bot"] == bot && grant["folder"] == folder_key.as_str()), "{bot}: {access}");
     }
-    // The channel's Allow answered their Folder access items too, the one set aside included.
+    // Their Folder access item is answered, though it was set aside.
     assert!(folder_items().iter().all(|item| item["status"] == "approved"), "{:?}", folder_items());
     // And Mira, hired with it, answers at once.
     let woke = env.json(&["channel", "post", "contribution", "--body", "@mira and you?"]);
     assert!(woke["calls"][0]["woke"].is_u64(), "{woke}");
     wait_for("answered-mira");
-    // Allowed already: a second Allow wakes nobody again.
+    // Allowed already: the note still asks nothing, and wakes nobody again.
     let runs = env.json(&["dispatch", "list"])["dispatches"].as_array().unwrap().len();
-    assert!(env.fails(&["channel", "allow", "contribution", notes[0]["id"].as_str().unwrap()], 1).contains("Already allowed"));
+    assert!(env.fails(&["channel", "allow", "contribution", notes[0]["id"].as_str().unwrap()], 1).contains("doesn't ask for your OK"));
     assert_eq!(env.json(&["dispatch", "list"])["dispatches"].as_array().unwrap().len(), runs);
 
     // A Codex bot you let work there gets the folder trusted on its command line.
@@ -2804,8 +2814,8 @@ fn skills_are_given_and_taken_and_worker_show_lists_them() {
     assert_eq!(
         said,
         [
-            ("loomfox:note", "Added to Ren: spec"),
-            ("loomfox:note", "Added to the company library: spec"),
+            ("agent:unregistered", "Added to Ren: spec"),
+            ("agent:unregistered", "Added to the company library: spec"),
             ("ren", "Removed from Ren: qa"),
         ]
     );

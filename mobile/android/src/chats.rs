@@ -26,6 +26,10 @@ use crate::{jvm, probe, when};
 /// How many posts or turns a conversation shows.
 pub const SHOWN: usize = 50;
 
+/// Who a note from Loomfox itself is by (why a bot wasn't woken, a folder it needs your OK
+/// for). Older computers send this id as its name too.
+const NOTE: &str = "loomfox:note";
+
 /// The company Chats shows: on which computer, by key and name.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Picked {
@@ -65,13 +69,18 @@ pub struct Line {
 
 impl From<PostView> for Line {
     fn from(post: PostView) -> Self {
-        Line { by: post.by, by_name: post.by_name, text: post.text, at: post.at, called: post.called, proposal: None }
+        // "you" only for a post the computer says is yours ([`PostView::mine`]).
+        let by = if post.mine() { "you".to_string() } else if post.by == "you" { "loomfox:unverified".to_string() } else { post.by.clone() };
+        Line { by, by_name: post.by_name, text: post.text, at: post.at, called: post.called, proposal: None }
     }
 }
 
 impl From<TurnView> for Line {
     fn from(turn: TurnView) -> Self {
-        Line { by: turn.by, by_name: turn.by_name, text: turn.text, at: turn.at, called: Vec::new(), proposal: turn.proposal }
+        // "you" only for a turn the computer says is yours ([`TurnView::mine`]); a note line is a
+        // channel's alone: a DM turn never draws as one.
+        let by = if turn.mine() { "you".to_string() } else if turn.by == "you" || turn.by == NOTE { "loomfox:unverified".to_string() } else { turn.by.clone() };
+        Line { by, by_name: turn.by_name, text: turn.text, at: turn.at, called: Vec::new(), proposal: turn.proposal }
     }
 }
 
@@ -410,7 +419,8 @@ impl Root {
                 .map(|channel| {
                     let conv = Conv::Channel(channel.name.clone());
                     let preview = match &channel.last {
-                        Some(post) => format!("{}: {}", if post.by == "you" { "You" } else { &post.by_name }, post.text),
+                        Some(post) if post.by == NOTE => post.text.clone(),
+                        Some(post) => format!("{}: {}", if post.mine() { "You" } else { &post.by_name }, post.text),
                         None => channel.purpose.clone(),
                     };
                     let time = channel.last.as_ref().map(|post| when::ago(&post.at)).unwrap_or_default();
@@ -430,7 +440,7 @@ impl Root {
                     let conv = Conv::Dm { id: bot.id.clone(), name: bot.name.clone() };
                     let line = Some(match (&bot.working, &bot.last) {
                         (Some(task), _) => working_line(if task.is_empty() { "Working".to_string() } else { format!("Working on {task}") }),
-                        (None, Some(turn)) => preview_line(if turn.by == "you" { format!("You: {}", turn.text) } else { turn.text.clone() }),
+                        (None, Some(turn)) => preview_line(if turn.mine() { format!("You: {}", turn.text) } else { turn.text.clone() }),
                         (None, None) if bot.paused => preview_line("Paused".to_string()),
                         (None, None) => preview_line(bot.role.clone()),
                     });
@@ -701,6 +711,22 @@ impl Root {
                         .child(div().max_w(gpui::relative(0.8)).bg(color(BUBBLE)).rounded(px(18.)).px(px(14.)).py(px(9.)).text_size(px(16.)).line_height(px(22.)).text_color(color(TEXT)).child(line.text.clone()))
                         .children(under.map(|under| div().flex().items_center().gap(px(5.)).text_size(px(12.5)).line_height(px(16.)).font_weight(FontWeight::MEDIUM).text_color(color(DIM)).child(icon(CHECK).size(px(13.)).text_color(color(DIM))).child(under)))
                         .children(note.map(|note| div().max_w(gpui::relative(0.8)).text_size(px(12.5)).line_height(px(16.)).text_color(color(DIM)).child(note)))
+                        .into_any_element(),
+                );
+            } else if line.by == NOTE {
+                // A note from Loomfox: a quiet line, not a person speaking.
+                probe::say(&line.text);
+                items.push(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .text_size(px(13.5))
+                        .line_height(px(19.))
+                        .text_color(color(DIM))
+                        .child(div().flex_none().mt(px(7.)).size(px(5.)).rounded_full().bg(color(DIM)))
+                        .child(div().flex_1().min_w_0().child(line.text.clone()))
+                        .child(div().flex_none().child(clock_of(&line.at)))
                         .into_any_element(),
                 );
             } else {

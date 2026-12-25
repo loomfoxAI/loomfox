@@ -55,6 +55,10 @@ pub enum Failure {
     /// code ran out, was used, or was replaced. When connecting: this phone was signed out
     /// there, or the computer's key changed.
     Refused,
+    /// The computer took the connection and ended it before reading anything from this phone:
+    /// it turns an address away for a moment after a code that didn't work, and while too many
+    /// phones are connecting. Nothing was checked, so try the same code again in a moment.
+    Busy,
     /// The connection broke after it was up.
     Lost(String),
 }
@@ -150,7 +154,9 @@ impl Link {
         stream.set_write_timeout(Some(ANSWER)).map_err(|error| Failure::Lost(error.to_string()))?;
         let config = WebSocketConfig::default().max_message_size(Some(proto::MAX_NOISE)).max_frame_size(Some(proto::MAX_NOISE));
         let (mut socket, _) = tungstenite::client::client_with_config(format!("ws://{at}/"), stream, Some(config)).map_err(|error| match error {
-            tungstenite::HandshakeError::Failure(error) => refused_or_lost(&error),
+            // The listener ends a connection it won't serve before the WebSocket handshake, and
+            // checks a code or a phone only after it.
+            tungstenite::HandshakeError::Failure(error) => busy_or_lost(&error),
             tungstenite::HandshakeError::Interrupted(_) => Failure::Lost("the handshake stalled".into()),
         })?;
 
@@ -195,6 +201,15 @@ fn read_binary(socket: &mut Socket) -> Result<Vec<u8>, String> {
 
 fn lost(error: impl std::fmt::Display) -> CallError {
     CallError::Lost(error.to_string())
+}
+
+/// A connection the computer ended during the WebSocket handshake was turned away unread; a
+/// timeout is a connection lost.
+fn busy_or_lost(error: &tungstenite::Error) -> Failure {
+    match refused_or_lost(error) {
+        Failure::Refused => Failure::Busy,
+        other => other,
+    }
 }
 
 /// A connection the computer took and then ended is a refusal (the listener ends one it won't

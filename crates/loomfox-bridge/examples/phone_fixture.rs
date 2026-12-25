@@ -31,6 +31,8 @@ fn main() {
     let port: u16 = args.next().map(|port| port.parse().expect("a port")).unwrap_or(loomfox_bridge::proto::PORT);
     std::fs::create_dir_all(&scratch).unwrap();
     let scratch = scratch.canonicalize().unwrap();
+    // It stands in for the app, whose own notes are vouched for.
+    loomfox_core::channel::vouch_for_own_posts();
     for var in ["HOME", "LOOMFOX_STATE_DIR"] {
         let value = std::env::var(var).map(PathBuf::from).unwrap_or_default();
         std::fs::create_dir_all(&value).ok();

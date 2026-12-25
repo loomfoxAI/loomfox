@@ -37,6 +37,28 @@ enum Screen {
     Paired,
     Expired,
     Unreachable,
+    /// The computer still turns this phone away after a wrong code.
+    Busy,
+}
+
+/// A wrong code makes the computer turn this phone's address away for a moment (1 second, then
+/// longer after each), without reading what it sends. A good code scanned in that moment waits
+/// it out, this long at most, rather than being called expired.
+const BUSY_FOR: Duration = Duration::from_secs(10);
+const BUSY_STEP: Duration = Duration::from_millis(500);
+
+/// [`Link::pair`], waiting out the moment a computer turns this phone away.
+fn pair_waiting(code: &PairCode, keys: &loomfox_link::Keys, name: &str) -> Result<(Link, serde_json::Value), Failure> {
+    let mut waited = Duration::ZERO;
+    loop {
+        match Link::pair(code, keys, name) {
+            Err(Failure::Busy) if waited < BUSY_FOR => {
+                std::thread::sleep(BUSY_STEP);
+                waited += BUSY_STEP;
+            },
+            result => return result,
+        }
+    }
 }
 
 pub struct Pairing {
@@ -130,7 +152,7 @@ impl Pairing {
         cx.notify();
         let paired = cx.background_executor().spawn(async move {
             let keys = keep::keys().map_err(Failure::Lost)?;
-            let (link, _companies) = Link::pair(&code, &keys, PHONE_NAME)?;
+            let (link, _companies) = pair_waiting(&code, &keys, PHONE_NAME)?;
             // The address that answered first, so the next connection tries it first.
             let mut addrs = vec![link.at()];
             addrs.extend(code.addrs.iter().copied().filter(|at| *at != link.at()));
@@ -144,6 +166,7 @@ impl Pairing {
                 this.screen = match result {
                     Ok(()) => Screen::Paired,
                     Err(Failure::Refused) => Screen::Expired,
+                    Err(Failure::Busy) => Screen::Busy,
                     Err(Failure::Unreachable) => Screen::Unreachable,
                     Err(Failure::Lost(why)) => {
                         eprintln!("pairing: {why}");
@@ -178,6 +201,7 @@ impl Render for Pairing {
             Screen::Paired => "pair-paired",
             Screen::Expired => "pair-expired",
             Screen::Unreachable => "pair-unreachable",
+            Screen::Busy => "pair-busy",
         });
         let page = div().size_full().relative().bg(rgb(PAGE)).text_color(rgb(TEXT)).font_family("Inter");
         match self.screen {
@@ -210,10 +234,17 @@ impl Render for Pairing {
                 "Codes last 10 minutes and work once. On your Mac, press Show new code, then scan again.".to_string(),
                 vec![primary("scan-again", Some("icons/scan.svg"), "Scan again").on_click(cx.listener(|this, _, _, cx| this.scan_again(cx))).into_any_element()],
             )),
+            Screen::Busy => page.child(state(
+                "icons/clock.svg",
+                ATTENTION,
+                "Try again in a moment".to_string(),
+                format!("{} turns this phone away for a moment after a code that didn’t work. Scan again in a few seconds.", self.computer),
+                vec![primary("scan-again", Some("icons/scan.svg"), "Scan again").on_click(cx.listener(|this, _, _, cx| this.scan_again(cx))).into_any_element()],
+            )),
             Screen::Unreachable => page.child(state(
                 "icons/no-wifi.svg",
                 ATTENTION,
-                "Can’t reach your Mac".to_string(),
+                format!("Can’t reach {}", self.computer),
                 format!("This phone and {} aren’t on the same Wi-Fi. Join the same network, or turn on Tailscale on both.", self.computer),
                 vec![
                     primary("try-again", None, "Try again")

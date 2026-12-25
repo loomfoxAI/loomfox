@@ -647,3 +647,10 @@ fn tests_never_use_your_home_folder() {
     state();
     loomfox_testenv::assert_temporary([loomfox_host::dir(), loomfox_host::shims::dir()]);
 }
+
+/// The bridge runs in the app, which vouches for what it writes as you or Loomfox; set before any
+/// test runs, so none depends on another having run first.
+#[ctor::ctor(unsafe)]
+fn vouch() {
+    loomfox_core::channel::vouch_for_own_posts();
+}

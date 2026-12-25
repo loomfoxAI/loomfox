@@ -249,7 +249,8 @@ impl Render for ChatsPage {
             let key = read_key(&computer, &company, &format!("#{}", channel.name));
             let unread = self.hub.update(cx, |hub, _| hub.unread(&key, &channel.arrivals));
             let (when, line) = match &channel.last {
-                Some(post) => (style::ago(&post.at), format!("{}: {}", if post.by == "you" { "You" } else { &post.by_name }, post.text)),
+                Some(post) if post.by == NOTE => (style::ago(&post.at), post.text.clone()),
+                Some(post) => (style::ago(&post.at), format!("{}: {}", if post.mine() { "You" } else { &post.by_name }, post.text)),
                 None => (String::new(), channel.purpose.clone()),
             };
             let open = channel.clone();
@@ -287,7 +288,7 @@ impl Render for ChatsPage {
             let when = bot.last.as_ref().map(|turn| style::ago(&turn.at)).unwrap_or_default();
             let line = match (&bot.working, &bot.last) {
                 (Some(on), _) => working_line(on),
-                (None, Some(turn)) => preview(if turn.by == "you" { format!("You: {}", turn.text) } else { turn.text.clone() }),
+                (None, Some(turn)) => preview(if turn.mine() { format!("You: {}", turn.text) } else { turn.text.clone() }),
                 (None, None) => preview(if bot.role.is_empty() { bot.agent.clone() } else { bot.role.clone() }),
             };
             let open = bot.clone();
@@ -401,6 +402,10 @@ pub fn push_thread(stack: &WeakEntity<NavStack>, hub: &Entity<Hub>, computer: St
 }
 
 /// One message as a conversation shows it.
+/// Who a note from Loomfox itself is by (why a bot wasn't woken, a folder it needs your OK
+/// for). Older computers send this id as its name too.
+const NOTE: &str = "loomfox:note";
+
 struct Line {
     mine: bool,
     who: String,
@@ -557,7 +562,7 @@ impl Thread {
     fn read(&mut self, cx: &mut Context<Self>) {
         let arrivals: Vec<u64> = match &self.talk {
             Talk::Channel(channel) => channel.arrivals.clone(),
-            Talk::Dm(_) => self.turns.iter().filter(|turn| turn.by != "you").filter_map(|turn| style::parse_time(&turn.at)).collect(),
+            Talk::Dm(_) => self.turns.iter().filter(|turn| !turn.mine()).filter_map(|turn| style::parse_time(&turn.at)).collect(),
         };
         let key = self.key();
         self.hub.update(cx, |hub, cx| hub.mark_read(&key, &arrivals, cx));
@@ -897,7 +902,7 @@ impl Thread {
                 .posts
                 .iter()
                 .map(|post| {
-                    let mine = post.by == "you";
+                    let mine = post.mine();
                     let reached = mine.then(|| {
                         let who = match post.called.len() {
                             0 => String::new(),
@@ -914,10 +919,10 @@ impl Thread {
                 .iter()
                 .enumerate()
                 .map(|(ix, turn)| {
-                    let mine = turn.by == "you";
+                    let mine = turn.mine();
                     let reached = mine.then(|| {
                         // Answered: how soon. Else that it is there for the bot.
-                        let answer = self.turns[ix + 1..].iter().find(|next| next.by != "you");
+                        let answer = self.turns[ix + 1..].iter().find(|next| !next.mine());
                         match (answer.and_then(|next| style::parse_time(&next.at)), style::parse_time(&turn.at)) {
                             (Some(then), Some(asked)) if then >= asked => {
                                 let secs = then - asked;
@@ -926,7 +931,9 @@ impl Thread {
                             _ => format!("{} got your message · {}", bot.name, style::clock(&turn.at)),
                         }
                     });
-                    Line { mine, who: turn.by_name.clone(), who_id: turn.by.clone(), role: bot.role.clone(), at: turn.at.clone(), text: turn.text.clone(), reached, proposal: turn.proposal.clone() }
+                    // A note line is a channel's alone: a DM turn never draws as one.
+                    let who_id = if mine { "you".to_string() } else if turn.by == "you" || turn.by == NOTE { "loomfox:unverified".to_string() } else { turn.by.clone() };
+                    Line { mine, who: turn.by_name.clone(), who_id, role: bot.role.clone(), at: turn.at.clone(), text: turn.text.clone(), reached, proposal: turn.proposal.clone() }
                 })
                 .collect(),
         }
@@ -1061,6 +1068,20 @@ impl Render for Thread {
                             div().flex().items_center().gap(px(5.0)).text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(rgb(FAINT)).child(icon(icons::CHECK).size(px(12.0)).text_color(rgb(FAINT))).child(crate::probe::noted(reached))
                         })),
                 );
+            } else if line.who_id == NOTE {
+                // A note from Loomfox: a quiet line, not a person speaking.
+                thread = thread.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.0))
+                        .text_size(px(13.5))
+                        .line_height(px(19.0))
+                        .text_color(rgb(FAINT))
+                        .child(div().flex_none().mt(px(7.0)).size(px(5.0)).rounded_full().bg(rgb(FAINT)))
+                        .child(div().flex_1().min_w_0().child(crate::probe::noted(line.text)))
+                        .child(div().flex_none().child(style::clock(&line.at))),
+                );
             } else {
                 let card = line.proposal.clone().map(|proposal| self.proposal_card(ix, &line.at, proposal, cx));
                 let portrait = self.hub.update(cx, |hub, cx| hub.portrait(&self.computer, &self.company, &line.who_id, cx));
@@ -1077,7 +1098,7 @@ impl Render for Thread {
                                 .text_size(px(13.0))
                                 .text_color(rgb(FAINT))
                                 .child(style::face(&line.who, portrait, 20.0))
-                                .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(line.who.clone()))
+                                .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(crate::probe::noted(line.who.clone())))
                                 .child(line.role)
                                 .child(div().ml_auto().child(style::clock(&line.at))),
                         )

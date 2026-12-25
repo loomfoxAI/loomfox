@@ -548,7 +548,8 @@ impl Shell {
             let (toggle, back, delete) = (item.name.clone(), item.name.clone(), item.name.clone());
             let thread = open.then(|| {
                 let lines = posts.iter().filter(|post| post.in_channel()).map(|post| {
-                    let who = if post.by == GOD { t!("common.you").into_owned() } else if post.by_name.is_empty() { company.fox_name(&post.by) } else { post.by_name.clone() };
+                    // `channel::posts` named the author from trusted state.
+                    let who = if post.by == GOD { t!("common.you").into_owned() } else { post.by_name.clone() };
                     div()
                         .flex()
                         .flex_col()

@@ -84,7 +84,8 @@ fn ask(link: &mut Option<Link>, computer: &Computer, keys: &Keys, phone: &str, r
                     *link = Some(opened);
                 },
                 Err(Failure::Refused) => return Err(Problem::Refused),
-                Err(Failure::Unreachable) => return Err(Problem::Unreachable),
+                // Turned away for a moment (too many phones connecting): not a phone it forgot.
+                Err(Failure::Unreachable | Failure::Busy) => return Err(Problem::Unreachable),
                 Err(Failure::Lost(why)) => {
                     log::warn!("link {}: {why}", computer.name);
                     return Err(Problem::Unreachable);

@@ -257,8 +257,10 @@ pub fn agent_name(id: &str) -> String {
 
 /// A post as the phone shows it.
 pub fn post_view(post: Post) -> PostView {
-    let by = if post.by == GOD { "you".to_string() } else { post.by };
-    PostView { id: post.id, at: post.ts, by, by_name: post.by_name, text: post.text, thread: post.thread, called: Vec::new(), choices: post.choices }
+    // `channel::posts` left GOD only on a post of yours the app kept, and no bot's id is "you".
+    let yours = post.by == GOD;
+    let by = if yours { "you".to_string() } else { post.by };
+    PostView { id: post.id, at: post.ts, by, by_name: post.by_name, text: post.text, thread: post.thread, called: Vec::new(), choices: post.choices, yours: Some(yours) }
 }
 
 /// A post as the phone shows it in `channel`, with who yours went to, by name: the bots it
@@ -277,8 +279,8 @@ pub fn post_in(company: &Company, channel: &loomfox_core::channel::Channel, post
     } else {
         Vec::new()
     };
-    // A bot's post is named from the bot it says it is by, never from the name it gives.
-    let by_name = if yours || post.by.is_empty() { post.by_name.clone() } else { names(company, std::slice::from_ref(&post.by)).remove(0) };
+    // `channel::posts` already named the author from trusted state; never from the post itself.
+    let by_name = post.by_name.clone();
     PostView { called, by_name, ..post_view(post) }
 }
 
@@ -317,10 +319,14 @@ pub fn channel_view(company: &Company, channel: loomfox_core::channel::Channel) 
 pub fn turn_view(company: &Company, turn: Turn) -> TurnView {
     let questions = turn.questions.clone();
     if turn.yours() {
-        return TurnView { at: turn.ts, by: "you".into(), by_name: "You".into(), text: turn.text, questions, proposal: None };
+        return TurnView { at: turn.ts, by: "you".into(), by_name: "You".into(), text: turn.text, questions, proposal: None, yours: Some(true) };
+    }
+    // `workflow_chat::turns` left only the conversation's bot, another hired bot, or UNVERIFIED.
+    if turn.by == loomfox_core::channel::UNVERIFIED {
+        return TurnView { at: turn.ts, by: turn.by, by_name: loomfox_core::channel::UNVERIFIED_NAME.into(), text: turn.text, questions: Vec::new(), proposal: None, yours: Some(false) };
     }
     let by_name = names(company, std::slice::from_ref(&turn.by)).remove(0);
-    TurnView { at: turn.ts, by: turn.by, by_name, text: turn.text, questions, proposal: None }
+    TurnView { at: turn.ts, by: turn.by, by_name, text: turn.text, questions, proposal: None, yours: Some(false) }
 }
 
 /// A task as the phone shows it. `live` are the company's runs not ended; `waiting` the tasks

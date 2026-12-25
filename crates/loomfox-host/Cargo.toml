@@ -27,4 +27,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 
 [dev-dependencies]
 loomfox-testenv.workspace = true
+# Vouches, before any test runs, for what the test process writes as you or Loomfox, as the app does.
+ctor = "1"
 tempfile = "3"

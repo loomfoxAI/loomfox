@@ -100,10 +100,11 @@ const STATUS: [&str; 5] = [verb::STARTED, verb::REVIEW, verb::DONE, verb::TODO, 
 /// Where your own status moves are kept, as Loomfox wrote them in-process when you made them
 /// (the status picker, Start, the phone): the app's own state folder (`LOOMFOX_STATE_DIR`),
 /// never a folder a bot works in. Each is its whole line, with its own random `mv` id.
+/// By the company folder as it is on disk ([`crate::fs::folder_key`]): a company removed and
+/// made again at the same path starts with no moves kept, so its old ones can't be replayed.
 fn yours_file(company: &Path) -> Option<PathBuf> {
-    // FNV-1a: stable across runs, unlike the std hasher.
-    let hash = company.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
-    Some(crate::git::state_file("your-moves")?.join(format!("{hash:016x}.jsonl")))
+    let key = crate::fs::folder_key(company)?;
+    Some(crate::git::state_file("your-moves")?.join(format!("{key}.jsonl")))
 }
 
 /// A fresh move id: random, so a bot can't guess the next one.

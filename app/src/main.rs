@@ -102,6 +102,8 @@ fn main() {
         };
         // SIGTERM, SIGINT and SIGHUP stop it tidily: its sessions end, then it exits 0.
         loomfox_core::platform::catch_stop();
+        // The app starts it; the notes it writes (a run stopped at a trust prompt) are Loomfox's.
+        loomfox_core::channel::vouch_for_own_posts();
         if let Err(error) = host::server::run_in(&dir, host::data_root()) {
             eprintln!("loomfox session-host: {error}");
             std::process::exit(1);
@@ -109,6 +111,8 @@ fn main() {
         return;
     }
     // Only the window's process: `hook` and the shims answer on stdout.
+    // The notes it writes as Loomfox are kept as its own; agents' commands never vouch for theirs.
+    loomfox_core::channel::vouch_for_own_posts();
     #[cfg(feature = "hot-reload")]
     hot_reload_log::init();
     let app = gpui_platform::application();
@@ -1123,6 +1127,14 @@ mod screenshot {
         })
         .detach();
     }
+}
+
+/// Tests stand in for the app, which vouches for what it writes as you or Loomfox; set before
+/// any test runs, so none depends on another having run first.
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn vouch_in_tests() {
+    loomfox_core::channel::vouch_for_own_posts();
 }
 
 #[cfg(test)]
