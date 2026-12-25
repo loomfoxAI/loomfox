@@ -160,6 +160,14 @@ impl NavStack {
         self.pop(cx);
     }
 
+    /// Slides `page` in straight above the first page, dropping the pages in between, as a deep
+    /// link or a notification does: Back then leads to the first page, not to wherever the user was.
+    pub fn push_from_root(&mut self, page: NavPage, cx: &mut Context<Self>) {
+        self.finish_pop();
+        self.pages.truncate(1);
+        self.push(page, cx);
+    }
+
     fn finish_pop(&mut self) {
         if self.popping {
             self.popping = false;

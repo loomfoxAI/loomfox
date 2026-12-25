@@ -6,6 +6,7 @@
 pub mod avatar;
 pub mod badge;
 pub mod button;
+pub mod haptics;
 pub mod input;
 pub mod spinner;
 pub mod textarea;

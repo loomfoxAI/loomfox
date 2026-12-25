@@ -41,6 +41,7 @@ pub struct Sheet {
     trailing: Option<(SharedString, Handler)>,
     content: Option<AnyElement>,
     on_dismiss: Option<Handler>,
+    haptics: bool,
 }
 
 impl Sheet {
@@ -54,6 +55,7 @@ impl Sheet {
             trailing: None,
             content: None,
             on_dismiss: None,
+            haptics: true,
         }
     }
 
@@ -99,6 +101,13 @@ impl Sheet {
 
     pub fn on_dismiss(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_dismiss = Some(Rc::new(handler));
+        self
+    }
+
+    /// Plays a light tap when a drag lets the sheet settle on another detent, through
+    /// `crate::ui::haptics`. On by default.
+    pub fn haptics(mut self, haptics: bool) -> Self {
+        self.haptics = haptics;
         self
     }
 }
@@ -160,6 +169,7 @@ impl RenderOnce for Sheet {
         let theme = cx.theme();
         let dim = ((closed - offset) / (closed - open_at).max(1.0)).clamp(0.0, 1.0);
         let dismiss = self.on_dismiss.clone();
+        let haptics = self.haptics;
         let tint = system::tint();
 
         let button = |id: &'static str, (label, handler): (SharedString, Handler), bold: bool| {
@@ -239,7 +249,7 @@ impl RenderOnce for Sheet {
                             drag,
                             move |update, window, cx| {
                                 let dy = update.offset.y.as_f32();
-                                let dismissed = state.update(cx, |state, _| match update.phase {
+                                let dismissed = state.update(cx, |state, cx| match update.phase {
                                     DragPhase::Start => {
                                         state.drag_from = state.offset.value();
                                         state.offset.follow(state.drag_from, 0.0);
@@ -265,6 +275,13 @@ impl RenderOnce for Sheet {
                                                 (a - projected).abs().total_cmp(&(b - projected).abs())
                                             })
                                             .unwrap_or(open_at);
+                                        // The rest the drag started from: a tap when it settles on another.
+                                        let from = rests.iter().copied().min_by(|a, b| {
+                                            (a - state.drag_from).abs().total_cmp(&(b - state.drag_from).abs())
+                                        });
+                                        if haptics && target != closed && from.is_some_and(|from| from != target) {
+                                            crate::ui::haptics::impact(crate::ui::haptics::Impact::Light, cx);
+                                        }
                                         state.offset.animate_with(target, SPRING_BOUNCY);
                                         state.offset.release(target, update.velocity.y);
                                         target == closed

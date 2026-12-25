@@ -8,6 +8,11 @@ GPUI version its platform needs. Neither is part of the desktop workspace.
 | `ios/` | GPUI's own iOS backend (`gpui_platform_ios`) | `ios/run-simulator.sh` |
 | `android/` | [gpui-mobile](https://github.com/itsbalamurali/gpui-mobile) (Apache-2.0 option) | `android/build.sh run` |
 
+Both draw with hyuskui's iOS and Android components, copied in at hyuskui v0.0.18 with
+`cargo hyuskui add` (`src/ios`, `src/android`, `src/ui`, `touch.rs`). Loomfox's edits on top of
+them are marked `Loomfox:`; carry them over when copying in a newer release. Haptics calls do
+nothing until a backend is installed.
+
 Both only show a launch screen for now. The phone link they will use is in
 [docs/BRIDGE.md](../docs/BRIDGE.md).
 

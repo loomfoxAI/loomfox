@@ -3,4 +3,5 @@
 // Components expose more options than any one app uses.
 #![allow(dead_code)]
 
+pub mod haptics;
 pub mod input;
