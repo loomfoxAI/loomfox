@@ -72,6 +72,28 @@ pub mod verb {
 /// line saying it is yours counts only when [`resolve`] finds it kept as yours.
 pub const PHONE: &str = "phone";
 
+/// The `detail` of a status line the `loomfox` command line wrote as you. Bots run the same
+/// command as the same user, so it reads as no one's until you say in the app that it was you
+/// ([`confirm_terminal`]).
+pub const TERMINAL: &str = "terminal";
+
+/// How long a move from the command line waits for you to say whether it was you. After that it
+/// stays no one's, quietly.
+pub const ASK_FOR_SECS: u64 = 24 * 60 * 60;
+
+/// Set once by the `loomfox` command line for the command it runs: its status moves as you are
+/// [`TERMINAL`] moves. Never set in the app, the session host or the phone's bridge.
+static FROM_TERMINAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says this process is the `loomfox` command line running a command typed in a shell.
+pub fn set_from_terminal() {
+    FROM_TERMINAL.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn from_terminal() -> bool {
+    FROM_TERMINAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The verbs of a task's status moves.
 const STATUS: [&str; 5] = [verb::STARTED, verb::REVIEW, verb::DONE, verb::TODO, verb::DISCARDED];
 
@@ -112,6 +134,81 @@ pub(crate) fn keep_yours(company: &Path, event: &mut Event) {
     }
 }
 
+/// Marks `event`, a status move as you from the command line, as a [`TERMINAL`] move from
+/// status `from`, with a fresh move id. The id is not kept: only a click in the app keeps it
+/// ([`confirm_terminal`]), so until then the line is no one's.
+pub(crate) fn stamp_terminal(event: &mut Event, from: &str) {
+    if event.by != crate::fox::GOD || !STATUS.contains(&event.verb.as_str()) {
+        return;
+    }
+    let Some(id) = move_id() else { return };
+    event.mv = Some(id);
+    event.detail = Some(TERMINAL.to_string());
+    event.from = Some(from.to_string());
+}
+
+/// Where you said a move from the command line wasn't you: beside the kept moves, in the app's
+/// own state folder. Each line is the move's whole line.
+fn not_yours_file(company: &Path) -> Option<PathBuf> {
+    let file = yours_file(company)?;
+    Some(file.with_extension("not-yours.jsonl"))
+}
+
+fn ids_in(file: Option<PathBuf>) -> std::collections::HashSet<String> {
+    let text = file.and_then(|file| crate::read_regular(&file)).unwrap_or_default();
+    text.lines().filter_map(|line| serde_json::from_str::<Event>(line).ok()).filter_map(|event| event.mv).collect()
+}
+
+/// The status moves the command line made as you in the last [`ASK_FOR_SECS`] that you haven't
+/// said yes or no to, oldest first, each as its line reads. Only a line whose move id is on no
+/// other line and isn't kept yet counts: anything else is left alone.
+pub fn pending_terminal(company: &Path, now: u64) -> Vec<Event> {
+    let text = crate::read_regular(&file(company)).unwrap_or_default();
+    let mut events: Vec<Event> = text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    resolve(company, &mut events);
+    let kept = ids_in(yours_file(company));
+    let declined = ids_in(not_yours_file(company));
+    let mut lines: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for id in events.iter().filter_map(|event| event.mv.as_deref()) {
+        *lines.entry(id).or_default() += 1;
+    }
+    events
+        .iter()
+        .filter(|event| event.by == crate::fox::GOD && STATUS.contains(&event.verb.as_str()) && event.detail.as_deref() == Some(TERMINAL))
+        .filter(|event| !event.yours && !event.disowned)
+        .filter(|event| {
+            event.mv.as_deref().is_some_and(|id| lines.get(id) == Some(&1) && !kept.contains(id) && !declined.contains(id))
+        })
+        .filter(|event| time::parse_rfc3339(&event.ts).is_some_and(|at| at <= now + 60 && now.saturating_sub(at) < ASK_FOR_SECS))
+        .cloned()
+        .collect()
+}
+
+/// You said, with a click in the app, that `shown` (a move as [`pending_terminal`] gave it) was
+/// you: it is kept as yours, as a move you made in the app is, and [`resolve`] reads it so. Only
+/// while that very line still waits, unchanged; otherwise nothing is written.
+pub fn confirm_terminal(company: &Path, shown: &Event, now: u64) -> Result<(), String> {
+    answer_terminal(company, shown, now, yours_file(company))
+}
+
+/// You said `shown` wasn't you: it stays no one's, stops asking, and the task's history says so.
+pub fn decline_terminal(company: &Path, shown: &Event, now: u64) -> Result<(), String> {
+    answer_terminal(company, shown, now, not_yours_file(company))
+}
+
+fn answer_terminal(company: &Path, shown: &Event, now: u64, into: Option<PathBuf>) -> Result<(), String> {
+    let Some(file) = into else { return Err("No state folder to keep it in.".into()) };
+    if !pending_terminal(company, now).iter().any(|waiting| waiting == shown) {
+        return Err("That move changed or was answered already.".into());
+    }
+    let mut line = serde_json::to_string(&Event { yours: false, disowned: false, ..shown.clone() }).map_err(|error| error.to_string())?;
+    line.push('\n');
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    crate::fs::append_line(&file, line.as_bytes()).map_err(|error| error.to_string())
+}
+
 /// Works out once, over `events` in file order (the whole of `activity.jsonl`), which status
 /// lines are yours: a line by GOD counts only when it carries a move id kept as yours with
 /// every field the same, and only the first such line of each id. Every view shows events as
@@ -126,6 +223,7 @@ pub fn resolve(company: &Path, events: &mut [Event]) {
     }
     for event in events.iter_mut() {
         event.yours = false;
+        event.disowned = false;
         if event.by != crate::fox::GOD || !STATUS.contains(&event.verb.as_str()) {
             continue;
         }
@@ -134,6 +232,13 @@ pub fn resolve(company: &Path, events: &mut [Event]) {
         {
             kept.remove(id.as_str());
             event.yours = true;
+        }
+    }
+    // Moves from the command line you said weren't you: still no one's, but marked.
+    let declined = ids_in(not_yours_file(company));
+    if !declined.is_empty() {
+        for event in events.iter_mut().filter(|event| !event.yours && event.detail.as_deref() == Some(TERMINAL)) {
+            event.disowned = event.mv.as_ref().is_some_and(|id| declined.contains(id));
         }
     }
 }
@@ -157,9 +262,15 @@ pub struct Event {
     /// A status move of yours: its id, as kept where bots can't write ([`keep_yours`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mv: Option<String>,
+    /// A status move from the command line ([`TERMINAL`]): the status it moved from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     /// Set by [`resolve`] only, never read from the file: the line is a status move of yours.
     #[serde(skip)]
     pub yours: bool,
+    /// Set by [`resolve`] only: a move from the command line you said wasn't you.
+    #[serde(skip)]
+    pub disowned: bool,
 }
 
 impl Event {
@@ -189,9 +300,10 @@ impl Event {
         let mut shown = self.clone();
         if self.by == crate::fox::GOD && STATUS.contains(&self.verb.as_str()) && !self.yours {
             shown.by = String::new();
-            if shown.detail.as_deref() == Some(PHONE) {
+            if matches!(shown.detail.as_deref(), Some(PHONE | TERMINAL)) {
                 shown.detail = None;
             }
+            shown.from = None;
         }
         shown
     }

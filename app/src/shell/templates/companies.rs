@@ -593,6 +593,9 @@ pub(in crate::shell) enum Need<'a> {
     Setup(SetupFailed),
     /// The account's Loomfox Cloud computer is paused at the cap or for a payment.
     Cloud(loomfox_core::cloud_computer::Alert),
+    /// Status moves the `loomfox` command line made as you: were they you? One item for all of
+    /// them, oldest first.
+    Terminal(&'a [activity::Event]),
 }
 
 /// A failed Setup tab: the task it ran for and where the tab is.
@@ -620,6 +623,8 @@ impl Need<'_> {
             Need::Budget(fox) => format!("budget-{}", fox.id),
             Need::Setup(failed) => format!("setup-{}", failed.path.display()),
             Need::Cloud(alert) => alert.key().to_string(),
+            // By its first move only: moves made right after it join it, not ask again.
+            Need::Terminal(moves) => format!("terminal-{}", moves.first().and_then(|event| event.mv.as_deref()).unwrap_or_default()),
         }
     }
 }
@@ -642,6 +647,9 @@ pub(in crate::shell) fn needs(company: &CompanyView, now: u64) -> Vec<Need<'_>> 
     out.extend(loomfox_core::needs::mail_waiting(&company.home.approvals, &company.home.mail).into_iter().map(Need::Mail));
     out.extend(company.home.conflicts.iter().map(Need::Memory));
     out.extend(company.profiles.iter().filter(|fox| over_budget(fox)).map(Need::Budget));
+    if !company.home.terminal_moves.is_empty() {
+        out.push(Need::Terminal(&company.home.terminal_moves));
+    }
     out
 }
 
@@ -1207,6 +1215,10 @@ impl Shell {
                 };
                 (t!("co.setup").into_owned(), None, t!("notify.setup_failed", task = failed.task).into_owned(), line, t!("needs.open_tab").into())
             },
+            Need::Terminal(moves) => {
+                let (title, line, action) = crate::shell::pages::needs_you::terminal_words(moves, now);
+                (t!("common.you").into_owned(), None, title, line, action.into())
+            },
             Need::Cloud(alert) => {
                 let (who, title, line) = self.cloud_need_words(*alert);
                 let action = match alert {
@@ -1260,6 +1272,8 @@ impl Shell {
             Need::Setup(failed) => (Page::Home, NeedAction::OpenTab(failed.path.clone(), failed.pane, failed.ix)),
             // Its row opens the computer's page in Settings (see `open_need`).
             Need::Cloud(alert) => (Page::Home, NeedAction::Cloud(*alert)),
+            // Answered on Needs you only: the item carries the very lines it shows.
+            Need::Terminal(moves) => (Page::Inbox, NeedAction::ConfirmTerminal(moves.to_vec())),
             Need::Budget(fox) if fox.budget.is_some_and(|budget| budget.on_limit == loomfox_core::usage::OnLimit::Ask) => {
                 (Page::Worker(fox.id.clone()), NeedAction::Allow(fox.id.clone()))
             },
@@ -1457,6 +1471,8 @@ impl Shell {
             },
             NeedAction::MarkDone(run) => self.mark_run_done(&run, cx),
             NeedAction::Cloud(alert) => self.cloud_need_action(alert, cx),
+            NeedAction::ConfirmTerminal(moves) => self.answer_terminal(&moves, true, cx),
+            NeedAction::DeclineTerminal(moves) => self.answer_terminal(&moves, false, cx),
             NeedAction::ReadFirst(n) => {
                 self.go(Page::Approval(n), cx);
                 self.open_approval_detail(n, cx);
@@ -2290,6 +2306,11 @@ pub(in crate::shell) enum NeedAction {
     ReadFirst(u32),
     /// Raise the Cloud computer's cap, or update the card.
     Cloud(loomfox_core::cloud_computer::Alert),
+    /// "Yes, it was me" on moves from the command line, as Needs you showed them: each is kept
+    /// as yours only while its line still reads exactly so ([`activity::confirm_terminal`]).
+    ConfirmTerminal(Vec<activity::Event>),
+    /// "Not me": they stay no one's and stop asking.
+    DeclineTerminal(Vec<activity::Event>),
 }
 
 /// Where a press on approval `n` goes, by what the screens showed (`displayed`) rather than what

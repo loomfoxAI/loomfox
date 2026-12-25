@@ -140,6 +140,11 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<Out> {
     let global = context::Global { company: cli.company.clone(), json: cli.json };
+    // A status move made as you here is a Terminal move: no one's until you say in the app that
+    // it was you. The phone's bridge names its own moves.
+    if !matches!(cli.command, Command::Bridge { .. }) {
+        loomfox_core::activity::set_from_terminal();
+    }
     match cli.command {
         Command::Status => context::status(&global),
         Command::Open { dry_run } => context::open(dry_run),

@@ -70,6 +70,7 @@ pub(in crate::shell) enum ItemId {
     Budget(String),
     Setup(PathBuf),
     Cloud(loomfox_core::cloud_computer::Alert),
+    Terminal,
 }
 
 /// Needs you's own state.
@@ -231,6 +232,7 @@ impl Need<'_> {
             Need::Budget(fox) => ItemId::Budget(fox.id.clone()),
             Need::Setup(failed) => ItemId::Setup(failed.path.clone()),
             Need::Cloud(alert) => ItemId::Cloud(*alert),
+            Need::Terminal(_) => ItemId::Terminal,
         }
     }
 
@@ -240,6 +242,8 @@ impl Need<'_> {
     pub(in crate::shell) fn holds(&self) -> bool {
         match self {
             Need::Mail(mail) => mail.kind == MailKind::Question,
+            // A move already made: nothing waits on the answer.
+            Need::Terminal(_) => false,
             Need::Approval(_) | Need::Question(_) | Need::Memory(_) | Need::Budget(_) | Need::Setup(_) | Need::Cloud(_) => true,
         }
     }
@@ -753,6 +757,102 @@ fn other_row(need: &Need, parts: NeedParts) -> Row {
     }
 }
 
+/// A status word for a status's or a status verb's name: "Done", "To do".
+fn status_word(name: &str) -> String {
+    match name {
+        "todo" => t!("act.status_todo"),
+        "doing" | "started" => t!("act.status_doing"),
+        "review" => t!("act.status_review"),
+        "done" => t!("act.status_done"),
+        "discarded" => t!("act.status_discarded"),
+        other => return other.to_string(),
+    }
+    .into_owned()
+}
+
+/// The task a move is about, by its short id, else its title.
+fn move_task(event: &loomfox_core::activity::Event) -> String {
+    event.task.clone().or_else(|| event.title.clone()).unwrap_or_default()
+}
+
+/// What moves from the command line ask, as `(title, line, yes)`: "OPN-5 moved to Done from
+/// Terminal. Was this you?", what moved from what to what and when, and the Yes button's words.
+pub(in crate::shell) fn terminal_words(moves: &[loomfox_core::activity::Event], now: u64) -> (String, String, String) {
+    let lines: Vec<String> = moves.iter().map(|event| terminal_line(event, now)).collect();
+    match moves {
+        [one] => (
+            t!("needs.terminal_one", task = move_task(one), to = status_word(&one.verb)).into_owned(),
+            lines.join(""),
+            t!("needs.terminal_yes_one").into_owned(),
+        ),
+        _ => (
+            t!("needs.terminal_many", count = moves.len()).into_owned(),
+            lines.join(" · "),
+            t!("needs.terminal_yes_many").into_owned(),
+        ),
+    }
+}
+
+/// "OPN-5 Ship it: Review → Done, 4m ago".
+fn terminal_line(event: &loomfox_core::activity::Event, now: u64) -> String {
+    let when = match loomfox_core::time::parse_rfc3339(&event.ts) {
+        Some(at) if now.saturating_sub(at) >= 60 => t!("time.ago", age = loomfox_core::time::age(at, now)).into_owned(),
+        _ => t!("time.just_now").into_owned(),
+    };
+    let title = if event.task.is_some() { event.title.clone().unwrap_or_default() } else { String::new() };
+    t!(
+        "needs.terminal_move",
+        task = move_task(event),
+        title = title,
+        from = status_word(event.from.as_deref().unwrap_or_default()),
+        to = status_word(&event.verb),
+        when = when
+    )
+    .into_owned()
+}
+
+/// Moves from the command line: each with its task, statuses and time, Yes and Not me.
+fn terminal_row(need: &Need, moves: &[loomfox_core::activity::Event], parts: NeedParts, now: u64) -> Row {
+    let first = moves.first();
+    let asked_at = first.and_then(|event| loomfox_core::time::parse_rfc3339(&event.ts));
+    let body = moves.iter().map(|event| format!("- {}", terminal_line(event, now))).chain([String::new(), t!("needs.terminal_why").into_owned()]).collect::<Vec<_>>().join("\n");
+    // One move: its task, as an approval's card shows it.
+    let card = match moves {
+        [one] => Card::Task { id: one.task.clone(), title: one.title.clone().unwrap_or_default(), bot: one.fox.clone(), project: None, step: None },
+        _ => Card::None,
+    };
+    Row {
+        id: need.id(),
+        key: need.key(),
+        group: Group::Waiting,
+        who_id: Some(GOD.to_string()),
+        who: parts.who.clone(),
+        portrait: None,
+        ask: parts.title.clone(),
+        kind: t!("needs.kind_terminal").into_owned(),
+        // Each move names its task in the line already.
+        task_id: None,
+        detail: parts.line.clone(),
+        held: None,
+        wait: asked_at.map(|at| loomfox_core::time::age(at, now)).unwrap_or_default(),
+        asked_at,
+        snippet: None,
+        primary: btn(parts.action, Act::Do(parts.act.clone())),
+        secondary: Some(btn(t!("needs.terminal_no"), Act::Do(NeedAction::DeclineTerminal(moves.to_vec())))),
+        inline: None,
+        page: parts.open,
+        open: parts.act,
+        head: t!("needs.kind_terminal").into_owned(),
+        body,
+        quote: None,
+        card,
+        held_now: None,
+        behind: None,
+        page_label: t!("needs.open_it").into(),
+        approval: None,
+    }
+}
+
 /// The rows of everything waiting on you: "Waiting on you" first, oldest first (what has no
 /// time last), then "Replies to read", newest first. `parts` gives the buttons and page the
 /// old rows had, which this keeps for what has no row of its own.
@@ -763,6 +863,7 @@ pub(in crate::shell) fn rows(company: &CompanyView, needs: &[Need], now: u64, pa
             Need::Approval(item) => approval_row(company, item, parts(need), now),
             Need::Question(run) => run_row(company, run, parts(need), now),
             Need::Mail(mail) => mail_row(company, mail, parts(need), now),
+            Need::Terminal(moves) => terminal_row(need, moves, parts(need), now),
             _ => other_row(need, parts(need)),
         })
         .collect();
@@ -866,6 +967,28 @@ pub(in crate::shell) fn answer_text(options: &[String], picked: Option<usize>, n
 }
 
 impl Shell {
+    /// Yes (`yours`) or Not me on moves from the command line, as Needs you showed them. Only
+    /// this click answers: each move is checked, now, against its line ([`loomfox_core::activity::confirm_terminal`]),
+    /// and one that changed or was answered already is left as it is.
+    pub(in crate::shell) fn answer_terminal(&mut self, moves: &[loomfox_core::activity::Event], yours: bool, cx: &mut Context<Self>) {
+        let Some(company) = self.current_company().map(|company| company.path.clone()) else { return };
+        let now = loomfox_core::time::now_secs();
+        let refused = moves
+            .iter()
+            .filter(|event| {
+                let answered = if yours {
+                    loomfox_core::activity::confirm_terminal(&company, event, now)
+                } else {
+                    loomfox_core::activity::decline_terminal(&company, event, now)
+                };
+                answered.is_err()
+            })
+            .count();
+        self.co.ny.notice = (refused > 0).then(|| t!("needs.terminal_changed").into_owned());
+        self.reload(cx);
+        cx.notify();
+    }
+
     /// Everything waiting on you as rows.
     fn ny_rows(&self, cx: &gpui::App) -> Vec<Row> {
         let Some(company) = self.current_company() else { return Vec::new() };
@@ -1964,6 +2087,33 @@ fn ny_chip(text: impl Into<SharedString>, theme: &Theme) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
+    /// A move from the command line asks exactly what it would name you for: the task, the
+    /// statuses it left and reached, and when.
+    #[test]
+    fn terminal_moves_say_what_moved_and_ask_once() {
+        let at = loomfox_core::time::parse_rfc3339("2026-12-25T10:00:00Z").unwrap();
+        let event = |task: &str, verb: &str, from: &str| loomfox_core::activity::Event {
+            ts: "2026-12-25T10:00:00Z".into(),
+            by: GOD.into(),
+            verb: verb.into(),
+            task: Some(task.into()),
+            title: Some("Ship it".into()),
+            detail: Some(loomfox_core::activity::TERMINAL.into()),
+            mv: Some("ab".into()),
+            from: Some(from.into()),
+            ..Default::default()
+        };
+        let (title, line, yes) = terminal_words(&[event("OPN-5", "done", "review")], at + 240);
+        assert_eq!(title, "OPN-5 moved to Done from Terminal. Was this you?");
+        assert_eq!(line, "OPN-5 Ship it: Review → Done, 4m ago");
+        assert_eq!(yes, "Yes, it was me");
+        let (title, line, yes) = terminal_words(&[event("OPN-5", "done", "review"), event("OPN-6", "started", "todo")], at + 240);
+        assert_eq!(title, "2 moves from Terminal. Were these you?");
+        assert_eq!(line, "OPN-5 Ship it: Review → Done, 4m ago · OPN-6 Ship it: To do → Doing, 4m ago");
+        assert_eq!(yes, "Yes, these were me");
+        assert!(!format!("{title}{line}").contains('\u{2014}'), "no em dashes");
+    }
+
     use super::*;
 
     const REPLY: &str = "m18f0a0126e63e9889b37";

@@ -783,6 +783,30 @@ fn last_event(env: &Env) -> (String, String, String) {
     (field("verb"), field("task"), field("by"))
 }
 
+/// A move typed here as you is a Terminal move: its line has a fresh move id, the status it
+/// left and the `terminal` detail, reads as no one's, and nothing is kept as yours (only a click
+/// in the app keeps it). A bot's move names the bot and is no Terminal move.
+#[test]
+fn a_move_from_the_command_line_is_no_ones_until_the_app_hears_it_was_you() {
+    let env = Env::new();
+    env.booking();
+    let state = env.home.join("state");
+    env.json(&["task", "create", "--project", "booking", "--title", "Lower-thirds", "--fox", "ren"]);
+    let out = env.cmd(&["task", "move", "1", "--status", "review"]).env("LOOMFOX_STATE_DIR", &state).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = std::fs::read_to_string(env.company().join("activity.jsonl")).unwrap();
+    let event: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    assert_eq!((event["verb"].as_str(), event["by"].as_str(), event["detail"].as_str(), event["from"].as_str()), (Some("review"), Some("GOD"), Some("terminal"), Some("todo")));
+    assert_eq!(event["mv"].as_str().map(str::len), Some(32));
+    assert!(!state.join("your-moves").exists(), "the command line keeps nothing as yours");
+
+    let out = env.cmd(&["task", "move", "1", "--status", "doing"]).env("LOOMFOX_STATE_DIR", &state).env("LOOMFOX_FOX", "ren").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = std::fs::read_to_string(env.company().join("activity.jsonl")).unwrap();
+    let event: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    assert_eq!((event["by"].as_str(), event["detail"].as_str(), event["mv"].as_str()), (Some("ren"), None, None));
+}
+
 /// Every status a task can move to from the command line, in both directions: each move is on
 /// disk (`task show`), in activity.jsonl with its verb, and Done comes only from `task merge`.
 #[test]

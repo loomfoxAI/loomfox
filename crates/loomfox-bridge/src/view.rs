@@ -386,6 +386,12 @@ pub fn task_steps(company: &Company, id: &str, limit: usize) -> Vec<Step> {
             {
                 return Some(Step { text: format!("You moved {id} to {status} from your phone"), at: event.ts, words });
             }
+            if yours
+                && event.detail.as_deref() == Some(loomfox_core::activity::TERMINAL)
+                && let Some(status) = status
+            {
+                return Some(Step { text: format!("You moved {id} to {status} from Terminal"), at: event.ts, words });
+            }
             let text = match (event.verb.as_str(), &by, &bot) {
                 ("started", _, Some(bot)) if yours => format!("You started {bot} on {id}"),
                 ("review", ..) if yours => format!("You sent {id} for review"),

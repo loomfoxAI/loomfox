@@ -139,6 +139,9 @@ pub struct HomeView {
     pub read_mail: Vec<loomfox_core::mail::Mail>,
     /// Runs whose memory changes clash with another's, waiting for you to settle.
     pub conflicts: Vec<loomfox_core::dispatch::Run>,
+    /// Status moves the `loomfox` command line made as you, waiting for you to say whether they
+    /// were you, oldest first ([`loomfox_core::activity::pending_terminal`]).
+    pub terminal_moves: Vec<loomfox_core::activity::Event>,
     /// When each bot last took a browser step, in seconds.
     pub browsing: HashMap<String, u64>,
     /// Each bot's agent sessions started today (local time).
@@ -1391,6 +1394,7 @@ fn home(
             read
         },
         conflicts: loomfox_core::Company::open(company).map(|view| loomfox_core::dispatch::conflicts(&view)).unwrap_or_default(),
+        terminal_moves: loomfox_core::activity::pending_terminal(company, now),
         browsing: loomfox_core::browser::last_steps(company),
         runs_today: runs_today(&sessions, &by_session, now),
     }
