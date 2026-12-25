@@ -636,7 +636,8 @@ impl Shell {
             rows.push(line(dot, name, portrait, format!("{what} · {state} · {}", dollars(run.usd)), "now".into()));
         }
         // A move that only says it is yours names no one ([`loomfox_core::activity::YourMoves`]).
-        for event in company.home.activity.iter().filter(|event| event.task.as_ref().is_some_and(|id| task_ids.contains(id))).take(events).map(|event| company.home.yours.shown(event)) {
+        let shown = company.home.yours.shown_each(company.home.activity.iter().filter(|event| event.task.as_ref().is_some_and(|id| task_ids.contains(id))).take(events));
+        for event in shown {
             let (label, flow) = match event.verb.as_str() {
                 verb::DONE => ("finished", Flow::Done),
                 verb::REVIEW => ("sent for review", Flow::Review),

@@ -364,10 +364,10 @@ pub fn task_steps(company: &Company, id: &str, limit: usize) -> Vec<Step> {
         Some(bot) => Some(names(company, &[bot.to_string()]).remove(0)),
     };
     let yours = loomfox_core::activity::YourMoves::read(&company.path);
-    let mut steps: Vec<Step> = loomfox_core::activity::recent(&company.path, usize::MAX)
+    let events: Vec<_> = loomfox_core::activity::recent(&company.path, usize::MAX).into_iter().filter(|event| event.task.as_deref() == Some(id)).collect();
+    let mut steps: Vec<Step> = yours
+        .shown_each(&events)
         .into_iter()
-        .filter(|event| event.task.as_deref() == Some(id))
-        .map(|event| yours.shown(&event))
         .filter_map(|event| {
             let by = named(Some(&event.by));
             // A line with no one's name on it (or one only saying it is yours) names no bot.

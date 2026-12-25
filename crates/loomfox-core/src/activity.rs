@@ -78,38 +78,59 @@ const STATUS: [&str; 5] = [verb::STARTED, verb::REVIEW, verb::DONE, verb::TODO, 
 /// Your own status moves, as Loomfox wrote them in-process when you made them (the status
 /// picker, Start, the phone): kept in the app's own state folder (`LOOMFOX_STATE_DIR`), never
 /// a folder a bot works in, so a line a bot appends to `activity.jsonl` can't pass for yours.
+/// A kept move is the whole line, every field of it, and counts once: a line changed in any
+/// field, or the same line written again, isn't yours.
 #[derive(Clone, Debug, Default)]
-pub struct YourMoves(std::collections::HashSet<String>);
+pub struct YourMoves(std::collections::HashMap<String, usize>);
 
-#[derive(Serialize, Deserialize)]
-struct Move {
-    ts: String,
-    verb: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    task: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    detail: Option<String>,
-}
-
-impl Move {
-    fn of(event: &Event) -> Self {
-        Self { ts: event.ts.clone(), verb: event.verb.clone(), task: event.task.clone(), detail: event.detail.clone() }
-    }
-
-    fn key(&self) -> String {
-        serde_json::to_string(self).unwrap_or_default()
-    }
+/// The whole of `event`, as one key.
+fn whole(event: &Event) -> String {
+    serde_json::to_string(event).unwrap_or_default()
 }
 
 impl YourMoves {
     pub fn read(company: &Path) -> Self {
         let text = yours_file(company).and_then(|file| crate::read_regular(&file)).unwrap_or_default();
-        Self(text.lines().filter_map(|line| serde_json::from_str::<Move>(line).ok()).map(|item| item.key()).collect())
+        let mut kept = std::collections::HashMap::new();
+        for event in text.lines().filter_map(|line| serde_json::from_str::<Event>(line).ok()) {
+            *kept.entry(whole(&event)).or_insert(0) += 1;
+        }
+        Self(kept)
     }
 
     /// Whether `event` is a status move you made, as Loomfox wrote it.
     pub fn has(&self, event: &Event) -> bool {
-        event.by == crate::fox::GOD && self.0.contains(&Move::of(event).key())
+        event.by == crate::fox::GOD && self.0.get(&whole(event)).is_some_and(|count| *count > 0)
+    }
+
+    /// `event` as it may be shown alone ([`YourMoves::shown_each`]).
+    pub fn shown(&self, event: &Event) -> Event {
+        self.shown_each([event]).remove(0)
+    }
+
+    /// `events` as they may be shown together: a status move that says it is yours but isn't
+    /// kept (or is kept fewer times than it is shown) is made no one's (`by` empty, no phone),
+    /// since a bot may have written it.
+    pub fn shown_each<'a>(&self, events: impl IntoIterator<Item = &'a Event>) -> Vec<Event> {
+        let mut left = self.0.clone();
+        events
+            .into_iter()
+            .map(|event| {
+                let mut shown = event.clone();
+                if event.by == crate::fox::GOD && STATUS.contains(&event.verb.as_str()) {
+                    match left.get_mut(&whole(event)).filter(|count| **count > 0) {
+                        Some(count) => *count -= 1,
+                        None => {
+                            shown.by = String::new();
+                            if shown.detail.as_deref() == Some(PHONE) {
+                                shown.detail = None;
+                            }
+                        },
+                    }
+                }
+                shown
+            })
+            .collect()
     }
 }
 
@@ -127,7 +148,7 @@ pub(crate) fn note_yours(company: &Path, event: &Event) {
         return;
     }
     let Some(file) = yours_file(company) else { return };
-    let Ok(mut line) = serde_json::to_string(&Move::of(event)) else { return };
+    let Ok(mut line) = serde_json::to_string(event) else { return };
     line.push('\n');
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -135,20 +156,6 @@ pub(crate) fn note_yours(company: &Path, event: &Event) {
     let _ = crate::fs::append_line(&file, line.as_bytes());
 }
 
-impl YourMoves {
-    /// `event` as it may be shown: a status move that says it is yours but isn't in here is
-    /// made no one's (`by` empty, no phone), since a bot may have written it.
-    pub fn shown(&self, event: &Event) -> Event {
-        let mut shown = event.clone();
-        if event.by == crate::fox::GOD && STATUS.contains(&event.verb.as_str()) && !self.has(event) {
-            shown.by = String::new();
-            if shown.detail.as_deref() == Some(PHONE) {
-                shown.detail = None;
-            }
-        }
-        shown
-    }
-}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {

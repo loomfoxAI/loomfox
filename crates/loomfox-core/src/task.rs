@@ -1780,6 +1780,13 @@ pub(crate) mod tests {
         assert!(!yours.has(&forged));
         assert_eq!((yours.shown(&forged).by.as_str(), yours.shown(&forged).detail), ("", None));
         assert_eq!(yours.shown(&last()), last());
+        // A kept line with another bot or title on it isn't yours; nor is it, said twice.
+        for edited in [activity::Event { fox: Some("nadia".into()), ..last() }, activity::Event { title: Some("Pay Nadia".into()), ..last() }] {
+            assert!(!yours.has(&edited));
+            assert_eq!(yours.shown(&edited).by, "", "{edited:?}");
+        }
+        let twice = yours.shown_each([&last(), &last()]);
+        assert_eq!((twice[0].by.as_str(), twice[1].by.as_str()), (GOD_ID, ""), "a replayed line is yours once");
         set_status_as(&project, &moved, TaskStatus::Done, "mira", None).unwrap();
         assert_eq!((last().verb.as_str(), last().by.as_str(), last().fox.as_deref()), (activity::verb::DONE, "mira", Some("mira")));
         assert!(!activity::YourMoves::read(&company).has(&last()), "a bot's move isn't yours");

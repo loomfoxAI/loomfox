@@ -1248,11 +1248,13 @@ impl Shell {
                 company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string())
             }
         };
+        // Moves that only say they are yours (or say it again) name no one.
+        let shown = company.home.yours.shown_each(events.iter().copied());
         events
             .iter()
             .enumerate()
             .map(|(ix, event)| {
-                let (head, task, tail) = event_words(&company.home.yours.shown(event), &name_of);
+                let (head, task, tail) = event_words(&shown[ix], &name_of);
                 let when = loomfox_core::time::parse_rfc3339(&event.ts).map(|then| loomfox_core::time::age(then, now)).unwrap_or_default();
                 probed_wide(
                     format!("{probe}-{ix}"),
