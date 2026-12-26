@@ -23,6 +23,10 @@ use serde::{Deserialize, Serialize};
 ///   and [`About::routes`] says where the computer can be reached now.
 pub const REVISION: u32 = 6;
 
+/// The oldest revision that answers every request the phones make. Revision 6 only adds routes,
+/// which a phone does without, so a revision 5 computer is not out of date.
+pub const NEEDS: u32 = 5;
+
 /// The computer: its name ("MacBook Pro") and the revision it speaks. Since 2.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct About {

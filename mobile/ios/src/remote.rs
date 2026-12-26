@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use gpui::{Context, Image, ImageFormat, Task};
 use loomfox_link::proto::Request;
-use loomfox_link::view::{About, CompanyView, NeedView, Portrait, REVISION};
+use loomfox_link::view::{About, CompanyView, NeedView, NEEDS, Portrait};
 use loomfox_link::{CallError, Failure, Keys, Link, Roam, Route};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -57,9 +57,9 @@ impl Computer {
         Self { paired, reach: Reach::Connecting, revision: None, companies: Vec::new(), needs: Vec::new(), link: Arc::new(Mutex::new(conn)) }
     }
 
-    /// Whether it is too old for requests since revision 2.
+    /// Whether it is too old for a request the phone makes (before `NEEDS`).
     pub fn outdated(&self) -> bool {
-        self.revision.is_some_and(|revision| revision < REVISION)
+        self.revision.is_some_and(|revision| revision < NEEDS)
     }
 }
 
