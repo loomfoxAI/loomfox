@@ -43,12 +43,9 @@ impl Here {
         self.foxes().into_iter().map(|fox| fox.id).collect()
     }
 
-    /// A fox's display name, else the id as given.
+    /// A fox's shown name ([`loomfox_core::fox::shown_name`]): never an unknown id as if it were a name.
     pub fn fox_name(&self, id: &str) -> String {
-        if let Some(words) = loomfox_core::approval::requester_words(id) {
-            return words;
-        }
-        self.foxes().into_iter().find(|fox| fox.id == id).map(|fox| fox.name).unwrap_or_else(|| id.to_string())
+        loomfox_core::fox::shown_name(&self.company.path, id)
     }
 
     /// The fox with id `id` (exactly; ids are what commands take).

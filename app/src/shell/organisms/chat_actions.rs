@@ -355,7 +355,7 @@ impl Shell {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::shell) fn acted_card(&self, key: &str, place: Place, turn: &str, acted: &Acted, ledger: &Ledger, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let company = self.current_company()?;
-        let name_of = |id: &str| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string());
+        let name_of = |id: &str| company.fox_name(id);
         let mut rows: Vec<AnyElement> = Vec::new();
         if let Some(why) = &acted.error {
             rows.push(probed(format!("{key}-refused"), div().text_sm().text_color(theme.destructive).child(t!("chat.refused", why = why).into_owned())));

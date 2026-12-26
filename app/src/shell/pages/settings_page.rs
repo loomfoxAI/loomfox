@@ -1261,7 +1261,7 @@ impl Shell {
     fn access_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(company) = self.current_company() else { return div().into_any_element() };
         let path = company.path.clone();
-        let name_of = |id: &str| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string());
+        let name_of = |id: &str| company.fox_name(id);
         // (id, title, line, what Remove takes back)
         let mut rows: Vec<(String, String, String, Revoke)> = Vec::new();
         if loomfox_core::folder_trust::everyone_trusted(&path) {
@@ -1335,7 +1335,7 @@ impl Shell {
             Revoke::Folder(bot, folder) => revoke_folder(company, bot, folder, &claude_json),
             Revoke::Left(folder) => loomfox_core::folder_trust::remove_left(company, folder, &claude_json).map(|()| Default::default()),
             Revoke::Command(bot, folder, command) => {
-                let who = self.current_company().and_then(|company| company.profile(bot)).map(|fox| fox.name.clone()).unwrap_or_else(|| bot.clone());
+                let who = self.current_company().map(|company| company.fox_name(bot)).unwrap_or_else(|| loomfox_core::fox::UNKNOWN_NAME.to_string());
                 let line = match loomfox_core::approval::command_rules::remove_rule(company, bot, folder, command) {
                     Ok(_) => t!("access.cmd_removed", who = who, command = command).into_owned(),
                     Err(error) => error,
@@ -1348,7 +1348,7 @@ impl Shell {
         };
         match taken {
             Ok(taken) => {
-                let name_of = |id: &String| self.current_company().and_then(|company| company.profile(id)).map(|fox| fox.name.clone()).unwrap_or_else(|| id.clone());
+                let name_of = |id: &String| self.current_company().map(|company| company.fox_name(id)).unwrap_or_else(|| loomfox_core::fox::UNKNOWN_NAME.to_string());
                 let names: Vec<String> = taken.bots.iter().map(name_of).collect();
                 let line = match names.as_slice() {
                     [] => "Taken back. Access you gave bots one by one stays.".to_string(),

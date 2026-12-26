@@ -243,7 +243,7 @@ fn project_name(company: &CompanyView, id: &str) -> Option<String> {
 
 /// Who did something, by the log's `by`: a bot's name, else the words as written.
 fn name_of(company: &CompanyView, id: &str) -> String {
-    loomfox_core::approval::requester_words(id).unwrap_or_else(|| company.fox_name(id))
+    company.fox_name(id)
 }
 
 /// A run's state is one Failed lists (from the activity log), not one that asks you.
@@ -1062,6 +1062,8 @@ mod tests {
         let mut company = CompanyView {
             name: "Kitsune Studio".into(),
             path: PathBuf::from("/c/kitsune"),
+            // Bots named by their ids, as a bot with no name in its folder is.
+            profiles: ["fern", "reed", "scout", "wren"].map(|id| crate::data::FoxView { id: id.into(), name: id.into(), ..Default::default() }).to_vec(),
             ..CompanyView::default()
         };
         company.task_ids.insert(("launch".into(), "7-thumbnails".into()), (Some("KIT-7".into()), "Thumbnail set".into()));

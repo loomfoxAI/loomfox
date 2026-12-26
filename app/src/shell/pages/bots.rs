@@ -1088,7 +1088,7 @@ impl Shell {
     fn recent_card(&self, company: &CompanyView, now: u64, theme: &Theme) -> AnyElement {
         let you = self.user_label();
         let name_of = |id: &str| {
-            if id == GOD { you.clone() } else { company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string()) }
+            if id == GOD { you.clone() } else { company.fox_name(id) }
         };
         let events = recent_events(company, now);
         let mut card = div()

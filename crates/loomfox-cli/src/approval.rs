@@ -40,6 +40,16 @@ pub fn agent_session() -> Option<usage::Session> {
     }
 }
 
+/// Folder access is given only in the Loomfox app: the command line runs as the same user as
+/// every bot, so it can't tell you from one, and a grant it wrote would count for nothing
+/// (`loomfox_core::folder_trust`'s record is kept only by the app). Always fails.
+pub fn refuse_grants() -> Result<()> {
+    Err(Fail {
+        message: "Folder access is given in the Loomfox app: open Needs you and choose Allow. The command line can't tell you from a bot.".into(),
+        code: 3,
+    })
+}
+
 /// Fails with `message` inside an agent session.
 pub fn refuse_agents(message: &str) -> Result<()> {
     match agent_session() {
@@ -401,7 +411,7 @@ fn decide(here: &Here, key: &str, status: Status, note: Option<String>, level: L
         return command(here, &item, status, level, code);
     }
     if item.kind == approval::Kind::Access {
-        return access(here, &item, status, level);
+        return access(here, &item, status);
     }
     let trash = loomfox_core::project::trash_dir();
     let answered = loomfox_core::decided::answer(&here.company, &item, status, note.as_deref(), trash.as_deref(), &crate::agent::live_session_files())?;
@@ -531,39 +541,14 @@ pub(crate) enum Level {
     Everyone,
 }
 
-/// Who an Allow on `item` lets in, and where: wider than the request asked for only when it is
-/// asked for.
-fn folder_scope(item: &approval::Approval, level: Level) -> loomfox_host::summon::Scope {
-    use loomfox_host::summon::Scope;
-    let waiting = || item.access.as_ref().map(|ask| ask.waiters().into_iter().map(|waiter| waiter.fox).collect()).unwrap_or_default();
-    match level {
-        Level::Folder => Scope::Folder(waiting()),
-        Level::AllFolders => Scope::Bots(waiting()),
-        Level::Everyone => Scope::Everyone,
-    }
-}
-
-/// An access request: approve is Allow (the folder is granted and the bot woken again for
-/// what it was called for), decline is Not now.
-fn access(here: &Here, item: &approval::Approval, status: Status, level: Level) -> Result<Out> {
+/// An access request: approve (Allow) is refused, since only the app grants folders
+/// ([`refuse_grants`]); decline is Not now.
+fn access(here: &Here, item: &approval::Approval, status: Status) -> Result<Out> {
     let who: Vec<String> = item.access.as_ref().map(|ask| ask.waiters().iter().map(|waiter| here.fox_name(&waiter.fox)).collect()).unwrap_or_default();
     let name = approval::join_names(&who);
     match status {
-        Status::Approved => {
-            let dir = loomfox_host::dir();
-            let claude_json = loomfox_core::folder_trust::user_claude_json().ok_or("No home folder.")?;
-            let host = || dir.as_deref().ok_or_else(|| "Loomfox's host folder can't be found".to_string()).and_then(loomfox_host::summon::host_in);
-            let answered = loomfox_host::summon::allow_folder(host, &here.globe, &here.company, item, &claude_json, &folder_scope(item, level))?;
-            let mut text = format!("You allowed #{} {}.", item.n, item.title);
-            for (fox, woken) in &answered.each {
-                match woken {
-                    loomfox_host::summon::Woken::Started(n) => text.push_str(&format!(" {} started again (run {n}).", here.fox_name(fox))),
-                    loomfox_host::summon::Woken::Waiting(why) => text.push_str(&format!(" {why}")),
-                }
-            }
-            let decided = approval::get(&here.company.path, &item.n.to_string())?;
-            Ok(Out::new(text, approval_json(here, &decided)))
-        },
+        // Allow is the app's alone ([`refuse_grants`]).
+        Status::Approved => refuse_grants().map(|()| Out::new(String::new(), Value::Null)),
         Status::Declined => {
             let decided = approval::access_not_now(item)?;
             Ok(Out::new(format!("Not now: #{} {}. {name} {} for access.", item.n, item.title, if who.len() > 1 { "wait" } else { "waits" }), approval_json(here, &decided)))

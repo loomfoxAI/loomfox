@@ -390,7 +390,7 @@ impl Shell {
         let asked_at = created.and_then(|event| loomfox_core::time::parse_rfc3339(&event.ts)).or_else(|| loomfox_core::time::parse_rfc3339(&task.created));
         let asked = match (created.map(|event| event.by.as_str()), asked_at) {
             (Some(by), Some(at)) => {
-                let who = if by == GOD { t!("tasks.you_lower").into_owned() } else { company.profile(by).map(|fox| fox.name.clone()).unwrap_or_else(|| by.to_string()) };
+                let who = if by == GOD { t!("tasks.you_lower").into_owned() } else { company.fox_name(by) };
                 Some(t!("brief.asked_by", who = who, day = day_only(at, now)).into_owned())
             },
             (None, Some(at)) => Some(t!("brief.asked", day = day_only(at, now)).into_owned()),
@@ -442,7 +442,7 @@ impl Shell {
     /// and Jump to chat, which goes down to its live turn.
     fn live_line(&self, company: &CompanyView, data: &TaskPageData, run: Option<&RunView>, now: u64, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let run = run.filter(|run| run.reachable && matches!(run.state, TaskState::Working { .. }))?;
-        let name = run.fox.as_deref().map(|fox| company.profile(fox).map(|fox| fox.name.clone()).unwrap_or_else(|| fox.to_string())).unwrap_or_else(|| t!("brief.its_bot").into_owned());
+        let name = run.fox.as_deref().map(|fox| company.fox_name(fox)).unwrap_or_else(|| t!("brief.its_bot").into_owned());
         let since = run.session.turn_started.unwrap_or(run.started);
         let elapsed = crate::shell::organisms::ai::task_sessions::short_elapsed(now.saturating_sub(since));
         let (step, of) = self.live_step(company, data, &run.file);
@@ -617,7 +617,7 @@ impl Shell {
             )
         });
         let head = {
-            let name = worker.map(|fox| company.profile(fox).map(|profile| profile.name.clone()).unwrap_or_else(|| fox.to_string()));
+            let name = worker.map(|fox| company.fox_name(fox));
             let face = worker.and_then(|fox| company.profile(fox)).map(|profile| fox_avatar(&profile.name, profile.portrait.as_ref(), 18.0));
             let when = sent.and_then(|event| loomfox_core::time::parse_rfc3339(&event.ts)).map(|at| day_dot_time(at, now));
             div()

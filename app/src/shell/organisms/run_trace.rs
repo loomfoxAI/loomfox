@@ -899,7 +899,7 @@ impl Shell {
     #[allow(clippy::too_many_arguments)]
     fn handed_out(&self, company: &CompanyView, run: &DispatchView, (from_at, until): (u64, u64), key: &str, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(by) = run.worker.as_deref() else { return Vec::new() };
-        let from = company.profile(by).map(|fox| fox.name.clone()).unwrap_or_else(|| by.to_string());
+        let from = company.fox_name(by);
         let now = loomfox_core::time::now_secs();
         company
             .home

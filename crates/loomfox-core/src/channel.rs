@@ -234,16 +234,12 @@ pub fn skills_changed(channel: &Channel, by: &str, by_name: &str, run: Option<u3
     Ok(post)
 }
 
-/// A worker's name from its `fox.toml`, for a channel in `companies/{co}/channels/{name}`.
+/// A worker's shown name ([`crate::fox::shown_name`]), for a channel in `companies/{co}/channels/{name}`.
 fn by_name_of(channel: &Channel, id: &str) -> String {
-    channel
-        .dir
-        .parent()
-        .and_then(Path::parent)
-        .and_then(|company| crate::read_toml_str(&company.join("foxes").join(id).join("fox.toml"), "name"))
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| id.to_string())
+    match company_of(channel) {
+        Some(company) => crate::fox::shown_name(&company, id),
+        None => crate::fox::UNKNOWN_NAME.to_string(),
+    }
 }
 
 /// A run's skill changes as one list: the changes of the posts with `skills`, in order, merged
@@ -717,23 +713,14 @@ fn vouch_in_tests() {
 /// [`resolve_kept`]: you for a post of yours the app kept, Loomfox for a note it kept, a hired bot's
 /// name (from its own folder) for its id, a run with no bot or an unregistered session said as
 /// such. Any other author (none, an unknown id, a bot whose id is a reserved word) becomes
-/// [`UNVERIFIED`]; a bot whose name reads as a reserved one ([`crate::fox::is_reserved_name`])
-/// keeps its id but shows as [`UNVERIFIED_NAME`]. A post's own `by_name` is never shown.
+/// [`UNVERIFIED`]; a bot whose name reads as a reserved one or as another bot's
+/// ([`crate::fox::shown_among`]) keeps its id but shows as [`UNVERIFIED_NAME`]. A post's own
+/// `by_name` is never shown.
 fn resolve_authors(channel: &Channel, posts: &mut [Post]) {
     let company = company_of(channel);
-    let names: std::collections::HashMap<String, String> = company
-        .map(|company| {
-            crate::subdirs(&company.join("foxes"))
-                .into_iter()
-                .map(|(id, dir)| {
-                    let name = crate::read_toml_str(&dir.join("fox.toml"), "name").map(|name| name.trim().to_string()).filter(|name| !name.is_empty());
-                    let name = name.unwrap_or_else(|| id.clone());
-                    let name = if crate::fox::is_reserved_name(&name) { UNVERIFIED_NAME.to_string() } else { name };
-                    (id, name)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let bots = company.as_deref().map(crate::fox::bot_names).unwrap_or_default();
+    let pairs = bots.iter().map(|(id, name)| (id.as_str(), name.as_str()));
+    let names: std::collections::HashMap<String, String> = bots.iter().map(|(id, _)| (id.clone(), crate::fox::shown_among(pairs.clone(), id))).collect();
     for post in posts.iter_mut() {
         let shown = if post.by == GOD {
             Some("You".to_string())
@@ -761,18 +748,10 @@ fn resolve_authors(channel: &Channel, posts: &mut [Post]) {
     }
 }
 
-/// The company `channel` belongs to, by the fixed layout (`{company}/channels/{name}`, or
-/// `{company}/notes`), never by searching up from the channel's folder, which bots can write.
-fn company_of(channel: &Channel) -> Option<&Path> {
-    let parent = channel.dir.parent()?;
-    let company = if parent.file_name().is_some_and(|name| name == "channels") {
-        parent.parent()?
-    } else if channel.name == "notes" && channel.dir.file_name().is_some_and(|name| name == "notes") {
-        parent
-    } else {
-        return None;
-    };
-    company.join("company.toml").is_file().then_some(company)
+/// The company `channel` belongs to, by the fixed layout ([`crate::provenance::channel_company`]),
+/// never by searching up from the channel's folder, which bots can write.
+fn company_of(channel: &Channel) -> Option<PathBuf> {
+    crate::provenance::channel_company(&channel.dir, &channel.name)
 }
 
 /// `post` as one whose author can't be told: named [`UNVERIFIED_NAME`], drawn as an ordinary post,

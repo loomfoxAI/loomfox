@@ -162,7 +162,7 @@ fn run_step_text(states: &[StepState], ix: usize, run: &Run, workflow: &Workflow
 fn who_name(step: &Step, taken: Option<&StepRun>, company: &CompanyView) -> String {
     match (&step.who, taken.and_then(|step| step.worker.as_deref())) {
         (Who::You, _) => t!("wf.you").to_string(),
-        (_, Some(worker)) => company.profile(worker).map(|fox| fox.name.clone()).unwrap_or_else(|| worker.to_string()),
+        (_, Some(worker)) => company.fox_name(worker),
         (who, None) => who_label(who, company),
     }
 }

@@ -218,7 +218,7 @@ impl Shell {
         if id == loomfox_core::fox::GOD {
             return Some("you".into());
         }
-        Some(company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string()))
+        Some(company.fox_name(id))
     }
 
     /// The agent a bot runs on, by name: its own, else the default one.
@@ -624,7 +624,7 @@ impl Shell {
             .collect();
         let library = company.skills.iter().filter(|skill| skill.level == loomfox_core::Level::Company).count();
         let first = changes.iter().find(|change| change.to != COMPANY_LIBRARY).map(|change| change.to.clone());
-        let first_name = first.as_deref().map(|id| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string()));
+        let first_name = first.as_deref().map(|id| company.fox_name(id));
         let card = div()
             .mt_2()
             .max_w(px(CARD_WIDTH))

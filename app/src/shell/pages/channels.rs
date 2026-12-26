@@ -4118,7 +4118,7 @@ impl Shell {
         let Some(task) = row.task.as_ref() else { return div().into_any_element() };
         let now = loomfox_core::time::now_secs();
         let who = match row.fox.as_deref() {
-            Some(fox) => company.profile(fox).map(|profile| profile.name.clone()).unwrap_or_else(|| fox.to_string()),
+            Some(fox) => company.fox_name(fox),
             None => t!("ch.no_bot_yet").to_string(),
         };
         let started = self.ch.data.as_ref().and_then(|data| data.started.get(id)).map(|at| loomfox_core::time::ago(*at, now));

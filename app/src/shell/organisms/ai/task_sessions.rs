@@ -336,7 +336,7 @@ impl Shell {
         let sub_id = (!session.main()).then(|| self.sub_task_id(company, &session.task)).flatten();
         let sep = || div().flex_none().text_color(gpui::rgb(0x6F6E72)).child("·");
         let back = (list_len < SWITCHER_FROM && !session.main()).then(|| {
-            let assignee = data.task.fox.as_deref().map(|fox| company.profile(fox).map(|fox| fox.name.clone()).unwrap_or_else(|| fox.to_string()));
+            let assignee = data.task.fox.as_deref().map(|fox| company.fox_name(fox));
             let label = match assignee {
                 Some(name) => format!("Back to {name}’s chat"),
                 None => "Back to the task’s chat".into(),

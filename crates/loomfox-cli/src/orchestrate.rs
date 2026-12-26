@@ -325,27 +325,8 @@ pub fn channel(global: &Global, command: crate::cli::ChannelCommand) -> Result<O
             }
             Ok(Out::new(lines.join("\n"), json!({ "post": posted.post, "calls": calls })))
         },
-        ChannelCommand::Allow { name, note } => {
-            crate::approval::refuse_agents("Only you can let bots' agents work in the company's folders.")?;
-            let item = find(&name)?;
-            let asked = channel::posts(&item).into_iter().find(|post| post.id == note).ok_or_else(|| format!("No post {note} in #{}.", item.name))?;
-            let dir = loomfox_host::dir().ok_or("No session host folder: set LOOMFOX_HOST_DIR or HOME.")?;
-            let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
-            let answered = loomfox_host::summon::allow(|| loomfox_host::summon::host_in(&dir), &here.globe, &here.company, &item, &asked, &claude_json)?;
-            let mut lines = Vec::new();
-            let mut calls = Vec::new();
-            for (who, woken) in answered.each {
-                match woken {
-                    loomfox_host::summon::Woken::Started(n) => {
-                        lines.push(format!("Allowed and woke {who}: dispatch:{n} is reading the thread and will answer there."));
-                        calls.push(json!({ "worker": who, "woke": n }));
-                    },
-                    loomfox_host::summon::Woken::Waiting(why) => calls.push(json!({ "worker": who, "waiting": why })),
-                }
-            }
-            lines.extend(answered.notes);
-            Ok(Out::new(lines.join("\n"), json!({ "calls": calls })))
-        },
+        // Allow is the app's alone: the command line can't tell you from a bot.
+        ChannelCommand::Allow { .. } => crate::approval::refuse_grants().map(|()| Out::new(String::new(), Value::Null)),
     }
 }
 

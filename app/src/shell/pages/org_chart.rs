@@ -1082,7 +1082,7 @@ pub(in crate::shell) fn loop_refusal(company: &CompanyView, id: &str, to: &str) 
     if to == GOD || !reports_up_to(&company.profiles, to, id) {
         return None;
     }
-    let name = |id: &str| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string());
+    let name = |id: &str| company.fox_name(id);
     Some(if to == id {
         t!("org.loop_self", name = name(id)).into_owned()
     } else {

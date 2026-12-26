@@ -218,7 +218,7 @@ pub fn note_line(refused: &[Refusal]) -> Option<String> {
 }
 
 fn name_of(company: &Company, worker: &str) -> String {
-    company.foxes().into_iter().find(|fox| fox.id == worker).map(|fox| fox.name).unwrap_or_else(|| worker.to_string())
+    loomfox_core::fox::shown_name(&company.path, worker)
 }
 
 /// Why `worker` can't be woken now (paused, over budget, not hired, gone), before its agent
@@ -1320,7 +1320,8 @@ fn rerun_dm(host: &Result<Arc<Host>, String>, globe: &Path, company: &Company, f
 pub fn trust_prompt_seen(session_file: &Path, meta: &serde_json::Value, agent: &str) {
     let Some(fox) = meta["fox"].as_str().filter(|fox| !fox.is_empty() && *fox != loomfox_core::fox::GOD) else { return };
     let Some(path) = meta["worktree"].as_str().filter(|path| !path.is_empty()) else { return };
-    let Some(company) = session_file.ancestors().find(|dir| dir.join("company.toml").is_file()).and_then(Company::open) else { return };
+    // By the fixed layout: a bot could plant a company.toml in a folder it works in.
+    let Some(company) = loomfox_core::provenance::session_company(session_file).and_then(|dir| Company::open(&dir)) else { return };
     if !company.foxes().iter().any(|bot| bot.id == fox) {
         return;
     }
@@ -1359,8 +1360,8 @@ pub fn trust_prompt_seen(session_file: &Path, meta: &serde_json::Value, agent: &
 pub fn trust_stop_note(session_file: &Path, channel: &str, thread: &str) {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     // `{company}/channels/{name}/sessions/…` or `{company}/projects/{id}/sessions/…`.
-    let Some(company) = session_file.ancestors().find(|dir| dir.join("company.toml").is_file()) else { return };
-    let Some(channel) = channel::get(company, channel) else { return };
+    let Some(company) = loomfox_core::provenance::session_company(session_file) else { return };
+    let Some(channel) = channel::get(&company, channel) else { return };
     let text = format!(
         "A bot woken here stopped at its agent's question about trusting #{}'s folder, so it didn't answer. Loomfox never answers that for you: allow the folder in Needs you and it answers then.",
         channel.name

@@ -575,7 +575,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         use loomfox_core::checkpoint::{self, Saved};
-        let name = company.profile(fox).map(|fox| fox.name.clone()).unwrap_or_else(|| fox.to_string());
+        let name = company.fox_name(fox);
         let live = live_in(company, worktree);
         // Restored to this commit, and not taken back nor restored elsewhere since.
         let restores: Vec<(&activity::Event, Saved)> = at

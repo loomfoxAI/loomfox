@@ -533,7 +533,7 @@ impl Shell {
     pub(in crate::shell) fn asker_name(&self, company: &CompanyView, item: &Approval) -> String {
         // A folder several bots wait on: all of them.
         if let Some(ask) = item.access.as_ref().filter(|ask| item.kind == Kind::Access && !ask.also.is_empty()) {
-            let names: Vec<String> = ask.waiters().into_iter().map(|waiter| company.profile(&waiter.fox).map(|fox| fox.name.clone()).unwrap_or(waiter.fox)).collect();
+            let names: Vec<String> = ask.waiters().into_iter().map(|waiter| company.fox_name(&waiter.fox)).collect();
             return loomfox_core::approval::join_names(&names);
         }
         loomfox_core::approval::requester_words(&item.requested_by)
@@ -1681,7 +1681,7 @@ impl Shell {
         })?;
         let n = item.n;
         let level = self.co.nyd.folder_level.filter(|(at, _)| *at == n).map(|(_, level)| level).unwrap_or_default();
-        let waiting: Vec<String> = ask.waiters().into_iter().map(|waiter| company.profile(&waiter.fox).map(|fox| fox.name.clone()).unwrap_or(waiter.fox)).collect();
+        let waiting: Vec<String> = ask.waiters().into_iter().map(|waiter| company.fox_name(&waiter.fox)).collect();
         let (names, whose) = match waiting.len() {
             1 => (who.to_string(), t!("appr.whose_agent", who = who, agent = ask.agent).into_owned()),
             _ => (loomfox_core::approval::join_names(&waiting), loomfox_core::approval::join_names(&waiting)),
@@ -1782,7 +1782,7 @@ impl Shell {
             _ => {},
         }
         let task = linked_task(company, item);
-        let name = |id: &str| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string());
+        let name = |id: &str| company.fox_name(id);
         let followed = follow_up_line(item, task.as_ref().and_then(|(_, task)| task.id.as_deref()).or(item.task.as_deref()), &name);
         let short = carried_line(item, &|handle| mailbox_owner(company, handle));
         let detail = carried_detail(item);

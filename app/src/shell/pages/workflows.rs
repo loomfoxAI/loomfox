@@ -158,7 +158,7 @@ fn set_then<T>(steps: &mut Vec<T>, ix: usize, next: Option<usize>) -> Option<usi
 
 /// Who does a step, in words: a worker's name, "Fern or Wren", or "you".
 pub(in crate::shell) fn who_label(who: &Who, company: &CompanyView) -> String {
-    let name = |id: &str| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string());
+    let name = |id: &str| company.fox_name(id);
     match who {
         Who::Worker { id } => name(id),
         Who::ByWhere { options, .. } => {

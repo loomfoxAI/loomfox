@@ -553,7 +553,7 @@ impl Shell {
                 .filter(|flow| count(*flow) > 0)
                 .map(|flow| div().text_color(flow.text(theme)).child(flow.counted(count(flow)))),
         );
-        let name_of = |id: &str| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string());
+        let name_of = |id: &str| company.fox_name(id);
         // Folders from before tasks have no id: one row per worker says how many there are.
         let mut legacy: Vec<(Option<String>, Vec<std::path::PathBuf>)> = Vec::new();
         for item in tasks.iter().filter(|item| item.task.legacy && item.flow != Flow::Done) {
@@ -1250,7 +1250,7 @@ impl Shell {
             if id == GOD {
                 if you == "You" { t!("common.you").into_owned() } else { you.clone() }
             } else {
-                company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string())
+                company.fox_name(id)
             }
         };
         events

@@ -683,12 +683,10 @@ impl CompanyView {
         loomfox_core::fox::unique_id(&loomfox_core::fox::slug(name), &self.foxes)
     }
 
-    /// What to call fox `id`: its display name, else the id itself.
+    /// What to call fox `id` ([`loomfox_core::fox::shown_among`]): its display name, or said as
+    /// unverified or unknown, never the id as if it were a name.
     pub fn fox_name(&self, id: &str) -> String {
-        if id == loomfox_core::fox::GOD {
-            return "You".into();
-        }
-        self.profile(id).map(|profile| profile.name.clone()).unwrap_or_else(|| id.to_string())
+        loomfox_core::fox::shown_among(self.profiles.iter().map(|profile| (profile.id.as_str(), profile.name.as_str())), id)
     }
 
     pub fn code_projects(&self) -> impl Iterator<Item = (usize, &ProjectView)> {

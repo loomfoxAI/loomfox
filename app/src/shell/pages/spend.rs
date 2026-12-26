@@ -915,7 +915,7 @@ fn top_runs(shell: &Shell, company: &CompanyView, report: &MonthReport, theme: &
                 },
                 None => you_avatar(20.0, theme),
             };
-            let title = run_title(run, project_name, |id| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string()));
+            let title = run_title(run, project_name, |id| company.fox_name(id));
             let outcome = run.outcome.clone().filter(|outcome| outcome != "completed");
             div()
                 .flex()
