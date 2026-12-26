@@ -24,6 +24,7 @@ pub(super) mod onboarding;
 pub(super) mod org_chart;
 pub(super) mod cloud_computer;
 pub(super) mod cloud_sign_in;
+pub(super) mod phone_helper;
 pub(super) mod phones;
 pub(super) mod project_page;
 pub(super) mod needs_you;

@@ -10,7 +10,7 @@ Code: `crates/loomfox-bridge` (`pairing`, `store`, `listen`, `Service`), `crates
 the phone-facing actions in `crates/loomfox-host/src/actions.rs` (`Caller::Phone`), and
 Settings › Phones in `app/src/shell/pages/phones.rs`. The app listens for phones while it runs.
 The phone helper (`crates/loomfox-bridge/src/helper`, see [The phone helper](#the-phone-helper))
-listens instead while the app is closed, if you turned it on. It is the app's own signed program,
+listens instead, whether the app is open or closed, if you turned it on. It is the app's own signed program,
 started by a service the app installs. `loomfox bridge` never listens.
 
 ## What a phone can do

@@ -493,6 +493,10 @@ pub struct SetupRecord {
     /// launch) or `coder` (Code). Changed in Settings › Setup.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// How the user reaches this computer from a phone, from the phone step: `cloud` (Loomfox
+    /// Cloud, signed in to later), `this_computer` (the phone helper) or `not_now`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
 }
 
 impl SetupRecord {
@@ -923,6 +927,18 @@ mod tests {
         state.setup.as_mut().unwrap().path = Some(SetupRecord::CODER.into());
         let back: UiState = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
         assert_eq!(back.setup.unwrap().path.as_deref(), Some("coder"));
+    }
+
+    #[test]
+    fn a_setup_record_without_a_phone_choice_still_loads() {
+        let old: UiState = serde_json::from_str(r#"{"setup":{"outcome":"completed","skipped":["Agents"],"path":"coder"}}"#).unwrap();
+        let setup = old.setup.clone().unwrap();
+        assert_eq!((setup.phone, setup.path.as_deref(), setup.skipped.len()), (None, Some("coder"), 1));
+        assert!(!serde_json::to_string(&old).unwrap().contains("phone"));
+        let mut state = old;
+        state.setup.as_mut().unwrap().phone = Some("this_computer".into());
+        let back: UiState = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(back.setup.unwrap().phone.as_deref(), Some("this_computer"));
     }
 
     #[test]

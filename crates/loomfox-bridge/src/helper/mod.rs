@@ -148,10 +148,36 @@ pub fn set_on(unit: &unit::Unit, runner: &dyn unit::Runner, paths: &Paths, on: b
         unit.set_on(runner, false)?;
         return Ok(None);
     }
-    unit.set_on(runner, true)?;
+    // The record first: a helper the service starts while it still says off exits cleanly, and
+    // a clean exit isn't started again.
     record.on = true;
     write_record(paths, &record)?;
-    wait_ready(paths, wait).map(Some)
+    let done = unit.set_on(runner, true).and_then(|()| wait_ready(paths, wait));
+    if done.is_err() {
+        turn_off_after_failure(unit, runner, paths);
+    }
+    done.map(Some)
+}
+
+/// Starts the helper again (another build of the same program) and waits up to `wait` for it
+/// to answer as this build. On failure it is turned off, so the app listens itself; its
+/// service and record stay, for Repair or the switch.
+pub fn restart(unit: &unit::Unit, runner: &dyn unit::Runner, paths: &Paths, wait: Duration) -> Result<Status, String> {
+    let done = unit.restart(runner).and_then(|()| wait_ready(paths, wait));
+    if done.is_err() {
+        turn_off_after_failure(unit, runner, paths);
+    }
+    done
+}
+
+/// A helper that didn't come up: the record says off first (the app takes the phones back),
+/// then the service is stopped, so a late start exits cleanly.
+fn turn_off_after_failure(unit: &unit::Unit, runner: &dyn unit::Runner, paths: &Paths) {
+    if let Some(mut record) = record(paths) {
+        record.on = false;
+        let _ = write_record(paths, &record);
+    }
+    let _ = unit.set_on(runner, false);
 }
 
 /// Stops the helper and removes its service and record.

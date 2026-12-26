@@ -25,6 +25,7 @@ use loomfox_core::agent_skill::{self, State as SkillState, Target};
 use loomfox_core::setup::{self, CliLink, ShellKind, Verified};
 
 use crate::shell::organisms::agent_install::RunState;
+use crate::shell::pages::phone_helper::{Busy, PhoneChoice};
 use crate::shell::atoms::illustrations::{self, Art};
 use crate::shell::organisms::menu::agent_mark;
 use crate::shell::{CODE_MODE, COMPANIES_MODE, Shell};
@@ -43,7 +44,7 @@ use crate::ui_state::SetupRecord;
 /// the first four steps, then the entrepreneur meets their CEO and the coder brings their skills.
 /// The command and the skill aren't wizard steps: Connect on the agents step sets them up, and
 /// Settings › Setup opens each in detail. Skipped steps are remembered by these names.
-pub(in crate::shell) const STEPS: [&str; 9] = [
+pub(in crate::shell) const STEPS: [&str; 10] = [
     "Your name",
     "Your company",
     "Your path",
@@ -52,6 +53,7 @@ pub(in crate::shell) const STEPS: [&str; 9] = [
     "Skills and memory",
     "Command line",
     "Skills",
+    "Your phone",
     "Done",
 ];
 pub(in crate::shell) const NAME: usize = 0;
@@ -62,10 +64,13 @@ const CEO: usize = 4;
 const BRING: usize = 5;
 pub(in crate::shell) const CLI: usize = 6;
 pub(in crate::shell) const SKILLS: usize = 7;
-const DONE: usize = 8;
-/// The fifth step by path; the coder's is left out when there is nothing to bring.
-const ENTREPRENEUR_ORDER: [usize; 6] = [NAME, COMPANY, PATH, AGENTS, CEO, DONE];
-const CODER_ORDER: [usize; 6] = [NAME, COMPANY, PATH, AGENTS, BRING, DONE];
+/// How the user reaches this computer from a phone: Loomfox Cloud, the phone helper, or not now.
+pub(in crate::shell) const PHONE: usize = 8;
+const DONE: usize = 9;
+/// The fifth step by path; the coder's is left out when there is nothing to bring. Both end
+/// with the phone step before Done.
+const ENTREPRENEUR_ORDER: [usize; 7] = [NAME, COMPANY, PATH, AGENTS, CEO, PHONE, DONE];
+const CODER_ORDER: [usize; 7] = [NAME, COMPANY, PATH, AGENTS, BRING, PHONE, DONE];
 /// The role of the lead the entrepreneur's path hires when the company has none (its name is the
 /// first free suggested name), and the sample portrait it wears (the fox in the suit). Finding
 /// the lead never reads the role: see `Shell::ceo`.
@@ -545,6 +550,11 @@ pub(in crate::shell) struct OnboardingUi {
     pub brought: Option<String>,
     /// The last Install of the Loomfox skills, played row by row.
     pub skill_run: Option<SkillRun>,
+    /// How the user reaches this computer from a phone, picked on the phone step (nothing until
+    /// they pick).
+    pub phone: Option<PhoneChoice>,
+    /// The window's height at the last draw, so the phone step's body scrolls in a small window.
+    pub view_h: std::cell::Cell<f32>,
 }
 
 /// One Install of the Loomfox skills: what each folder's write did, in row order. The writes
@@ -682,6 +692,8 @@ impl OnboardingUi {
             bring_copy: false,
             brought: None,
             skill_run: None,
+            phone: None,
+            view_h: std::cell::Cell::new(0.0),
         }
     }
 }
@@ -910,8 +922,7 @@ impl Shell {
 
     fn record_setup(&mut self, outcome: &str, cx: &mut Context<Self>) {
         let old = self.projects.state.setup.take().unwrap_or_default();
-        let path = self.onboarding.path.map(|path| path.key().to_string()).or(old.path);
-        self.projects.state.setup = Some(SetupRecord { outcome: outcome.into(), skipped: old.skipped, path });
+        self.projects.state.setup = Some(finished_record(old, outcome, self.onboarding.path, self.onboarding.phone));
         self.projects.state.save();
         cx.notify();
     }
@@ -925,6 +936,34 @@ impl Shell {
             self.projects.state.save();
         }
         cx.notify();
+    }
+
+    /// The phone step's choice when setup ran, if any.
+    pub(in crate::shell) fn saved_phone(&self) -> Option<PhoneChoice> {
+        self.projects.state.setup.as_ref().and_then(|record| record.phone.as_deref()).and_then(PhoneChoice::from_key)
+    }
+
+    /// Picks how the phone reaches this computer, saved at once once setup has been finished
+    /// (as [`Self::choose_path`]). Not while the helper installs.
+    pub(in crate::shell) fn choose_phone(&mut self, choice: PhoneChoice, cx: &mut Context<Self>) {
+        if self.phones.helper.busy == Some(Busy::Installing) {
+            return;
+        }
+        if self.onboarding.phone != Some(choice) {
+            self.phones.helper.error = None;
+        }
+        self.onboarding.phone = Some(choice);
+        self.onboarding.message = None;
+        if let Some(record) = self.projects.state.setup.as_mut().filter(|record| !record.outcome.is_empty()) {
+            record.phone = Some(choice.key().into());
+            self.projects.state.save();
+        }
+        cx.notify();
+    }
+
+    /// Whether the phone helper answers now.
+    fn helper_running(&self) -> bool {
+        self.phones.helper.probe.as_ref().is_some_and(|probe| probe.running().is_some())
     }
 
     /// The steps by kind, in the order of the chosen path (the entrepreneur's when none is). The
@@ -960,6 +999,9 @@ impl Shell {
     pub fn open_setup(&mut self, kind: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.onboarding.path.is_none() {
             self.onboarding.path = self.saved_path();
+        }
+        if self.onboarding.phone.is_none() {
+            self.onboarding.phone = self.saved_phone();
         }
         let kind = kind.min(DONE);
         // Each path's own step opens that path.
@@ -1002,6 +1044,9 @@ impl Shell {
         if self.onboarding.path.is_none() {
             self.onboarding.path = Some(self.saved_path().unwrap_or(SetupPath::Entrepreneur));
         }
+        if self.onboarding.phone.is_none() {
+            self.onboarding.phone = self.saved_phone();
+        }
         self.prefill_profile(cx);
         self.close_menu(cx);
         self.agent_settings.open = false;
@@ -1033,6 +1078,12 @@ impl Shell {
             BRING => Some(self.onboarding.brought.is_some()),
             CLI => status.map(|status| status.cli_done() && status.verified.is_some()),
             SKILLS => status.map(SetupStatus::skills_done),
+            // This computer counts once the helper answers: a failed install is passed over.
+            PHONE => Some(match self.onboarding.phone {
+                None => false,
+                Some(PhoneChoice::ThisComputer) => self.helper_running(),
+                Some(_) => true,
+            }),
             _ => None,
         }
     }
@@ -1070,6 +1121,21 @@ impl Shell {
             AGENTS if !self.connect_all(cx) => return,
             CEO if !self.send_brief(cx) => return,
             BRING => self.bring_now(cx),
+            // Nothing is picked for the user: Continue asks for a choice. This computer installs
+            // the helper first and stays to show how it went.
+            PHONE => match self.onboarding.phone {
+                None => {
+                    self.onboarding.message = Some((false, t!("setup.phone_pick").into_owned()));
+                    cx.notify();
+                    return;
+                },
+                Some(PhoneChoice::ThisComputer) if self.phones.helper.busy.is_some() => return,
+                Some(PhoneChoice::ThisComputer) if !self.helper_running() => {
+                    self.install_helper(cx);
+                    return;
+                },
+                Some(choice) => self.choose_phone(choice, cx),
+            },
             _ => {},
         }
         self.note_skipped(kind);
@@ -1629,6 +1695,17 @@ impl Shell {
     }
 }
 
+/// The setup record once the flow ends: its outcome, and the path and phone choices picked now,
+/// else the ones picked before (the skipped steps are kept).
+fn finished_record(old: SetupRecord, outcome: &str, path: Option<SetupPath>, phone: Option<PhoneChoice>) -> SetupRecord {
+    SetupRecord {
+        outcome: outcome.into(),
+        skipped: old.skipped,
+        path: path.map(|path| path.key().to_string()).or(old.path),
+        phone: phone.map(|phone| phone.key().to_string()).or(old.phone),
+    }
+}
+
 /// A button's click handler, boxed.
 type ClickAction = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>;
 
@@ -1645,7 +1722,8 @@ impl Shell {
     /// The full-window flow, over everything: the wordmark and "Set up later" along the top,
     /// then the step on the left (progress marks, title, its controls, Back and the step's
     /// button) and its illustration on the right, both centred.
-    pub(in crate::shell) fn setup_overlay(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(in crate::shell) fn setup_overlay(&self, height: gpui::Pixels, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.onboarding.view_h.set(f32::from(height));
         if !self.onboarding.open {
             return None;
         }
@@ -1658,6 +1736,7 @@ impl Shell {
             AGENTS => self.agents_body(theme, cx),
             CEO => self.ceo_body(theme, cx),
             BRING => self.bring_body(theme, cx),
+            PHONE => self.phone_body(theme, cx),
             CLI => self.detail_head("The loomfox command", "Agents and Terminal use it to list projects, start tasks and read status.", self.cli_body(theme, cx), theme),
             SKILLS => self.detail_head(
                 "The Loomfox skills",
@@ -1682,7 +1761,14 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_6()
-            .child(body)
+            .child(if kind == PHONE {
+                // The phone step grows with its pairing code; in a small window its body scrolls
+                // and the buttons under it stay in reach (the bar, the marks, the nav and gaps).
+                let room = (self.onboarding.view_h.get() - 52.0 - 44.0 - 77.0 - 72.0).max(240.0);
+                crate::ui::scroll_area::ScrollArea::new("setup-phone-body").max_h(px(room)).child(body).into_any_element()
+            } else {
+                body
+            })
             .children(message)
             .child(self.setup_nav(kind, theme, cx))
             .with_animation(("setup-step", self.onboarding.generation), motion::enter(cx), move |this, t| {
@@ -1690,7 +1776,7 @@ impl Shell {
             });
         let width = match kind {
             NAME => NAME_W,
-            PATH => WIDE_W,
+            PATH | PHONE => WIDE_W,
             _ => LEFT_W,
         };
         let left = div()
@@ -1838,6 +1924,12 @@ impl Shell {
             AGENTS if !self.unconnected().is_empty() => ("Connect all and continue".into(), true),
             CEO => (format!("Send to {ceo}"), false),
             BRING => (self.bring_label(), false),
+            PHONE => match self.onboarding.phone {
+                Some(PhoneChoice::ThisComputer) if self.phones.helper.busy == Some(Busy::Installing) => (t!("setup.phone_installing_button").into_owned(), false),
+                Some(PhoneChoice::ThisComputer) if !self.helper_running() && self.phones.helper.error.is_some() => (t!("setup.phone_try_again").into_owned(), true),
+                Some(PhoneChoice::ThisComputer) if !self.helper_running() => (t!("setup.phone_install").into_owned(), true),
+                _ => ("Continue".into(), true),
+            },
             DONE => match self.current_company() {
                 Some(company) => (format!("Open {}", company.name), true),
                 None => ("Open Loomfox".into(), true),
@@ -2161,6 +2253,108 @@ impl Shell {
                     this.top(px(-motion::LIFT * t)).shadow(shadows)
                 },
             )
+            .into_any_element()
+    }
+
+    /// The phone step: how the user reaches this computer from a phone or another computer.
+    /// Three cards with nothing picked; under them what the pick means, and for This computer
+    /// the helper's install, then how a phone reaches it and a code to pair one.
+    fn phone_body(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let running = self.onboarding.phone == Some(PhoneChoice::ThisComputer) && self.helper_running();
+        let cards = div()
+            .flex()
+            .gap_4()
+            .on_children_prepainted(|bounds, _, _| crate::probe::record_all("setup-phone-", &bounds))
+            .children(PhoneChoice::ALL.into_iter().enumerate().map(|(ix, choice)| self.phone_card(ix, choice, theme, cx)));
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(headline(&t!("setup.phone_lead"), &t!("setup.phone_accent")))
+                    // Once the helper runs, the line gives way to its pairing.
+                    .when(!running, |head| head.child(div().text_size(px(15.0)).text_color(theme.muted_foreground).child(t!("setup.phone_line").into_owned()))),
+            )
+            .child(cards)
+            .children(self.phone_choice_detail(self.onboarding.phone, theme, cx))
+            .into_any_element()
+    }
+
+    /// A phone step card: its icon, what it means, and the check of the one picked.
+    fn phone_card(&self, ix: usize, choice: PhoneChoice, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.onboarding.phone == Some(choice);
+        let locked = self.phones.helper.busy == Some(Busy::Installing);
+        let compact = self.onboarding.phone == Some(PhoneChoice::ThisComputer) && self.helper_running();
+        let playback = if motion::reduced(cx) { SpringPlayback::Completed } else { SpringPlayback::Running };
+        let (glyph, title, line) = match choice {
+            PhoneChoice::Cloud => (crate::tokens::icons::CLOUD, t!("setup.phone_cloud"), t!("setup.phone_cloud_line")),
+            PhoneChoice::ThisComputer => (crate::tokens::icons::MONITOR, t!("setup.phone_this"), t!("setup.phone_this_line")),
+            PhoneChoice::NotNow => (crate::tokens::icons::CLOCK, t!("setup.phone_later"), t!("setup.phone_later_line")),
+        };
+        let check = div().absolute().top(px(14.0)).right(px(14.0)).size(px(24.0)).flex().items_center().justify_center().with_spring(
+            ("setup-phone-check", ix),
+            SpringAnimation::new(motion::SPRING).to(selected).playback(playback),
+            |this, phase| {
+                let t = phase.interpolate_clamped(0.0, 1.0);
+                this.child(
+                    div()
+                        .size(px(24.0 * t))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(brand::fox_orange())
+                        .opacity(t)
+                        .child(icon(CHECK).size(px(14.0 * t)).text_color(brand::ink())),
+                )
+            },
+        );
+        div()
+            .id(("setup-phone", ix))
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p_4()
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(if selected { brand::fox_orange() } else { theme.border })
+            .bg(brand::panel_raised())
+            .when(!locked, |card| card.cursor_pointer().hover(|style| style.bg(brand::panel())))
+            .when(locked && !selected, |card| card.opacity(0.5))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.choose_phone(choice, cx);
+                window.focus(&this.onboarding.focus, cx);
+            }))
+            .child(
+                div()
+                    .size(px(36.0))
+                    .rounded(px(9.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(glyph).size(px(18.0)).text_color(theme.muted_foreground)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .pr(px(28.0))
+                    .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child(title.into_owned()))
+                    // Once the helper runs, the cards fold to their titles so its pairing fits.
+                    .when(!compact, |text| text.child(div().text_sm().text_color(theme.muted_foreground).child(line.into_owned()))),
+            )
+            .child(check)
             .into_any_element()
     }
 
@@ -3585,7 +3779,7 @@ pub(in crate::shell) fn probed_shrink(name: impl Into<String>, element: impl Int
 /// have none (the path cards carry their own), nor the skill shown on its own.
 fn step_art(kind: usize) -> Option<(Art, f32, f32)> {
     match kind {
-        NAME | PATH | SKILLS => None,
+        NAME | PATH | SKILLS | PHONE => None,
         COMPANY => Some((Art::Welcome, ART_W, ART_H)),
         AGENTS => Some((Art::Agents, ART_W, ART_H)),
         CEO => Some((Art::Hire, ART_W, ART_H)),
@@ -3893,6 +4087,26 @@ mod tests {
 
     fn run(rows: Vec<(&'static str, Result<SkillOutcome, String>)>) -> SkillRun {
         SkillRun { started: Default::default(), at: 0, rows, generation: 0 }
+    }
+
+    #[test]
+    fn both_paths_ask_about_the_phone_just_before_done() {
+        for order in [ENTREPRENEUR_ORDER, CODER_ORDER] {
+            assert_eq!(order[order.len() - 2..], [PHONE, DONE]);
+        }
+        assert_eq!(STEPS[PHONE], "Your phone");
+        assert_eq!(STEPS[DONE], "Done");
+        assert_eq!(STEPS.len(), DONE + 1);
+    }
+
+    #[test]
+    fn the_phone_choice_outlives_finishing_setup() {
+        let old = SetupRecord { outcome: String::new(), skipped: vec!["Agents".into()], path: Some("coder".into()), phone: Some("not_now".into()) };
+        // Finished without picking again: the earlier choices stay.
+        let kept = finished_record(old.clone(), "completed", None, None);
+        assert_eq!((kept.outcome.as_str(), kept.path.as_deref(), kept.phone.as_deref(), kept.skipped.len()), ("completed", Some("coder"), Some("not_now"), 1));
+        let picked = finished_record(old, "skipped", Some(SetupPath::Entrepreneur), Some(PhoneChoice::ThisComputer));
+        assert_eq!((picked.path.as_deref(), picked.phone.as_deref()), (Some("entrepreneur"), Some("this_computer")));
     }
 
     #[test]

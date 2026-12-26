@@ -231,6 +231,9 @@ fn open_main_window(cx: &mut App) -> gpui::WindowHandle<shell::Shell> {
             if !cfg!(feature = "screenshot") {
                 shell.update(cx, |shell, cx| shell.start_phone_link_if_paired(cx));
             }
+            // How the phone helper stands, once at launch (a helper of an older build is started
+            // again). A screenshot run reads its made-up helper.
+            shell.update(cx, |shell, cx| shell.refresh_helper(cx));
             // The Cloud computer, for Needs you: only when signed in to Loomfox Cloud (or a
             // screenshot run's fixture).
             shell.update(cx, |shell, cx| shell.start_cloud_watch(cx));
@@ -769,8 +772,12 @@ mod screenshot {
     ///   sent, with Retry); nothing is posted.
     /// - `LOOMFOX_SCREENSHOT_SETUP=auto` turns first-run setup on (screenshot builds leave it off,
     ///   so other checks never read the user's shell); `=settings` also opens Settings › Setup, `=general` Settings › General,
-    ///   and `=0` to `=6` the setup flow at that step. Setup writes only into a home of the
+    ///   and `=0` to `=8` the setup flow at that step (`=phone` the phone step). Setup writes only into a home of the
     ///   check's own (`HOME` = `LOOMFOX_SKILLS_HOME`, with `LOOMFOX_BIN_DIR` inside).
+    /// - `LOOMFOX_SCREENSHOT_HELPER=none` (or `installed`, `tailscale-running`, `tailscale-missing`,
+    ///   `tailscale-stopped`, `off`, `not-running`, `failed`, `installing`) shows that made-up phone
+    ///   helper in Settings › Computers & phones and the phone step; nothing touches the system's
+    ///   services or Tailscale (see `phone_helper`).
     /// - `LOOMFOX_SCREENSHOT_CLOUD=asleep` (or `setup`, `ready`, `working`, `idle`, `usage`, `capped`,
     ///   `payment`, `cancelling`, `kept`, `gone`, `none`, `unreachable`) shows that made-up Cloud
     ///   computer; `LOOMFOX_SCREENSHOT_SETUP=computers` opens Settings › Computers & phones,
@@ -1051,6 +1058,11 @@ mod screenshot {
                     let _ = window.update(cx, |shell, window, cx| shell.show_settings_named(name, window, cx));
                     // The checkup reads off the UI thread first.
                     cx.background_executor().timer(Duration::from_millis(800)).await;
+                },
+                Some("phone") => {
+                    let _ = window.update(cx, |shell, window, cx| shell.show_phone_setup(window, cx));
+                    // The helper is read off the UI thread first.
+                    cx.background_executor().timer(Duration::from_millis(400)).await;
                 },
                 Some(step) if step.parse::<usize>().is_ok() => {
                     let step = step.parse().unwrap_or(0);

@@ -2025,10 +2025,15 @@ impl Shell {
     }
 
     /// The setup flow at the step of kind `kind`: 0 name, 1 company, 2 path, 3 agents, 4 the CEO
-    /// (entrepreneur), 5 skills and memory (coder), 8 done; 6 and 7, the command and the skill,
+    /// (entrepreneur), 5 skills and memory (coder), 8 the phone, 9 done; 6 and 7, the command and the skill,
     /// open on their own.
     pub fn show_setup(&mut self, kind: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.open_setup(kind, window, cx);
+    }
+
+    /// Setup's phone step.
+    pub fn show_phone_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_setup(pages::onboarding::PHONE, window, cx);
     }
 
     /// Tabs in the selected worktree: (title, fox).
@@ -2382,7 +2387,7 @@ impl Render for Shell {
                 None => this.when_some(self.setup_card(&theme, cx).filter(|_| code), |this, card| this.child(card)),
             })
             .when_some(self.company_find_overlay(&theme, cx), |this, overlay| this.child(overlay))
-            .when_some(self.setup_overlay(&theme, cx), |this, overlay| this.child(overlay))
+            .when_some(self.setup_overlay(window.viewport_size().height, &theme, cx), |this, overlay| this.child(overlay))
             .child(self.install_sheet(&theme, cx))
             .children(toasts)
             .children(self.flash_toast(&theme, cx))
