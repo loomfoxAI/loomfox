@@ -2,6 +2,34 @@
 
 What changed in each Loomfox release. Every release's full list of commits, downloads and checksums is on its [GitHub release page](https://github.com/loomfoxAI/loomfox/releases).
 
+## [0.1.7](https://github.com/loomfoxAI/loomfox/releases/tag/v0.1.7) · 2026-12-26
+
+**Chats that show the work, MCP servers, and safer merges**
+
+Bots now show their steps, questions and every line they change right in the chat, MCP servers live in Code mode and Settings, and approving a task merges exactly the commit you reviewed. Many fixes make tasks, approvals and mail safe when two changes land at once.
+
+#### New
+
+- 🧾 **See what a bot changed:** a chat shows each edit's lines as the bot makes them, and keeps them after it answers. A direct message shows the bot's steps and the questions it asks.
+- 🔌 **MCP servers:** see and manage them in Code mode and in Settings › Connectors, with a Plugins view behind the title switch.
+- ✅ **Merge exactly what you reviewed:** approving a task lands the very commit you looked at on main, per project, and the merge form shows every line it binds.
+- 💬 **Send while a bot answers**, in every chat. Your draft is never overwritten by new mail.
+- 🗂️ **Task side panels:** the Tasks page opens the picked task in a side panel, like Workflows. A task touched in a DM or channel opens beside it, and a click opens the full task page.
+- 🧵 **Task channels:** make a channel from a task, archive it when the task is done, and delete it from Archived.
+- 📚 **Skills library:** every skill on this computer in one place, including the skills.sh library, with copies matched by their files.
+- 🦊 **Hire dialog** sizes to the window, wraps long lines and animates.
+- 🏢 **Org chart** shows bots only, and each card names the computer the bot works on. Workflows have their own page.
+- ☁️ **Loomfox Cloud sign-in** from Settings, in early access.
+
+#### Fixes
+
+- **Tasks and approvals:** no change, answer, edit or reply is lost when two are made at once, and an approval you half-answered picks up where it stopped.
+- **Sessions:** a merged task's session rows stay Done (not "Failed: exit 129") and survive a restart until you close them. A stopped session is over before it leaves the list.
+- **Chats:** opening a chat onto unread messages no longer crashes, a DM no longer sticks on Thinking, and a hook's bare name is never shown as what a bot is doing.
+- **Modes:** nothing inside the app switches between Companies and Code; only the top bar does, and menu items work where you are or are greyed out.
+- **Git:** pushes pass the credential helpers git would use for github.com, and empty certificate settings are no longer passed to git.
+- **Windows and Linux:** Claude Code's trust of a folder is found however Windows spells the path, a reviewed tree keeps file modes and line endings as git does, and the workspace builds without warnings.
+
 ## [0.1.6](https://github.com/loomfoxAI/loomfox/releases/tag/v0.1.6) · 2026-12-20
 
 **Bots on local models with Ollama, and Always allow**
