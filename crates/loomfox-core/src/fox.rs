@@ -317,11 +317,54 @@ pub fn is_reserved_name(name: &str) -> bool {
     }
     static RESERVED: std::sync::OnceLock<(Vec<String>, [String; 3])> = std::sync::OnceLock::new();
     let (words, [run, dispatch, no_bot]) = RESERVED.get_or_init(|| {
-        let words = ["you", "god", "loomfox", crate::channel::UNVERIFIED_NAME, "an unregistered agent session", "agent (unregistered)", "loomfox:note", "loomfox:unverified", "agent:unregistered"];
+        let words = ["you", "god", "loomfox", crate::channel::UNVERIFIED_NAME, UNKNOWN_NAME, "an unregistered agent session", "agent (unregistered)", "loomfox:note", "loomfox:unverified", "agent:unregistered"];
         (words.iter().map(|word| name_key(word)).collect(), [name_key("run #"), name_key("dispatch:"), name_key("(no bot)")])
     });
     let key = name_key(name);
     key.is_empty() || words.contains(&key) || key.starts_with(run.as_str()) || key.starts_with(dispatch.as_str()) || key.contains(no_bot.as_str())
+}
+
+/// What an id no hired bot has is shown as: never the id itself, which could read as a real
+/// bot's name.
+pub const UNKNOWN_NAME: &str = "Unknown bot";
+
+/// The name the bot `id` is shown under among `bots` (each its id and its name as its own
+/// folder says, empty for none): its name, or its id when it has none. A name that reads as a
+/// reserved one ([`is_reserved_name`]) or as another of `bots`' names ([`name_key`]: a bot that
+/// renamed itself after another) shows as [`crate::channel::UNVERIFIED_NAME`]; an id none of
+/// `bots` has, as [`UNKNOWN_NAME`]. Handles that aren't bots (you, a run with no bot, an
+/// unregistered session) are said as such ([`crate::approval::requester_words`]).
+pub fn shown_among<'a>(bots: impl IntoIterator<Item = (&'a str, &'a str)> + Clone, id: &str) -> String {
+    if let Some(words) = crate::approval::requester_words(id) {
+        return words;
+    }
+    let Some(name) = bots.clone().into_iter().find(|(bot, _)| *bot == id).map(|(_, name)| name.trim()) else {
+        return UNKNOWN_NAME.to_string();
+    };
+    let name = if name.is_empty() { id } else { name };
+    if is_reserved_name(name) || is_reserved_name(id) {
+        return crate::channel::UNVERIFIED_NAME.to_string();
+    }
+    let key = name_key(name);
+    let shared = bots.into_iter().any(|(bot, other)| bot != id && name_key(if other.trim().is_empty() { bot } else { other }) == key);
+    if shared { crate::channel::UNVERIFIED_NAME.to_string() } else { name.to_string() }
+}
+
+/// [`shown_among`] the bots of the company at `company`, each named by its own `fox.toml`.
+pub fn shown_name(company: &Path, id: &str) -> String {
+    let bots = bot_names(company);
+    shown_among(bots.iter().map(|(id, name)| (id.as_str(), name.as_str())), id)
+}
+
+/// Every bot folder of `company` with the name its `fox.toml` gives (empty for none).
+pub fn bot_names(company: &Path) -> Vec<(String, String)> {
+    crate::subdirs(&company.join("foxes"))
+        .into_iter()
+        .map(|(id, dir)| {
+            let name = crate::read_toml_str(&dir.join("fox.toml"), "name").unwrap_or_default();
+            (id, name)
+        })
+        .collect()
 }
 
 /// The id a display name suggests: lowercase ASCII letters and digits, with `-` for anything
@@ -496,9 +539,16 @@ pub fn set_kept_paused(company: &Path, id: &str, kept: bool) -> Result<(), Strin
 }
 
 /// Sets or clears `trust_folders`: you let its agent work in the company's channel folders.
+/// Kept by Loomfox too ([`crate::folder_trust`]'s record): the line in `fox.toml` alone grants nothing.
 pub fn set_trust_folders(company: &Path, id: &str, on: bool) -> Result<(), String> {
     let path = fox_dir(company, id)?.join("fox.toml");
-    if on { set_top_level_value(&path, "trust_folders", toml::Value::Boolean(true)) } else { remove_top_level(&path, "trust_folders") }
+    if !on {
+        crate::folder_trust::keep_bot(company, id, false);
+        return remove_top_level(&path, "trust_folders");
+    }
+    set_top_level_value(&path, "trust_folders", toml::Value::Boolean(true))?;
+    crate::folder_trust::keep_bot(company, id, true);
+    Ok(())
 }
 
 /// Adds `project` to `trust_projects`: you let its agent work in that project's folders.
@@ -507,15 +557,18 @@ pub fn trust_project(company: &Path, id: &str, project: &str) -> Result<(), Stri
     let text = crate::read_regular(&path).ok_or_else(|| format!("{} can't be read.", path.display()))?;
     let table: toml::Table = text.parse().map_err(|error| format!("{}: {error}", path.display()))?;
     let mut projects: Vec<toml::Value> = table.get("trust_projects").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    if projects.iter().any(|value| value.as_str() == Some(project)) {
-        return Ok(());
+    if !projects.iter().any(|value| value.as_str() == Some(project)) {
+        projects.push(toml::Value::String(project.to_string()));
+        set_top_level_value(&path, "trust_projects", toml::Value::Array(projects))?;
     }
-    projects.push(toml::Value::String(project.to_string()));
-    set_top_level_value(&path, "trust_projects", toml::Value::Array(projects))
+    // Kept by Loomfox too: the list in `fox.toml` alone grants nothing.
+    crate::folder_trust::keep_project(company, id, project);
+    Ok(())
 }
 
 /// Clears `trust_projects`: its agent asks again before working in any project's folders.
 pub fn clear_trust_projects(company: &Path, id: &str) -> Result<(), String> {
+    crate::folder_trust::forget_projects(company, id);
     remove_top_level(&fox_dir(company, id)?.join("fox.toml"), "trust_projects")
 }
 
@@ -690,6 +743,10 @@ pub fn create_fox(company: &Path, fox: &NewFox) -> Result<PathBuf, String> {
     mkdir(&dir.join("skills"))?;
     mkdir(&dir.join("memories"))?;
     write(dir.join("fox.toml"), fox_toml(fox))?;
+    if fox.trust_folders {
+        // Kept by Loomfox too: the line in fox.toml alone grants nothing.
+        crate::folder_trust::keep_bot(company, &fox.id, true);
+    }
     let memory = fox.memory.trim();
     let memory = if memory.is_empty() { "# Memory\n".to_string() } else { format!("# Memory\n\n{memory}\n") };
     write(dir.join("memories").join("MEMORY.md"), memory)?;
@@ -1181,6 +1238,24 @@ mod tests {
         assert!(set_budget_alert(company, "wren", 0).is_err());
         assert!(set_budget_alert(company, "wren", 101).is_err());
         assert!(set_on_limit(company, "nobody", OnLimit::Pause).is_err());
+    }
+
+    /// A bot is shown by its own folder's name only: an id no bot has is an unknown bot, never
+    /// the id as if it were a name, and a bot renamed after another (or as Loomfox) is unverified.
+    #[test]
+    fn a_bot_is_shown_by_a_name_it_cant_borrow() {
+        let bots = [("mira", "Mira"), ("nadia", ""), ("reed", "M\u{0456}ra"), ("theo", "Loomfox")];
+        let shown = |id: &str| shown_among(bots.iter().copied(), id);
+        assert_eq!(shown("nadia"), "nadia", "no name: its id");
+        assert_eq!(shown("ghost"), UNKNOWN_NAME);
+        assert_eq!(shown("Mira"), UNKNOWN_NAME, "a name is not an id");
+        assert_eq!(shown("mira"), crate::channel::UNVERIFIED_NAME, "another bot reads as her");
+        assert_eq!(shown("reed"), crate::channel::UNVERIFIED_NAME);
+        assert_eq!(shown("theo"), crate::channel::UNVERIFIED_NAME);
+        assert_eq!(shown(GOD), "You");
+        assert_eq!(shown("dispatch:4"), "Run #4 (no bot)");
+        assert_eq!(shown_among([("mira", "Mira"), ("nadia", "Nadia")], "mira"), "Mira");
+        assert!(validate_display_name(UNKNOWN_NAME, &[]).is_err());
     }
 
     /// No bot can be named as you, Loomfox or a post Loomfox can't vouch for, nor pass as one

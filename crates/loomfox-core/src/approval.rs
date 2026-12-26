@@ -1084,15 +1084,9 @@ fn same_folder(a: &str, b: &str) -> bool {
     a == b || real(a) == real(b)
 }
 
-/// A bot's name in `company`, else what is known of it.
+/// A bot's shown name in `company` ([`crate::fox::shown_name`]).
 fn bot_name(company: &Path, fox: &str) -> String {
-    crate::Company::open(company)
-        .and_then(|view| view.foxes().into_iter().find(|bot| bot.id == fox))
-        .map(|bot| bot.name)
-        .unwrap_or_else(|| {
-            let mut chars = fox.chars();
-            chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
-        })
+    crate::fox::shown_name(company, fox)
 }
 
 /// A folder request you set aside (Not now) that something new waits on again (your next direct
@@ -1462,7 +1456,8 @@ pub fn access_not_now(approval: &Approval) -> Result<Approval, String> {
         Ok(())
     })?;
     // A direct message waiting on it is dropped: it never starts by itself later.
-    if let (Some(ask), Some(company)) = (&set.access, set.file.ancestors().find(|dir| dir.join("company.toml").is_file())) {
+    if let (Some(ask), Some(company)) = (&set.access, crate::provenance::approval_company(&set.file)) {
+        let company = company.as_path();
         for waiter in ask.waiters() {
             let dm = crate::workflow_chat::dir(company, &waiter.fox);
             if ask.project.is_none() && (ask.target == dm.to_string_lossy() || crate::folder_trust::folder_key(Path::new(&ask.target)) == crate::folder_trust::folder_key(&dm)) {
@@ -1738,6 +1733,15 @@ mod tests {
 
     use super::*;
 
+    /// Bots called `names`, each in its own folder, with its id the name in lower case.
+    fn hired(company: &Path, names: &[&str]) {
+        for name in names {
+            let dir = company.join("foxes").join(name.to_lowercase());
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("fox.toml"), format!("name = \"{name}\"\n")).unwrap();
+        }
+    }
+
     fn folder(fox: &str, path: &str, post: &str) -> NewAccessRequest {
         NewAccessRequest {
             ask: AccessRequest {
@@ -1825,6 +1829,7 @@ mod tests {
     fn bots_waiting_on_one_folder_share_one_item_that_names_them_all() {
         let dir = tempfile::tempdir().unwrap();
         let company = dir.path();
+        hired(company, &["Mira", "Nadia", "Reed"]);
         let path = "/tmp/co/channels/contribution";
         let first = ask_folder(company, &folder("mira", path, "p1")).unwrap();
         assert_eq!(first.title, "Mira's Claude Code wants to work in the #contribution folder");
@@ -1868,6 +1873,7 @@ mod tests {
     fn allowing_one_bot_leaves_the_others_waiting_and_the_last_one_approves() {
         let dir = tempfile::tempdir().unwrap();
         let company = dir.path();
+        hired(company, &["Mira", "Nadia", "Reed"]);
         let path = "/tmp/co/channels/contribution";
         let made = ask_folder(company, &folder("mira", path, "p1")).unwrap();
         ask_folder(company, &folder("nadia", path, "p2")).unwrap();

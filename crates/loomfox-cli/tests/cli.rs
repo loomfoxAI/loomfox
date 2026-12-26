@@ -10,6 +10,12 @@ use std::time::Duration;
 use assert_cmd::Command;
 use serde_json::Value;
 
+/// This process stands in for the app in [`Env::in_app`]: it vouches for what it keeps.
+#[ctor::ctor(unsafe)]
+fn vouch_as_the_app() {
+    loomfox_core::channel::vouch_for_own_posts();
+}
+
 struct Env {
     _dir: tempfile::TempDir,
     _host: tempfile::TempDir,
@@ -97,6 +103,14 @@ impl Env {
     }
 
     /// Runs and expects failure with `code`; returns stderr.
+    /// What you do in the Loomfox app, which alone grants folders (the command line is refused):
+    /// done here as the app does it, in this process (which vouches as the app does), into the
+    /// state folder the commands read. Gets the company folder and Claude Code's file.
+    fn in_app<T>(&self, act: impl FnOnce(&Path, &Path) -> T) -> T {
+        loomfox_core::git::use_trust_file_on_this_thread(self.home.join("Library/Application Support/Loomfox/trusted-repos.toml"));
+        act(&self.company(), &self.home.join(".claude.json"))
+    }
+
     fn fails(&self, args: &[&str], code: i32) -> String {
         let output = self.cmd(args).output().unwrap();
         assert_eq!(output.status.code(), Some(code), "loomfox {args:?}: {}", String::from_utf8_lossy(&output.stdout));
@@ -1920,11 +1934,20 @@ fn dispatches_mail_each_other_and_done_merges_memory() {
     // Folder access item in Needs you is the Allow.
     let note = posts.iter().find(|post| post["text"].as_str().is_some_and(|text| text.contains("needs your OK"))).cloned().unwrap_or_else(|| panic!("{posts:?}"));
     assert!(note["by"] == "loomfox:unverified" && note["needs_ok"].is_null(), "{note}");
-    assert!(env.fails(&["channel", "allow", "standup", note["id"].as_str().unwrap()], 1).contains("doesn't ask for your OK"));
+    assert!(env.fails(&["channel", "allow", "standup", note["id"].as_str().unwrap()], 3).contains("Loomfox app"));
     let item = env.json(&["approval", "list"]).as_array().unwrap().iter().find(|item| item["kind"] == "access").cloned().unwrap();
     let refused = env.cmd(&["approval", "approve", &item["number"].to_string()]).env("LOOMFOX_SESSION", &ren_file).output().unwrap();
     assert!(!refused.status.success(), "a bot allowed itself");
-    env.ok(&["approval", "approve", &item["number"].to_string()]);
+    // Not from the command line at all: it can't tell you from a bot. Allow is the app's.
+    assert!(env.fails(&["approval", "approve", &item["number"].to_string()], 3).contains("Loomfox app"));
+    let target = item["access"]["target"].as_str().unwrap().to_string();
+    env.in_app(|company, claude_json| {
+        loomfox_core::folder_trust::grant_folder(company, "kit", Path::new(&target), claude_json, true).unwrap();
+        loomfox_core::approval::folder_allowed(company, Some("kit"), &target).unwrap();
+    });
+    // Allowed: asked again, Kit wakes for it.
+    let woke = env.json(&["channel", "post", "standup", "--body", "@kit a banner for this?"]);
+    assert!(woke["calls"][0]["woke"].is_u64(), "{woke}");
     let n = env.json(&["dispatch", "list"])["dispatches"].as_array().unwrap().iter().filter(|run| run["worker"] == "kit").filter_map(|run| run["n"].as_u64()).max().unwrap();
     let trusted: Value = serde_json::from_str(&std::fs::read_to_string(&claude_json).unwrap()).unwrap();
     let key = standup.canonicalize().unwrap().to_string_lossy().into_owned();
@@ -1943,8 +1966,8 @@ fn dispatches_mail_each_other_and_done_merges_memory() {
         let output = env.cmd(&["channel", "post", "standup", "--body", "@ren hi"]).env("LOOMFOX_SESSION", &session).output().unwrap();
         assert!(!output.status.success(), "an unknown session posted");
     }
-    // Yours, ren's, your two to Kit and the one note asking your OK.
-    assert_eq!(env.json(&["channel", "read", "standup"])["posts"].as_array().unwrap().len(), 5);
+    // Yours, ren's, your three to Kit and the one note asking your OK.
+    assert_eq!(env.json(&["channel", "read", "standup"])["posts"].as_array().unwrap().len(), 6);
 
     let inbox = env.json(&["inbox"]);
     let odd: Vec<&Value> = inbox["messages"].as_array().unwrap().iter().filter(|mail| mail["subject"] == "Odd").collect();
@@ -2051,9 +2074,11 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     let refused = env.cmd(&["channel", "allow", "contribution", notes[0]["id"].as_str().unwrap()]).env("LOOMFOX_SESSION", &session).output().unwrap();
     assert_eq!(refused.status.code(), Some(3), "{}", String::from_utf8_lossy(&refused.stdout));
 
-    // Hired with your OK: Claude Code's record for every channel folder, one key added and
-    // every other byte of the file kept.
-    env.ok(&["fox", "create", "--name", "Mira", "--trust-folders"]);
+    // Hired with your OK, given in the app (the command line can't give it): Claude Code's
+    // record for every channel folder, one key added and every other byte of the file kept.
+    assert!(env.fails(&["fox", "create", "--name", "Mira", "--trust-folders"], 3).contains("Loomfox app"));
+    env.ok(&["fox", "create", "--name", "Mira"]);
+    env.in_app(|company, claude_json| loomfox_core::folder_trust::grant(company, "mira", claude_json).unwrap());
     let key = channel.canonicalize().unwrap().to_string_lossy().into_owned();
     let text = std::fs::read_to_string(&claude_json).unwrap();
     let after: Value = serde_json::from_str(&text).unwrap();
@@ -2061,10 +2086,17 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     assert!(text.starts_with("{\n  \"projects\": {") && text.ends_with("\n  \"numStartups\": 7,\n  \"theme\": \"dark\"\n}\n"), "{text}");
     assert!(std::fs::read_to_string(env.company().join("foxes/mira/fox.toml")).unwrap().contains("trust_folders = true"));
 
-    // Allow on their Folder access item (the note, written from the CLI, asks for nothing): Kit,
-    // Ren and Sora wake for your post and answer in the folder.
-    assert!(env.fails(&["channel", "allow", "contribution", notes[0]["id"].as_str().unwrap()], 1).contains("doesn't ask for your OK"));
-    env.ok(&["approval", "approve", &number]);
+    // Allow on their Folder access item, in the app (the command line can't): Kit, Ren and Sora
+    // are let into this folder, and answer when called again.
+    assert!(env.fails(&["channel", "allow", "contribution", notes[0]["id"].as_str().unwrap()], 3).contains("Loomfox app"));
+    assert!(env.fails(&["approval", "approve", &number], 3).contains("Loomfox app"));
+    env.in_app(|company, claude_json| {
+        for bot in ["ren", "kit", "sora"] {
+            loomfox_core::folder_trust::grant_folder(company, bot, &channel, claude_json, true).unwrap();
+            loomfox_core::approval::folder_allowed(company, Some(bot), &channel.to_string_lossy()).unwrap();
+        }
+    });
+    env.json(&["channel", "post", "contribution", "--body", "@ren @kit @sora over to you"]);
     for bot in ["ren", "kit", "sora"] {
         wait_for(&format!("answered-{bot}"));
         assert!(!std::fs::read_to_string(env.company().join(format!("foxes/{bot}/fox.toml"))).unwrap().contains("trust_folders"), "{bot} is let in this folder, not all of them");
@@ -2080,16 +2112,17 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     let woke = env.json(&["channel", "post", "contribution", "--body", "@mira and you?"]);
     assert!(woke["calls"][0]["woke"].is_u64(), "{woke}");
     wait_for("answered-mira");
-    // Allowed already: the note still asks nothing, and wakes nobody again.
+    // The note's Allow from the command line wakes nobody.
     let runs = env.json(&["dispatch", "list"])["dispatches"].as_array().unwrap().len();
-    assert!(env.fails(&["channel", "allow", "contribution", notes[0]["id"].as_str().unwrap()], 1).contains("doesn't ask for your OK"));
+    assert!(env.fails(&["channel", "allow", "contribution", notes[0]["id"].as_str().unwrap()], 3).contains("Loomfox app"));
     assert_eq!(env.json(&["dispatch", "list"])["dispatches"].as_array().unwrap().len(), runs);
 
     // A Codex bot you let work there gets the folder trusted on its command line.
     env.stub("codex", r#"printf '%s\n' "$@" > "$HOME/codex-args.part"; mv "$HOME/codex-args.part" "$HOME/codex-args"; exec sleep 60"#);
     let cody = env.company().join("foxes/cody");
     std::fs::create_dir_all(&cody).unwrap();
-    std::fs::write(cody.join("fox.toml"), "name = \"Cody\"\nreports_to = \"GOD\"\nagent = \"codex\"\ntrust_folders = true\n").unwrap();
+    std::fs::write(cody.join("fox.toml"), "name = \"Cody\"\nreports_to = \"GOD\"\nagent = \"codex\"\n").unwrap();
+    env.in_app(|company, claude_json| loomfox_core::folder_trust::grant(company, "cody", claude_json).unwrap());
     let woke = env.json(&["channel", "post", "contribution", "--body", "@cody a look?"]);
     assert!(woke["calls"][0]["woke"].is_u64(), "{woke}");
     wait_for("codex-args");
@@ -2104,7 +2137,8 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     let other = env.company().join("channels/later");
     std::fs::create_dir_all(&other).unwrap();
     std::fs::write(other.join("channel.toml"), "name = \"later\"\nmembers = []\n").unwrap();
-    env.ok(&["fox", "create", "--name", "Nadia", "--trust-folders"]);
+    env.ok(&["fox", "create", "--name", "Nadia"]);
+    env.in_app(|company, claude_json| loomfox_core::folder_trust::grant(company, "nadia", claude_json).unwrap());
     let woke = env.json(&["channel", "post", "later", "--body", "@nadia a quick look?"]);
     let n = woke["calls"][0]["woke"].as_u64().unwrap_or_else(|| panic!("{woke}"));
     wait_for("prompted-nadia");
@@ -2126,18 +2160,10 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     let sent = env.cmd(&["agent", "send", &id, "1", "--enter"]).output().unwrap();
     assert!(!sent.status.success() && String::from_utf8_lossy(&sent.stderr).contains("trusting its folder"), "{sent:?}");
     assert!(!env.home.join("typed-nadia").exists(), "agent send typed into the trust prompt");
-    // Allow: the folder is recorded for Claude Code, the stopped session ends (never typed
-    // into), and Nadia starts again for the post, now trusted.
-    std::fs::write(&claude_json, "{}\n").unwrap();
-    let allowed = env.json(&["approval", "approve", &nadia["number"].to_string()]);
-    assert_eq!(allowed["status"], "approved", "{allowed}");
-    wait_for("answered-nadia");
+    // Allow is the app's: from the command line it is refused, and nothing is typed in.
+    assert!(env.fails(&["approval", "approve", &nadia["number"].to_string()], 3).contains("Loomfox app"));
     assert!(!env.home.join("typed-nadia").exists(), "something was typed into the trust prompt");
-    let later_key = other.canonicalize().unwrap().to_string_lossy().into_owned();
-    let trusted: Value = serde_json::from_str(&std::fs::read_to_string(&claude_json).unwrap()).unwrap();
-    assert_eq!(trusted["projects"][later_key.as_str()]["hasTrustDialogAccepted"], true, "{trusted}");
-    let runs = env.json(&["dispatch", "list"])["dispatches"].as_array().unwrap().clone();
-    assert!(runs.iter().filter(|run| run["worker"] == "nadia").count() >= 2, "{runs:?}");
+    std::fs::write(&claude_json, "{}\n").unwrap();
 
     // Allow let in the bots that waited, nobody else: the company's "every bot" is not set.
     let company_toml = || std::fs::read_to_string(env.company().join("company.toml")).unwrap_or_default();
@@ -2153,8 +2179,12 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     std::fs::write(late.join("fox.toml"), "name = \"Late\"\nreports_to = \"GOD\"\n").unwrap();
     env.json(&["channel", "post", "last", "--body", "@late a look?"]);
     let ask = folder_items().into_iter().find(|item| item["status"] == "pending" && item["requested_by"] == "late").unwrap_or_else(|| panic!("{:?}", folder_items()));
-    let wide = env.json(&["approval", "approve", &ask["number"].to_string(), "--everyone"]);
-    assert_eq!(wide["status"], "approved", "{wide}");
+    assert!(env.fails(&["approval", "approve", &ask["number"].to_string(), "--everyone"], 3).contains("Loomfox app"));
+    let target = ask["access"]["target"].as_str().unwrap().to_string();
+    env.in_app(|company, claude_json| {
+        loomfox_core::folder_trust::grant_everyone(company, claude_json).unwrap();
+        loomfox_core::approval::folder_allowed(company, None, &target).unwrap();
+    });
     assert!(company_toml().contains("trust_all_folders = true"), "{}", company_toml());
     let late_toml = || std::fs::read_to_string(late.join("fox.toml")).unwrap();
     assert!(late_toml().contains("trust_folders = true"), "{}", late_toml());
@@ -2259,14 +2289,15 @@ fn codex_skips_its_trust_prompt_only_in_projects_you_trust() {
     let n = ask["number"].to_string();
     let bot = env.cmd(&["approval", "approve", &n]).env("LOOMFOX_SESSION", &session).output().unwrap();
     assert!(!bot.status.success(), "{bot:?}");
-    let allowed = env.json(&["approval", "approve", &n]);
-    assert_eq!(allowed["status"], "approved", "{allowed}");
-    let restarted = env.json(&["agent", "list"]);
-    let file = restarted.as_array().unwrap().iter().filter_map(|info| info["session_file"].as_str()).find(|file| file.contains("projects/site")).map(str::to_string);
-    let file = file.unwrap_or_else(|| panic!("the held run never started: {restarted}"));
-    let site = trusted(&wait_args(format!("{file}.args")));
-    assert_eq!(site.len(), 2, "{site:?}");
-    assert!(site.iter().any(|dir| dir.contains("/projects/site/work/")), "{site:?}");
+    // Nor from your terminal: Allow is the app's, which lets Ren's Codex work in the project's
+    // folders (by its own launch flags).
+    assert!(env.fails(&["approval", "approve", &n], 3).contains("Loomfox app"));
+    env.in_app(|company, _| {
+        loomfox_core::fox::trust_project(company, "ren", "site").unwrap();
+        loomfox_core::approval::project_allowed(company, "ren", "site").unwrap();
+    });
+    let decided = env.json(&["approval", "show", &n]);
+    assert_eq!(decided["status"], "approved", "{decided}");
     // Later runs in the project start without asking.
     assert_eq!(trusted(&args_of("site", "Fourth line")).len(), 2);
     // Nothing went to Codex's own config.

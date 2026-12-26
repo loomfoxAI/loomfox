@@ -1913,6 +1913,16 @@ notice (`dx self-update` would break the match).
 
 ## Stubbed and known gaps
 
+- **Who wrote what**: records Loomfox vouches for (your posts, its notes, folder grants) live in
+  its state folder, which bots don't work in; bots run as the same user, so one that sets out to
+  write that folder directly is not stopped. The folder-trust ledger (`folder-trust.json`, what
+  Loomfox wrote into `~/.claude.json`) is still in the company folder: a bot that edits it can
+  make a revoke miss an entry or take back one of yours. A bot is shown by the name its own
+  `fox.toml` gives (`fox::shown_among`): an id no bot has shows as "Unknown bot", and a name
+  that reads as a reserved one or as another bot's as "Unverified note". The company a session
+  record, channel or approval belongs to comes from the fixed layout (`provenance`), never from
+  a search up the folders for a `company.toml`.
+
 - **See why and Plugins prompts**: the See why folder line and its refusals (`Scope::Listed`,
   untrusted folder, changed since asked), Install's two source lines and Add its servers to
   Codex's list and refusal are covered by tests only, not yet clicked in the app. A parent
@@ -2263,14 +2273,23 @@ notice (`dx self-update` would break the match).
     never answers that prompt (the host types nothing into a session at a trust prompt, and a
     terminal's query replies don't count as an answer). So you give the OK in Loomfox: at hire
     ("Let Mira's agent (Claude Code) work in this company's channel folders", `trust_folders =
-    true` in `fox.toml`), or with Allow on the one note "Kit, Ren and Sora need your OK to work
+    true` in `fox.toml`, counted only while Loomfox also kept it, see below), or with Allow on the one note "Kit, Ren and Sora need your OK to work
     in #name's folder" (`Post::needs_ok`, `summon::allow`, `loomfox channel allow`), which
     wakes them for that post. Claude Code has no per-launch way, so Loomfox writes one key per
     channel folder in `~/.claude.json` (`projects["<folder>"].hasTrustDialogAccepted`,
     `folder_trust::trust_claude`: every other byte kept, written in one rename, never made if
     missing), at the OK, for each channel made later, and again before a wake if Claude Code
     dropped it; Codex gets `-c projects={…trusted}` for the folder. A run that still stops at
-    the prompt leaves one note in its thread, not an "exit 1" card each. The header says "3 bots invited · 3 sessions": the
+    the prompt leaves one note in its thread, not an "exit 1" card each. Every folder grant
+    (`trust_folders` and `trust_projects` in `fox.toml`, "every bot" in `company.toml`, the
+    grants file) counts only when Loomfox kept it too, in its own state folder
+    (`folder-grants/<company folder key>.json`, `folder_trust::Kept`): bots can write the
+    company folder, so a line a bot adds grants nothing. Only the app and the session host add
+    to the record; anything may take from it. Bots are kept by their folder's identity
+    (`fs::folder_key`), so a bot folder made again under an old id, or brought back from the
+    Trash, starts with nothing kept. Grants from before this record read as none: those bots ask
+    again with Allow. The command line never grants (`loomfox worker create --trust-folders`
+    records the line, which counts only after Allow in the app). The header says "3 bots invited · 3 sessions": the
     members, and the runs that worked here. Not built (no data): reactions, attachments and
     "joined" system lines; a question card for a session that stops on a permission prompt
     (only questions asked into the channel get one).

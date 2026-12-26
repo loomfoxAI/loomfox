@@ -1920,7 +1920,7 @@ impl Shell {
                     crate::host::summon::Scope::Everyone => true,
                     crate::host::summon::Scope::Folder(foxes) | crate::host::summon::Scope::Bots(foxes) => foxes.contains(&waiter.fox),
                 })
-                .map(|waiter| view.foxes().into_iter().find(|fox| fox.id == waiter.fox).map(|fox| fox.name).unwrap_or(waiter.fox))
+                .map(|waiter| loomfox_core::fox::shown_name(&view.path, &waiter.fox))
                 .collect();
             let folder = folder_words(item.access.as_ref().map(|ask| ask.place.as_str()).unwrap_or_default());
             let mut said = vec![allowed_line(&waiting, &folder, !answered.each.is_empty() && answered.each.iter().all(|(_, woken)| matches!(woken, crate::host::summon::Woken::Started(_))))];
@@ -1969,7 +1969,7 @@ impl Shell {
 
     /// Sets the worker's monthly budget to `usd`, clears its pause and resumes its agents.
     pub(in crate::shell) fn raise_and_resume(&mut self, id: &str, usd: f64, cx: &mut Context<Self>) {
-        let name = self.current_company().and_then(|c| c.profile(id)).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string());
+        let name = self.current_company().map(|c| c.fox_name(id)).unwrap_or_else(|| loomfox_core::fox::UNKNOWN_NAME.to_string());
         let refused = t!("co.spent_more", name = name, usd = dollars(usd)).into_owned();
         self.change_budget_and_resume(id, refused, cx, move |company, id| fox::set_monthly_budget(company, id, usd));
     }

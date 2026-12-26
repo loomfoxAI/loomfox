@@ -1374,7 +1374,7 @@ impl Shell {
             if id == GOD {
                 t!("common.you").into_owned()
             } else {
-                company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string())
+                company.fox_name(id)
             }
         };
 
@@ -2820,7 +2820,7 @@ impl Shell {
                 }))
         });
         let id = data.task.id.clone().unwrap_or_default();
-        let name_of = |id: &str| if id == GOD { t!("common.you").into_owned() } else { company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string()) };
+        let name_of = |id: &str| if id == GOD { t!("common.you").into_owned() } else { company.fox_name(id) };
         let filter = self.tp.history;
         // (when, who, what): who is a bot id or GOD, for the face beside the line.
         // A move that only says it is yours names no one ([`loomfox_core::activity::Event::shown`]).
@@ -3133,7 +3133,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let task = &data.task;
-        let name_of = |id: &str| if id == GOD { t!("common.you").into_owned() } else { company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string()) };
+        let name_of = |id: &str| if id == GOD { t!("common.you").into_owned() } else { company.fox_name(id) };
         // A group of properties, set off by the rule under it. Its name stays in the code: no
         // caption above it in the panel.
         let group = || div().flex().flex_col().gap(px(2.0)).px_4().py_3().border_b_1().border_color(theme.border);
@@ -4464,7 +4464,7 @@ pub(in crate::shell) fn deliver_answer(run: &crate::data::RunView, text: &str) -
 fn task_driver(company: &CompanyView, fox: Option<&str>, key: &str) -> Driver {
     match fox {
         Some(fox) => {
-            let name = company.profile(fox).map(|fox| fox.name.clone()).unwrap_or_else(|| fox.to_string());
+            let name = company.fox_name(fox);
             Driver { company: company.path.clone(), fox: Some(fox.to_string()), name, task: Some(key.to_string()) }
         },
         None => Driver::you(company.path.clone(), Some(key.to_string())),
@@ -5440,7 +5440,7 @@ mod tests {
         let you = super::task_driver(&company, None, "4");
         assert_eq!((you.fox.as_deref(), you.id(), you.task.as_deref()), (None, loomfox_core::fox::GOD, Some("4")));
         let rae = super::task_driver(&company, Some("rae"), "4");
-        assert_eq!((rae.fox.as_deref(), rae.name.as_str()), (Some("rae"), "rae"), "an unknown bot keeps its id as its name");
+        assert_eq!((rae.fox.as_deref(), rae.name.as_str()), (Some("rae"), loomfox_core::fox::UNKNOWN_NAME), "an unknown bot is never named by its id");
     }
 
     /// Each panel picker writes its value through its core setter, and the page reads it back.

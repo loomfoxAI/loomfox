@@ -66,7 +66,7 @@ pub(in crate::shell) fn local_now() -> Local {
 
 /// A run's one line: how it stands, and who has it or why it stopped.
 pub(in crate::shell) fn run_line(run: &Run, steps: usize, company: &CompanyView) -> String {
-    let name = |id: &str| company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.to_string());
+    let name = |id: &str| company.fox_name(id);
     let at = (run.step + 1).min(steps.max(1));
     match run.status {
         Status::Running => match run.current().and_then(|step| step.worker.as_deref()) {

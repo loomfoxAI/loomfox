@@ -472,7 +472,7 @@ pub enum Next {
 }
 
 fn worker_name(company: &Company, id: &str) -> String {
-    company.foxes().into_iter().find(|fox| fox.id == id).map(|fox| fox.name).unwrap_or_else(|| id.to_string())
+    crate::fox::shown_name(&company.path, id)
 }
 
 fn cap(text: &str) -> String {

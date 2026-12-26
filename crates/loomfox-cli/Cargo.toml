@@ -30,6 +30,8 @@ toml = "0.8"
 
 [dev-dependencies]
 loomfox-testenv.workspace = true
+# The tests stand in for the app, which vouches for what it keeps, before any test runs.
+ctor = "1"
 assert_cmd = "2"
 tempfile = "3"
 

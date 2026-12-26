@@ -269,7 +269,7 @@ fn name_of(company: &CompanyView, id: &str) -> String {
     if id == GOD {
         return t!("common.you").into_owned();
     }
-    loomfox_core::approval::requester_words(id).or_else(|| company.profile(id).map(|fox| fox.name.clone())).unwrap_or_else(|| id.to_string())
+    company.fox_name(id)
 }
 
 /// A task by its short id or key, over every project.
@@ -400,7 +400,7 @@ fn btn(label: impl Into<String>, act: Act) -> Btn {
 
 /// "Nadia, Reed and Theo": the bots waiting on a folder request.
 fn waiting_names(company: &CompanyView, ask: &loomfox_core::approval::AccessRequest) -> String {
-    let names: Vec<String> = ask.waiters().into_iter().map(|waiter| company.profile(&waiter.fox).map(|fox| fox.name.clone()).unwrap_or(waiter.fox)).collect();
+    let names: Vec<String> = ask.waiters().into_iter().map(|waiter| company.fox_name(&waiter.fox)).collect();
     loomfox_core::approval::join_names(&names)
 }
 

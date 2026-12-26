@@ -488,6 +488,8 @@ pub fn undo(company: &Company, fired: &Fired, trash: &Path) -> Result<BroughtBac
         return Err(format!("{}'s folder access couldn't be cleared, so they stay in the Trash.", fired.name));
     }
     std::fs::rename(&fired.moved_to, &home).map_err(|error| format!("Could not bring {} back: {error}", fired.name))?;
+    // Its folder comes back as the one it was on disk: nothing Loomfox kept for it counts again.
+    crate::folder_trust::forget_bot(&company.path, &fired.id);
     let foxes = company.foxes();
     // Its own manager may have left since: then it reports to you.
     if let Some(fox) = foxes.iter().find(|fox| fox.id == fired.id)

@@ -4172,6 +4172,7 @@ version = "0.1.7"
 dependencies = [
  "assert_cmd",
  "clap",
+ "ctor",
  "libc",
  "loomfox-agents",
  "loomfox-bridge",

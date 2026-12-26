@@ -298,7 +298,7 @@ impl Shell {
         }
         if body.is_empty() && self.drafting_ceo(&company.path).is_some() {
             // The lead is drafting the team: a turning ring and a line, and where the hires come.
-            let name = company.profile(ceo).map(|fox| fox.name.clone()).unwrap_or_else(|| ceo.to_string());
+            let name = company.fox_name(ceo);
             body.push(probed(
                 "discovery-drafting",
                 div()

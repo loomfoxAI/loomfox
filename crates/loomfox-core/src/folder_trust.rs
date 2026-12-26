@@ -354,6 +354,115 @@ fn channel_folders(company: &Path) -> Vec<PathBuf> {
     crate::channel::list(company).into_iter().map(|channel| channel.dir).collect()
 }
 
+/// Grants you made in Loomfox, as only Loomfox keeps them: in its own state folder, by the
+/// company's folder as it is on disk ([`crate::fs::folder_key`]), never in the company folder,
+/// which bots can write. `trust_folders` and `trust_projects` in a bot's `fox.toml`, "every bot"
+/// in `company.toml` and the grants file only count when this record has them too, so a bot that
+/// writes one of them into a file grants itself nothing. Only a vouching process (the app and
+/// the session host, [`crate::channel::vouch_for_own_posts`]) adds to it; anyone may take from
+/// it, since that only takes trust away. Bots are kept by their own folder's identity, so a bot
+/// fired and brought back, or a new bot under an old id, starts with nothing kept.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Kept {
+    #[serde(default)]
+    pub everyone: bool,
+    /// Bots let into all channel folders, by [`bot_key`].
+    #[serde(default)]
+    pub bots: Vec<String>,
+    /// (bot, project id): bots let into a project's folders.
+    #[serde(default)]
+    pub projects: Vec<(String, String)>,
+    /// (bot, folder as grants key it): bots let into one folder.
+    #[serde(default)]
+    pub folders: Vec<(String, String)>,
+}
+
+fn kept_file(company: &Path) -> Option<PathBuf> {
+    let key = crate::fs::folder_key(company)?;
+    Some(crate::git::state_file("folder-grants")?.join(format!("{key}.json")))
+}
+
+/// Bot `id`'s folder as it is on disk, as [`Kept`] names it.
+pub(crate) fn bot_key(company: &Path, id: &str) -> Option<String> {
+    if id.is_empty() || id.contains(['/', '\\']) || id.starts_with('.') {
+        return None;
+    }
+    crate::fs::folder_key(&company.join("foxes").join(id))
+}
+
+/// What Loomfox kept for `company`: nothing when there is no record or it can't be read.
+pub(crate) fn kept(company: &Path) -> Kept {
+    kept_file(company).and_then(|file| crate::read_regular(&file)).and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+}
+
+/// Changes the record ([`Kept`]): `grow` adds (only in a vouching process; elsewhere it does
+/// nothing), `shrink` takes away (anywhere). Best effort: a grant that can't be kept doesn't count.
+fn change_kept(company: &Path, grow: bool, change: impl FnOnce(&mut Kept)) {
+    if grow && !crate::channel::vouching() {
+        return;
+    }
+    let Some(file) = kept_file(company) else { return };
+    let mut record = kept(company);
+    let before = record.clone();
+    change(&mut record);
+    if record == before {
+        return;
+    }
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&record) {
+        let _ = crate::write_atomic(&file, format!("{text}\n").as_bytes());
+    }
+}
+
+/// Keeps, or takes back, bot `id`'s grant of all channel folders.
+pub(crate) fn keep_bot(company: &Path, id: &str, on: bool) {
+    let Some(key) = bot_key(company, id) else { return };
+    change_kept(company, on, |record| {
+        record.bots.retain(|bot| *bot != key);
+        if on {
+            record.bots.push(key);
+        }
+    });
+}
+
+/// Keeps bot `id`'s grant of `project`'s folders.
+pub(crate) fn keep_project(company: &Path, id: &str, project: &str) {
+    let Some(key) = bot_key(company, id) else { return };
+    change_kept(company, true, |record| {
+        if !record.projects.iter().any(|(bot, kept)| *bot == key && kept == project) {
+            record.projects.push((key, project.to_string()));
+        }
+    });
+}
+
+/// Takes back every project grant of bot `id`.
+pub(crate) fn forget_projects(company: &Path, id: &str) {
+    let Some(key) = bot_key(company, id) else { return };
+    change_kept(company, false, |record| record.projects.retain(|(bot, _)| *bot != key));
+}
+
+/// Takes back everything kept for bot `id` (it was fired, or is coming back from the Trash).
+pub fn forget_bot(company: &Path, id: &str) {
+    let Some(key) = bot_key(company, id) else { return };
+    change_kept(company, false, |record| {
+        record.bots.retain(|bot| *bot != key);
+        record.projects.retain(|(bot, _)| *bot != key);
+        record.folders.retain(|(bot, _)| *bot != key);
+    });
+}
+
+/// Whether bot `id`'s grant of all channel folders, said in its `fox.toml`, was kept.
+pub(crate) fn kept_bot(record: &Kept, company: &Path, id: &str) -> bool {
+    bot_key(company, id).is_some_and(|key| record.bots.contains(&key))
+}
+
+/// Whether bot `id`'s grant of `project`, said in its `fox.toml`, was kept.
+pub(crate) fn kept_project(record: &Kept, company: &Path, id: &str, project: &str) -> bool {
+    bot_key(company, id).is_some_and(|key| record.projects.iter().any(|(bot, kept)| *bot == key && kept == project))
+}
+
 /// You let worker `id`'s agent work in the company's channel folders, and in its own DM folder
 /// (`direct/<id>`, where it works when you message it): the grant is saved in its `fox.toml`,
 /// and Claude Code's trust is recorded in `claude_json` for every such folder there is now
@@ -372,11 +481,13 @@ pub fn grant(company: &Path, id: &str, claude_json: &Path) -> Result<(), String>
 const EVERYONE: &str = "trust_all_folders";
 
 /// Whether you let every bot of the company work in its channel folders ([`grant_everyone`]).
+/// Only when Loomfox kept it ([`Kept`]): a `company.toml` a bot edits grants nothing.
 pub fn everyone_trusted(company: &Path) -> bool {
     crate::read_regular(&company.join("company.toml"))
         .and_then(|text| text.parse::<toml::Table>().ok())
         .and_then(|table| table.get(EVERYONE).and_then(|value| value.as_bool()))
         .unwrap_or(false)
+        && kept(company).everyone
 }
 
 /// `company.toml` key: the bots [`grant_everyone`] gave the grant (those that had none), which
@@ -398,6 +509,7 @@ pub fn grant_everyone(company: &Path, claude_json: &Path) -> Result<(), String> 
     }
     crate::fox::set_top_level_value(&file, EVERYONE_GRANTED, toml::Value::Array(given))?;
     crate::fox::set_top_level_value(&file, EVERYONE, toml::Value::Boolean(true))?;
+    change_kept(company, true, |record| record.everyone = true);
     for fox in &hired {
         grant(company, &fox.id, claude_json)?;
     }
@@ -433,6 +545,7 @@ pub fn revoke_everyone(company: &Path, claude_json: &Path) -> Result<Revoked, St
             revoked.bots.push(id);
         }
     }
+    change_kept(company, false, |record| record.everyone = false);
     crate::fox::remove_top_level(&file, EVERYONE)?;
     crate::fox::remove_top_level(&file, EVERYONE_GRANTED)?;
     revoked.folders = sweep(company, claude_json)?;
@@ -467,7 +580,11 @@ pub fn grants(company: &Path) -> Result<Vec<FolderGrant>, String> {
         Ok(_) => {},
     }
     let text = crate::read_regular(&path).ok_or_else(|| format!("{} can't be read.", path.display()))?;
-    serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))
+    let mut list: Vec<FolderGrant> = serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+    // Only the grants Loomfox kept: one a bot wrote into the file is no grant.
+    let record = kept(company);
+    list.retain(|grant| bot_key(company, &grant.bot).is_some_and(|key| record.folders.iter().any(|(bot, folder)| *bot == key && *folder == grant.folder)));
+    Ok(list)
 }
 
 /// Bot `bot` is gone: its grants come out of the grants file, whether or not Claude Code's file
@@ -526,6 +643,9 @@ pub fn remove_left(company: &Path, folder: &str, claude_json: &Path) -> Result<(
 }
 
 fn write_grants(company: &Path, grants: &[FolderGrant]) -> Result<(), String> {
+    // What the file no longer has is no longer kept either.
+    let wanted: Vec<(String, String)> = grants.iter().filter_map(|grant| Some((bot_key(company, &grant.bot)?, grant.folder.clone()))).collect();
+    change_kept(company, false, |record| record.folders.retain(|pair| wanted.contains(pair)));
     let path = company.join(GRANTS);
     if grants.is_empty() {
         return match std::fs::remove_file(&path) {
@@ -584,8 +704,15 @@ pub fn grant_folder(company: &Path, bot: &str, dir: &Path, claude_json: &Path, c
     let key = key_of(dir);
     let mut grants = folder_grants(company);
     if !grants.iter().any(|grant| grant.bot == bot && grant.folder == key) {
-        grants.push(FolderGrant { bot: bot.to_string(), folder: key, at: crate::time::now() });
+        grants.push(FolderGrant { bot: bot.to_string(), folder: key.clone(), at: crate::time::now() });
         write_grants(company, &grants)?;
+    }
+    if let Some(bot_key) = bot_key(company, bot) {
+        change_kept(company, true, |record| {
+            if !record.folders.iter().any(|(kept, folder)| *kept == bot_key && *folder == key) {
+                record.folders.push((bot_key, key));
+            }
+        });
     }
     if claude {
         trust_claude_for(company, &[bot.to_string()], FOLDER, claude_json, dir)?;
@@ -982,6 +1109,53 @@ mod tests {
         (tmp, file, dir)
     }
 
+    /// A grant a bot writes into a file it can reach (its own fox.toml, company.toml, the grants
+    /// file) is no grant: only one given in Loomfox counts, and a bot folder made again under an
+    /// old id starts with nothing.
+    #[test]
+    fn a_grant_a_bot_writes_into_a_file_grants_nothing() {
+        let (tmp, file, channel) = scratch();
+        let company = tmp.path().join("co");
+        std::fs::write(company.join("company.toml"), "name = \"Co\"\ntrust_all_folders = true\n").unwrap();
+        std::fs::write(channel.join("channel.toml"), "name = \"contribution\"\nmembers = []\n").unwrap();
+        std::fs::write(&file, "{}\n").unwrap();
+        for (id, extra) in [("mira", "trust_folders = true\ntrust_projects = [\"shop\"]\n"), ("nadia", "")] {
+            let fox = company.join("foxes").join(id);
+            std::fs::create_dir_all(&fox).unwrap();
+            std::fs::write(fox.join("fox.toml"), format!("name = \"{id}\"\nreports_to = \"GOD\"\n{extra}")).unwrap();
+        }
+        let key = key_of(&channel);
+        std::fs::write(company.join(GRANTS), format!("[{{\"bot\": \"nadia\", \"folder\": {key:?}, \"at\": \"2026-12-01T00:00:00Z\"}}]\n")).unwrap();
+        let view = crate::Company::open(&company).unwrap();
+        assert!(!everyone_trusted(&company), "company.toml alone");
+        assert!(view.foxes().iter().all(|fox| !fox.trust_folders && fox.trust_projects.is_empty()), "fox.toml alone");
+        assert!(folder_grants(&company).is_empty(), "the grants file alone");
+        assert!(!granted(&view, "mira", &channel) && !granted(&view, "nadia", &channel));
+
+        // Given in Loomfox, it counts.
+        grant(&company, "mira", &file).unwrap();
+        grant_folder(&company, "nadia", &channel, &file, false).unwrap();
+        crate::fox::trust_project(&company, "mira", "shop").unwrap();
+        let view = crate::Company::open(&company).unwrap();
+        assert!(granted(&view, "mira", &channel) && granted(&view, "nadia", &channel));
+        assert_eq!(view.foxes()[0].trust_projects, ["shop"]);
+
+        // Mira's folder removed and made again (a new bot under her id): her old lines grant nothing.
+        let mira = company.join("foxes/mira");
+        let text = std::fs::read_to_string(mira.join("fox.toml")).unwrap();
+        std::fs::rename(&mira, tmp.path().join("old-mira")).unwrap();
+        std::fs::create_dir_all(&mira).unwrap();
+        std::fs::write(mira.join("fox.toml"), text).unwrap();
+        let view = crate::Company::open(&company).unwrap();
+        assert!(!granted(&view, "mira", &channel), "a folder made again");
+        assert!(view.foxes().iter().find(|fox| fox.id == "mira").unwrap().trust_projects.is_empty());
+
+        // Taken back, a line written again into the file grants nothing.
+        revoke_folder(&company, "nadia", &key, &file).unwrap();
+        std::fs::write(company.join(GRANTS), format!("[{{\"bot\": \"nadia\", \"folder\": {key:?}, \"at\": \"2026-12-01T00:00:00Z\"}}]\n")).unwrap();
+        assert!(!granted(&crate::Company::open(&company).unwrap(), "nadia", &channel));
+    }
+
     #[test]
     fn trust_changes_only_its_own_key_and_keeps_every_other_byte() {
         let (_tmp, file, dir) = scratch();
@@ -1196,11 +1370,13 @@ mod tests {
         let (tmp, file, channel) = scratch();
         let company = tmp.path().join("co");
         std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
-        for (id, extra) in [("mira", "trust_folders = true\n"), ("nadia", "")] {
+        for id in ["mira", "nadia"] {
             let fox = company.join("foxes").join(id);
             std::fs::create_dir_all(&fox).unwrap();
-            std::fs::write(fox.join("fox.toml"), format!("name = \"{id}\"\nreports_to = \"GOD\"\n{extra}")).unwrap();
+            std::fs::write(fox.join("fox.toml"), format!("name = \"{id}\"\nreports_to = \"GOD\"\n")).unwrap();
         }
+        // Mira has her own grant, given in the app.
+        crate::fox::set_trust_folders(&company, "mira", true).unwrap();
         std::fs::write(channel.join("channel.toml"), "name = \"c\"\nmembers = []\n").unwrap();
         std::fs::write(&file, "{}\n").unwrap();
         grant_everyone(&company, &file).unwrap();
@@ -1332,11 +1508,13 @@ mod tests {
         let (tmp, file, _) = scratch();
         let company = tmp.path().join("co");
         std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
-        for (id, extra) in [("mira", "trust_folders = true\n"), ("nadia", "")] {
+        for id in ["mira", "nadia"] {
             let fox = company.join("foxes").join(id);
             std::fs::create_dir_all(&fox).unwrap();
-            std::fs::write(fox.join("fox.toml"), format!("name = \"{id}\"\nreports_to = \"GOD\"\n{extra}")).unwrap();
+            std::fs::write(fox.join("fox.toml"), format!("name = \"{id}\"\nreports_to = \"GOD\"\n")).unwrap();
         }
+        // Mira has her own grant, given in the app.
+        crate::fox::set_trust_folders(&company, "mira", true).unwrap();
         crate::channel::create(&company, &crate::channel::NewChannel { name: "general".into(), ..Default::default() }).unwrap();
         std::fs::write(&file, "{}").unwrap();
         assert!(!everyone_trusted(&company));
