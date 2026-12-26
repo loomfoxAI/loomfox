@@ -1,17 +1,21 @@
 //! Settings › Computers & phones, its phones: pairing a phone with a code that lasts ten minutes and works once, the
 //! phones paired with this Mac, and Sign out. The phone link ([`loomfox_bridge::listen`]) runs
 //! in this app only while a phone is paired or a code is shown; signing out the last phone
-//! stops it. Boards: canvas Mobile page, v1-mac-phones-1 and v1-mac-phones-2-qr.
+//! stops it. While the phone helper is installed and on, the app never listens: every phone
+//! action goes to the helper instead (see `phone_helper`). Boards: canvas Mobile page,
+//! v1-mac-phones-1 and v1-mac-phones-2-qr.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled, canvas, div, point, prelude::FluentBuilder, px, size};
+use loomfox_bridge::helper::control;
 use loomfox_bridge::listen::{self, Listener};
 use loomfox_bridge::store::{self, Phone, State, Store};
 
 use crate::shell::Shell;
 use crate::shell::pages::onboarding::probed;
+use crate::shell::pages::phone_helper::{HelperUi, helper_client};
 use crate::shell::templates::companies::CARD_GAP;
 use crate::tokens::brand;
 use crate::tokens::icons::{CLOCK, SCAN_QR_CODE, SHIELD, SMARTPHONE, icon};
@@ -19,20 +23,24 @@ use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 
 /// A code on screen: the QR's modules and when it runs out.
-struct Code {
+pub(in crate::shell) struct Code {
     width: usize,
     dark: Arc<Vec<bool>>,
     expires: Instant,
+    /// The helper's code, when the helper shows it: dropping it cancels the code.
+    held: Option<control::Code>,
+    /// Counts codes shown, so an answer about an older one never puts a newer one away.
+    serial: u64,
 }
 
 /// Settings › Phones' state.
 #[derive(Default)]
 pub(in crate::shell) struct PhonesUi {
     /// Shared with the background tasks that sign out, reset or start it.
-    listener: Option<Arc<Listener>>,
-    code: Option<Code>,
+    pub(in crate::shell) listener: Option<Arc<Listener>>,
+    pub(in crate::shell) code: Option<Code>,
     /// A sign-out, reset or start is running off the UI thread.
-    busy: bool,
+    pub(in crate::shell) busy: bool,
     error: Option<String>,
     ticking: bool,
     /// The paired phones as last read off the UI thread (the read takes the lock file and reads
@@ -40,7 +48,13 @@ pub(in crate::shell) struct PhonesUi {
     listed: Option<Result<Vec<Phone>, String>>,
     listed_at: std::cell::Cell<Option<Instant>>,
     listing: std::cell::Cell<bool>,
+    /// The phone helper, as last read.
+    pub(in crate::shell) helper: HelperUi,
+    codes: u64,
 }
+
+/// What the app's own listener says when it doesn't start because the helper is in use.
+const HELPER_IN_USE: &str = "The phone helper has the phones.";
 
 /// How long the paired-phone list shown is reused before it is read again.
 const LISTED_FOR: std::time::Duration = std::time::Duration::from_secs(3);
@@ -69,8 +83,17 @@ impl Shell {
     /// At launch: serves the phones already paired, if any. Nothing listens otherwise. All of
     /// it (the lock file and the key files) runs off the UI thread.
     pub(crate) fn start_phone_link_if_paired(&mut self, cx: &mut Context<Self>) {
+        self.start_phone_link_waiting(std::time::Duration::ZERO, cx);
+    }
+
+    /// The same, waiting up to `wait` for a helper turned off or removed to let go of the
+    /// listener's lock. Nothing starts while the helper is in use or taking over.
+    pub(in crate::shell) fn start_phone_link_waiting(&mut self, wait: std::time::Duration, cx: &mut Context<Self>) {
         let Some(store) = phone_store() else { return };
-        let Some(starting) = self.phone_link_starter() else { return };
+        if self.phones.helper.taking_over() {
+            return;
+        }
+        let Some(starting) = self.phone_link_starter(wait) else { return };
         cx.spawn(async move |this, cx| {
             let started = cx
                 .background_executor()
@@ -84,7 +107,17 @@ impl Shell {
                 .await;
             if let Some(started) = started {
                 let _ = this.update(cx, |this, cx| {
-                    this.phones.error = this.keep_phone_link(started).err();
+                    // The helper took over meanwhile: it keeps the phones.
+                    if this.phones.helper.taking_over() {
+                        if let Ok(listener) = started {
+                            cx.background_executor().spawn(async move { drop(listener) }).detach();
+                        }
+                        return;
+                    }
+                    this.phones.error = match started {
+                        Err(error) if error == HELPER_IN_USE => None,
+                        started => this.keep_phone_link(started).err(),
+                    };
                     cx.notify();
                 });
             }
@@ -93,8 +126,9 @@ impl Shell {
     }
 
     /// What starts the link, to be run off the UI thread: None while one runs already or
-    /// there is nowhere to keep phones.
-    fn phone_link_starter(&self) -> Option<impl FnOnce() -> Result<Listener, String> + Send + 'static> {
+    /// there is nowhere to keep phones. It doesn't start while the helper is in use, and waits
+    /// up to `wait` while another listener (a helper stopping) holds the lock.
+    fn phone_link_starter(&self, wait: std::time::Duration) -> Option<impl FnOnce() -> Result<Listener, String> + Send + 'static> {
         if self.phones.listener.is_some() {
             return None;
         }
@@ -118,8 +152,17 @@ impl Shell {
                 let finder = loomfox_bridge::tailscale::Finder::system();
                 Arc::new(move || loomfox_bridge::tailscale::status(&finder, loomfox_bridge::tailscale::TIMEOUT)) as listen::AskTailnet
             });
-            let config = listen::Config { root, store, addrs, port, follow_network: !cfg!(feature = "screenshot"), tailnet, pause: None };
-            Listener::start(config, crate::host::AppEnv { no_host })
+            let deadline = Instant::now() + wait;
+            loop {
+                if helper_client().is_some() {
+                    return Err(HELPER_IN_USE.into());
+                }
+                let config = listen::Config { root: root.clone(), store: store.clone(), addrs: addrs.clone(), port, follow_network: !cfg!(feature = "screenshot"), tailnet: tailnet.clone(), pause: None };
+                match Listener::start(config, crate::host::AppEnv { no_host: no_host.clone() }) {
+                    Err(error) if error == listen::ANOTHER && Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(500)),
+                    started => return started,
+                }
+            }
         })
     }
 
@@ -153,7 +196,7 @@ impl Shell {
     }
 
     /// Makes the next draw reread the paired phones.
-    fn phones_changed(&mut self) {
+    pub(in crate::shell) fn phones_changed(&mut self) {
         self.phones.listed_at.set(None);
     }
 
@@ -175,8 +218,11 @@ impl Shell {
         if self.phones.busy {
             return;
         }
+        if self.phones.helper.busy.is_some() {
+            return;
+        }
         self.phones.error = None;
-        let starting = self.phone_link_starter();
+        let starting = self.phone_link_starter(std::time::Duration::ZERO);
         let running = self.phones.listener.clone();
         if phone_store().is_none() {
             self.phones.error = Some(t!("phones.no_state").to_string());
@@ -184,22 +230,38 @@ impl Shell {
             return;
         }
         self.phones.busy = true;
+        // A new code replaces one shown (the helper's is cancelled as it drops).
+        self.phones.code = None;
+        self.phones.codes += 1;
+        let serial = self.phones.codes;
         cx.spawn(async move |this, cx| {
-            let started = match starting {
-                Some(starting) => Some(cx.background_executor().spawn(async move { starting() }).await),
-                None => None,
-            };
+            // The helper shows the code while it is in use; else the app's own link.
+            let asked = cx
+                .background_executor()
+                .spawn(async move {
+                    match helper_client() {
+                        Some(client) => Err(client.show_code()),
+                        None => Ok(starting.map(|starting| starting())),
+                    }
+                })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.phones.busy = false;
-                let shown = match started {
-                    Some(started) => this.keep_phone_link(started),
-                    None => running.ok_or_else(|| "No link".to_string()),
-                }
-                .and_then(|listener| {
-                    let (uri, expires) = listener.show_code()?;
-                    let (width, dark) = loomfox_bridge::pairing::qr(&uri)?;
-                    Ok(Code { width, dark: Arc::new(dark), expires })
-                });
+                let shown = match asked {
+                    Err(code) => code.and_then(|code| {
+                        let (width, dark) = loomfox_bridge::pairing::qr(&code.uri)?;
+                        Ok(Code { width, dark: Arc::new(dark), expires: Instant::now() + code.left, held: Some(code), serial })
+                    }),
+                    Ok(started) => match started {
+                        Some(started) => this.keep_phone_link(started),
+                        None => running.ok_or_else(|| "No link".to_string()),
+                    }
+                    .and_then(|listener| {
+                        let (uri, expires) = listener.show_code()?;
+                        let (width, dark) = loomfox_bridge::pairing::qr(&uri)?;
+                        Ok(Code { width, dark: Arc::new(dark), expires, held: None, serial })
+                    }),
+                };
                 match shown {
                     Ok(code) => this.phones.code = Some(code),
                     Err(error) => {
@@ -237,9 +299,10 @@ impl Shell {
             let (signed_out, listed) = cx
                 .background_executor()
                 .spawn(async move {
-                    let signed_out = match &listener {
-                        Some(listener) => listener.sign_out(&key),
-                        None => store.remove(&key),
+                    let signed_out = match (&listener, helper_client()) {
+                        (_, Some(client)) => client.sign_out(&key),
+                        (Some(listener), None) => listener.sign_out(&key),
+                        (None, None) => store.remove(&key),
                     };
                     (signed_out, store.list())
                 })
@@ -273,9 +336,10 @@ impl Shell {
             let (reset, listed) = cx
                 .background_executor()
                 .spawn(async move {
-                    let reset = match &listener {
-                        Some(listener) => listener.reset(),
-                        None => store.reset(),
+                    let reset = match (&listener, helper_client()) {
+                        (_, Some(client)) => client.reset(),
+                        (Some(listener), None) => listener.reset(),
+                        (None, None) => store.reset(),
                     };
                     drop(listener);
                     (reset, store.list())
@@ -304,8 +368,20 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                // The helper's code: asked off the UI thread whether it still works (a phone used it).
+                let helper_code = this.update(cx, |this, _| this.phones.code.as_ref().filter(|code| code.held.is_some()).map(|code| code.serial)).ok().flatten();
+                let still = match helper_code {
+                    Some(_) => cx.background_executor().spawn(async move { helper_client().map(|client| client.status().map(|status| status.code)) }).await,
+                    None => None,
+                };
                 let going = this.update(cx, |this, cx| {
-                    let live = this.phones.listener.as_ref().is_some_and(|listener| listener.code_shown());
+                    let live = match &this.phones.code {
+                        Some(code) if code.held.is_some() => {
+                            let used = Some(code.serial) == helper_code && matches!(still, Some(Ok(false)));
+                            code.expires > Instant::now() && !used
+                        },
+                        _ => this.phones.listener.as_ref().is_some_and(|listener| listener.code_shown()),
+                    };
                     if !live && this.phones.code.is_some() {
                         this.phones.code = None;
                         this.stop_phone_link_if_idle(cx);
@@ -325,12 +401,8 @@ impl Shell {
         .detach();
     }
 
-    /// Settings › Phones.
-    pub(in crate::shell) fn phones_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        if self.phones.listed_at.get().is_none_or(|at| at.elapsed() >= LISTED_FOR) {
-            self.refresh_phones(cx);
-        }
-        let tampered = matches!(&self.phones.listed, Some(Err(error)) if error == store::TAMPERED);
+    /// Pair a phone, or the code shown: Settings › Computers & phones and setup's phone step.
+    pub(in crate::shell) fn pair_card(&self, tampered: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let card = || div().flex().items_center().gap(px(28.0)).px(px(24.0)).py(px(22.0)).rounded_lg().border_1().border_color(theme.border).bg(brand::panel_raised());
         let pair = match &self.phones.code {
             None => card()
@@ -420,6 +492,16 @@ impl Shell {
                     )
             },
         };
+        pair.into_any_element()
+    }
+
+    /// Settings › Phones.
+    pub(in crate::shell) fn phones_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        if self.phones.listed_at.get().is_none_or(|at| at.elapsed() >= LISTED_FOR) {
+            self.refresh_phones(cx);
+        }
+        let tampered = matches!(&self.phones.listed, Some(Err(error)) if error == store::TAMPERED);
+        let pair = self.pair_card(tampered, theme, cx);
         let note = div()
             .flex()
             .gap(px(10.0))
@@ -435,7 +517,10 @@ impl Shell {
 
         // The phones paired with this Mac.
         let phones: Result<Vec<Phone>, String> = self.phones.listed.clone().unwrap_or_else(|| Ok(Vec::new()));
-        let connected = self.phones.listener.as_ref().map(|listener| listener.connected()).unwrap_or_default();
+        let connected = match self.phones.helper.probe.as_ref().and_then(|probe| probe.running()) {
+            Some(status) => status.connected.clone(),
+            None => self.phones.listener.as_ref().map(|listener| listener.connected()).unwrap_or_default(),
+        };
         let now = loomfox_core::time::now_secs();
         let rows: Vec<AnyElement> = match phones {
             Err(error) if error == store::TAMPERED => vec![div().px_4().py(px(13.0)).text_sm().text_color(theme.muted_foreground).child(t!("phones.none").to_string()).into_any_element()],
@@ -516,6 +601,7 @@ impl Shell {
             .max_w(px(900.0))
             .children(computers)
             .children(phones_heading)
+            .child(self.helper_card(theme, cx))
             .child(pair)
             .children(error)
             .child(note)

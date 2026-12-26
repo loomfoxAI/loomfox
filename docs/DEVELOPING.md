@@ -1770,6 +1770,15 @@ The screenshot run also understands these variables:
   `LOOMFOX_SCREENSHOT_SUBMENU=<agent id>` also opens that agent's submenu.
 - `LOOMFOX_SCREENSHOT_AGENTS=1` opens Agent settings.
 - `LOOMFOX_SCREENSHOT_SETUP=project:<n>` opens Settings › the company's nth project (0 first).
+- `LOOMFOX_SCREENSHOT_SETUP=phone` opens setup at its phone step ("Use Loomfox from your phone or
+  another computer?"); its cards are `setup-phone-0|1|2` (Cloud, this computer, not now) and its
+  button `setup-continue`.
+- `LOOMFOX_SCREENSHOT_HELPER=none|installed|tailscale-running|tailscale-missing|tailscale-stopped|off|not-running|failed|installing`
+  stands in for the phone helper in the setup step and Settings › Computers & phones: no service
+  manager (launchctl, schtasks, systemctl) and no `tailscale` is ever run. `failed` makes Install
+  fail with a sample reason; `installing` keeps Install waiting. Controls: `helper-install`, `helper-repair`,
+  `helper-switch`, `helper-uninstall`, `helper-uninstall-yes`, `helper-uninstall-keep`,
+  `helper-get-tailscale`.
 - `LOOMFOX_SCREENSHOT_SETUP=connectors` opens Settings › Connectors; `connectors:agents` its
   Your agents tab. `LOOMFOX_SCREENSHOT_RIGHT_TAB=4` opens the MCP servers tab. Their controls are
   named `mcp-…` (panel: `mcp-add`, `mcp-menu-paste|accounts|import`, `mcp-import-<n>`,
@@ -2571,6 +2580,16 @@ notice (`dx self-update` would break the match).
   and move a link over Tailscale to the Wi-Fi when a LAN address works (BRIDGE.md, Routes);
   that is checked against the real listener on 127.0.0.1 (`loomfox-bridge/tests/phone_client.rs`),
   with `localhost` standing in for a MagicDNS name, not yet on a real tailnet.
+  When the helper is in use (its record in the state folder says installed and on), the app
+  starts no listener of its own: Show code, Cancel, Remove all phones, sign out and the connected
+  list all go through the helper's control socket, and its status is asked off the UI thread at
+  launch and every 3 seconds while Settings › Computers & phones or setup's phone step is open.
+  With no helper, or with it turned off, the app listens as before. Install (setup's phone step,
+  Settings) drops the app's listener first and lets it start again if the install fails; once per
+  launch a helper of another build is restarted, and one installed from another copy of the app
+  is installed again. A helper on but not answering shows Repair. On macOS the app refuses to
+  install from a disk image or a translocated copy. All of this is checked with stand-in commands
+  and a stand-in helper (`LOOMFOX_SCREENSHOT_HELPER`), not yet with a real launchd job from the app.
   The list covers what is read from the folder
   (approvals, messages to you, bots at their budget's stop and clashing memory, the last two to
   settle on the Mac); a session's question read from its terminal and failed Setup tabs show only

@@ -2025,10 +2025,15 @@ impl Shell {
     }
 
     /// The setup flow at the step of kind `kind`: 0 name, 1 company, 2 path, 3 agents, 4 the CEO
-    /// (entrepreneur), 5 skills and memory (coder), 8 done; 6 and 7, the command and the skill,
+    /// (entrepreneur), 5 skills and memory (coder), 8 the phone, 9 done; 6 and 7, the command and the skill,
     /// open on their own.
     pub fn show_setup(&mut self, kind: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.open_setup(kind, window, cx);
+    }
+
+    /// Setup's phone step.
+    pub fn show_phone_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_setup(pages::onboarding::PHONE, window, cx);
     }
 
     /// Tabs in the selected worktree: (title, fox).
