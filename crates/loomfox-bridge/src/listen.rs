@@ -8,12 +8,15 @@
 //! (a wrong code doesn't even cancel the one shown), and anything wrong ends the
 //! connection with no answer.
 //!
-//! Only the app listens, and only while it runs: no command starts a listener.
+//! One listener per state folder, whoever starts first: the app, or the phone helper that keeps
+//! it while the app is closed ([`crate::helper`]). [`Listener::start`] takes the state folder's
+//! `phone-listener.lock` for the listener's life and fails with [`ANOTHER`] while another
+//! process holds it.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,6 +26,7 @@ use tungstenite::Message;
 use tungstenite::protocol::WebSocketConfig;
 
 use crate::pairing::{self, Offer};
+use crate::tailscale::Tailnet;
 use crate::proto::{self, Hello, Reply};
 use crate::store::{self, MacKey, Store};
 use crate::Service;
@@ -51,6 +55,19 @@ pub const MAX_PER_PHONE: usize = 2;
 /// The longest an address waits after failing, doubling from a second.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
 
+/// What [`Listener::start`] says while another process (the app or the phone helper) listens
+/// for this state folder's phones.
+pub const ANOTHER: &str = "Another Loomfox is already listening for your phones.";
+
+/// The lock file, in the state folder beside `bridge/`, held by the one process that listens.
+pub const LOCK_FILE: &str = "phone-listener.lock";
+
+/// How often a listener asks Tailscale how it stands ([`Config::tailnet`]).
+const TAILNET_EVERY: Duration = Duration::from_secs(30);
+
+/// Asks Tailscale how it stands ([`crate::tailscale::status`]); it may take seconds.
+pub type AskTailnet = Arc<dyn Fn() -> Tailnet + Send + Sync>;
+
 /// What to listen with.
 #[derive(Clone)]
 pub struct Config {
@@ -65,6 +82,10 @@ pub struct Config {
     /// launch, a new address, Tailscale coming up): every few seconds new ones are bound and
     /// gone ones dropped. Off in tests, which bind loopback.
     pub follow_network: bool,
+    /// How to ask Tailscale how it stands, at start and every half minute: a code names this
+    /// computer's tailnet addresses (and its MagicDNS name) only while Tailscale says it is
+    /// running. None: never asked, and no code names a tailnet route.
+    pub tailnet: Option<AskTailnet>,
     /// Tests only: called at named points of a connection ("pair", "act") so a test can make
     /// something happen right there.
     #[doc(hidden)]
@@ -87,6 +108,11 @@ const ADDRESSES_EVERY: Duration = Duration::from_secs(5);
 pub struct Listener {
     shared: Arc<Shared>,
     watcher: Option<std::thread::JoinHandle<()>>,
+    asking: Option<std::thread::JoinHandle<()>>,
+    /// `phone-listener.lock`, held while it listens (None for a store in memory). A field of the
+    /// listener, not of what its connections share, so it goes when the listener stops (after
+    /// its addresses are let go), not when the last connection's thread ends.
+    _lock: Option<std::fs::File>,
 }
 
 struct Live {
@@ -95,6 +121,8 @@ struct Live {
 }
 
 struct Shared {
+    /// What Tailscale said last.
+    tailnet: Mutex<Tailnet>,
     key: MacKey,
     /// This computer's name, as the pairing code tells the phone.
     name: String,
@@ -130,10 +158,27 @@ impl Listener {
     /// is listening already, or (unless it follows the network, and waits for one) there is no
     /// LAN or Tailscale address.
     pub fn start<E: Env + Send + Sync + 'static>(config: Config, env: E) -> Result<Self, String> {
+        if let Some(ip) = config.addrs.iter().find(|ip| ip.is_unspecified()) {
+            return Err(format!("Loomfox never listens on every address ({ip})."));
+        }
+        let lock = match config.store.dir().and_then(Path::parent) {
+            Some(state) => {
+                loomfox_host::private_files::prepare_dir(state).map_err(|error| format!("Loomfox couldn't listen for your phone ({}: {error}).", state.display()))?;
+                let path = state.join(LOCK_FILE);
+                match loomfox_host::local_socket::try_lock(&path) {
+                    Ok(Some(file)) => Some(file),
+                    Ok(None) => return Err(ANOTHER.into()),
+                    Err(error) => return Err(format!("Loomfox couldn't listen for your phone ({}: {error}).", path.display())),
+                }
+            },
+            None => None,
+        };
+        let tailnet = config.tailnet.as_ref().map_or(Tailnet::Missing, |ask| ask());
         let key = config.store.mac_key()?;
         let phones = config.store.clone();
         let service = Service::new(config.root.clone(), env);
         let shared = Arc::new(Shared {
+            tailnet: Mutex::new(tailnet),
             key,
             name: pairing::computer_name(),
             phones,
@@ -166,12 +211,31 @@ impl Listener {
         }
         let watching = shared.clone();
         let watcher = Some(std::thread::spawn(move || watch(&watching)));
-        Ok(Self { shared, watcher })
+        let asking = config.tailnet.map(|ask| {
+            let shared = shared.clone();
+            std::thread::spawn(move || ask_tailnet(&shared, &ask))
+        });
+        Ok(Self { shared, watcher, asking, _lock: lock })
     }
 
     /// The addresses it listens on now.
     pub fn bound(&self) -> Vec<SocketAddr> {
         self.shared.bound_now()
+    }
+
+    /// What Tailscale said last (asked at start and every half minute).
+    pub fn tailnet(&self) -> Tailnet {
+        self.shared.tailnet.lock().unwrap_or_else(|poison| poison.into_inner()).clone()
+    }
+
+    /// Tells it how Tailscale stands now (the phone helper asks Tailscale itself).
+    pub fn set_tailnet(&self, tailnet: Tailnet) {
+        *self.shared.tailnet.lock().unwrap_or_else(|poison| poison.into_inner()) = tailnet;
+    }
+
+    /// The routes a code shown now would name: addresses, then MagicDNS names (`name:port`).
+    pub fn routes(&self) -> (Vec<SocketAddr>, Vec<String>) {
+        routes(&self.shared.bound_now(), &self.tailnet())
     }
 
     /// The Mac's public key, hex (what a phone pins).
@@ -191,8 +255,13 @@ impl Listener {
         if bound.is_empty() {
             return Err("This Mac has no Wi-Fi or Tailscale address for a phone to reach. Join a network, then show a code.".into());
         }
+        let tailnet = self.tailnet();
+        let (addrs, hosts) = routes(&bound, &tailnet);
+        if addrs.is_empty() {
+            return Err("This Mac has no Wi-Fi or Tailscale address for a phone to reach. Join a network, then show a code.".into());
+        }
         let offer = Offer::new_for(Instant::now(), lifetime)?;
-        let uri = offer.uri(&self.shared.key.public, &self.shared.name, &bound);
+        let uri = offer.uri_with(&self.shared.key.public, &self.shared.name, &addrs, &hosts);
         let expires = offer.expires();
         *self.shared.offer.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(offer);
         Ok((uri, expires))
@@ -241,6 +310,11 @@ impl Listener {
         reset
     }
 
+    /// Connections open now, proven or not (one in its handshake or pairing among them).
+    pub fn connections(&self) -> usize {
+        self.shared.connections.load(Ordering::SeqCst)
+    }
+
     /// The keys (hex) of the phones connected now.
     pub fn connected(&self) -> Vec<String> {
         self.shared.live.lock().unwrap_or_else(|poison| poison.into_inner()).iter().filter(|(_, live)| !live.is_empty()).map(|(key, _)| store::hex(key)).collect()
@@ -275,6 +349,9 @@ impl Drop for Listener {
         if let Some(watcher) = self.watcher.take() {
             let _ = watcher.join();
         }
+        if let Some(asking) = self.asking.take() {
+            let _ = asking.join();
+        }
         let accepting: Vec<_> = self.shared.accepting.lock().unwrap_or_else(|poison| poison.into_inner()).drain(..).collect();
         for thread in accepting {
             let _ = thread.join();
@@ -282,8 +359,11 @@ impl Drop for Listener {
     }
 }
 
-/// Listens on `ip` too.
+/// Listens on `ip` too. Never on every address at once.
 fn bind(shared: &Arc<Shared>, ip: IpAddr) -> std::io::Result<()> {
+    if ip.is_unspecified() {
+        return Err(std::io::Error::other("never every address"));
+    }
     let listener = TcpListener::bind(SocketAddr::new(ip, shared.port))?;
     listener.set_nonblocking(true)?;
     let at = listener.local_addr()?;
@@ -408,6 +488,38 @@ fn watch(shared: &Arc<Shared>) {
             follow(shared);
         }
     }
+}
+
+/// Asks Tailscale how it stands every [`TAILNET_EVERY`] until the listener stops. The ask can take
+/// seconds (it runs `tailscale status`), so it has a thread of its own.
+fn ask_tailnet(shared: &Arc<Shared>, ask: &AskTailnet) {
+    let mut asked = Instant::now();
+    while !shared.stop.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(50));
+        if asked.elapsed() >= TAILNET_EVERY {
+            let now = ask();
+            asked = Instant::now();
+            *shared.tailnet.lock().unwrap_or_else(|poison| poison.into_inner()) = now;
+        }
+    }
+}
+
+/// The routes a code names, from the addresses bound and what Tailscale says: every LAN
+/// address, and the tailnet addresses (and the MagicDNS name, at the same port) only while
+/// Tailscale says it is running and names that address as this computer's. An address comes
+/// only from what is bound, never from Tailscale's answer.
+pub fn routes(bound: &[SocketAddr], tailnet: &Tailnet) -> (Vec<SocketAddr>, Vec<String>) {
+    let ours = match tailnet {
+        Tailnet::Running { ips, .. } => ips.as_slice(),
+        _ => &[],
+    };
+    let addrs: Vec<SocketAddr> = bound.iter().copied().filter(|at| !is_tailscale(at.ip()) || ours.contains(&at.ip())).collect();
+    let tailnet_port = addrs.iter().find(|at| is_tailscale(at.ip())).map(SocketAddr::port);
+    let hosts = match (tailnet, tailnet_port) {
+        (Tailnet::Running { name: Some(name), .. }, Some(port)) => vec![format!("{name}:{port}")],
+        _ => Vec::new(),
+    };
+    (addrs, hosts)
 }
 
 /// Binds the Mac's new addresses and drops the ones it no longer has.
@@ -595,6 +707,14 @@ fn serve(shared: &Shared, stream: TcpStream, peer: SocketAddr, id: u64, proven: 
                     // request: the lock goes at the end of this arm, before the reply is sent.
                     let answered = match asked {
                         proto::Request::Alerts { token } => shared.phones.set_alert(&phone, token).map(|()| serde_json::Value::Null),
+                        // Where this computer can be reached now, so a phone paired before
+                        // Tailscale came up (or before this revision) learns its routes.
+                        proto::Request::About {} => (shared.answer)(proto::Request::About {}).map(|mut about| {
+                            let tailnet = shared.tailnet.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
+                            let (addrs, hosts) = routes(&shared.bound_now(), &tailnet);
+                            about["routes"] = addrs.iter().map(ToString::to_string).chain(hosts).collect::<Vec<_>>().into();
+                            about
+                        }),
                         asked => (shared.answer)(asked),
                     };
                     match answered {
@@ -657,13 +777,20 @@ fn is_tailscale(ip: IpAddr) -> bool {
 /// elsewhere).
 pub fn addresses() -> Vec<IpAddr> {
     let Ok(interfaces) = if_addrs::get_if_addrs() else { return Vec::new() };
+    pick(interfaces.into_iter().map(|interface| {
+        let ip = interface.ip();
+        (interface.name, ip)
+    }))
+}
+
+/// [`addresses`] from a list of interfaces and their addresses.
+pub fn pick(interfaces: impl IntoIterator<Item = (String, IpAddr)>) -> Vec<IpAddr> {
     let mut out: Vec<IpAddr> = interfaces
         .into_iter()
-        .filter(|interface| !interface.is_loopback())
-        .filter_map(|interface| {
-            let ip = interface.ip();
+        .filter(|(_, ip)| !ip.is_loopback() && !ip.is_unspecified())
+        .filter_map(|(name, ip)| {
             // Windows names it "Tailscale".
-            let name = interface.name.to_lowercase();
+            let name = name.to_lowercase();
             let tailscale_if = name.starts_with("utun") || name.starts_with("tailscale");
             let ok = match ip {
                 IpAddr::V4(v4) if v4.is_private() => true,
@@ -688,6 +815,44 @@ mod tests {
         assert_eq!(via("fd7a:115c:a1e0::1".parse().unwrap()), "Tailscale");
         assert_eq!(via("192.168.1.4".parse().unwrap()), "Wi-Fi");
         assert_eq!(via("100.128.0.1".parse().unwrap()), "Wi-Fi");
-        assert!(addresses().iter().all(|ip| !ip.is_loopback()));
+        assert!(addresses().iter().all(|ip| !ip.is_loopback() && !ip.is_unspecified()));
+    }
+
+    #[test]
+    fn never_every_address_loopback_or_public() {
+        let interfaces = [
+            ("en0", "0.0.0.0"),
+            ("en0", "::"),
+            ("lo0", "127.0.0.1"),
+            ("lo0", "::1"),
+            ("en0", "8.8.8.8"),
+            ("en0", "2001:db8::1"),
+            ("en0", "192.168.1.4"),
+            ("en1", "10.0.0.7"),
+            ("utun4", "100.101.102.103"),
+            // Carriers' shared NAT on a cellular interface, not Tailscale.
+            ("pdp_ip0", "100.70.1.2"),
+            ("utun4", "fd7a:115c:a1e0::1"),
+        ]
+        .map(|(name, ip)| (name.to_string(), ip.parse::<IpAddr>().unwrap()));
+        let picked = pick(interfaces);
+        let want: Vec<IpAddr> = ["10.0.0.7", "100.101.102.103", "192.168.1.4", "fd7a:115c:a1e0::1"].map(|ip| ip.parse().unwrap()).to_vec();
+        assert_eq!(picked, want);
+        assert!(picked.iter().all(|ip| !ip.is_unspecified()));
+    }
+
+    #[test]
+    fn a_code_names_tailnet_routes_only_while_tailscale_runs() {
+        let bound: Vec<SocketAddr> = ["192.168.1.4:7468", "100.101.102.103:7468", "[fd7a:115c:a1e0::1]:7468"].map(|at| at.parse().unwrap()).to_vec();
+        let lan: Vec<SocketAddr> = vec!["192.168.1.4:7468".parse().unwrap()];
+        for off in [Tailnet::Missing, Tailnet::Stopped { backend: "NeedsLogin".into() }, Tailnet::Unknown { why: "timed out".into() }] {
+            assert_eq!(routes(&bound, &off), (lan.clone(), Vec::new()), "{off:?}");
+        }
+        let running = Tailnet::Running { ips: vec!["100.101.102.103".parse().unwrap(), "fd7a:115c:a1e0::1".parse().unwrap()], name: Some("studio.tail1234.ts.net".into()) };
+        assert_eq!(routes(&bound, &running), (bound.clone(), vec!["studio.tail1234.ts.net:7468".to_string()]));
+        // An address Tailscale names but this computer hasn't bound is never a route; one bound
+        // that Tailscale doesn't name as its own isn't either.
+        let other = Tailnet::Running { ips: vec!["100.64.0.9".parse().unwrap()], name: Some("studio.tail1234.ts.net".into()) };
+        assert_eq!(routes(&bound, &other), (lan, Vec::new()));
     }
 }

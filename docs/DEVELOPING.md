@@ -2528,7 +2528,15 @@ notice (`dx self-update` would break the match).
 - **Phone bridge** (`crates/loomfox-bridge`, `loomfox bridge`, Settings › Computers & phones; see
   [BRIDGE.md](BRIDGE.md)): phones pair in the app and connect over Wi-Fi or Tailscale on port
   7468; there is no phone app or push alert yet. `loomfox bridge` prints what waits on you each
-  time it changes (`--once` once); only the app listens for phones, on macOS, Windows and Linux. The list covers what is read from the folder
+  time it changes (`--once` once); it never listens. The app listens for phones, on macOS, Windows
+  and Linux, or the phone helper does while the app is closed (`loomfox_bridge::helper`, started as
+  `loomfox-app phone-helper` by a LaunchAgent, a Task Scheduler task or a systemd user unit that
+  the app installs; one listener per state folder, held by `phone-listener.lock`). The phone
+  helper's install was checked on macOS with stand-in commands and once with a test label (see
+  BRIDGE.md); the Task Scheduler task and the systemd unit are checked only as files and command
+  lines, not yet installed on a real Windows or Linux computer. A code names tailnet routes only
+  while `tailscale status --json` says Running; that is checked against a stand-in `tailscale`.
+  The list covers what is read from the folder
   (approvals, messages to you, bots at their budget's stop and clashing memory, the last two to
   settle on the Mac); a session's question read from its terminal and failed Setup tabs show only
   in the app, and a session's question is answered there (it is typed into the terminal, which a

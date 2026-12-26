@@ -63,9 +63,20 @@ impl Offer {
     /// computer's name, which the phone shows ("Paired with MacBook Pro"), even before it can
     /// reach it.
     pub fn uri(&self, mac_public: &[u8; 32], name: &str, addrs: &[SocketAddr]) -> String {
+        self.uri_with(mac_public, name, addrs, &[])
+    }
+
+    /// [`Offer::uri`] that also names `hosts` (`name:port`, the MagicDNS name), as `&dns=…`
+    /// after `at`. A phone from before reads `at` alone, as before.
+    pub fn uri_with(&self, mac_public: &[u8; 32], name: &str, addrs: &[SocketAddr], hosts: &[String]) -> String {
         let at = addrs.iter().map(SocketAddr::to_string).collect::<Vec<_>>().join(",");
         let name: String = name.trim().chars().filter(|c| !c.is_control()).take(NAME_CHARS).collect();
-        format!("loomfox://pair?v=1&key={}&token={}&name={}&at={}", crate::store::hex(mac_public), self.token_text(), percent(&name), percent(&at))
+        let mut uri = format!("loomfox://pair?v=1&key={}&token={}&name={}&at={}", crate::store::hex(mac_public), self.token_text(), percent(&name), percent(&at));
+        if !hosts.is_empty() {
+            uri.push_str("&dns=");
+            uri.push_str(&percent(&hosts.join(",")));
+        }
+        uri
     }
 }
 
@@ -222,5 +233,18 @@ mod tests {
         assert_eq!(dark.len(), width * width);
         assert!(dark[0], "a finder pattern's corner");
         assert!(uri.ends_with("&at=192.168.1.20%3A7468%2C%5Bfd7a%3A115c%3Aa1e0%3A%3A1%5D%3A7468"), "{uri}");
+    }
+
+    #[test]
+    fn a_magicdns_name_goes_after_the_addresses() {
+        let offer = Offer::new(Instant::now()).unwrap();
+        let at: Vec<SocketAddr> = vec!["192.168.1.20:7468".parse().unwrap()];
+        let plain = offer.uri(&[1u8; 32], "Studio", &at);
+        assert!(!plain.contains("dns="), "{plain}");
+        let uri = offer.uri_with(&[1u8; 32], "Studio", &at, &["studio.tail1234.ts.net:7468".to_string()]);
+        assert!(uri.ends_with("&at=192.168.1.20%3A7468&dns=studio.tail1234.ts.net%3A7468"), "{uri}");
+        // Still one QR code a phone can read at the size Settings draws it.
+        let (width, _) = qr(&uri).unwrap();
+        assert!(width <= 81, "{width}");
     }
 }

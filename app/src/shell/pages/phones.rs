@@ -113,7 +113,12 @@ impl Shell {
             } else {
                 (listen::addresses(), loomfox_bridge::proto::PORT)
             };
-            let config = listen::Config { root, store, addrs, port, follow_network: !cfg!(feature = "screenshot"), pause: None };
+            // A code names this computer's tailnet routes only while Tailscale says it runs.
+            let tailnet: Option<listen::AskTailnet> = (!cfg!(feature = "screenshot")).then(|| {
+                let finder = loomfox_bridge::tailscale::Finder::system();
+                Arc::new(move || loomfox_bridge::tailscale::status(&finder, loomfox_bridge::tailscale::TIMEOUT)) as listen::AskTailnet
+            });
+            let config = listen::Config { root, store, addrs, port, follow_network: !cfg!(feature = "screenshot"), tailnet, pause: None };
             Listener::start(config, crate::host::AppEnv { no_host })
         })
     }

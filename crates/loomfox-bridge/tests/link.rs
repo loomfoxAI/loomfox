@@ -68,7 +68,7 @@ fn fixture_with(pause: Option<Pause>) -> Fixture {
 }
 
 fn config(root: PathBuf, store: Arc<store::Store>, pause: Option<Pause>) -> Config {
-    Config { root, store, addrs: vec!["127.0.0.1".parse().unwrap()], port: 0, follow_network: false, pause }
+    Config { root, store, addrs: vec!["127.0.0.1".parse().unwrap()], port: 0, follow_network: false, tailnet: None, pause }
 }
 
 fn command(co: &Path, target: &str) -> approval::Approval {
@@ -408,8 +408,11 @@ fn removing_all_phones_cuts_every_link_and_changes_the_macs_key() {
     assert!(paired(&fixture).is_empty());
     // The old key gets nowhere, and a new listener has a new Mac key.
     assert!(connect(&phone, qr.at, &qr.key, None).and_then(|mut link| link.ask(json!({ "op": "needs" }))).is_none());
-    let root = fixture._tmp.path().join("loomfox");
-    let again = Listener::start(config(root, fixture.store.clone(), None), NoEnv).unwrap();
+    // One listener per state folder: the old one stops first, as the app's does after a reset.
+    let Fixture { _tmp, listener, store, .. } = fixture;
+    assert_eq!(Listener::start(config(_tmp.path().join("loomfox"), store.clone(), None), NoEnv).err().as_deref(), Some(loomfox_bridge::listen::ANOTHER));
+    drop(listener);
+    let again = Listener::start(config(_tmp.path().join("loomfox"), store, None), NoEnv).unwrap();
     assert_ne!(again.mac_key(), store::hex(&qr.key));
 }
 

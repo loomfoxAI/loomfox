@@ -44,7 +44,7 @@ fn main() {
         build(&root);
     }
     let store = store::Store::new(scratch.join("bridge"));
-    let config = Config { root: root.clone(), store, addrs: vec![addr], port, follow_network: false, pause: None };
+    let config = Config { root: root.clone(), store, addrs: vec![addr], port, follow_network: false, tailnet: None, pause: None };
     let listener = Listener::start(config, NoEnv).expect("listen");
     eprintln!("listening on {:?}", listener.bound());
     let oc = root.join("globes/me/companies/oc");
