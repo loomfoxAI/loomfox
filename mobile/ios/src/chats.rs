@@ -448,6 +448,9 @@ pub struct Thread {
     sent_line: Option<String>,
     error: Option<String>,
     scroll: gpui::ScrollHandle,
+    /// The keyboard's height at the last render: while it rises, the newest message stays in
+    /// view above the composer.
+    lift: gpui::Pixels,
     _poll: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -495,6 +498,7 @@ impl Thread {
             sent_line: None,
             error: None,
             scroll: gpui::ScrollHandle::new(),
+            lift: px(0.0),
             _poll: poll,
             _subscriptions: subscriptions,
         }
@@ -972,11 +976,17 @@ impl Thread {
         };
         let ready = !self.text.trim().is_empty() && !self.sending;
         let focus = self.input.clone();
+        // The composer rides on the keyboard while it's up.
+        let lift = style::keyboard(window, cx);
+        if lift > self.lift {
+            self.scroll.scroll_to_bottom();
+        }
+        self.lift = lift;
         div()
             .flex_none()
             .px(px(12.0))
             .pt(px(8.0))
-            .pb(px(34.0))
+            .pb(px(34.0).max(lift + px(8.0)))
             .border_t_1()
             .border_color(rgb(0x1A1A1C))
             .bg(rgb(PAGE))
