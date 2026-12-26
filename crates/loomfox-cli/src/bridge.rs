@@ -10,7 +10,11 @@ use crate::{Out, Result};
 
 pub fn bridge(global: &Global, once: bool, every: u64) -> Result<Out> {
     // A bot's agent must never be the one serving your phone: it could answer its own requests.
-    crate::approval::refuse_agents("Only you can run the bridge for your phone, not a bot's agent.")?;
+    // Started by Loomfox's helper or by you, outside every session: never from a session, where a
+    // bot's agent could run it.
+    if crate::approval::in_a_session() {
+        return Err(crate::Fail { message: "Only you can run the bridge for your phone, not a bot's agent.".into(), code: 3 });
+    }
     let root = context::root()?;
     if once {
         let needs = loomfox_bridge::Service::new(&root, loomfox_bridge::NoEnv).needs();

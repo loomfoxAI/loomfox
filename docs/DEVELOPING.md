@@ -1922,6 +1922,37 @@ notice (`dx self-update` would break the match).
   that reads as a reserved one or as another bot's as "Unverified note". The company a session
   record, channel or approval belongs to comes from the fixed layout (`provenance`), never from
   a search up the folders for a `company.toml`.
+- **Who runs a command**: `loomfox` asks the session host which session it runs in (`WHOAMI`):
+  the host finds the caller's process id from the socket (`LOCAL_PEERPID`, `SO_PEERCRED`,
+  `SIO_AF_UNIX_GETPEERPID`) and walks its parents (and its setsid leader) to the nearest live
+  session. `LOOMFOX_SESSION`, `LOOMFOX_FOX`, `LOOMFOX_TASK` and `LOOMFOX_HOST_DIR` never add
+  trust: a process with a session host among its parents (`platform::under_a_session_host`, from
+  the kernel's `KERN_PROC_PID` and `KERN_PROCARGS2` on macOS, `/proc` on Linux) is in a session
+  whatever its environment says, an unknown caller if the host can't place it; so is one whose
+  parents can't all be read (Windows, where neither is read, so the command line there is never
+  you), or one whose `LOOMFOX_SESSION` or `LOOMFOX_FOX` says it is in a session no host places. A
+  session's bot is the one it was started as (`meta.fox`); a session another session started
+  with no bot, or a shell tab, is unknown, never you. Outside every session the command line is
+  you, but decides nothing (approvals, retry, snooze, project trust, land on main, reporting
+  lines, budgets, souls, folder grants are the app's; `worker create` files a hire), and what it
+  posts is unverified. A process whose parent ended is still placed by its session leader's
+  parents, and the command line asks only a host that is among its own parents or its session
+  leader's (the socket's peer pid), so a listener a bot starts can't name it. A bot's channel
+  post counts as its own only when the host keeps it (`KEEP`, `keep.rs`): the post's `by` must be
+  the session's own bot or run. An unverified post keeps what it claims in `claimed_by`, used
+  only to end that run's "working". Not closed: a process that leaves its session (`setsid`
+  after its parent ends) is outside every session, so it is you, and it decides nothing; a
+  client speaking raw socket frames can start a session (`SPAWN`) as any bot with a program of
+  its own; a session host started on Windows inside a session isn't refused (it can't tell), and
+  vouches. An agent whose sandbox blocks local sockets (macOS Seatbelt with network denied) can't
+  ask the host, so it is an unknown caller: Loomfox sets no Codex sandbox flags, and the same
+  sandbox keeps it from writing the company folder anyway. `agent send` and `agent keys` from a
+  bot's session type only into sessions of its own bot; a session of yours, into another of
+  yours. A session host from before this change keeps no bot posts, so they show as unverified
+  until it is replaced. The CLI's tests run
+  their commands inside a test session host (`Env::in_session`, `Env::in_run`) and your
+  decisions in a process standing in for the app (`Env::as_app`), so the suite fails when run
+  from inside a Loomfox tab. Those tests run on Unix only.
 
 - **See why and Plugins prompts**: the See why folder line and its refusals (`Scope::Listed`,
   untrusted folder, changed since asked), Install's two source lines and Add its servers to

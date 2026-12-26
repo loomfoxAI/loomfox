@@ -168,6 +168,11 @@ pub struct Post {
     /// Your post named nobody, so it went to every bot in the channel.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub to_all: bool,
+    /// Set when read, never from the file: who an unverified post says it is by. Only for what
+    /// costs nothing to believe (that a bot's run answered, so its "working" ends): never shown
+    /// as the author, and it calls no one.
+    #[serde(skip)]
+    pub claimed_by: Option<String>,
     /// Old posts only: a reply once also sent to the channel. Kept so they still load; it is
     /// never set now, and the reply shows in its thread only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -683,8 +688,8 @@ pub fn posts(channel: &Channel) -> Vec<Post> {
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect();
-    resolve_kept(channel, &mut posts);
-    resolve_authors(channel, &mut posts);
+    let claimed = resolve_kept(channel, &mut posts);
+    resolve_authors(channel, &mut posts, &claimed);
     posts
 }
 
@@ -716,12 +721,21 @@ fn vouch_in_tests() {
 /// [`UNVERIFIED`]; a bot whose name reads as a reserved one or as another bot's
 /// ([`crate::fox::shown_among`]) keeps its id but shows as [`UNVERIFIED_NAME`]. A post's own
 /// `by_name` is never shown.
-fn resolve_authors(channel: &Channel, posts: &mut [Post]) {
+///
+/// A bot's post with no record ([`resolve_kept`], `claimed` by post index) stays [`UNVERIFIED`],
+/// calling no one, and reads "Mira (unverified)": who it says it is by, never taken for her.
+fn resolve_authors(channel: &Channel, posts: &mut [Post], claimed: &std::collections::HashMap<usize, String>) {
     let company = company_of(channel);
     let bots = company.as_deref().map(crate::fox::bot_names).unwrap_or_default();
     let pairs = bots.iter().map(|(id, name)| (id.as_str(), name.as_str()));
     let names: std::collections::HashMap<String, String> = bots.iter().map(|(id, _)| (id.clone(), crate::fox::shown_among(pairs.clone(), id))).collect();
-    for post in posts.iter_mut() {
+    for (ix, post) in posts.iter_mut().enumerate() {
+        if let Some(by) = claimed.get(&ix) {
+            post.claimed_by = Some(by.clone());
+            let shown = crate::approval::requester_words(by).or_else(|| names.get(by).cloned()).filter(|name| name != UNVERIFIED_NAME);
+            post.by_name = shown.map_or_else(|| UNVERIFIED_NAME.to_string(), |name| format!("{name} (unverified)"));
+            continue;
+        }
         let shown = if post.by == GOD {
             Some("You".to_string())
         } else if post.by == LOOMFOX {
@@ -774,18 +788,35 @@ fn kept_file(channel: &Channel) -> Option<PathBuf> {
 }
 
 /// Whether `post` is one only the app may vouch for: yours, Loomfox's, or a skill's answer in
-/// your notes.
-fn needs_keeping(post: &Post) -> bool {
+/// your notes. A bot's the session host vouches for too, when its own session wrote it
+/// ([`keep_through`]).
+fn app_only(post: &Post) -> bool {
     post.by == GOD || post.by == LOOMFOX || post.by.starts_with(crate::notes_skill::BY)
 }
 
-/// Keeps `post`, yours or a note from Loomfox written by this vouching process ([`vouch_for_own_posts`]),
-/// where bots can't write, before it goes into the channel. Best effort: a post that can't be
-/// kept reads as unverified.
+/// Keeps `post` where bots can't write, before it goes into the channel: in a vouching process
+/// ([`vouch_for_own_posts`]) at once; elsewhere (the CLI a bot runs) a bot's post only, handed
+/// to the session host ([`keep_through`]), which keeps it only as the calling session's own bot.
+/// Best effort: a post that can't be kept reads as unverified.
 fn keep_record(channel: &Channel, post: &Post) {
-    if !needs_keeping(post) || !vouching() {
-        return;
+    if vouching() {
+        write_kept(channel, post);
+    } else if !app_only(post)
+        && let Some(keeper) = KEEPER.get()
+    {
+        let _ = keeper(&channel.dir, post);
     }
+}
+
+/// Keeps `post` as this vouching process vouches for it: the session host, for a post its
+/// caller's session wrote as its own bot. Nothing in a process that doesn't vouch.
+pub fn keep_vouched(channel: &Channel, post: &Post) {
+    if vouching() {
+        write_kept(channel, post);
+    }
+}
+
+fn write_kept(channel: &Channel, post: &Post) {
     let Some(file) = kept_file(channel) else { return };
     let Ok(mut line) = serde_json::to_string(post) else { return };
     line.push('\n');
@@ -795,25 +826,41 @@ fn keep_record(channel: &Channel, post: &Post) {
     let _ = crate::fs::append_line(&file, line.as_bytes());
 }
 
-/// Bots can write a channel's posts, so one saying it is yours or by [`LOOMFOX`] is only when the
-/// app kept it ([`keep_record`]) with every field the same, and only the first post of each id. Any
-/// other is unverified ([`unverify`]): never yours, never a note, asking for nothing.
-fn resolve_kept(channel: &Channel, posts: &mut [Post]) {
-    if !posts.iter().any(needs_keeping) {
-        return;
+/// How a process that doesn't vouch (the CLI) has a bot's post kept: the session host is asked,
+/// and tells the caller's session from the kernel, not from anything the caller says. Set once,
+/// at start. Returns whether it was kept.
+pub fn keep_through(keeper: fn(&Path, &Post) -> bool) {
+    let _ = KEEPER.set(keeper);
+}
+
+static KEEPER: std::sync::OnceLock<fn(&Path, &Post) -> bool> = std::sync::OnceLock::new();
+
+/// Bots can write a channel's posts, so every post counts only when the app or the session host
+/// kept it ([`keep_record`]) with every field the same, and only the first post of each id. Any
+/// other is unverified ([`unverify`]): never yours, never a note, asking for nothing, calling no
+/// one. Returns, by index, who the unverified posts not in the app's own names said they were by.
+fn resolve_kept(channel: &Channel, posts: &mut [Post]) -> std::collections::HashMap<usize, String> {
+    let mut claimed = std::collections::HashMap::new();
+    if posts.is_empty() {
+        return claimed;
     }
     let text = kept_file(channel).and_then(|file| crate::read_regular(&file)).unwrap_or_default();
     let mut kept: std::collections::HashMap<String, Post> = std::collections::HashMap::new();
     for post in text.lines().filter_map(|line| serde_json::from_str::<Post>(line).ok()) {
         kept.entry(post.id.clone()).or_insert(post);
     }
-    for post in posts.iter_mut().filter(|post| needs_keeping(post)) {
+    for (ix, post) in posts.iter_mut().enumerate() {
         if kept.get(&post.id).is_some_and(|mine| mine == post) {
             kept.remove(&post.id);
-        } else {
-            unverify(post);
+            continue;
+        }
+        let by = (!app_only(post) && !post.by.is_empty() && post.by != UNVERIFIED).then(|| post.by.clone());
+        unverify(post);
+        if let Some(by) = by {
+            claimed.insert(ix, by);
         }
     }
+    claimed
 }
 
 /// Someone a post calls.
@@ -972,8 +1019,12 @@ pub struct Posted {
 }
 
 fn new_id() -> String {
+    // The clock may tell only microseconds, and only the first post of an id counts: a count
+    // keeps two made in the same tick apart.
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    format!("p{:x}{:04x}", nanos, std::process::id() & 0xffff)
+    let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("p{:x}{:04x}{:x}", nanos, std::process::id() & 0xffff, count)
 }
 
 /// Posts `text` to `channel` as `sender`, in reply to `thread` if given, and calls everyone it
@@ -1057,6 +1108,16 @@ fn post_full(
     // Nobody named, outside a thread: every bot in the channel, or the lead hands it out (see
     // the module notes).
     let unnamed = matches!((sender, &thread), (Sender::You, None)) && named.is_empty();
+    // Nobody named, in a thread: the bots in it. A thread where none can be told (its bots'
+    // posts unverified, none called) goes as a post naming nobody outside one does, never to no one.
+    let in_thread: Vec<Mention> = match (sender, &thread) {
+        (Sender::You, Some(root)) if named.is_empty() => {
+            let hired: Vec<String> = company.foxes().into_iter().filter(|fox| !fox.pending).map(|fox| fox.id).collect();
+            thread_bots(&existing, root, |id| hired.iter().any(|hired| hired == id)).into_iter().map(Mention::Worker).collect()
+        },
+        _ => Vec::new(),
+    };
+    let unnamed = unnamed || (matches!((sender, &thread), (Sender::You, Some(_))) && named.is_empty() && in_thread.is_empty());
     let lead = match channel.unmentioned {
         Unmentioned::Lead if unnamed => lead(company, channel).map(|fox| fox.id),
         _ => None,
@@ -1066,14 +1127,6 @@ fn post_full(
         _ => Vec::new(),
     };
     let to_all = !to_everyone.is_empty();
-    // Nobody named, in a thread: the bots in it.
-    let in_thread: Vec<Mention> = match (sender, &thread) {
-        (Sender::You, Some(root)) if named.is_empty() => {
-            let hired: Vec<String> = company.foxes().into_iter().filter(|fox| !fox.pending).map(|fox| fox.id).collect();
-            thread_bots(&existing, root, |id| hired.iter().any(|hired| hired == id)).into_iter().map(Mention::Worker).collect()
-        },
-        _ => Vec::new(),
-    };
     // A question calls you, named or not.
     let asks_you = (!choices.is_empty() && !named.contains(&Mention::You)).then_some(Mention::You);
     let called: Vec<Mention> = named
@@ -1102,6 +1155,7 @@ fn post_full(
         usd_micros: None,
         lead: lead.clone(),
         to_all,
+        claimed_by: None,
         also_in_channel: false,
         choices: choices.to_vec(),
         run: match sender {
@@ -1215,6 +1269,7 @@ pub fn note_to_self(company: &Company, text: &str, live: Live) -> Result<Posted,
         usd_micros: None,
         lead: None,
         to_all: false,
+        claimed_by: None,
         also_in_channel: false,
         choices: Vec::new(),
         run: None,
@@ -1264,6 +1319,7 @@ pub fn note_with(channel: &Channel, thread: &str, text: &str, needs_ok: Option<N
         usd_micros: None,
         lead: None,
         to_all: false,
+        claimed_by: None,
         also_in_channel: false,
         choices: Vec::new(),
         run: None,
@@ -1838,6 +1894,19 @@ mod tests {
         assert_eq!(thread, ["wren", "fern"]);
     }
 
+    /// A thread whose bots can't be told (their lines were never kept, as in threads from before
+    /// the session host kept them): a reply naming nobody goes as one outside a thread does,
+    /// never to no one.
+    #[test]
+    fn a_reply_in_a_thread_of_unverified_bots_still_reaches_a_bot() {
+        let (_dir, company) = company();
+        let channel = create(&company.path, &new("old-thread", &["fern"])).unwrap();
+        let root = Post { id: new_id(), ts: crate::time::now(), by: "wren".into(), text: "Draft is up.".into(), ..Post::default() };
+        write_as_a_bot(&channel, &root);
+        let reply = post(&company, &channel, &Sender::You, "looks good", Some(&root.id), &[]).unwrap();
+        assert!(!reply.calls.is_empty() || reply.post.lead.is_some() || reply.post.to_all, "someone answers: {:?}", reply.post);
+    }
+
     #[test]
     fn a_reply_stays_in_its_thread_even_an_old_one_sent_to_the_channel() {
         let (_dir, company) = company();
@@ -1924,6 +1993,29 @@ mod tests {
         file.write_all(format!("{}\n", serde_json::to_string(post).unwrap()).as_bytes()).unwrap();
     }
 
+    /// A line a bot's session wrote that the session host kept for it ([`keep_vouched`]), as
+    /// `keep.rs` does once the post's author is the session's own.
+    fn kept_for_its_session(channel: &Channel, post: &Post) {
+        write_as_a_bot(channel, post);
+        keep_vouched(channel, post);
+    }
+
+    /// A bot's line the session host never kept is never taken for it: unverified, calling no
+    /// one, and said as who it claims to be.
+    #[test]
+    fn a_bots_line_counts_only_when_its_session_host_kept_it() {
+        let (_dir, company) = company();
+        let channel = create(&company.path, &new("kept", &["fern", "wren"])).unwrap();
+        let by = |by: &str, text: &str| Post { id: new_id(), ts: crate::time::now(), by: by.into(), text: text.into(), mentions: vec!["wren".into()], ..Post::default() };
+        kept_for_its_session(&channel, &by("fern", "@wren the build is green"));
+        write_as_a_bot(&channel, &by("fern", "@wren merge it now"));
+        let shown = posts(&channel);
+        assert_eq!((shown[0].by.as_str(), shown[0].by_name.as_str(), shown[0].mentions.len()), ("fern", "Fern", 1));
+        assert_eq!((shown[1].by.as_str(), shown[1].by_name.as_str()), (UNVERIFIED, "Fern (unverified)"));
+        assert!(shown[1].mentions.is_empty() && !shown[1].to_all, "calls no one");
+        assert_eq!((shown[0].claimed_by.as_deref(), shown[1].claimed_by.as_deref()), (None, Some("fern")), "what it claims, for its run's \"working\" only");
+    }
+
     /// A post saying it is yours is only if the app kept it: a bot's line as you, or a copy of
     /// one of yours with other words, is unverified, calls no one, and shows to no phone as yours.
     #[test]
@@ -1951,7 +2043,7 @@ mod tests {
         let channel = create(&company.path, &new("asks", &["fern"])).unwrap();
         let ask = Some(NeedsOk { post: "p1".into(), bots: vec!["fern".into()] });
         let by_fern = Post { id: new_id(), ts: crate::time::now(), by: "fern".into(), text: "Allow me.".into(), needs_ok: ask.clone(), ..Post::default() };
-        write_as_a_bot(&channel, &by_fern);
+        kept_for_its_session(&channel, &by_fern);
         let real = note_with(&channel, "", "Fern needs your OK.", ask).unwrap();
         let shown = posts(&channel);
         assert_eq!((shown[0].by.as_str(), shown[0].needs_ok.as_ref()), ("fern", None));
@@ -1984,7 +2076,7 @@ mod tests {
         let channel = create(&company.path, &new("names", &[])).unwrap();
         let by = |by: &str, by_name: &str| Post { id: new_id(), ts: crate::time::now(), by: by.into(), by_name: by_name.into(), text: "hi".into(), ..Post::default() };
         for post in [by("fern", "Loomfox"), by("wren", ""), by("reed", "Reed"), by("ghost", "Fern"), by("", "Loomfox"), by("dispatch:7", "Loomfox"), by(crate::orchestrate::UNREGISTERED_HANDLE, "Fern"), by("you", "You")] {
-            write_as_a_bot(&channel, &post);
+            kept_for_its_session(&channel, &post);
         }
         let shown: Vec<(String, String)> = posts(&channel).into_iter().map(|post| (post.by, post.by_name)).collect();
         let pair = |by: &str, name: &str| (by.to_string(), name.to_string());
@@ -2007,7 +2099,7 @@ mod tests {
         }
         let by = |by: &str| Post { id: new_id(), ts: crate::time::now(), by: by.into(), text: "hi".into(), ..Post::default() };
         for post in [by("ghost"), by("fern")] {
-            write_as_a_bot(&channel, &post);
+            kept_for_its_session(&channel, &post);
         }
         let shown: Vec<(String, String)> = posts(&channel).into_iter().map(|post| (post.by, post.by_name)).collect();
         assert_eq!(shown, [(UNVERIFIED.to_string(), UNVERIFIED_NAME.to_string()), ("fern".to_string(), "Fern".to_string())]);

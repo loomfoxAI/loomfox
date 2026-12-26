@@ -107,6 +107,32 @@ pub fn same_user(stream: &Stream) -> bool {
     ok && cred.uid == unsafe { libc::geteuid() }
 }
 
+/// The process at the other end, as the kernel says when it connected: what a session's
+/// caller is told by, never anything the caller says of itself.
+#[cfg(target_os = "macos")]
+pub fn peer_pid(stream: &Stream) -> Option<u32> {
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: LOCAL_PEERPID writes one pid_t of `len` bytes for a connected socket we own.
+    let ok = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&mut pid as *mut libc::pid_t).cast(), &mut len) } == 0;
+    if ok { u32::try_from(pid).ok().filter(|pid| *pid > 0) } else { None }
+}
+
+/// The process at the other end (Linux keeps it in SO_PEERCRED).
+#[cfg(target_os = "linux")]
+pub fn peer_pid(stream: &Stream) -> Option<u32> {
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: SO_PEERCRED writes one ucred of `len` bytes for a connected socket we own.
+    let ok = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) } == 0;
+    if ok { u32::try_from(cred.pid).ok().filter(|pid| *pid > 0) } else { None }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn peer_pid(_stream: &Stream) -> Option<u32> {
+    None
+}
+
 pub fn detach(command: &mut Command) -> &mut Command {
     // SAFETY: setsid is async-signal-safe and only detaches the child from our session. The
     // signal mask it would inherit from the spawning thread is cleared by

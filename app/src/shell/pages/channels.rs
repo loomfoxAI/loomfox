@@ -733,7 +733,9 @@ impl Shell {
                         .skip_while(|post| post.id != item.post)
                         .skip(1)
                         .filter(|post| item.given.is_none_or(|given| loomfox_core::time::parse_rfc3339(&post.ts).is_none_or(|at| at >= given)))
-                        .any(|post| post.by == item.worker && (post.thread.as_deref() == Some(item.thread.as_str()) || post.id == item.thread));
+                        // An unverified reply (a session host from before it kept bot posts)
+                        // still ends the "working" it says it answers.
+                        .any(|post| (post.by == item.worker || post.claimed_by.as_deref() == Some(item.worker.as_str())) && (post.thread.as_deref() == Some(item.thread.as_str()) || post.id == item.thread));
                     let ended = company
                         .as_ref()
                         .and_then(|company| loomfox_core::dispatch::get(company, item.n))
@@ -4858,8 +4860,10 @@ pub(in crate::shell) fn who_answers(company: &CompanyView, channel: &channel::Ch
         return Answers::Nobody;
     }
     let hired = |id: &str| company.profile(id).is_some_and(|fox| !fox.pending);
-    let called = match thread {
-        Some(root) => channel::thread_bots(posts, root, hired),
+    // A thread whose bots can't be told goes as a post naming nobody outside one does.
+    let in_thread = thread.map(|root| channel::thread_bots(posts, root, hired)).filter(|bots| !bots.is_empty());
+    let called = match in_thread {
+        Some(bots) => bots,
         None if channel.unmentioned == Unmentioned::Lead => company.lead(channel.project.as_deref()).map(|fox| vec![fox.id.clone()]).unwrap_or_default(),
         None if channel.unmentioned == Unmentioned::Everyone => {
             let bots: Vec<channel::ChannelBot> = company
@@ -5143,7 +5147,8 @@ mod tests {
         // In a thread: the bots who posted there, whatever the channel's setting.
         let posts = [said("p1", loomfox_core::fox::GOD, None), said("p2", "wren", Some("p1")), said("p3", loomfox_core::fox::GOD, Some("p1"))];
         assert_eq!(who_answers(&company, &general, &posts, Some("p1"), "thanks"), bots(&["wren"]));
-        assert_eq!(who_answers(&company, &general, &posts[..1], Some("p1"), "thanks"), Answers::Nobody, "a thread no bot is in");
+        // A thread no bot is in (or whose bots' posts are unverified): as a post naming nobody.
+        assert_eq!(who_answers(&company, &general, &posts[..1], Some("p1"), "thanks"), bots(&["morgan"]), "a thread no bot is in");
         assert_eq!(who_answers(&CompanyView::default(), &general, &[], None, "hello"), Answers::Nobody, "no bots yet");
     }
 

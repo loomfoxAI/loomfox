@@ -17,28 +17,33 @@ use crate::cli::{BrowserCommand, BrowserWho};
 use crate::context::{self, Global, Here};
 use crate::{Fail, Out, Result};
 
-/// Who browses: a bot's session as its bot, a session of yours as you ([`GOD`]); outside a
-/// session, `--worker`, else `LOOMFOX_FOX`.
+/// Whose rules a look at them (`rules`, `check`) reads: as [`who`], but anywhere Loomfox can't
+/// tell who runs the command, the bot it names (reading them changes nothing).
+fn whose_rules(here: &Here, named: Option<String>) -> Result<String> {
+    let session = agent_session().unwrap_or_default();
+    if session.agent == "unknown" || session.agent.is_empty() {
+        let id = named.ok_or("Say which bot's rules: --worker ID. (A session in Loomfox reads its own.)")?;
+        return Ok(here.fox(&id)?.id);
+    }
+    who(here, named)
+}
+
+/// Who browses: a bot's session as its bot, a session of yours as you ([`GOD`]). Anywhere else
+/// (your own terminal, a shell tab) Loomfox can't tell who runs the command, so nothing browses.
 pub(crate) fn who(here: &Here, named: Option<String>) -> Result<String> {
-    let id = match agent_session() {
-        Some(session) => match (session.fox.clone().filter(|fox| !fox.is_empty()), named) {
-            (Some(own), Some(named)) if own != named => {
-                return Err(Fail { message: format!("A bot browses as itself: this session is {own}'s."), code: 3 });
-            },
-            (Some(own), _) => own,
-            (None, Some(named)) => {
-                return Err(Fail { message: format!("This session is yours: it browses as you, not as {named}."), code: 3 });
-            },
-            // A session file Loomfox can't read says nothing about who runs it: not you.
-            (None, None) if session.agent == "unknown" => {
-                return Err(Fail { message: "Loomfox can't read this session's file, so it can't tell who browses.".into(), code: 3 });
-            },
-            (None, None) => return Ok(GOD.to_string()),
+    let session = agent_session().unwrap_or_default();
+    let id = match (session.fox.clone().filter(|fox| !fox.is_empty()), named) {
+        (Some(own), Some(named)) if own != named => {
+            return Err(Fail { message: format!("A bot browses as itself: this session is {own}'s."), code: 3 });
         },
-        // Outside a Loomfox session nothing says who you are, so it names a bot.
-        None => named
-            .or_else(|| std::env::var("LOOMFOX_FOX").ok().filter(|fox| !fox.is_empty()))
-            .ok_or("Say which bot browses: --worker ID. (Your own agent sessions in Loomfox browse as you.)")?,
+        (Some(own), _) => own,
+        (None, _) if session.agent == "unknown" || session.agent.is_empty() => {
+            return Err(Fail { message: "Loomfox can't tell who browses: a bot browses from its own session in Loomfox.".into(), code: 3 });
+        },
+        (None, Some(named)) => {
+            return Err(Fail { message: format!("This session is yours: it browses as you, not as {named}."), code: 3 });
+        },
+        (None, None) => return Ok(GOD.to_string()),
     };
     Ok(here.fox(&id)?.id)
 }
@@ -147,7 +152,7 @@ fn step(here: &Here, step: &str, url: Option<String>, target: Option<String>, te
         "worker": fox,
         "task": who_.task.or_else(|| env("LOOMFOX_TASK")),
         "project": env("LOOMFOX_PROJECT"),
-        "session": env("LOOMFOX_SESSION"),
+        "session": crate::approval::session_file(),
         // Where the session runs: the app opens your Browser tab in the row of this folder.
         "dir": std::env::current_dir().ok(),
         "step": step,
@@ -186,8 +191,8 @@ fn step(here: &Here, step: &str, url: Option<String>, target: Option<String>, te
 pub fn browser(global: &Global, command: BrowserCommand) -> Result<Out> {
     let here = context::company(global)?;
     match command {
-        BrowserCommand::Rules { worker } => rules(&here, &who(&here, worker)?),
-        BrowserCommand::Check { step, url, worker } => check(&here, &who(&here, worker)?, &step, &url),
+        BrowserCommand::Rules { worker } => rules(&here, &whose_rules(&here, worker)?),
+        BrowserCommand::Check { step, url, worker } => check(&here, &whose_rules(&here, worker)?, &step, &url),
         BrowserCommand::Open { url, who } => step(&here, "open", Some(url), None, None, who),
         BrowserCommand::Read { who } => step(&here, "read", None, None, None, who),
         BrowserCommand::Back { who } => step(&here, "back", None, None, None, who),

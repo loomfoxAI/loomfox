@@ -64,7 +64,15 @@ impl From<&str> for Fail {
 
 pub type Result<T> = std::result::Result<T, Fail>;
 
+/// Has the session host keep a bot's post this command writes, as its session's own: the host
+/// tells the session from the kernel, and keeps it only when it is by that session's bot.
+fn keep_post(channel: &std::path::Path, post: &loomfox_core::channel::Post) -> bool {
+    let (Some(dir), Ok(post)) = (loomfox_host::dir(), serde_json::to_value(post)) else { return false };
+    loomfox_host::client::keep_post(&dir, channel, &post).is_ok()
+}
+
 fn main() -> ExitCode {
+    loomfox_core::channel::keep_through(keep_post);
     // Helpers other programs run, outside the documented commands: an agent's hook reporting
     // its state, and the session host itself.
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -100,12 +108,21 @@ fn main() -> ExitCode {
             };
         },
         Some("session-host") => {
+            // Never one host inside another's session: a bot could start one there, on a folder
+            // of its own, to vouch for what it writes.
+            if loomfox_core::platform::under_a_session_host() == Some(true) {
+                eprintln!("loomfox session-host: refused inside a Loomfox session");
+                return ExitCode::FAILURE;
+            }
             let Some(dir) = loomfox_host::dir() else {
                 eprintln!("loomfox session-host: no HOME");
                 return ExitCode::FAILURE;
             };
             // SIGTERM, SIGINT and SIGHUP stop it tidily: its sessions end, then it exits 0.
             loomfox_core::platform::catch_stop();
+            // The same host as the app's (which starts it the same way): it keeps what sessions
+            // write as their own bots, and the notes it writes are Loomfox's.
+            loomfox_core::channel::vouch_for_own_posts();
             return match loomfox_host::server::run_in(&dir, loomfox_host::data_root()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
@@ -117,6 +134,10 @@ fn main() -> ExitCode {
         _ => {},
     }
 
+    // Who runs this, and how agents are found and started from here, are what the session host
+    // says of the session it runs in, never this process's own environment.
+    approval::adopt_session_env();
+    loomfox_core::activity::tell_actor(approval::mover);
     let cli = Cli::parse();
     let json = cli.json;
     match run(cli) {

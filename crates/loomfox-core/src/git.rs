@@ -268,12 +268,12 @@ fn command_with(dir: Option<&Path>, args: &[&str], mut hooks: Hooks, given: Opti
 /// files, which can resolve differently (`includeIf "onbranch:…"`, `gitdir:`, `hasconfig:`)
 /// when the overrides are listed than when checkout, merge or commit run.
 pub const INCLUDES: &str = "This repository's settings pull in other files, so Loomfox won't change anything here \
-                            until you trust it (Settings › the project › Trust repository, or loomfox project trust).";
+                            until you trust it (Settings › the project › Trust repository).";
 
 /// Git older than 2.41 (or whose version can't be read) can't be told to read no attributes
 /// ([`untrusted_overrides`]), so runs nothing in a repository that isn't trusted.
 pub const OLD_GIT: &str = "Update git to 2.41 or later to see git status here, or trust the repository \
-                           (Settings › the project › Trust repository, or loomfox project trust).";
+                           (Settings › the project › Trust repository).";
 
 /// Git can't run in a repository that isn't trusted ([`OLD_GIT`]): older than 2.41, or unknown.
 pub fn too_old_for_untrusted() -> bool {

@@ -71,9 +71,19 @@ fn status() -> Result<Out> {
     ))
 }
 
-/// The session file the tab's states go to, when Loomfox started this.
+/// The session file the tab's states go to, when Loomfox started this: as the session host
+/// tells it, never `LOOMFOX_SESSION`, which could name another session.
 fn session_file() -> Option<PathBuf> {
-    std::env::var_os("LOOMFOX_SESSION").filter(|file| !file.is_empty()).map(PathBuf::from)
+    crate::approval::session_file()
+}
+
+/// The task the session this runs in was started on, as the session host tells it; outside every
+/// session (your own terminal), the one `LOOMFOX_TASK` names.
+fn session_task() -> Option<String> {
+    match crate::approval::agent_session() {
+        Some(session) => session.task,
+        None => std::env::var("LOOMFOX_TASK").ok().filter(|task| !task.is_empty()),
+    }
 }
 
 fn record(status: SessionStatus, detail: &str) {
@@ -114,7 +124,7 @@ fn follow(global: &Global, prompt: Vec<String>) -> Result<Out> {
     let title: String = task.lines().find(|line| !line.trim().is_empty()).unwrap_or_default().trim().chars().take(80).collect();
 
     // A task's Devin work is merged on GitHub, and only gh tells Loomfox about its pull request.
-    if repo.is_some() && std::env::var("LOOMFOX_TASK").is_ok_and(|key| !key.is_empty()) {
+    if repo.is_some() && session_task().is_some() {
         loomfox_core::pr::ready()?;
     }
 
@@ -319,7 +329,7 @@ fn show(global: &Global, watch: &Watch, remote: &devin_cloud::Remote, sent: &Has
 /// task has none yet: the task, by key.
 fn attach_pr(global: &Global, url: &str) -> Option<String> {
     let (repo, number) = devin_cloud::github_pr(url)?;
-    let key = std::env::var("LOOMFOX_TASK").ok().filter(|key| !key.is_empty())?;
+    let key = session_task()?;
     let project_id = std::env::var("LOOMFOX_PROJECT").ok()?;
     let here = crate::context::company(global).ok()?;
     let project = here.company.projects().into_iter().find(|project| project.id == project_id)?;

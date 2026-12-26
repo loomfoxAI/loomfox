@@ -474,7 +474,9 @@ pub fn bots_working(env: &loomfox_host::actions::HostEnv) -> bool {
 /// installed it and it is on. Debug builds also take `--state-dir` and `--home`, so a test
 /// install runs in a home of its own.
 pub fn run(args: &[String]) -> i32 {
-    if std::env::var_os("LOOMFOX_SESSION").is_some_and(|session| !session.is_empty()) {
+    // Its environment can only say so; its parents, as the kernel keeps them, say so whatever
+    // the environment does.
+    if std::env::var_os("LOOMFOX_SESSION").is_some_and(|session| !session.is_empty()) || loomfox_core::platform::under_a_session_host() == Some(true) {
         eprintln!("loomfox phone-helper: only Loomfox starts the phone helper, never a bot's agent.");
         return 3;
     }

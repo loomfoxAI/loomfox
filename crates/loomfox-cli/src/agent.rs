@@ -45,6 +45,22 @@ fn find(host: &Arc<Host>, id: u64) -> Result<Info> {
         .ok_or_else(|| Fail::from(format!("No session {id}; see `loomfox agent list`.")))
 }
 
+/// Typing into another session's terminal is the user's: a bot's agent may type only into a
+/// session of its own bot, never into another bot's (where what it typed would run as that bot)
+/// or one of yours; a session of yours, into another of yours. Outside every session, you may
+/// type anywhere.
+fn may_type_into(info: &Info) -> Result<()> {
+    let Some(caller) = crate::approval::agent_session() else { return Ok(()) };
+    let target = info.meta["fox"].as_str().unwrap_or_default();
+    let yours = |fox: &str| fox.is_empty() && info.meta.get("spawned_by").is_none();
+    match caller.fox.as_deref() {
+        Some(own) if !own.is_empty() && own == target => Ok(()),
+        // A session of yours (not a shell tab) into another of yours.
+        None if caller.agent != "unknown" && yours(target) => Ok(()),
+        _ => Err(Fail { message: "Only you can type into another session. Send it mail instead: loomfox send.".into(), code: 3 }),
+    }
+}
+
 /// The latest status an agent's hooks wrote to its session file.
 fn hook_status(info: &Info) -> Option<SessionStatus> {
     let path = info.meta["session"].as_str()?;
@@ -325,6 +341,7 @@ pub fn agent(global: &Global, command: AgentCommand) -> Result<Out> {
             let host = host()?;
             let info = find(&host, session)?;
             running(&info)?;
+            may_type_into(&info)?;
             let mut bytes = loomfox_term::sanitize_paste(&text).into_bytes();
             if enter {
                 bytes.push(b'\r');
@@ -345,6 +362,7 @@ pub fn agent(global: &Global, command: AgentCommand) -> Result<Out> {
             let host = host()?;
             let info = find(&host, session)?;
             running(&info)?;
+            may_type_into(&info)?;
             type_into(&host, &info, &bytes)?;
             Ok(Out::new(
                 format!("Pressed {} in session {session}.", keys.join(" ")),

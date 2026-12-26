@@ -131,8 +131,9 @@ loomfox approval show 4                                # status: pending, approv
   there, and the approval still waits for their decision. `loomfox approval show 6` lists
   what was asked.
 - Never run `approval approve`, `decline`, `request-changes`, `snooze` or `retry`: only the user
-  decides, and only the user tries an answer again that was cut short ("Only you can decide
-  approvals." is the answer you get).
+  decides, in the Loomfox app, and only the user tries an answer again that was cut short. The
+  command line refuses them for everyone ("Only you can decide approvals." is the answer you
+  get).
 - A bot paused at its monthly budget can't be launched; tell the user instead of retrying.
 
 ## Answering in a task's chat
@@ -146,7 +147,7 @@ loomfox task say KTS-5 --project website "The run wasn't cut off: I finished the
 ```
 
 Only answer. Don't move the task (a task in review stays in review) or change its work unless
-they ask you to. `task say` writes as the bot your session runs as (`LOOMFOX_FOX`).
+they ask you to. `task say` writes as the bot your session runs as, as Loomfox's session host tells it.
 
 If they ask you to change the task itself (its title, description or format), edit it with
 `task edit`, then say what you changed with `task say`:
@@ -254,14 +255,14 @@ can reply, and the user sees only what you send this way.
   prompt says so too). There the user's approval of a task merges its branch into main and
   pushes main: don't merge it, don't open a pull request with `task pr`, and don't ask for an
   approval to merge. Commit on your branch and hand it back with `loomfox done`. Only the user
-  turns it on or off (`project land-on-main ID [--off]`).
+  turns it on or off, in the Loomfox app.
 - `task discard` refuses uncommitted work; use `--force` only when the user said to drop it.
 - `project remove ID` only takes the project out of Loomfox; its files stay. Add `--trash` only
   when the user asked to delete a project Loomfox made (a folder of their own is never moved).
   `project rename`, `project hide` and `project unhide` change only what the app shows.
 - A repository you clone (`--clone`) or add (`--path`) runs git with its own hooks and filters
-  off unless the user asks for them: add `--trust-hooks` only then. `project trust ID` turns
-  them on later, and only when the user asked; never to get past an error.
+  off until the user trusts the project in the Loomfox app (Settings, the project, Trust
+  repository). Don't try to get past that error: tell the user.
 - To reach another bot, use `send`, `ask` and `reply` (they arrive at the end of its turn).
   `agent send` and `agent keys` type into a session's terminal: only for the user's own
   sessions, and only when asked.

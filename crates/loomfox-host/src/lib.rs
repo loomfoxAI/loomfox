@@ -22,6 +22,7 @@ pub mod client;
 pub mod actions;
 pub mod decided;
 pub mod launch;
+mod keep;
 pub mod recover;
 pub mod server;
 pub mod settle;
@@ -85,6 +86,13 @@ pub mod kind {
     /// Input `loomfox` types in for an agent (mail): taken like `TAKE` + `INPUT`, but not counted
     /// as a person typing. Sent only to a host that reports `input_idle_ms`, which knows it.
     pub const INJECT: u8 = 9;
+    /// Which session is the caller in? Told from the process at the other end of the socket
+    /// (its pid, its parents, its `setsid` session), never from what it says. Answered with
+    /// `IDENTITY`. Only to a host whose `WELCOME` says `identity`.
+    pub const WHOAMI: u8 = 10;
+    /// Keep a record the caller wrote (`{"channel": dir, "post": {...}}`), when it is the
+    /// caller's own: answered with `KEPT` (`{"ok": bool, "why": …}`).
+    pub const KEEP: u8 = 11;
 
     pub const WELCOME: u8 = 101;
     pub const SESSIONS: u8 = 102;
@@ -92,6 +100,8 @@ pub mod kind {
     pub const REPLAY: u8 = 104;
     pub const OUTPUT: u8 = 105;
     pub const EXITED: u8 = 106;
+    pub const IDENTITY: u8 = 107;
+    pub const KEPT: u8 = 108;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

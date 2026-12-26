@@ -1,10 +1,8 @@
 //! `loomfox approval …` and `loomfox usage`: decisions foxes ask the user to make, and what their
 //! sessions cost. The files are `loomfox_core::approval`'s and `loomfox_core::usage`'s.
 //!
-//! Deciding is for the user. A command run inside an agent's session (`LOOMFOX_SESSION` names a
-//! session whose agent isn't a plain shell) is refused. This is a guard against an agent
-//! approving its own request by mistake, not a security boundary: an agent that clears its
-//! environment can get past it.
+//! Deciding is for the user, in the app: the command line runs as the same user as every bot
+//! and can't tell you from one, so it never decides ([`agent_session`] is never yours).
 
 use std::path::Path;
 
@@ -16,28 +14,106 @@ use crate::cli::{ApprovalCommand, ApprovalKindArg};
 use crate::context::{self, Global, Here};
 use crate::{Fail, Out, Result};
 
-/// The agent session this command runs in, if any: its session record, read from
-/// `LOOMFOX_SESSION`. A plain shell tab (your own terminal in Loomfox) is not an agent session.
+/// The session this command runs in, as the session host tells it from the kernel (this
+/// process and the ones it was started under), never from `LOOMFOX_SESSION` or `LOOMFOX_FOX`,
+/// which anything can set. None outside every session ([`outside_every_session`]: your own
+/// terminal, or a process that left its session; never one started under a session host, which
+/// can't be pointed elsewhere): you, but nothing such a command writes is
+/// taken for yours, and it decides nothing ([`refuse_agents`]). In a shell tab (anyone may type
+/// into it), or a session another session started with no bot, an unknown caller (`agent`
+/// "unknown", no bot), never you. A session's bot is the one it was started as.
 pub fn agent_session() -> Option<usage::Session> {
-    let path = std::env::var_os("LOOMFOX_SESSION").filter(|path| !path.is_empty())?;
-    let path = Path::new(&path);
-    match usage::read_session(path, "") {
-        Some(session) if session.agent == "shell" => None,
-        Some(mut session) => {
-            if let Ok(fox) = std::env::var("LOOMFOX_FOX")
-                && !fox.is_empty()
-            {
-                session.fox = Some(fox);
+    static CALLER: std::sync::OnceLock<Option<usage::Session>> = std::sync::OnceLock::new();
+    CALLER.get_or_init(|| (told().is_some() || !outside_every_session()).then(|| placed().unwrap_or_else(unknown))).clone()
+}
+
+/// Whether this runs outside every session, as far as can be told without asking a host (which
+/// [`told`] may have asked at a folder the caller chose, or not found): no session host among
+/// its parents, the whole chain of them read, and no variable saying it is in a session. A
+/// variable can only take trust away: `LOOMFOX_SESSION` or `LOOMFOX_FOX` set where no host
+/// places the caller makes it unknown, never you. Where the chain can't be read (Windows, a
+/// parent the kernel won't name), it is in a session too: an unknown caller.
+fn outside_every_session() -> bool {
+    static OUTSIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OUTSIDE.get_or_init(|| {
+        let claimed = ["LOOMFOX_SESSION", "LOOMFOX_FOX"].iter().any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
+        !claimed && loomfox_core::platform::under_a_session_host() == Some(false)
+    })
+}
+
+/// Takes what the session this runs in was started with ([`loomfox_host::server::STARTED_WITH`]:
+/// the shell agents start in, where stub agents are found) from the session host, in place of
+/// this process's own, which a bot could change to start another bot's session with a program of
+/// its own. Outside every session, nothing changes. Call it first, before any thread starts.
+pub fn adopt_session_env() {
+    let Some((_, meta)) = told() else { return };
+    let Some(told) = meta["started_with"].as_object() else { return };
+    for key in loomfox_host::server::STARTED_WITH {
+        // SAFETY: called at the start of main, before this process starts any thread.
+        unsafe {
+            match told.get(key).and_then(Value::as_str) {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
             }
-            Some(session)
-        },
-        // A session file that can't be read: assume an agent, so nothing is decided for you.
-        None => Some(usage::Session {
-            fox: std::env::var("LOOMFOX_FOX").ok().filter(|fox| !fox.is_empty()),
-            agent: "unknown".into(),
-            ..usage::Session::default()
-        }),
+        }
     }
+}
+
+/// Whether this command runs inside any session of the session host, a shell tab too.
+pub fn in_a_session() -> bool {
+    told().is_some() || !outside_every_session()
+}
+
+/// What the session host says of the session this runs in, asked once.
+fn told() -> Option<&'static (u64, Value)> {
+    static TOLD: std::sync::OnceLock<Option<(u64, Value)>> = std::sync::OnceLock::new();
+    TOLD.get_or_init(|| loomfox_host::dir().and_then(|dir| loomfox_host::client::whoami(&dir))).as_ref()
+}
+
+fn unknown() -> usage::Session {
+    usage::Session { agent: "unknown".into(), ..usage::Session::default() }
+}
+
+fn placed() -> Option<usage::Session> {
+    let (_, meta) = told()?;
+    let agent = meta["launch"].as_str().filter(|agent| !agent.is_empty() && *agent != "shell")?;
+    let fox = meta["fox"].as_str().filter(|fox| !fox.is_empty() && *fox != fox::GOD).map(str::to_string);
+    if fox.is_none() && meta.get("spawned_by").is_some() {
+        return None;
+    }
+    let file = std::path::PathBuf::from(meta["session"].as_str().filter(|file| !file.is_empty())?);
+    let mut session = usage::read_session(&file, "").unwrap_or_else(|| usage::Session { file: file.clone(), ..usage::Session::default() });
+    session.file = file;
+    session.agent = agent.to_string();
+    session.fox = fox;
+    session.task = meta["task"].as_str().filter(|task| !task.is_empty()).map(str::to_string);
+    Some(session)
+}
+
+/// Who what this command writes is by: the bot of the session it runs in, you in a session of
+/// yours or outside every session, else (a shell tab) an unregistered agent ([`agent_session`]).
+pub fn author() -> String {
+    match agent_session() {
+        None => fox::GOD.to_string(),
+        Some(usage::Session { fox: Some(fox), .. }) => fox,
+        Some(session) if session.agent != "unknown" => fox::GOD.to_string(),
+        Some(_) => loomfox_core::orchestrate::UNREGISTERED_HANDLE.to_string(),
+    }
+}
+
+/// Who a status move this command makes is by: [`author`], except that in a shell tab of yours
+/// it is you. The command line's moves as you are no one's until you say in the app that they
+/// were you ([`loomfox_core::activity::TERMINAL`]), so a shell tab, where you type too, may ask.
+pub fn mover() -> String {
+    match told() {
+        Some((_, meta)) if meta["launch"] == "shell" && meta.get("spawned_by").is_none() && meta["fox"].as_str().unwrap_or_default().is_empty() => fox::GOD.to_string(),
+        _ => author(),
+    }
+}
+
+/// The session file of the session this command runs in ([`agent_session`]), if it has one.
+pub fn session_file() -> Option<std::path::PathBuf> {
+    agent_session().map(|session| session.file).filter(|file| !file.as_os_str().is_empty())
 }
 
 /// Folder access is given only in the Loomfox app: the command line runs as the same user as
@@ -50,12 +126,10 @@ pub fn refuse_grants() -> Result<()> {
     })
 }
 
-/// Fails with `message` inside an agent session.
+/// Fails with `message`: what only you may decide is decided in the Loomfox app, never from the
+/// command line, which runs as the same user as every bot and can't tell you from one.
 pub fn refuse_agents(message: &str) -> Result<()> {
-    match agent_session() {
-        Some(_) => Err(Fail { message: message.into(), code: 3 }),
-        None => Ok(()),
-    }
+    Err(Fail { message: format!("{message} Do it in the Loomfox app: the command line can't tell you from a bot."), code: 3 })
 }
 
 fn kind_of(arg: ApprovalKindArg) -> Kind {
@@ -201,9 +275,9 @@ fn one_line(text: &str) -> String {
 /// What `approval show` prints. A command request is printed only from Loomfox's own record
 /// ([`command_view`]); `code` is its approval code, printed only here and never in an agent's
 /// session.
-fn describe(here: &Here, item: &Approval, record: Option<&approval::command::CommandRecord>, code: bool) -> String {
+fn describe(here: &Here, item: &Approval, record: Option<&approval::command::CommandRecord>) -> String {
     if let Some(record) = record {
-        return describe_command(item, record, code);
+        return describe_command(item, record);
     }
     let mut text = format!("#{} {} [{}]\n", item.n, one_line(&item.title), item.status.label());
     text.push_str(&format!("Kind: {}  Asked by: {}\n", item.kind.as_str(), one_line(&here.fox_name(&item.requested_by))));
@@ -283,8 +357,7 @@ fn outcome_lines(item: &Approval) -> String {
             text.push_str(&format!("{line}\n"));
         }
         if item.can_retry() {
-            let yes = if item.carried() == approval::Carried::Failed { "" } else { " --yes" };
-            text.push_str(&format!("To try again: loomfox approval retry {}{yes}\n", item.n));
+            text.push_str("To try again, open it in Loomfox.\n");
         }
     }
     for each in &item.tries {
@@ -315,7 +388,7 @@ fn command_call(ask: &approval::AccessRequest) -> String {
 
 /// A command request as `approval show` prints it, every word from Loomfox's own `record` (the
 /// bot's name too), with how to allow exactly this call when `code` may be printed.
-fn describe_command(item: &Approval, record: &approval::command::CommandRecord, code: bool) -> String {
+fn describe_command(item: &Approval, record: &approval::command::CommandRecord) -> String {
     let mut text = format!("#{} {} [{}]\n", item.n, one_line(&record.title()), item.status.label());
     text.push_str(&format!("Kind: access (command)  Asked by: {}\n", one_line(&record.name)));
     if !record.summary.is_empty() {
@@ -328,11 +401,7 @@ fn describe_command(item: &Approval, record: &approval::command::CommandRecord, 
     if item.status != Status::Pending {
         return text;
     }
-    match (code, record.code.is_empty()) {
-        (true, false) => text.push_str(&format!("To allow this call once: loomfox approval approve {} --code {}\n", item.n, record.code)),
-        (_, true) => text.push_str(&format!("Allow it in Loomfox's Needs you, or decline it: loomfox approval decline {}\n", item.n)),
-        (false, false) => text.push_str("Only you can allow it: run `loomfox approval show` yourself for its code.\n"),
-    }
+    text.push_str("Only you can allow or decline it, in Loomfox's Needs you.\n");
     text
 }
 
@@ -392,124 +461,16 @@ pub fn request_hire(
     ))
 }
 
-/// "Approve" in the past tense, for the message.
-fn decided_word(status: Status) -> &'static str {
-    match status {
-        Status::Approved => "approved",
-        Status::ChangesRequested => "asked for changes on",
-        Status::Declined => "declined",
-        _ => "updated",
-    }
+/// Deciding is the app's: refused here, always ([`refuse_agents`]).
+fn decide() -> Result<Out> {
+    refuse_agents("Only you can decide approvals.").map(|()| Out::new(String::new(), Value::Null))
 }
 
-fn decide(here: &Here, key: &str, status: Status, note: Option<String>, level: Level, code: Option<&str>) -> Result<Out> {
-    refuse_agents("Only you can decide approvals.")?;
-    let item = approval::get(&here.company.path, key)?;
-    // A command a bot's agent asks to run: its hook waits for this answer, never a folder grant.
-    // Told apart by Loomfox's own record too, as the agent can rewrite the item's kind.
-    if approval::command::is_command(&item) || approval::command::record(&here.company.path, item.n).is_some() {
-        return command(here, &item, status, level, code);
-    }
-    if item.kind == approval::Kind::Access {
-        return access(here, &item, status);
-    }
-    let trash = loomfox_core::project::trash_dir();
-    let answered = loomfox_core::decided::answer(&here.company, &item, status, note.as_deref(), trash.as_deref(), &crate::agent::live_session_files())?;
-    let text = format!("You {} #{} {}.", decided_word(status), item.n, item.title);
-    carried(here, answered, text)
+/// Trying a cut-short answer again is the app's too.
+fn retry() -> Result<Out> {
+    refuse_agents("Only you can try an approval again.").map(|()| Out::new(String::new(), Value::Null))
 }
 
-/// Does what is left of your answer to `key`, when it was cut short. How far one got isn't always
-/// known: then it says what is, and goes on only with `yes`.
-fn retry(here: &Here, key: &str, yes: bool) -> Result<Out> {
-    refuse_agents("Only you can try an approval again.")?;
-    let item = approval::get(&here.company.path, key)?;
-    if !yes
-        && item.can_retry()
-        && let Some(warning) = approval::outcome::warning(&item)
-    {
-        return Err(format!("{warning} To try again: loomfox approval retry {} --yes", item.n).into());
-    }
-    let trash = loomfox_core::project::trash_dir();
-    let answered = loomfox_core::decided::retry(&here.company, &item, yes, trash.as_deref(), &crate::agent::live_session_files())?;
-    let text = format!("Tried again: you {} #{} {}.", decided_word(item.status), item.n, item.title);
-    carried(here, answered, text)
-}
-
-/// Starts what your answer leaves to start, and says what came of it.
-fn carried(here: &Here, answered: loomfox_core::decided::Answered, mut text: String) -> Result<Out> {
-    let loomfox_core::decided::Answered { follow, sent } = answered;
-    let status = follow.approval.status;
-    if let Some(n) = sent {
-        text.push_str(&format!(" The message went to {n} running session{}.", if n == 1 { "" } else { "s" }));
-    }
-    // What follows it, as from the app: an approved step becomes its assignee's task and they
-    // start; the one who asked is told (and woken) when there is something to tell.
-    let dir = loomfox_host::dir();
-    let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
-    let host = || dir.as_deref().ok_or_else(|| "Loomfox's host folder can't be found".to_string()).and_then(loomfox_host::summon::host_in);
-    let (decided, started) = loomfox_host::decided::start(host, dir.as_deref(), &claude_json, &here.company, follow, |worker| {
-        loomfox_host::summon::agent_for(&here.globe, &here.company, worker)
-    });
-    if let (Some(linked), Some(assignee)) = (&decided.task, &decided.assignee) {
-        let who = here.fox_name(&decided.requested_by);
-        text.push_str(&format!(" {who} made {linked} and gave it to {}.", here.fox_name(assignee)));
-    }
-    if let Some(told) = &decided.told {
-        text.push_str(&format!(" {} was told.", here.fox_name(told)));
-    }
-    if let Some(why) = &decided.not_started {
-        text.push_str(&format!(" Nothing started: {why}."));
-    }
-    if let (Status::Approved, Some(hire)) = (status, &decided.hire) {
-        text.push_str(&format!(" {} ({}) is hired.", hire.name, hire.fox));
-    }
-    let mut value = approval_json(here, &decided);
-    value["started"] = json!({ "work": started.work, "wake": started.wake });
-    Ok(Out::new(text, value))
-}
-
-/// A command request (Claude Code's permission prompt, bridged by `loomfox hook`): approve is
-/// Allow once, decline is Deny. The waiting hook reads the answer and lets the call run, or tells
-/// the agent no. Allow needs `--code`, the random code `approval show N` printed with the whole
-/// call, kept only in Loomfox's own record of it: the agent can't work it out from its call.
-/// `answer_command` then allows the call in that record, and only that one.
-fn command(here: &Here, item: &Approval, status: Status, level: Level, code: Option<&str>) -> Result<Out> {
-    use approval::CommandAnswer;
-    let company = &here.company.path;
-    let record = approval::command::record(company, item.n);
-    let (answer, hash) = match status {
-        Status::Approved if level != Level::Folder => {
-            return Err("--all-folders and --everyone are for folder requests. A command is allowed once.".into());
-        },
-        Status::Approved => {
-            let Some(record) = record.as_ref().filter(|record| !record.code.is_empty()) else {
-                return Err(format!("Loomfox can't allow #{} from here. Allow it in Needs you, or decline it.", item.n).into());
-            };
-            match code.map(str::trim).filter(|code| !code.is_empty()) {
-                Some(code) if code == record.code => (CommandAnswer::Once, record.hash.clone()),
-                Some(_) => return Err(format!("That isn't #{n}'s code. Read the call again with `loomfox approval show {n}`.", n = item.n).into()),
-                None => {
-                    return Err(format!(
-                        "#{n} asks to run a command. Read the whole call with `loomfox approval show {n}`, then allow it with the --code it prints.",
-                        n = item.n
-                    )
-                    .into());
-                },
-            }
-        },
-        Status::Declined => (CommandAnswer::Deny, String::new()),
-        _ => return Err("A command request is answered with approve (allow once) or decline.".into()),
-    };
-    let decided = approval::answer_command(company, item.n, answer, &hash)?;
-    let (shown, _) = command_view(company, decided);
-    let name = record.as_ref().map(|record| record.title()).unwrap_or_else(|| shown.title.clone());
-    let text = match status {
-        Status::Approved => format!("You allowed #{} once: {}.", shown.n, one_line(&name)),
-        _ => format!("You declined #{} {}. The bot was told no.", shown.n, one_line(&name)),
-    };
-    Ok(Out::new(text, approval_json(here, &shown)))
-}
 
 /// What a revoke took back, said exactly: the bots that lost their grant, and the folders whose
 /// Claude Code trust Loomfox had written and removed. Codex is given a folder's trust on its
@@ -528,33 +489,6 @@ pub(crate) fn revoked_line(here: &Here, taken: &loomfox_core::folder_trust::Revo
         parts.push(format!("Took back Claude Code's trust of #{name} for {}.", bots(ids)));
     }
     parts.join(" ")
-}
-
-/// How wide an Allow on a folder request reaches.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Level {
-    /// The bots waiting, in the folder the request names (what Allow does unless you ask for more).
-    Folder,
-    /// The bots waiting, in all the company's channel folders (`--all-folders`).
-    AllFolders,
-    /// Every bot of the company, now and later (`--everyone`).
-    Everyone,
-}
-
-/// An access request: approve (Allow) is refused, since only the app grants folders
-/// ([`refuse_grants`]); decline is Not now.
-fn access(here: &Here, item: &approval::Approval, status: Status) -> Result<Out> {
-    let who: Vec<String> = item.access.as_ref().map(|ask| ask.waiters().iter().map(|waiter| here.fox_name(&waiter.fox)).collect()).unwrap_or_default();
-    let name = approval::join_names(&who);
-    match status {
-        // Allow is the app's alone ([`refuse_grants`]).
-        Status::Approved => refuse_grants().map(|()| Out::new(String::new(), Value::Null)),
-        Status::Declined => {
-            let decided = approval::access_not_now(item)?;
-            Ok(Out::new(format!("Not now: #{} {}. {name} {} for access.", item.n, item.title, if who.len() > 1 { "wait" } else { "waits" }), approval_json(here, &decided)))
-        },
-        _ => Err("An access request is answered with approve (Allow) or decline (Not now).".into()),
-    }
 }
 
 pub fn approval(global: &Global, command: ApprovalCommand) -> Result<Out> {
@@ -579,10 +513,21 @@ pub fn approval(global: &Global, command: ApprovalCommand) -> Result<Out> {
                             from a bot it files the hire approval."
                     .into());
             }
-            let from = from
-                .or_else(|| agent_session().and_then(|session| session.fox))
-                .or_else(|| std::env::var("LOOMFOX_FOX").ok().filter(|fox| !fox.is_empty()))
-                .ok_or("Say who asks: --from WORKER (a session running as a bot gets it from LOOMFOX_FOX).")?;
+            // A bot asks as itself: from its own session, never for another.
+            // Outside every session nothing says which bot asks: refused, as for an unknown caller.
+            let session = agent_session().unwrap_or_else(unknown);
+            let from = match (session.fox.clone(), from) {
+                (Some(own), Some(named)) if own != named => {
+                    return Err(Fail { message: format!("A bot asks as itself: this session is {own}'s."), code: 3 });
+                },
+                (Some(own), _) => own,
+                // A session of yours asks for the bot it names.
+                (None, Some(named)) if session.agent != "unknown" => named,
+                (None, Some(_)) => {
+                    return Err(Fail { message: "Loomfox can't tell who is asking: ask from a bot's own session in Loomfox.".into(), code: 3 });
+                },
+                (None, None) => return Err("Say who asks: --from WORKER (a bot's own session asks as its bot).".into()),
+            };
             here.fox(&from)?;
             let channel = channel_or_runs(&here, channel, agent_session().as_ref())?;
             if let Some(project) = &project {
@@ -645,25 +590,15 @@ pub fn approval(global: &Global, command: ApprovalCommand) -> Result<Out> {
         ApprovalCommand::Show { approval: key } => {
             // A command request shows what Loomfox's own record says it asks, as the app does.
             let (item, record) = command_view(&here.company.path, approval::get(&here.company.path, &key)?);
-            // Its code is for you: never printed in an agent's session.
-            let code = agent_session().is_none();
-            let mut value = approval_json(&here, &item);
-            if let Some(record) = record.as_ref().filter(|record| code && item.status == Status::Pending && !record.code.is_empty()) {
-                value["code"] = json!(record.code);
-            }
-            Ok(Out::new(describe(&here, &item, record.as_ref(), code), value))
+            // Its code is for the app's Allow alone: never printed here.
+            let value = approval_json(&here, &item);
+            Ok(Out::new(describe(&here, &item, record.as_ref()), value))
         },
-        ApprovalCommand::Approve { approval: key, note, all_folders, everyone, code } => {
-            let level = if everyone { Level::Everyone } else if all_folders { Level::AllFolders } else { Level::Folder };
-            decide(&here, &key, Status::Approved, note, level, code.as_deref())
-        },
-        ApprovalCommand::RequestChanges { approval: key, note } => {
-            decide(&here, &key, Status::ChangesRequested, Some(note), Level::Folder, None)
-        },
-        ApprovalCommand::Decline { approval: key, note } => decide(&here, &key, Status::Declined, note, Level::Folder, None),
-        ApprovalCommand::Retry { approval: key, yes } => retry(&here, &key, yes),
+        // Deciding is the app's ([`refuse_agents`]): the command line can't tell you from a bot.
+        ApprovalCommand::Approve { .. } | ApprovalCommand::RequestChanges { .. } | ApprovalCommand::Decline { .. } => decide(),
+        ApprovalCommand::Retry { .. } => retry(),
         ApprovalCommand::RevokeFolders { bot, folder } => {
-            refuse_agents("Only you can take back folder access.")?;
+            // Taking access back is safe from anywhere: it only ever gives less.
             let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
             let company = &here.company.path;
             let taken = match (&bot, &folder) {
@@ -785,7 +720,7 @@ pub fn connector(global: &Global, command: crate::cli::ConnectorCommand) -> Resu
                 Some(session) => match session.fox.clone().filter(|fox| !fox.is_empty()) {
                     Some(own) => own,
                     None if session.agent == "unknown" => {
-                        return Err(Fail { message: "Loomfox can't read this session's file, so it can't tell who asks.".into(), code: 3 });
+                        return Err(Fail { message: "Loomfox can't tell who is asking: ask from a bot's own session in Loomfox.".into(), code: 3 });
                     },
                     None => fox::GOD.to_string(),
                 },

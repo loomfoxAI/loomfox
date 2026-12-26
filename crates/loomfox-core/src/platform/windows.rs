@@ -156,6 +156,54 @@ pub fn system_program(name: &str) -> PathBuf {
     PathBuf::from(root).join("System32").join(name)
 }
 
+/// The process that started `pid`, from a snapshot of the process list. Windows keeps a
+/// parent's id after the parent ends, and ids are reused, so a "parent" that started after `pid`
+/// is another process with that id: None then.
+pub fn parent_of(pid: u32) -> Option<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
+    // SAFETY: the snapshot handle opened here is closed here; `entry` is ours, with its size set
+    // as the calls require.
+    let parent = unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = None;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            if entry.th32ProcessID == pid {
+                found = Some(entry.th32ParentProcessID);
+                break;
+            }
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+        found
+    }?;
+    let born = |pid: u32| process_born(pid).and_then(|time| time.parse::<u64>().ok());
+    match (born(parent), born(pid)) {
+        (Some(then), Some(now)) if then <= now => Some(parent),
+        _ => None,
+    }
+}
+
+pub fn session_of(_pid: u32) -> Option<u32> {
+    None
+}
+
+/// Not read on Windows: [`super::under_a_session_host`] can't tell there.
+pub fn args_of(_pid: u32) -> Option<Vec<String>> {
+    None
+}
+
+/// Not read on Windows, as [`args_of`].
+pub fn name_of(_pid: u32) -> Option<String> {
+    None
+}
+
 pub fn process_alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};

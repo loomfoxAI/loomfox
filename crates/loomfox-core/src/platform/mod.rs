@@ -77,6 +77,92 @@ pub fn process_born(pid: u32) -> Option<String> {
     if pid == 0 { None } else { sys::process_born(pid) }
 }
 
+/// `pid` and the processes it was started under, nearest first, up to the system's first
+/// process (which isn't listed), at most 64. Only `pid` where parents can't be told (Windows).
+pub fn lineage(pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut at = pid;
+    while at > 1 && out.len() < 64 && !out.contains(&at) {
+        out.push(at);
+        match sys::parent_of(at) {
+            Some(parent) => at = parent,
+            None => break,
+        }
+    }
+    out
+}
+
+/// The session (`setsid`) the process `pid` is in: the id of the process that leads it. None
+/// where it can't be told.
+pub fn session_of(pid: u32) -> Option<u32> {
+    if pid == 0 { None } else { sys::session_of(pid) }
+}
+
+/// The arguments the process `pid` was started with, its program first, as the kernel keeps
+/// them. None where they can't be read (Windows, or a process that ended).
+pub fn args_of(pid: u32) -> Option<Vec<String>> {
+    if pid == 0 { None } else { sys::args_of(pid) }
+}
+
+/// Whether this process was started, however far down, under a Loomfox session host
+/// (`loomfox session-host` or `loomfox-app session-host`): then it runs in one of the host's
+/// sessions, whatever its environment says. Told from the kernel's own record of its parents and
+/// its session leader's, and their arguments, never from a variable. None when that can't be
+/// told: a parent whose parent can't be read before the chain reaches the system's first
+/// process, a Loomfox program whose arguments can't be read, or Windows, where neither is read.
+pub fn under_a_session_host() -> Option<bool> {
+    // A process can leave its parents (its own parent ends, and it is the first process's), but
+    // not its session without `setsid`: its session leader's parents are walked too. A leader
+    // that can't be read is as a parent that can't be.
+    let me = std::process::id();
+    let mut under = host_among_parents(me)?;
+    match sys::session_of(me) {
+        Some(leader) if leader > 1 && leader != me => under |= host_among_parents_of_leader(leader)?,
+        _ => {},
+    }
+    Some(under)
+}
+
+/// [`host_among_parents`] for a session leader: the leader itself is looked at first.
+fn host_among_parents_of_leader(leader: u32) -> Option<bool> {
+    sys::parent_of(leader)?;
+    Some(is_session_host(leader)? || host_among_parents(leader)?)
+}
+
+/// Whether `pid` is a Loomfox session host, as far as can be told: None for a Loomfox program
+/// whose arguments can't be read. Only another user's process (as root's `login` is) may keep
+/// its arguments from us: its short name says it is no host.
+fn is_session_host(pid: u32) -> Option<bool> {
+    const HOSTS: [&str; 3] = ["loomfox", "loomfox-app", "Loomfox"];
+    match args_of(pid) {
+        Some(args) => {
+            let program = args.first().and_then(|program| Path::new(program).file_name()).map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            Some(HOSTS.contains(&program.trim_end_matches(".exe")) && args.get(1).map(String::as_str) == Some("session-host"))
+        },
+        None => {
+            let name = sys::name_of(pid)?;
+            if name.is_empty() || name.starts_with("loomfox") || name.starts_with("Loomfox") { None } else { Some(false) }
+        },
+    }
+}
+
+/// Whether a session host is among `pid`'s parents, up to the system's first process. None when
+/// a parent can't be read before then, or can't be told from a host ([`is_session_host`]).
+fn host_among_parents(pid: u32) -> Option<bool> {
+    let mut at = pid;
+    for _ in 0..64 {
+        let parent = sys::parent_of(at)?;
+        if parent <= 1 {
+            return Some(false);
+        }
+        at = parent;
+        if is_session_host(at)? {
+            return Some(true);
+        }
+    }
+    None
+}
+
 /// Whether a process seen before still runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Running {
@@ -603,6 +689,18 @@ mod tests {
         };
         let status = spawn_detached(&mut command).unwrap().wait().unwrap();
         assert!(status.success());
+    }
+
+    /// The kernel names every parent of this test, another user's too (root's `login` under
+    /// Terminal), up to the system's first process, and none of them is a session host: so a
+    /// command run here is told outside every session, not an unknown caller.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_process_outside_loomfox_is_told_outside_every_session() {
+        let chain = lineage(std::process::id());
+        assert!(chain.len() > 1, "{chain:?}");
+        assert!(chain.iter().skip(1).all(|pid| sys::name_of(*pid).is_some_and(|name| !name.is_empty())), "{chain:?}");
+        assert_eq!(under_a_session_host(), Some(false), "{chain:?}");
     }
 }
 

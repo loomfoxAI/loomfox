@@ -1,10 +1,10 @@
 //! `loomfox goal`, `dispatch`, `send`, `ask`, `reply`, `done` and `inbox`: the mailbox
 //! (`loomfox_core::mail`) and the verbs on it (`loomfox_core::orchestrate`).
 //!
-//! Who is sending comes from `LOOMFOX_SESSION`: a dispatch's session file names its run; any
-//! other session, or none, is you.
+//! Who is sending comes from the session host ([`sender`]): a dispatch's session names its run;
+//! another session is an unregistered agent; outside every session, you.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use loomfox_core::dispatch::{self, Merge};
 use loomfox_core::mail::{self, Mailbox};
@@ -16,24 +16,22 @@ use crate::cli::{DispatchCommand, GoalCommand};
 use crate::context::{self, Global, Here};
 use crate::{Out, Result};
 
-/// The run this command is called from, if it is a dispatch in `here`'s company.
-/// Who is running this command. You only outside any agent session (the same test as the
-/// approval commands' [`crate::approval::agent_session`]: no `LOOMFOX_SESSION`, or a shell tab's).
-/// Inside one, its dispatch in this company; failing that, an unregistered agent, which never
-/// speaks as you.
+/// Who is running this command, as the session host tells it ([`crate::approval::agent_session`]):
+/// inside a session, its dispatch in this company, run by the bot the session was started as
+/// (whatever its record in the company folder says), else an unregistered agent; outside every
+/// session, you, whose posts and mail from here are never taken for yours.
 pub fn sender(here: &Here) -> Result<Sender> {
-    if crate::approval::agent_session().is_none() {
-        return Ok(Sender::You);
-    }
-    let Some(file) = std::env::var_os("LOOMFOX_SESSION").filter(|file| !file.is_empty()) else {
+    // Outside every session: you, though nothing it writes is taken for yours.
+    let Some(session) = crate::approval::agent_session() else { return Ok(Sender::You) };
+    if session.agent == "unknown" || session.file.as_os_str().is_empty() {
         return Ok(Sender::Unregistered);
-    };
-    let found = context::root()
-        .ok()
-        .and_then(|root| Loomfox::open(&root).ok())
-        .and_then(|loomfox| dispatch::find_session(&loomfox, Path::new(&file)));
+    }
+    let found = context::root().ok().and_then(|root| Loomfox::open(&root).ok()).and_then(|loomfox| dispatch::find_session(&loomfox, &session.file));
     Ok(match found {
-        Some((company, run)) if company.path == here.company.path => Sender::Run(Box::new(run)),
+        Some((company, mut run)) if company.path == here.company.path => {
+            run.worker = session.fox;
+            Sender::Run(Box::new(run))
+        },
         _ => Sender::Unregistered,
     })
 }
