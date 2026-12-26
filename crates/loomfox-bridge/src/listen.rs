@@ -109,6 +109,10 @@ pub struct Listener {
     shared: Arc<Shared>,
     watcher: Option<std::thread::JoinHandle<()>>,
     asking: Option<std::thread::JoinHandle<()>>,
+    /// `phone-listener.lock`, held while it listens (None for a store in memory). A field of the
+    /// listener, not of what its connections share, so it goes when the listener stops (after
+    /// its addresses are let go), not when the last connection's thread ends.
+    _lock: Option<std::fs::File>,
 }
 
 struct Live {
@@ -117,8 +121,6 @@ struct Live {
 }
 
 struct Shared {
-    /// `phone-listener.lock`, held for the listener's life (None for a store in memory).
-    _lock: Option<std::fs::File>,
     /// What Tailscale said last.
     tailnet: Mutex<Tailnet>,
     key: MacKey,
@@ -176,7 +178,6 @@ impl Listener {
         let phones = config.store.clone();
         let service = Service::new(config.root.clone(), env);
         let shared = Arc::new(Shared {
-            _lock: lock,
             tailnet: Mutex::new(tailnet),
             key,
             name: pairing::computer_name(),
@@ -214,7 +215,7 @@ impl Listener {
             let shared = shared.clone();
             std::thread::spawn(move || ask_tailnet(&shared, &ask))
         });
-        Ok(Self { shared, watcher, asking })
+        Ok(Self { shared, watcher, asking, _lock: lock })
     }
 
     /// The addresses it listens on now.
@@ -307,6 +308,11 @@ impl Listener {
             self.shared.cut(&key);
         }
         reset
+    }
+
+    /// Connections open now, proven or not (one in its handshake or pairing among them).
+    pub fn connections(&self) -> usize {
+        self.shared.connections.load(Ordering::SeqCst)
     }
 
     /// The keys (hex) of the phones connected now.

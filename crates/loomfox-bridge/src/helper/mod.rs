@@ -249,10 +249,11 @@ impl<E: Env + Clone + Send + Sync + 'static> Keeper<E> {
         Ok(listener)
     }
 
-    /// Stops the listener (waiting out a pairing in progress), unless a code is shown.
+    /// Stops the listener, unless a code is shown or a connection is open: a phone pairing has
+    /// used the code before its record is written, and must not be cut off in between.
     fn stop_if_idle(&self) {
         let _changing = self.changing.lock().unwrap_or_else(|poison| poison.into_inner());
-        let idle = self.current().is_some_and(|listener| !listener.code_shown());
+        let idle = self.current().is_some_and(|listener| !listener.code_shown() && listener.connections() == 0);
         if idle {
             let listener = self.listener.lock().unwrap_or_else(|poison| poison.into_inner()).take();
             drop(listener);
