@@ -2848,6 +2848,8 @@ impl Shell {
                     },
                     _ => return None,
                 };
+                // A move from the command line you said wasn't you: maybe a bot's.
+                let line = if event.disowned { t!("task.h_not_you", line = line).into_owned() } else { line };
                 Some((when, Some(event.by.clone()).filter(|by| !by.is_empty()), line))
             })
             .collect();

@@ -115,6 +115,11 @@ impl DecideGuard {
         self.in_flight.contains(&(company.to_path_buf(), n))
     }
 
+    /// Starts the guard again from `now`: something new to answer was just put in front of you.
+    pub fn settle(&mut self, now: u64) {
+        self.last = Some(now);
+    }
+
     /// Whether a press may decide now: the guard after the last decision has run out.
     pub fn ready(&self, now: u64) -> bool {
         self.last.is_none_or(|last| now.saturating_sub(last) >= DECIDE_GUARD_MS)

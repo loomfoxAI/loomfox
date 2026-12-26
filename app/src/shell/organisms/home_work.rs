@@ -354,6 +354,11 @@ pub(in crate::shell) fn event_words(event: &Event, name_of: &dyn Fn(&str) -> Str
     {
         return around("moved_phone", task, &status);
     }
+    if yours && event.detail.as_deref() == Some(loomfox_core::activity::TERMINAL)
+        && let Some(status) = status_word
+    {
+        return around("moved_terminal", task, &status);
+    }
     match event.verb.as_str() {
         verb::CREATED => around("created", task, ""),
         verb::STARTED if yours && fox.is_some() => around("started_by", task, ""),
@@ -1471,6 +1476,10 @@ mod tests {
         assert_eq!(event_words(&event, &name), ("You sent ".into(), Some("ALX-3".into()), " for review".into()), "yours names you, not its bot");
         let event = Event { detail: Some(loomfox_core::activity::PHONE.into()), ..event };
         assert_eq!(event_words(&event, &name), ("You moved ".into(), Some("ALX-3".into()), " to Review from your phone".into()));
+        // From the command line: named you only once the app kept it as yours.
+        let terminal = Event { detail: Some(loomfox_core::activity::TERMINAL.into()), verb: verb::DONE.into(), ..event.clone() };
+        assert_eq!(event_words(&terminal, &name), ("You moved ".into(), Some("ALX-3".into()), " to Done from Terminal".into()));
+        assert_eq!(event_words(&terminal.shown(), &name), (String::new(), Some("ALX-3".into()), " is done".into()), "not confirmed: no one's");
         // Not found yours by `activity::resolve` (`Event::shown` takes its `by`): names no one,
         // not even its bot.
         let forged = event.shown();

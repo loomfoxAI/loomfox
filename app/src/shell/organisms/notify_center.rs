@@ -480,6 +480,12 @@ impl Shell {
                         .unwrap_or(now) as i64;
                     Item { level: Level::Paused, text, place, at, actions, ..base }
                 },
+                // Answered on Needs you only, never from a toast or a banner: those open it.
+                Need::Terminal(event) => {
+                    let at = loomfox_core::time::parse_rfc3339(&event.ts).unwrap_or(now) as i64;
+                    let open = Act::OpenNeed(co.clone(), parts.open.clone(), parts.act.clone());
+                    Item { text: parts.title.clone(), place: vec![parts.line.clone()], at, actions: vec![(t!("notify.open").into(), open)], ..base }
+                },
                 Need::Setup(failed) => Item {
                     level: Level::Failed,
                     who: String::new(),

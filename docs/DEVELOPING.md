@@ -2367,7 +2367,27 @@ notice (`dx self-update` would break the match).
     the whole file in its order, which lines are yours (`activity::resolve`: the first line
     with a kept id and every field the same), and every view shows events as that left them
     (`Event::shown`). One that only says it is yours names no one ("OPN-5 went to review"), on the Mac and
-    on the phone. Nothing decides anything on a line's `by`. Left out: Reconnect (Loomfox can't tell that a connector's
+    on the phone. A move made with the `loomfox` command line as you (no `LOOMFOX_FOX`; every
+    command but `bridge` sets `activity::set_from_terminal`) can't be told from a bot's, since
+    bots run the same command as the same user: `task::log_by` gives its line a fresh move id,
+    the status it left (`from`) and the `terminal` detail, and keeps nothing. It reads as no
+    one's until you answer on Needs you, where each move of the last day is its own item
+    (`activity::pending_terminal`: a move id on one line only, neither kept nor declined, every
+    field printing as itself by the shared `visible::needs_escape` rule, a real status left, an
+    id as Loomfox makes them, and a task whose own record has the line's title and bot):
+    "OPN-5 moved to Done from Terminal. Was this you?". Its row, ⌘↵, Home, the bell, banners
+    and the fox menu only open it (`NeedAction::OpenTerminal`). Yes, it was me and Not me are
+    built in `needs_you::terminal_row` alone and drawn only in the wide window's detail, beside
+    the move in full (task, title and bot from the loaded task record, from → to, time), as
+    plain escaped text, never Markdown; a narrow window can open it but not answer. They take
+    no press until the move has stood selected and unchanged for the decision delay
+    (`DecideGuard::settle`, restarted on selection and whenever a read changes the line). Only
+    that click answers, never a toast, a banner or the phone:
+    `activity::confirm_terminal` checks, at the click, that the line it showed is still in the
+    file exactly so and still waits, then keeps it in `your-moves/` as an in-app move is kept,
+    and it reads "You moved OPN-5 to Done from Terminal". Not me writes it to the
+    `.not-yours.jsonl` beside it: the line stays no one's and the task's history adds "You said
+    this wasn't you". Unanswered, it stops asking after a day (`ASK_FOR_SECS`). Nothing decides anything on a line's `by`. Left out: Reconnect (Loomfox can't tell that a connector's
     sign-in ran out) and the connectors count in Waiting on you. Needs you lists an approval as
     the board does: its kind's chip (Approve, Hire, Budget; a decision has none), what it is
     (a hire: its approval's words without "Hire", "A Translator bot"), who asks, by when, and

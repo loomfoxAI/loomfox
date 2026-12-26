@@ -593,6 +593,9 @@ pub(in crate::shell) enum Need<'a> {
     Setup(SetupFailed),
     /// The account's Loomfox Cloud computer is paused at the cap or for a payment.
     Cloud(loomfox_core::cloud_computer::Alert),
+    /// A status move the `loomfox` command line made as you: was it you? One item each, and only
+    /// for a move whose task's record has the line's title and bot.
+    Terminal(&'a activity::Event),
 }
 
 /// A failed Setup tab: the task it ran for and where the tab is.
@@ -620,6 +623,7 @@ impl Need<'_> {
             Need::Budget(fox) => format!("budget-{}", fox.id),
             Need::Setup(failed) => format!("setup-{}", failed.path.display()),
             Need::Cloud(alert) => alert.key().to_string(),
+            Need::Terminal(event) => format!("terminal-{}", event.mv.as_deref().unwrap_or_default()),
         }
     }
 }
@@ -642,6 +646,7 @@ pub(in crate::shell) fn needs(company: &CompanyView, now: u64) -> Vec<Need<'_>> 
     out.extend(loomfox_core::needs::mail_waiting(&company.home.approvals, &company.home.mail).into_iter().map(Need::Mail));
     out.extend(company.home.conflicts.iter().map(Need::Memory));
     out.extend(company.profiles.iter().filter(|fox| over_budget(fox)).map(Need::Budget));
+    out.extend(company.home.terminal_moves.iter().filter(|event| crate::shell::pages::needs_you::terminal_task(company, event).is_some()).map(Need::Terminal));
     out
 }
 
@@ -1207,6 +1212,13 @@ impl Shell {
                 };
                 (t!("co.setup").into_owned(), None, t!("notify.setup_failed", task = failed.task).into_owned(), line, t!("needs.open_tab").into())
             },
+            Need::Terminal(event) => {
+                // Open only: the move is answered on Needs you's detail, where it is shown in full.
+                let (title, line) = crate::shell::pages::needs_you::TerminalMove::of(company, event)
+                    .map(|shown| crate::shell::pages::needs_you::terminal_words(&shown, now))
+                    .unwrap_or_default();
+                (t!("common.you").into_owned(), None, title, line, t!("needs.open").into())
+            },
             Need::Cloud(alert) => {
                 let (who, title, line) = self.cloud_need_words(*alert);
                 let action = match alert {
@@ -1260,6 +1272,9 @@ impl Shell {
             Need::Setup(failed) => (Page::Home, NeedAction::OpenTab(failed.path.clone(), failed.pane, failed.ix)),
             // Its row opens the computer's page in Settings (see `open_need`).
             Need::Cloud(alert) => (Page::Home, NeedAction::Cloud(*alert)),
+            // Only opens Needs you: Home, toasts and banners can't answer it. Yes and Not me are
+            // built in `needs_you::terminal_row` alone.
+            Need::Terminal(event) => (Page::Inbox, NeedAction::OpenTerminal(event.mv.clone().unwrap_or_default())),
             Need::Budget(fox) if fox.budget.is_some_and(|budget| budget.on_limit == loomfox_core::usage::OnLimit::Ask) => {
                 (Page::Worker(fox.id.clone()), NeedAction::Allow(fox.id.clone()))
             },
@@ -1341,7 +1356,8 @@ impl Shell {
             | NeedAction::Reply(_)
             | NeedAction::Read(_)
             | NeedAction::Settle(_)
-            | NeedAction::OpenTab(..) => self.need_action(act, window, cx),
+            | NeedAction::OpenTab(..)
+            | NeedAction::OpenTerminal(_) => self.need_action(act, window, cx),
             NeedAction::Cloud(_) => self.open_cloud_details(window, cx),
             _ => {
                 if matches!(open, Page::Worker(_)) {
@@ -1457,6 +1473,9 @@ impl Shell {
             },
             NeedAction::MarkDone(run) => self.mark_run_done(&run, cx),
             NeedAction::Cloud(alert) => self.cloud_need_action(alert, cx),
+            NeedAction::OpenTerminal(mv) => self.ny_open_terminal(mv, cx),
+            NeedAction::ConfirmTerminal(event) => self.answer_terminal(&event, true, cx),
+            NeedAction::DeclineTerminal(event) => self.answer_terminal(&event, false, cx),
             NeedAction::ReadFirst(n) => {
                 self.go(Page::Approval(n), cx);
                 self.open_approval_detail(n, cx);
@@ -2290,6 +2309,13 @@ pub(in crate::shell) enum NeedAction {
     ReadFirst(u32),
     /// Raise the Cloud computer's cap, or update the card.
     Cloud(loomfox_core::cloud_computer::Alert),
+    /// Open a move from the command line (by move id) on Needs you, selected. Answers nothing.
+    OpenTerminal(String),
+    /// "Yes, it was me" on a move from the command line, as Needs you's detail showed it: kept as
+    /// yours only while its line still reads exactly so ([`activity::confirm_terminal`]).
+    ConfirmTerminal(activity::Event),
+    /// "Not me": it stays no one's and stops asking.
+    DeclineTerminal(activity::Event),
 }
 
 /// Where a press on approval `n` goes, by what the screens showed (`displayed`) rather than what

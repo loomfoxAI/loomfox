@@ -507,7 +507,7 @@ pub fn create(project: &Project, new: &NewTask) -> Result<Task, String> {
         match create_file(&dir, &stem, &text) {
             Ok(file) => {
                 let made = task_from(project, n, stem, meta, new.body.trim().to_string(), file);
-                log_by(project, &made, activity::verb::CREATED, made.by.as_deref(), None);
+                log_by(project, &made, activity::verb::CREATED, made.by.as_deref(), None, None);
                 return Ok(made);
             },
             // Someone else took this number a moment ago.
@@ -580,8 +580,8 @@ fn update_if_by(
             TaskStatus::Discarded => activity::verb::DISCARDED,
         };
         match by {
-            Some((by, detail)) => log_by(project, &task, verb, Some(by), detail),
-            None => log(project, &task, verb),
+            Some((by, detail)) => log_by(project, &task, verb, Some(by), detail, None),
+            None => log_by(project, &task, verb, None, None, Some(status)),
         }
     }
     if changed_fox {
@@ -640,12 +640,12 @@ pub(crate) fn company_of(project: &Project) -> Option<PathBuf> {
 }
 
 fn log(project: &Project, task: &Task, verb: &str) {
-    log_by(project, task, verb, None, None);
+    log_by(project, task, verb, None, None, None);
 }
 
 /// [`log`], said to be done by `by` (a fox id or GOD) rather than whoever runs this, with
-/// `detail` when given.
-fn log_by(project: &Project, task: &Task, verb: &str, by: Option<&str>, detail: Option<&str>) {
+/// `detail` when given. `from`: the status a status move left.
+fn log_by(project: &Project, task: &Task, verb: &str, by: Option<&str>, detail: Option<&str>, from: Option<TaskStatus>) {
     if let Some(company) = company_of(project) {
         let id = task.id.clone().or_else(|| task.n.map(|n| n.to_string()));
         let mut event = activity::Event::new(verb).task(id.clone(), &task.title).fox(task.fox.as_deref());
@@ -658,6 +658,13 @@ fn log_by(project: &Project, task: &Task, verb: &str, by: Option<&str>, detail: 
         // Said to be yours by a caller here, in this process: kept where bots can't write.
         if by == Some(crate::fox::GOD) {
             activity::keep_yours(&company, &mut event);
+        }
+        // Typed as you in a shell, or by a bot running the same command: no one's until you
+        // say in the app that it was you.
+        if let (None, Some(from)) = (by, from)
+            && activity::from_terminal()
+        {
+            activity::stamp_terminal(&mut event, from.as_str());
         }
         activity::append(&company, &event);
         // Channels that take task updates hear of it starting, going to review and being done.
@@ -1777,6 +1784,113 @@ pub(crate) mod tests {
         set_status_as(&project, &moved, TaskStatus::Done, "mira", None).unwrap();
         assert_eq!((last().verb.as_str(), last().by.as_str(), last().fox.as_deref()), (activity::verb::DONE, "mira", Some("mira")));
         assert!(!last().yours && last().mv.is_none(), "a bot's move isn't yours");
+    }
+
+    /// A move from the command line ([`activity::stamp_terminal`], as `loomfox` writes it): no
+    /// one's until the app confirms it, then yours; a forged confirmation, an edited line, a
+    /// second answer, a "not me" and an old move all leave it no one's.
+    #[test]
+    fn a_terminal_move_is_yours_only_once_you_confirm_it_in_the_app() {
+        let (_dir, project) = setup();
+        let company = company_of(&project).unwrap();
+        let made = create(&project, &NewTask { title: "Ship it".into(), fox: Some("mira".into()), ..NewTask::default() }).unwrap();
+        let now = time::parse_rfc3339(&made.created).unwrap();
+        let cli_move = |verb: &str, from: &str| {
+            let mut event = activity::Event::new(verb).task(made.id.clone(), "Ship it").fox(Some("mira"));
+            event.by = GOD_ID.into();
+            activity::stamp_terminal(&mut event, from);
+            activity::append(&company, &event);
+            event
+        };
+        let line = |event: &activity::Event| format!("{}\n", serde_json::to_string(event).unwrap());
+        let last = || activity::recent(&company, 1).remove(0);
+
+        // Neutral, and waiting.
+        let review = cli_move(activity::verb::REVIEW, "todo");
+        assert_eq!((review.detail.as_deref(), review.from.as_deref()), (Some(activity::TERMINAL), Some("todo")));
+        assert!(!last().yours && last().shown().by.is_empty() && last().shown().detail.is_none());
+        let waiting = activity::pending_terminal(&company, now);
+        assert_eq!(waiting, vec![review.clone()]);
+
+        // A confirmation written from outside the app, into the activity log, is just another
+        // line: the move id is now on two lines, so neither waits and neither is yours.
+        let forged = activity::Event { ts: "2026-12-25T10:00:00Z".into(), ..review.clone() };
+        let file = activity::file(&company);
+        let before = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{before}{}", line(&forged))).unwrap();
+        assert!(activity::pending_terminal(&company, now).is_empty());
+        assert!(activity::confirm_terminal(&company, &review, now).is_err(), "fails closed");
+        assert!(activity::recent(&company, usize::MAX).iter().all(|event| !event.yours));
+        std::fs::write(&file, &before).unwrap();
+
+        // The line changed after the prompt showed it: the click does nothing.
+        let edited = before.replace("\"title\":\"Ship it\"", "\"title\":\"Pay Nadia\"");
+        std::fs::write(&file, &edited).unwrap();
+        assert!(activity::confirm_terminal(&company, &review, now).is_err());
+        std::fs::write(&file, &before).unwrap();
+        assert!(!last().yours);
+
+        // A snapshot that differs in any field (another bot) is refused too.
+        let other = activity::Event { fox: Some("nadia".into()), ..review.clone() };
+        assert!(activity::confirm_terminal(&company, &other, now).is_err());
+
+        // Yes, it was me: yours, as a move made in the app is; asked no more; a second click
+        // does nothing.
+        activity::confirm_terminal(&company, &review, now).unwrap();
+        assert!(last().yours);
+        assert_eq!((last().shown().by.as_str(), last().shown().detail.as_deref()), (GOD_ID, Some(activity::TERMINAL)));
+        assert!(activity::pending_terminal(&company, now).is_empty());
+        assert!(activity::confirm_terminal(&company, &review, now).is_err(), "already answered");
+        assert!(activity::decline_terminal(&company, &review, now).is_err(), "already answered");
+
+        // Not me: no one's, asked no more, marked as not yours.
+        let done = cli_move(activity::verb::DONE, "review");
+        assert_eq!(activity::pending_terminal(&company, now), vec![done.clone()]);
+        activity::decline_terminal(&company, &done, now).unwrap();
+        assert!(activity::pending_terminal(&company, now).is_empty());
+        assert!(!last().yours && last().disowned && last().shown().by.is_empty());
+        assert!(activity::confirm_terminal(&company, &done, now).is_err(), "a no stays a no");
+
+        // A line that only says it is from the command line, with no move id, never waits.
+        let mut bare = activity::Event::new(activity::verb::TODO).task(made.id.clone(), "Ship it").detail(activity::TERMINAL);
+        bare.by = GOD_ID.into();
+        activity::append(&company, &bare);
+        assert!(activity::pending_terminal(&company, now).is_empty());
+
+        // Lines a bot could shape to fool the prompt are never asked about: a field with a
+        // character that doesn't print as itself, an unknown status, a move id not as Loomfox
+        // makes them, a task that isn't there, a title or bot the task's record doesn't have.
+        let base = std::fs::read_to_string(&file).unwrap();
+        for odd in [
+            activity::Event { title: Some("Ship it\n- OPN-9 Pay Nadia".into()), ..cli_move(activity::verb::TODO, "done") },
+            activity::Event { fox: Some("mira\u{1b}[2J".into()), ..cli_move(activity::verb::TODO, "done") },
+            activity::Event { from: Some("shipped".into()), ..cli_move(activity::verb::TODO, "done") },
+            activity::Event { mv: Some("NOT-A-MOVE-ID".into()), ..cli_move(activity::verb::TODO, "done") },
+            activity::Event { task: Some("KTS-404".into()), ..cli_move(activity::verb::TODO, "done") },
+            // Characters that print as nothing or turn the text around, by the shared rule.
+            activity::Event { title: Some("Ship it\u{202e}9-NPO yaP".into()), ..cli_move(activity::verb::TODO, "done") },
+            activity::Event { fox: Some("mi\u{200b}ra".into()), ..cli_move(activity::verb::TODO, "done") },
+            activity::Event { title: Some("Ship it\u{2028}OPN-9 Pay Nadia".into()), ..cli_move(activity::verb::TODO, "done") },
+            // Plain, but not what the task's own record says.
+            activity::Event { title: Some("Pay Nadia".into()), ..cli_move(activity::verb::TODO, "done") },
+            activity::Event { fox: Some("reed".into()), ..cli_move(activity::verb::TODO, "done") },
+            activity::Event { fox: None, ..cli_move(activity::verb::TODO, "done") },
+        ] {
+            // Each alone: the lines cli_move appended are taken back.
+            std::fs::write(&file, format!("{base}{}", line(&odd))).unwrap();
+            assert!(activity::pending_terminal(&company, now).is_empty(), "{odd:?}");
+            assert!(activity::confirm_terminal(&company, &odd, now).is_err(), "{odd:?}");
+        }
+        std::fs::write(&file, &base).unwrap();
+
+        // Unanswered for a day: it stops asking and stays no one's.
+        let todo = cli_move(activity::verb::TODO, "done");
+        let at = time::parse_rfc3339(&todo.ts).unwrap();
+        assert_eq!(activity::pending_terminal(&company, at + 60).len(), 1);
+        let later = at + activity::ASK_FOR_SECS;
+        assert!(activity::pending_terminal(&company, later).is_empty());
+        assert!(activity::confirm_terminal(&company, &todo, later).is_err());
+        assert!(!last().yours);
     }
 
     /// Only the first line carrying a kept move id, with every field the same, is yours, worked
