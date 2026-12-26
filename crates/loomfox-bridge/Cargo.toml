@@ -27,6 +27,13 @@ if-addrs = "0.16"
 curve25519-dalek = "5"
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# SetThreadExecutionState: the phone helper keeps the computer awake while a bot works.
+windows-sys = { version = "0.61", features = ["Win32_System_Power"] }
+
 [dev-dependencies]
 loomfox-testenv.workspace = true
 # Vouches, before any test runs, for what the test process writes as you or Loomfox, as the app does.

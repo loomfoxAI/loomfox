@@ -12,12 +12,16 @@ pub struct PairCode {
     /// "MacBook Pro"; "your computer" when the code names none.
     pub name: String,
     pub addrs: Vec<SocketAddr>,
+    /// MagicDNS routes, `name:port` (`studio.tail1234.ts.net:7468`), tried after `addrs`. Since
+    /// revision 6 (`&dns=`); empty in a code from an older computer. A name that isn't a plain
+    /// host name is left out.
+    pub hosts: Vec<String>,
 }
 
 impl std::fmt::Debug for PairCode {
     // The token pairs a phone: never in logs.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PairCode").field("mac_key", &hex(&self.mac_key)).field("name", &self.name).field("addrs", &self.addrs).finish_non_exhaustive()
+        f.debug_struct("PairCode").field("mac_key", &hex(&self.mac_key)).field("name", &self.name).field("addrs", &self.addrs).field("hosts", &self.hosts).finish_non_exhaustive()
     }
 }
 
@@ -48,8 +52,22 @@ impl PairCode {
         }
         let name: String = get("name").and_then(unpercent).unwrap_or_default().chars().filter(|c| !c.is_control()).take(64).collect();
         let name = if name.trim().is_empty() { "your computer".to_string() } else { name.trim().to_string() };
-        Ok(Self { mac_key, token: token.to_string(), name, addrs })
+        let hosts = get("dns").and_then(unpercent).map(|dns| dns.split(',').filter_map(host_route).collect()).unwrap_or_default();
+        Ok(Self { mac_key, token: token.to_string(), name, addrs, hosts })
     }
+}
+
+/// `name:port` as a route to try: a host name (letters, digits and hyphens in dot-separated
+/// labels, at least two) and a port. Anything else (an address, a path, a user) is None.
+pub fn host_route(text: &str) -> Option<String> {
+    let (name, port) = text.trim().rsplit_once(':')?;
+    let port: u16 = port.parse().ok().filter(|port| *port != 0)?;
+    let name = name.to_ascii_lowercase();
+    let labels: Vec<&str> = name.split('.').collect();
+    let good = |label: &&str| !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-') && label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    // A name made of digits alone would be an address.
+    let named = labels.iter().any(|label| label.bytes().any(|b| b.is_ascii_lowercase()));
+    (name.len() <= 253 && labels.len() >= 2 && labels.iter().all(good) && named).then(|| format!("{name}:{port}"))
 }
 
 /// `bytes` as lowercase hex.
@@ -99,6 +117,18 @@ mod tests {
         assert_eq!(unnamed.name, "your computer");
         assert_eq!(code.addrs, vec!["192.168.1.20:7468".parse().unwrap(), "[fd7a:115c:a1e0::1]:7468".parse().unwrap()]);
         assert!(!format!("{code:?}").contains("abc-_9"), "the token stays out of logs");
+    }
+
+    #[test]
+    fn reads_magicdns_routes_and_codes_without_them() {
+        let key = "01".repeat(32);
+        let with = PairCode::parse(&format!("loomfox://pair?v=1&key={key}&token=a&at=192.168.1.20%3A7468&dns=Studio.tail1234.ts.net%3A7468%2Cbad%20name%3A1%2C1.2.3.4%3A5%2Cx.y%3A0")).unwrap();
+        assert_eq!(with.addrs, vec!["192.168.1.20:7468".parse().unwrap()]);
+        assert_eq!(with.hosts, vec!["studio.tail1234.ts.net:7468".to_string()]);
+        let without = PairCode::parse(&format!("loomfox://pair?v=1&key={key}&token=a&at=192.168.1.20%3A7468")).unwrap();
+        assert!(without.hosts.is_empty());
+        // The `at` list alone is what a phone from before reads: `dns` doesn't change it.
+        assert_eq!(with.addrs, without.addrs);
     }
 
     #[test]

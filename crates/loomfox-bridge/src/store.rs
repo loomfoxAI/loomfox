@@ -369,6 +369,11 @@ impl Store {
         Self::make(Box::new(vault), None)
     }
 
+    /// The bridge's folder, or None for a store kept wholly in memory.
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
     fn make(vault: Box<dyn Vault>, dir: Option<PathBuf>) -> Arc<Self> {
         Arc::new(Self { vault, dir, changing: Mutex::new(()), seen_here: Mutex::default(), generation: std::sync::atomic::AtomicU64::new(0) })
     }

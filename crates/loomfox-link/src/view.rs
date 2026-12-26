@@ -19,13 +19,20 @@ use serde::{Deserialize, Serialize};
 /// - 4: [`ProposedTask::brief`], and `make_tasks` / `start_task` carry what the phone showed
 ///   ([`ShownTask`]: title, brief, bot and project), which the computer checks before it acts.
 /// - 5: [`PostView::yours`].
-pub const REVISION: u32 = 5;
+/// - 6: the pairing code may name MagicDNS routes (`dns=`, [`crate::code::PairCode::hosts`]),
+///   and [`About::routes`] says where the computer can be reached now.
+pub const REVISION: u32 = 6;
 
 /// The computer: its name ("MacBook Pro") and the revision it speaks. Since 2.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct About {
     pub computer: String,
     pub revision: u32,
+    /// Where it can be reached now: addresses (`192.168.1.20:7468`) and MagicDNS names
+    /// (`studio.tail1234.ts.net:7468`), as a code shown now would name them. A phone keeps them
+    /// beside the ones it paired with. Since 6; empty from an older computer.
+    #[serde(default)]
+    pub routes: Vec<String>,
 }
 
 /// A company, by the key requests name it with.

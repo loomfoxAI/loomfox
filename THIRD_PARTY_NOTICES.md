@@ -57,6 +57,20 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## T3 Code
+
+The phone helper's service and its Tailscale check follow T3 Code
+(https://github.com/pingdotgg/t3code, MIT): `t3 service install` and
+`packages/tailscale/src/tailscale.ts`. No code was copied. What we follow: reading the user's own
+`tailscale status --json` with a time limit (`BackendState`, `Self.TailscaleIPs`, `Self.DNSName`
+with its last dot dropped), never bundling Tailscale or changing its settings, and keeping
+stderr out of what is kept, since it can hold an auth key.
+
+| Loomfox | Follows T3 Code's |
+|---|---|
+| `crates/loomfox-bridge/src/tailscale.rs` | `packages/tailscale/src/tailscale.ts` |
+| `crates/loomfox-bridge/src/helper/unit.rs` | `t3 service install` |
+
 ## Paperclip
 
 Companies mode follows ideas from Paperclip (https://github.com/paperclipai/paperclip), read at

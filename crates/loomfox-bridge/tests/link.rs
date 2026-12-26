@@ -68,7 +68,7 @@ fn fixture_with(pause: Option<Pause>) -> Fixture {
 }
 
 fn config(root: PathBuf, store: Arc<store::Store>, pause: Option<Pause>) -> Config {
-    Config { root, store, addrs: vec!["127.0.0.1".parse().unwrap()], port: 0, follow_network: false, pause }
+    Config { root, store, addrs: vec!["127.0.0.1".parse().unwrap()], port: 0, follow_network: false, tailnet: None, pause }
 }
 
 fn command(co: &Path, target: &str) -> approval::Approval {

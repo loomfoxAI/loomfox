@@ -48,7 +48,7 @@ fn fixture() -> Fixture {
     std::fs::write(fox.join("fox.toml"), "name = \"Mira\"\nreports_to = \"GOD\"\n").unwrap();
     std::fs::write(co.join("company.toml"), "name = \"Kitsune Studio\"\n").unwrap();
     let store = store::Store::new(tmp.path().join("state/bridge"));
-    let config = Config { root, store: store.clone(), addrs: vec!["127.0.0.1".parse().unwrap()], port: 0, follow_network: false, pause: None };
+    let config = Config { root, store: store.clone(), addrs: vec!["127.0.0.1".parse().unwrap()], port: 0, follow_network: false, tailnet: None, pause: None };
     let listener = Listener::start(config, NoEnv).unwrap();
     Fixture { _tmp: tmp, listener, store }
 }

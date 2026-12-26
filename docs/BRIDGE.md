@@ -3,14 +3,15 @@
 The Loomfox phone app is a remote control for Loomfox on your computer (macOS, Windows or
 Linux; "the Mac" below). Bots, files, memory and connectors stay there. The phone connects straight to the Mac, over the same Wi-Fi or over
 Tailscale. There is no relay and no Loomfox server in between. This page covers the protocol
-(version 1, revision 4) and the threat model.
+(version 1, revision 6) and the threat model.
 
 Code: `crates/loomfox-bridge` (`pairing`, `store`, `listen`, `Service`), `crates/loomfox-link`
 (the wire format both ends share, the pairing code and the phone's client),
 the phone-facing actions in `crates/loomfox-host/src/actions.rs` (`Caller::Phone`), and
-Settings › Phones in `app/src/shell/pages/phones.rs`. Only the app listens for phones, and only
-while it runs. No command starts a listener. A listener that runs without the app could come
-later as a separate signed helper.
+Settings › Phones in `app/src/shell/pages/phones.rs`. The app listens for phones while it runs.
+The phone helper (`crates/loomfox-bridge/src/helper`, see [The phone helper](#the-phone-helper))
+listens instead while the app is closed, if you turned it on. It is the app's own signed program,
+started by a service the app installs. `loomfox bridge` never listens.
 
 ## What a phone can do
 
@@ -76,11 +77,17 @@ only calls the same functions the desktop calls.
 
 ## Pairing
 
-1. In Settings › Phones you press Show code. The app starts the listener, if it isn't already
-   running, and makes a 32-byte random token. The token lives only in the app's memory, lasts
-   10 minutes and works once.
-2. The QR code is `loomfox://pair?v=1&key=<Mac public key, hex>&token=<base64url>&name=<computer name>&at=<addr:port,…>`.
+1. In Settings › Phones you press Show code. The process that listens (the app, or the phone
+   helper when it runs) starts the listener, if it isn't already running, and makes a 32-byte
+   random token. The token lives only in that process's memory, lasts 10 minutes and works once.
+   A code the helper shows lasts while the app's connection that asked for it stays open: when
+   the app quits or puts the code away, the helper cancels it.
+2. The QR code is `loomfox://pair?v=1&key=<Mac public key, hex>&token=<base64url>&name=<computer name>&at=<addr:port,…>[&dns=<name:port,…>]`.
    The name lets the phone say which computer it is pairing with, even before it can reach it.
+   `at` lists every address bound: the LAN addresses, and the tailnet addresses only while
+   `tailscale status --json` says Running and names them as this computer's. `dns` (since
+   revision 6) is the MagicDNS name at the same port, under the same rule. A phone from before
+   reads `at` alone.
 3. The phone makes its own static key pair and connects. Its first handshake message carries
    its name and the token, encrypted to the Mac key it read from the QR code.
 4. The Mac pairs the phone only when the phone's first request arrives after the handshake.
@@ -90,7 +97,8 @@ only calls the same functions the desktop calls.
    token again (in constant time), burns it and stores the phone. That way two phones can't
    both use one code, and no phone is paired after the listener stops.
 
-Only the app makes codes, and only the app listens. No command shows or accepts a code.
+Only the app makes codes: itself, or by asking the phone helper over its socket. No command
+shows or accepts a code.
 
 What makes a code stop working:
 
@@ -145,6 +153,11 @@ inside it by revision, `loomfox_link::view::REVISION`:
   too (`start_work`, `make_tasks`, `start_task`). A phone still sends the raw `title` and `body`
   it was given in `start_work`, so the computer's comparison works. Android: the same.
 
+- Revision 6: **Routes.** A pairing code may carry `dns` (MagicDNS names, `name:port`), which a
+  phone tries after the addresses; one without it pairs as before. `About::routes` lists where the
+  computer can be reached now (the same rule as a code shown now), so a phone paired earlier, or
+  before Tailscale came up, learns new routes without pairing again. Routes come only from a
+  computer whose key the phone pinned, and they decide only where to connect, never who answers.
 - Revision 4: **Make and Start act only on what the phone showed.** `ProposedTask::brief`
   carries each proposed task's brief, drawn under its title through `visible::shown`.
   `make_tasks` sends `shown`, the card's tasks as the phone was given them (`title`, `brief`,
@@ -216,13 +229,18 @@ Unread counts are the phone's own: it keeps when you last read each channel and 
 
 ## The listener
 
-- **Off by default.** The app starts it at launch only when a phone is paired, or when you
-  show a code. It stops when the last phone is signed out and no code is shown, and when the
-  app quits. Phone pairing is offered on macOS, Windows and Linux.
+- **Off by default.** The app (or the phone helper) starts it only when a phone is paired, or
+  when you show a code. It stops when the last phone is signed out and no code is shown, and when
+  the app quits (the helper: when it is turned off or removed). Phone pairing is offered on
+  macOS, Windows and Linux.
+- **One listener per state folder.** It holds `phone-listener.lock` in Loomfox's state folder
+  for as long as it runs, so the app and the helper never both listen: whoever starts first
+  listens, and the other is told "Another Loomfox is already listening for your phones."
 - **Where it binds.** Private LAN IPv4 addresses (10/8, 172.16/12, 192.168/16) and Tailscale
   addresses: `fd7a:115c:a1e0::/48`, and 100.64/10 only on Tailscale's own interface (`utun*`,
   `tailscale*`), since that range is also used by carriers' shared NAT. It never binds a public
-  address, loopback or `0.0.0.0`. If another Loomfox is already listening, the bind fails.
+  address, loopback or `0.0.0.0` (refused outright). Addresses come from this computer's
+  interfaces, never from what Tailscale's answer says.
   Every 5 seconds the listener looks at the Mac's addresses again: it binds new ones (Wi-Fi
   joined after launch, a new address, Tailscale coming up) and drops ones that are gone. A
   code always names the addresses bound when it was shown.
@@ -246,6 +264,46 @@ Unread counts are the phone's own: it keeps when you last read each channel and 
 - **Sign out.** Sign out removes the phone's key and shuts its open connections at once.
   Remove all phones does the same for every phone and deletes the key, so the Mac gets a new
   one, the way a changed host key works in SSH.
+
+## The phone helper
+
+So a phone reaches this computer after the app quits, the app can install a helper: its own
+program, started as `loomfox-app phone-helper`, inside the signed app, so the release's signature
+covers it and the firewall sees the app it already knows. It runs the same listener, so a phone
+gets the same handshake, the same request list, the same limits and backoff, and every action is
+`Caller::Phone`.
+
+| System | Service | Off |
+|---|---|---|
+| macOS | LaunchAgent `~/Library/LaunchAgents/si.loomfox.phone-helper.plist` (`RunAtLoad`, `KeepAlive` unless it exits cleanly, `AbandonProcessGroup`), `launchctl bootstrap gui/<uid>` | `launchctl disable` (lasts through sign-in) and `bootout` |
+| Windows | Task Scheduler task `si.loomfox.phone-helper` at your sign-in (`schtasks /Create /XML`), restarted when it fails, no time limit, no battery rules | `schtasks /Change /DISABLE` and `/End` |
+| Linux | systemd user unit `~/.config/systemd/user/si-loomfox-phone-helper.service` (`Restart=always`, `KillMode=process`), `systemctl --user enable --now` | `disable --now`. Without lingering it runs only while you are signed in |
+
+A debug build names its service after its state folder (`si.loomfox.phone-helper.dev-<hash>`), so
+a build being worked on never replaces the installed app's.
+
+- **You never type a command.** The app installs, repairs, turns off and removes the service.
+  Install counts as done only when the helper answers on its socket as the app's own build; when
+  it doesn't, the service and the record are removed and the app listens itself, as before.
+- **The app talks to it** over `phone-helper.sock` in the state folder, as host.sock is kept: a
+  folder only you can open, and each peer's user checked. It asks how the helper stands, shows
+  and cancels a code, signs a phone out and removes all phones. After Remove all phones the
+  helper drops its listener, so the next code carries the new key.
+- **Its record** is `phone-helper.json` in the state folder: a plain file of yours alone (0600).
+  One others could have written reads as none, so the app listens itself.
+- **One at a time.** `phone-helper.lock` keeps a second helper for the same state folder from
+  starting; it exits cleanly and isn't started again.
+- **It refuses to run** inside a bot's agent session (`LOOMFOX_SESSION`), and does nothing unless
+  the record says it is installed and on.
+- **Sleep.** While a bot is working (a session the host runs whose hooks last said `working`) it
+  keeps the computer from idle sleep: an IOPMAssertion (`PreventUserIdleSystemSleep`, like
+  `caffeinate -i`) on macOS, `SetThreadExecutionState` on Windows, `systemd-inhibit --what=idle`
+  on Linux where it is there. It lets go when no bot is working. The screen still sleeps.
+- **Tailscale.** It runs the `tailscale` command you installed (`status --json`, within 5
+  seconds) every half minute and changes nothing. Loomfox never bundles Tailscale and never uses
+  `tailscale serve`: Noise is already end to end.
+- **Several computers.** Each computer has its own helper, and a phone pairs with each one. There
+  is no link between computers.
 
 ## What's kept on the Mac
 
@@ -317,7 +375,10 @@ it keeps to these rules:
 
 - `host.sock`, which carries raw terminal input, is never reachable from the network, directly
   or through the bridge. No phone request carries bytes into a terminal.
-- No command starts a listener or makes a pairing code. Only the app listens.
+- No command starts a listener or makes a pairing code. The app listens, or the phone helper
+  it installed, which refuses to start inside a bot's agent session.
+- **The helper's socket is yours, as host.sock is.** A program running as you can ask it for a
+  code, as it can already add a phone to `authorized_phones`: the same limit, no wider.
 - The key files are yours alone, and pairing turns off when they aren't.
 - **Remove all phones rotates the key.** It deletes `mac_key` and `authorized_phones`, and the
   next pairing makes a new key. Every phone, a planted one included, then sees a key that
@@ -360,7 +421,8 @@ Smaller limits, also left as they are:
 Not covered in v1:
 
 - macOS asks whether Loomfox may accept incoming connections the first time it listens. That
-  prompt comes from the firewall, not from Loomfox.
+  prompt comes from the firewall, not from Loomfox. The helper is the same program, so it asks
+  once for both.
 - Push alerts. The hook for them is `listen` plus `Service::needs`. Alerts will carry only a
   short line ("Mira needs you").
 - Rotating the Mac's key while keeping the phones. Remove all phones gives the Mac a new key, and

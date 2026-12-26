@@ -34,6 +34,12 @@ mod transport;
 pub mod private_files {
     pub use crate::transport::{only_this_user, open_plain, open_private, own_folder, prepare_dir, replace, sync_dir};
 }
+
+/// A socket for this user alone, as host.sock is: in a folder only the user can open, with
+/// each peer's user checked. The phone helper's control socket uses it too.
+pub mod local_socket {
+    pub use crate::transport::{Listener, Stream, connect, detach, listen, same_user, try_lock};
+}
 pub mod upgrade;
 pub mod wake;
 

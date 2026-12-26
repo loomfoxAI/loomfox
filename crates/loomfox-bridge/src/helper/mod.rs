@@ -1,0 +1,540 @@
+//! The phone helper: the phone listener ([`crate::listen`]) without the app's window, so a phone
+//! reaches this computer after the app quits. It runs as a service of yours ([`unit`]), started
+//! at sign-in, and is the app's own program started as `loomfox-app phone-helper`, so the
+//! release's signature covers it and the system's firewall sees the same app.
+//!
+//! - **One listener.** Whoever starts first holds the state folder's `phone-listener.lock`:
+//!   the helper waits while the app listens, and the app talks to the helper ([`control`]) while
+//!   the helper does. With no helper on, the app listens as before.
+//! - **Nothing new for a phone.** The helper serves the same [`crate::Service`] through the same
+//!   listener: the same Noise IK handshake, the same requests, the same limits and backoff, and
+//!   every action as [`loomfox_host::actions::Caller::Phone`].
+//! - **The port opens only when needed**, as with the app: while a phone is paired or a code is
+//!   shown.
+//! - **Its record** (`phone-helper.json`: installed, on or off) is in Loomfox's private state
+//!   folder, a file of yours alone, never in a folder a bot writes to.
+//! - **Sleep.** While a bot is working it keeps the computer from idle sleep ([`awake`]).
+
+pub mod awake;
+pub mod control;
+pub mod unit;
+
+use std::io::Read;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use loomfox_host::actions::Env;
+use loomfox_host::local_socket;
+use serde::{Deserialize, Serialize};
+
+use crate::listen::{self, Listener};
+use crate::store::{self, Store};
+use crate::tailscale::{self, Tailnet};
+
+use self::awake::Inhibit;
+use self::control::{Ask, Status};
+
+/// What [`serve`] says when another helper runs for this state folder.
+pub const ANOTHER_HELPER: &str = "Another phone helper is running.";
+
+/// The most app connections served at once.
+const MAX_CLIENTS: usize = 8;
+
+/// How often the helper looks at whether a phone is paired (it reads the key files).
+const PHONES_EVERY: Duration = Duration::from_secs(3);
+/// How often it asks Tailscale how it stands.
+const TAILNET_EVERY: Duration = Duration::from_secs(30);
+/// How often it looks at whether a bot is working.
+const WORKING_EVERY: Duration = Duration::from_secs(15);
+
+/// The helper's files, in Loomfox's private state folder (beside `bridge/`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Paths {
+    pub state: PathBuf,
+    /// The app talks to it here.
+    pub socket: PathBuf,
+    /// Held by the one helper that runs.
+    pub lock: PathBuf,
+    /// Installed, and on or off.
+    pub record: PathBuf,
+}
+
+impl Paths {
+    pub fn new(state: &Path) -> Self {
+        Self { state: state.to_path_buf(), socket: state.join("phone-helper.sock"), lock: state.join("phone-helper.lock"), record: state.join("phone-helper.json") }
+    }
+
+    /// For the state folder the bridge uses ([`store::dir`]'s parent).
+    pub fn system() -> Option<Self> {
+        Some(Self::new(store::dir()?.parent()?))
+    }
+
+    pub fn client(&self) -> control::Client {
+        control::Client::new(&self.socket)
+    }
+}
+
+/// What Loomfox installed: the helper is set up as a service, on or off.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Record {
+    /// Started at sign-in and running (true), or turned off in Settings.
+    pub on: bool,
+    /// The program the service starts.
+    pub program: String,
+    /// When it was installed (RFC 3339).
+    pub installed: String,
+}
+
+/// The record, if there is one Loomfox can trust: a plain file of yours alone. A record others
+/// could have written reads as none, so the app listens itself.
+pub fn record(paths: &Paths) -> Option<Record> {
+    let file = loomfox_host::private_files::open_private(&paths.record).ok()?;
+    let mut text = String::new();
+    file.take(64 * 1024).read_to_string(&mut text).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Writes the record, yours alone, all at once.
+pub fn write_record(paths: &Paths, record: &Record) -> Result<(), String> {
+    loomfox_host::private_files::prepare_dir(&paths.state).map_err(|error| format!("{}: {error}", paths.state.display()))?;
+    let scratch = paths.state.join(".phone-helper.json.tmp");
+    let _ = std::fs::remove_file(&scratch);
+    let mut file = loomfox_host::private_files::open_plain(&scratch, std::fs::OpenOptions::new().write(true).create_new(true)).map_err(|error| format!("{}: {error}", scratch.display()))?;
+    let json = serde_json::to_vec_pretty(record).map_err(|error| error.to_string())?;
+    std::io::Write::write_all(&mut file, &json).and_then(|()| file.sync_all()).map_err(|error| format!("{}: {error}", scratch.display()))?;
+    drop(file);
+    loomfox_host::private_files::replace(&scratch, &paths.record).map_err(|error| format!("{}: {error}", paths.record.display()))?;
+    let _ = loomfox_host::private_files::sync_dir(&paths.state);
+    Ok(())
+}
+
+pub fn remove_record(paths: &Paths) -> Result<(), String> {
+    match std::fs::remove_file(&paths.record) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("{}: {error}", paths.record.display())),
+    }
+}
+
+/// Whether the app should talk to a helper instead of listening itself: one is installed and on.
+pub fn in_use(paths: &Paths) -> bool {
+    record(paths).is_some_and(|record| record.on)
+}
+
+/// Installs the helper (or repairs it) and turns it on, then waits up to `wait` for it to
+/// answer as this build. Only that answer counts as success, never a command's exit code. On
+/// failure nothing is left: the record and the service are removed, so the app listens itself.
+pub fn install(unit: &unit::Unit, runner: &dyn unit::Runner, paths: &Paths, wait: Duration) -> Result<Status, String> {
+    let record = Record { on: true, program: unit.program.to_string_lossy().into_owned(), installed: loomfox_core::time::rfc3339(std::time::SystemTime::now()) };
+    let done = write_record(paths, &record).and_then(|()| unit.install(runner)).and_then(|()| wait_ready(paths, wait));
+    if done.is_err() {
+        let _ = unit.uninstall(runner);
+        let _ = remove_record(paths);
+    }
+    done
+}
+
+/// Turns an installed helper on (waiting for it to answer) or off.
+pub fn set_on(unit: &unit::Unit, runner: &dyn unit::Runner, paths: &Paths, on: bool, wait: Duration) -> Result<Option<Status>, String> {
+    let mut record = record(paths).ok_or("The phone helper isn't installed.")?;
+    if !on {
+        // The record first: the app listens itself from now on, whatever the service does.
+        record.on = false;
+        write_record(paths, &record)?;
+        unit.set_on(runner, false)?;
+        return Ok(None);
+    }
+    unit.set_on(runner, true)?;
+    record.on = true;
+    write_record(paths, &record)?;
+    wait_ready(paths, wait).map(Some)
+}
+
+/// Stops the helper and removes its service and record.
+pub fn uninstall(unit: &unit::Unit, runner: &dyn unit::Runner, paths: &Paths) -> Result<(), String> {
+    unit.uninstall(runner)?;
+    remove_record(paths)
+}
+
+/// Waits up to `wait` for the helper to answer as this build ([`loomfox_host::BUILD`]).
+pub fn wait_ready(paths: &Paths, wait: Duration) -> Result<Status, String> {
+    let deadline = Instant::now() + wait;
+    let client = paths.client();
+    loop {
+        let last = match client.status() {
+            Ok(status) if status.build == loomfox_host::BUILD => return Ok(status),
+            Ok(status) => format!("The phone helper runs another build ({}).", status.build),
+            Err(error) => error,
+        };
+        if Instant::now() >= deadline {
+            return Err(last);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// What [`serve`] needs.
+pub struct Options {
+    /// The folder of globes.
+    pub root: PathBuf,
+    pub store: Arc<Store>,
+    pub paths: Paths,
+    /// The addresses to listen on ([`listen::addresses`]).
+    pub addrs: Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync>,
+    pub port: u16,
+    pub follow_network: bool,
+    /// Asks Tailscale how it stands ([`tailscale::status`]); None: never asked.
+    pub tailnet: Option<listen::AskTailnet>,
+    /// Whether a bot is working now.
+    pub working: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub awake: Box<dyn Inhibit>,
+    /// How often it looks at what to do; tests make it short.
+    pub tick: Duration,
+}
+
+/// The listener, kept while it is needed.
+struct Keeper<E> {
+    root: PathBuf,
+    store: Arc<Store>,
+    addrs: Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync>,
+    port: u16,
+    follow_network: bool,
+    env: E,
+    listener: Mutex<Option<Arc<Listener>>>,
+    /// Starts, stops and resets, one at a time.
+    changing: Mutex<()>,
+    error: Mutex<Option<String>>,
+    tailnet: Mutex<Option<Tailnet>>,
+    /// Counts codes shown: a code is cancelled when its app connection closes, unless another
+    /// was shown (or it was cancelled) since.
+    code: AtomicU64,
+    awake: AtomicBool,
+}
+
+impl<E: Env + Clone + Send + Sync + 'static> Keeper<E> {
+    fn current(&self) -> Option<Arc<Listener>> {
+        self.listener.lock().unwrap_or_else(|poison| poison.into_inner()).clone()
+    }
+
+    /// The listener, started if it isn't running.
+    fn start(&self) -> Result<Arc<Listener>, String> {
+        let _changing = self.changing.lock().unwrap_or_else(|poison| poison.into_inner());
+        self.start_locked()
+    }
+
+    /// Starts the listener if needed and shows a new code, with nothing stopping it in between.
+    fn show_code(&self) -> Result<(Arc<Listener>, String, Instant), String> {
+        let _changing = self.changing.lock().unwrap_or_else(|poison| poison.into_inner());
+        let listener = self.start_locked()?;
+        let (uri, expires) = listener.show_code()?;
+        Ok((listener, uri, expires))
+    }
+
+    fn start_locked(&self) -> Result<Arc<Listener>, String> {
+        if let Some(listener) = self.current() {
+            return Ok(listener);
+        }
+        let config = listen::Config { root: self.root.clone(), store: self.store.clone(), addrs: (self.addrs)(), port: self.port, follow_network: self.follow_network, tailnet: None, pause: None };
+        let started = Listener::start(config, self.env.clone());
+        *self.error.lock().unwrap_or_else(|poison| poison.into_inner()) = started.as_ref().err().cloned();
+        let listener = Arc::new(started?);
+        if let Some(tailnet) = self.tailnet.lock().unwrap_or_else(|poison| poison.into_inner()).clone() {
+            listener.set_tailnet(tailnet);
+        }
+        *self.listener.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(listener.clone());
+        Ok(listener)
+    }
+
+    /// Stops the listener (waiting out a pairing in progress), unless a code is shown.
+    fn stop_if_idle(&self) {
+        let _changing = self.changing.lock().unwrap_or_else(|poison| poison.into_inner());
+        let idle = self.current().is_some_and(|listener| !listener.code_shown());
+        if idle {
+            let listener = self.listener.lock().unwrap_or_else(|poison| poison.into_inner()).take();
+            drop(listener);
+        }
+    }
+
+    /// Starts the listener while a phone is paired or a code is shown, stops it otherwise.
+    fn keep(&self) {
+        let code = self.current().is_some_and(|listener| listener.code_shown());
+        match self.store.list() {
+            Ok(phones) if !phones.is_empty() || code => {
+                if self.current().is_none() {
+                    let _ = self.start();
+                }
+            },
+            Ok(_) => {
+                *self.error.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+                self.stop_if_idle();
+            },
+            Err(error) => {
+                *self.error.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(error);
+                if !code {
+                    self.stop_if_idle();
+                }
+            },
+        }
+    }
+
+    fn set_tailnet(&self, tailnet: Tailnet) {
+        if let Some(listener) = self.current() {
+            listener.set_tailnet(tailnet.clone());
+        }
+        *self.tailnet.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(tailnet);
+    }
+
+    fn status(&self) -> Status {
+        let listener = self.current();
+        let (routes, bound, connected, code) = match &listener {
+            Some(listener) => {
+                let (addrs, hosts) = listener.routes();
+                let routes = addrs.iter().map(ToString::to_string).chain(hosts).collect();
+                (routes, listener.bound().iter().map(ToString::to_string).collect(), listener.connected(), listener.code_shown())
+            },
+            None => (Vec::new(), Vec::new(), Vec::new(), false),
+        };
+        Status {
+            build: loomfox_host::BUILD.to_string(),
+            pid: std::process::id(),
+            listening: listener.is_some(),
+            bound,
+            routes,
+            connected,
+            code,
+            tailnet: self.tailnet.lock().unwrap_or_else(|poison| poison.into_inner()).clone(),
+            error: self.error.lock().unwrap_or_else(|poison| poison.into_inner()).clone(),
+            awake: self.awake.load(Ordering::SeqCst),
+        }
+    }
+
+    /// One app connection: one request, one answer. A code shown lasts until it closes.
+    fn answer(&self, stream: &local_socket::Stream) {
+        let Some(ask) = control::read_ask(stream) else { return };
+        let answered = match ask {
+            Ask::Status => serde_json::to_value(self.status()).map_err(|error| error.to_string()),
+            Ask::ShowCode => {
+                match self.show_code() {
+                    Ok((listener, uri, expires)) => {
+                        let mine = self.code.fetch_add(1, Ordering::SeqCst) + 1;
+                        let secs = expires.saturating_duration_since(Instant::now()).as_secs();
+                        if control::answer(stream, Ok(serde_json::json!({ "uri": uri, "secs": secs }))).is_err() {
+                            listener.cancel_code();
+                            return;
+                        }
+                        // Until the app lets go of it (or quits): nothing more is read from it.
+                        let _ = stream.set_read_timeout(None);
+                        let mut rest = [0u8; 64];
+                        while matches!((&*stream).read(&mut rest), Ok(n) if n > 0) {}
+                        if self.code.load(Ordering::SeqCst) == mine {
+                            listener.cancel_code();
+                        }
+                        return;
+                    },
+                    Err(error) => Err(error),
+                }
+            },
+            Ask::CancelCode => {
+                self.code.fetch_add(1, Ordering::SeqCst);
+                if let Some(listener) = self.current() {
+                    listener.cancel_code();
+                }
+                Ok(serde_json::Value::Null)
+            },
+            Ask::SignOut { key } => match self.current() {
+                Some(listener) => listener.sign_out(&key),
+                None => self.store.remove(&key),
+            }
+            .map(serde_json::Value::Bool),
+            Ask::Reset => {
+                let _changing = self.changing.lock().unwrap_or_else(|poison| poison.into_inner());
+                self.code.fetch_add(1, Ordering::SeqCst);
+                // The listener goes with the old key: the next one makes a new key.
+                let listener = self.listener.lock().unwrap_or_else(|poison| poison.into_inner()).take();
+                let reset = match &listener {
+                    Some(listener) => listener.reset(),
+                    None => self.store.reset(),
+                };
+                drop(listener);
+                reset.map(|()| serde_json::Value::Null)
+            },
+        };
+        let _ = control::answer(stream, answered);
+    }
+}
+
+/// Runs the helper until `stop` says so: serves the app on [`Paths::socket`], keeps the listener
+/// while it is needed, asks Tailscale every half minute, and holds off idle sleep while a bot
+/// works. Fails at once with [`ANOTHER_HELPER`] when another helper runs for this state folder.
+pub fn serve<E: Env + Clone + Send + Sync + 'static>(options: Options, env: E, stop: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
+    let Options { root, store, paths, addrs, port, follow_network, tailnet, working, mut awake, tick } = options;
+    loomfox_host::private_files::prepare_dir(&paths.state).map_err(|error| format!("{}: {error}", paths.state.display()))?;
+    let Some(_lock) = local_socket::try_lock(&paths.lock).map_err(|error| format!("{}: {error}", paths.lock.display()))? else {
+        return Err(ANOTHER_HELPER.into());
+    };
+    let socket = local_socket::listen(&paths.socket, || Ok(())).map_err(|error| format!("{}: {error}", paths.socket.display()))?;
+    socket.set_nonblocking(true).map_err(|error| error.to_string())?;
+    store.tidy();
+    let keeper = Arc::new(Keeper {
+        root,
+        store,
+        addrs,
+        port,
+        follow_network,
+        env,
+        listener: Mutex::new(None),
+        changing: Mutex::new(()),
+        error: Mutex::new(None),
+        tailnet: Mutex::new(None),
+        code: AtomicU64::new(0),
+        awake: AtomicBool::new(false),
+    });
+    let done = Arc::new(AtomicBool::new(false));
+
+    // The app's questions.
+    let serving = {
+        let (keeper, done) = (keeper.clone(), done.clone());
+        std::thread::spawn(move || {
+            let clients = Arc::new(AtomicUsize::new(0));
+            while !done.load(Ordering::SeqCst) {
+                match socket.accept() {
+                    Ok((stream, _)) => {
+                        if !local_socket::same_user(&stream) || clients.load(Ordering::SeqCst) >= MAX_CLIENTS {
+                            continue;
+                        }
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                        clients.fetch_add(1, Ordering::SeqCst);
+                        let (keeper, clients) = (keeper.clone(), clients.clone());
+                        std::thread::spawn(move || {
+                            keeper.answer(&stream);
+                            clients.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    },
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(50)),
+                    Err(_) => std::thread::sleep(Duration::from_millis(200)),
+                }
+            }
+        })
+    };
+
+    // Tailscale, which can take seconds to answer, on a thread of its own.
+    let asking = tailnet.map(|ask| {
+        let (keeper, done) = (keeper.clone(), done.clone());
+        std::thread::spawn(move || {
+            let mut asked: Option<Instant> = None;
+            while !done.load(Ordering::SeqCst) {
+                if asked.is_none_or(|at| at.elapsed() >= TAILNET_EVERY) {
+                    keeper.set_tailnet(ask());
+                    asked = Some(Instant::now());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })
+    });
+
+    let mut phones_at: Option<Instant> = None;
+    let mut working_at: Option<Instant> = None;
+    while !stop() {
+        if phones_at.is_none_or(|at| at.elapsed() >= PHONES_EVERY.min(tick * 3)) {
+            keeper.keep();
+            phones_at = Some(Instant::now());
+        }
+        if working_at.is_none_or(|at| at.elapsed() >= WORKING_EVERY.min(tick * 3)) {
+            keeper.awake.store(awake.set(working()), Ordering::SeqCst);
+            working_at = Some(Instant::now());
+        }
+        std::thread::sleep(tick);
+    }
+    done.store(true, Ordering::SeqCst);
+    awake.set(false);
+    let _ = serving.join();
+    if let Some(asking) = asking {
+        let _ = asking.join();
+    }
+    let listener = keeper.listener.lock().unwrap_or_else(|poison| poison.into_inner()).take();
+    drop(listener);
+    let _ = std::fs::remove_file(&paths.socket);
+    Ok(())
+}
+
+/// Whether a bot is working now: a session the host runs whose hooks last said `working`.
+pub fn bots_working(env: &loomfox_host::actions::HostEnv) -> bool {
+    env.live().iter().filter_map(|file| loomfox_core::usage::read_session(file, "")).any(|session| !session.exited && session.status.as_deref() == Some("working"))
+}
+
+/// `loomfox-app phone-helper [--root DIR] [--host-dir DIR]`: what the service starts. Returns the
+/// exit code. It refuses to run inside a bot's agent session, and does nothing unless Loomfox
+/// installed it and it is on. Debug builds also take `--state-dir` and `--home`, so a test
+/// install runs in a home of its own.
+pub fn run(args: &[String]) -> i32 {
+    if std::env::var_os("LOOMFOX_SESSION").is_some_and(|session| !session.is_empty()) {
+        eprintln!("loomfox phone-helper: only Loomfox starts the phone helper, never a bot's agent.");
+        return 3;
+    }
+    let mut set: Vec<(&str, String)> = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let var = match arg.as_str() {
+            "--root" => "LOOMFOX_ROOT",
+            "--host-dir" => "LOOMFOX_HOST_DIR",
+            "--state-dir" if cfg!(debug_assertions) => "LOOMFOX_STATE_DIR",
+            "--home" if cfg!(debug_assertions) => "HOME",
+            other => {
+                eprintln!("loomfox phone-helper: unknown argument {other}");
+                return 2;
+            },
+        };
+        let Some(value) = args.next() else {
+            eprintln!("loomfox phone-helper: {arg} needs a folder");
+            return 2;
+        };
+        set.push((var, value.clone()));
+    }
+    for (var, value) in set {
+        // SAFETY: at the start of the helper, before it starts any thread.
+        unsafe { std::env::set_var(var, value) };
+    }
+    let Some(paths) = Paths::system() else {
+        eprintln!("loomfox phone-helper: no state folder");
+        return 1;
+    };
+    if !in_use(&paths) {
+        // Not installed (or turned off): nothing to do, and a clean exit isn't started again.
+        return 0;
+    }
+    let Some(root) = std::env::var_os("LOOMFOX_ROOT").filter(|root| !root.is_empty()).map(PathBuf::from).or_else(loomfox_core::Loomfox::default_root) else {
+        eprintln!("loomfox phone-helper: no Loomfox folder");
+        return 1;
+    };
+    let Some(dir) = store::dir() else { return 1 };
+    loomfox_core::platform::catch_stop();
+    let finder = tailscale::Finder::system();
+    let host = loomfox_host::actions::HostEnv::new();
+    let working_env = host.clone();
+    let options = Options {
+        root,
+        store: Store::new(dir),
+        paths,
+        addrs: Arc::new(listen::addresses),
+        port: crate::proto::PORT,
+        follow_network: true,
+        tailnet: Some(Arc::new(move || tailscale::status(&finder, tailscale::TIMEOUT))),
+        working: Arc::new(move || bots_working(&working_env)),
+        awake: Box::new(awake::System::default()),
+        tick: Duration::from_millis(500),
+    };
+    match serve(options, host, &loomfox_core::platform::stop_requested) {
+        Ok(()) => 0,
+        Err(error) if error == ANOTHER_HELPER => 0,
+        Err(error) => {
+            eprintln!("loomfox phone-helper: {error}");
+            1
+        },
+    }
+}
