@@ -403,10 +403,22 @@ struct Starts {
     paths: Paths,
     on_at_start: Mutex<Vec<bool>>,
     fail: bool,
+    ran: Mutex<Vec<String>>,
+}
+
+impl Starts {
+    fn new(paths: &Paths, fail: bool) -> Self {
+        Starts { paths: paths.clone(), on_at_start: Mutex::default(), fail, ran: Mutex::default() }
+    }
+
+    fn stopped(&self) -> bool {
+        self.ran.lock().unwrap().iter().any(|command| command == "bootout")
+    }
 }
 
 impl Runner for Starts {
     fn run(&self, _program: &str, args: &[String]) -> Result<Ran, String> {
+        self.ran.lock().unwrap().push(args[0].clone());
         if matches!(args[0].as_str(), "bootstrap" | "kickstart") {
             self.on_at_start.lock().unwrap().push(helper::in_use(&self.paths));
             if self.fail {
@@ -423,15 +435,35 @@ fn turning_it_on_says_on_before_the_service_starts_it() {
     let unit = mac_unit(&computer);
     helper::write_record(&computer.paths, &helper::Record { on: false, program: unit.program.to_string_lossy().into_owned(), installed: String::new() }).unwrap();
     // The helper exits cleanly when the record says off, and a clean exit isn't started again.
-    let starts = Starts { paths: computer.paths.clone(), on_at_start: Mutex::default(), fail: false };
+    let starts = Starts::new(&computer.paths, false);
     let _ = helper::set_on(&unit, &starts, &computer.paths, true, Duration::from_millis(200));
     assert!(!starts.on_at_start.lock().unwrap().is_empty());
     assert!(starts.on_at_start.lock().unwrap().iter().all(|on| *on), "started while the record said off");
     // A service that won't start leaves it off, so the app listens itself.
     helper::write_record(&computer.paths, &helper::Record { on: false, ..Default::default() }).unwrap();
-    let failing = Starts { paths: computer.paths.clone(), on_at_start: Mutex::default(), fail: true };
+    let failing = Starts::new(&computer.paths, true);
     assert!(helper::set_on(&unit, &failing, &computer.paths, true, Duration::from_millis(200)).is_err());
     assert!(!helper::in_use(&computer.paths));
+}
+
+#[test]
+fn a_helper_that_never_answers_is_turned_off_again() {
+    let computer = computer();
+    let unit = mac_unit(&computer);
+    let record = helper::Record { on: false, program: unit.program.to_string_lossy().into_owned(), installed: String::new() };
+    helper::write_record(&computer.paths, &record).unwrap();
+    // The service starts, but nothing ever answers on the socket.
+    let silent = Starts::new(&computer.paths, false);
+    assert!(helper::set_on(&unit, &silent, &computer.paths, true, Duration::from_millis(300)).is_err());
+    assert!(!helper::in_use(&computer.paths), "the record says off, so the app takes the phones back");
+    assert!(silent.stopped(), "the service is stopped too");
+    assert!(helper::record(&computer.paths).is_some(), "still installed, for Repair or the switch");
+    // The same after an update's restart.
+    helper::write_record(&computer.paths, &helper::Record { on: true, ..record }).unwrap();
+    let silent = Starts::new(&computer.paths, false);
+    assert!(helper::restart(&unit, &silent, &computer.paths, Duration::from_millis(300)).is_err());
+    assert!(!helper::in_use(&computer.paths) && silent.stopped());
+    assert!(helper::record(&computer.paths).is_some());
 }
 
 #[test]

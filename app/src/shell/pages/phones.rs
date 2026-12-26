@@ -93,6 +93,8 @@ impl Shell {
         if self.phones.helper.taking_over() {
             return;
         }
+        // A helper change after this start began throws the start away when it lands.
+        let changes = self.phones.helper.changes();
         let Some(starting) = self.phone_link_starter(wait) else { return };
         cx.spawn(async move |this, cx| {
             let started = cx
@@ -107,8 +109,9 @@ impl Shell {
                 .await;
             if let Some(started) = started {
                 let _ = this.update(cx, |this, cx| {
-                    // The helper took over meanwhile: it keeps the phones.
-                    if this.phones.helper.taking_over() {
+                    // The helper took over meanwhile, or changed since: it keeps the phones, or
+                    // the start that change made decides.
+                    if this.phones.helper.taking_over() || this.phones.helper.changes() != changes {
                         if let Ok(listener) = started {
                             cx.background_executor().spawn(async move { drop(listener) }).detach();
                         }
@@ -160,6 +163,11 @@ impl Shell {
                 let config = listen::Config { root: root.clone(), store: store.clone(), addrs: addrs.clone(), port, follow_network: !cfg!(feature = "screenshot"), tailnet: tailnet.clone(), pause: None };
                 match Listener::start(config, crate::host::AppEnv { no_host: no_host.clone() }) {
                     Err(error) if error == listen::ANOTHER && Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(500)),
+                    // The helper was turned on while this started: it keeps the phones.
+                    Ok(listener) if helper_client().is_some() => {
+                        drop(listener);
+                        return Err(HELPER_IN_USE.into());
+                    },
                     started => return started,
                 }
             }

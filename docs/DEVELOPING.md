@@ -2587,7 +2587,9 @@ notice (`dx self-update` would break the match).
   With no helper, or with it turned off, the app listens as before. Install (setup's phone step,
   Settings) drops the app's listener first and lets it start again if the install fails; once per
   launch a helper of another build is restarted, and one installed from another copy of the app
-  is installed again. A helper on but not answering shows Repair. On macOS the app refuses to
+  is installed again; a restart that fails leaves it off and a reinstall that fails leaves it
+  removed, and either way the app listens again and says why. Turning it on waits for it to
+  answer and turns it off again if it doesn't. A helper on but not answering shows Repair. On macOS the app refuses to
   install from a disk image or a translocated copy. All of this is checked with stand-in commands
   and a stand-in helper (`LOOMFOX_SCREENSHOT_HELPER`), not yet with a real launchd job from the app.
   The list covers what is read from the folder

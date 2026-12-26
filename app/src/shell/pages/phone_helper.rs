@@ -88,7 +88,7 @@ pub(in crate::shell) enum Busy {
     TurningOff,
     Uninstalling,
     /// Starting it again (or installing it again) after the app was updated.
-    Updating,
+    Updating(Update),
 }
 
 /// What setup's phone step picked.
@@ -132,9 +132,24 @@ pub(in crate::shell) struct HelperUi {
 }
 
 impl HelperUi {
+    /// How many helper changes began or ended so far.
+    pub fn changes(&self) -> u64 {
+        self.changes.get()
+    }
+
     /// Whether the helper has (or is taking) the phones: the app's own listener must not start.
     pub fn taking_over(&self) -> bool {
-        matches!(self.busy, Some(Busy::Installing | Busy::TurningOn | Busy::Updating)) || self.probe.as_ref().is_some_and(|probe| probe.running().is_some())
+        matches!(self.busy, Some(Busy::Installing | Busy::TurningOn | Busy::Updating(_))) || self.probe.as_ref().is_some_and(|probe| probe.running().is_some())
+    }
+}
+
+/// How the helper stands after a change, when the change alone says so: off, or not installed.
+/// None: read it again to know (it runs, or turning it off failed).
+pub(in crate::shell) fn after_change(busy: Busy, ok: bool) -> Option<Helper> {
+    match (busy, ok) {
+        (Busy::TurningOff, true) | (Busy::TurningOn, false) | (Busy::Updating(Update::Restart), false) => Some(Helper::Off),
+        (Busy::Uninstalling, true) | (Busy::Installing, false) | (Busy::Updating(Update::Reinstall), false) => Some(Helper::NotInstalled),
+        _ => None,
     }
 }
 
@@ -310,7 +325,7 @@ fn update_now(root: Option<PathBuf>, update: Update) -> Result<Status, String> {
     let runner = runner()?;
     match update {
         Update::None => paths.client().status(),
-        Update::Restart => unit.restart(&*runner).and_then(|()| helper::wait_ready(&paths, READY)),
+        Update::Restart => helper::restart(&unit, &*runner, &paths, READY),
         Update::Reinstall => helper::install(&unit, &*runner, &paths, READY),
     }
 }
@@ -371,7 +386,9 @@ impl Shell {
     }
 
     /// Once per launch: a helper of another build (the app was updated) is started again, and
-    /// one whose service starts another program is installed again. A failure shows Repair.
+    /// one whose service starts another program is installed again. A restart that fails
+    /// leaves it off (the switch turns it on again); a reinstall that fails leaves it removed
+    /// (Install helper sets it up again). Either way the app takes the phones back and says why.
     fn update_helper_once(&mut self, cx: &mut Context<Self>) {
         if self.phones.helper.checked_build || cfg!(feature = "screenshot") {
             return;
@@ -385,7 +402,7 @@ impl Shell {
             return;
         }
         let root = self.root.clone();
-        self.begin_helper_change(Busy::Updating);
+        self.begin_helper_change(Busy::Updating(update));
         cx.spawn(async move |this, cx| {
             let done = cx.background_executor().spawn(async move { update_now(root, update) }).await;
             let _ = this.update(cx, |this, cx| this.end_helper_change(done.map(drop), cx));
@@ -404,16 +421,24 @@ impl Shell {
     fn end_helper_change(&mut self, done: Result<(), String>, cx: &mut Context<Self>) {
         let busy = self.phones.helper.busy.take();
         self.phones.helper.changes.set(self.phones.helper.changes.get() + 1);
-        let failed = done.is_err();
+        let ok = done.is_ok();
         if let Err(error) = done {
-            self.phones.helper.error = Some(error);
+            self.phones.helper.error = Some(match busy {
+                Some(Busy::Updating(Update::Restart)) => t!("helper.restart_failed", error = error).into_owned(),
+                Some(Busy::Updating(Update::Reinstall)) => t!("helper.reinstall_failed", error = error).into_owned(),
+                _ => error,
+            });
         }
-        // A failed install leaves nothing behind; the next read says how the rest stand.
-        if failed && busy == Some(Busy::Installing)
-            && let Some(probe) = self.phones.helper.probe.as_mut()
+        // How it stands now, as far as the change says, before the next read: so the app takes
+        // the phones back at once from a helper turned off, removed or failed.
+        if let (Some(busy), Some(probe)) = (busy, self.phones.helper.probe.as_mut())
+            && let Some(helper) = after_change(busy, ok)
         {
-            probe.helper = Helper::NotInstalled;
-            probe.record = None;
+            match helper {
+                Helper::NotInstalled => probe.record = None,
+                _ => probe.record.iter_mut().for_each(|record| record.on = false),
+            }
+            probe.helper = helper;
         }
         self.refresh_helper(cx);
         if !cfg!(feature = "screenshot") {
@@ -507,7 +532,7 @@ impl Shell {
             (Some(Busy::TurningOn), _) => (t!("helper.turning_on").into_owned(), Some(true)),
             (Some(Busy::TurningOff), _) => (t!("helper.turning_off").into_owned(), Some(false)),
             (Some(Busy::Uninstalling), _) => (t!("helper.uninstalling").into_owned(), None),
-            (Some(Busy::Updating), _) => (t!("helper.updating").into_owned(), Some(true)),
+            (Some(Busy::Updating(_)), _) => (t!("helper.updating").into_owned(), Some(true)),
             (None, None) => (t!("helper.checking").into_owned(), None),
             (None, Some(Helper::NotInstalled)) => (t!("helper.not_installed").into_owned(), None),
             (None, Some(Helper::Off)) => (t!("helper.off").into_owned(), Some(false)),
@@ -864,6 +889,27 @@ mod tests {
     fn a_phone_on_wifi_never_gets_a_tailnet_address() {
         let addresses = vec![IpAddr::from([192, 168, 1, 24]), IpAddr::from([100, 101, 102, 103]), IpAddr::from([127, 0, 0, 1])];
         assert_eq!(home_addresses(addresses), [IpAddr::from([192, 168, 1, 24])]);
+    }
+
+    #[test]
+    fn the_app_takes_the_phones_back_from_a_helper_turned_off_removed_or_failed() {
+        let stands = |busy, ok| after_change(busy, ok).map(|helper| matches!(helper, Helper::Off));
+        // Some(true): off; Some(false): not installed; None: read it again.
+        assert_eq!(stands(Busy::TurningOff, true), Some(true));
+        assert_eq!(stands(Busy::TurningOn, false), Some(true));
+        assert_eq!(stands(Busy::Updating(Update::Restart), false), Some(true));
+        assert_eq!(stands(Busy::Uninstalling, true), Some(false));
+        assert_eq!(stands(Busy::Installing, false), Some(false));
+        assert_eq!(stands(Busy::Updating(Update::Reinstall), false), Some(false));
+        for busy in [Busy::Installing, Busy::TurningOn, Busy::Updating(Update::Restart)] {
+            assert_eq!(stands(busy, true), None, "{busy:?} runs it: the next read says so");
+        }
+        assert_eq!(stands(Busy::TurningOff, false), None);
+        // After any of these nothing holds the phones back from the app's own listener.
+        for (busy, ok) in [(Busy::TurningOff, true), (Busy::Uninstalling, true), (Busy::Updating(Update::Reinstall), false)] {
+            let ui = HelperUi { probe: Some(Probe { helper: after_change(busy, ok).unwrap(), record: None, addresses: Vec::new(), lingers: None }), ..Default::default() };
+            assert!(!ui.taking_over(), "{busy:?}");
+        }
     }
 
     #[test]
