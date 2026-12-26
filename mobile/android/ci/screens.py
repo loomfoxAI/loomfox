@@ -64,6 +64,20 @@ def shell(command, check=True):
     return adb("shell", command, check=check).decode(errors="replace")
 
 
+def close_system_dialog():
+    """Closes an Android dialog over the app, such as "Pixel Launcher isn't responding": a cold
+    CI emulator (a snapshot just made) can show one for another app, and it takes every tap
+    meant for ours. Back closes it, and only when the focus is that dialog, so the app never
+    gets the Back. True when there was one."""
+    focus = [line for line in shell("dumpsys window", check=False).splitlines() if "mCurrentFocus" in line]
+    if not any(word in line for line in focus for word in ("Not Responding", "isn't responding", "has stopped", "keeps stopping")):
+        return False
+    log(f"  closing an Android dialog over the app: {focus[0].strip()}")
+    shell("input keyevent KEYCODE_BACK", check=False)
+    time.sleep(1.0)
+    return True
+
+
 class Phone:
     def __init__(self, out):
         self.out = out
@@ -194,6 +208,7 @@ class Phone:
                 return
             time.sleep(POLL)
         log(f"  the tap on {target['id']} changed nothing in {seconds:.0f}s: tapping again")
+        close_system_dialog()
         shell(f"input tap {target['x']} {target['y']}")
 
     def wait_change(self, before, timeout=5.0):
@@ -614,6 +629,9 @@ def main():
         adb("install", "-r", "-g", str(apk))
         adb("reverse", f"tcp:{port}", f"tcp:{port}")
         shell("settings put global window_animation_scale 0", check=False)
+        # No "… isn't responding" dialogs for other apps (a cold emulator's launcher): they cover
+        # the app and take its taps. close_system_dialog() handles one shown before this.
+        shell("settings put global hide_error_dialogs 1", check=False)
         adb("shell", "am", "start", "-W", "-n", ACTIVITY)
         walk(phone, code, fixture)
         log(f"All screens passed in {time.monotonic() - started:.0f}s. Screenshots: {out}")
