@@ -435,6 +435,78 @@ fn wait_for_host(dir: &Path) -> io::Result<Arc<Host>> {
     }
 }
 
+/// The session this process runs in, as the host in `dir` tells it from the kernel (this
+/// process, its parents, its `setsid` session): its host id and its description (`fox`,
+/// `session`, …). None outside every session, with no host, or with a host too old to tell.
+/// What the environment says (`LOOMFOX_FOX`, `LOOMFOX_SESSION`) never counts here.
+pub fn whoami(dir: &Path) -> Option<(u64, Value)> {
+    match ask_once(dir, kind::WHOAMI, &json!({}), kind::IDENTITY) {
+        Ok(answer) => Some((answer["session"].as_u64()?, answer["meta"].clone())),
+        // A host from before `WHOAMI` (left running over an install, until it is swapped at a
+        // quiet moment) lists its sessions' programs: this process is placed among them by its
+        // own parents, as the kernel keeps them. Nothing it was started with is told.
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            let probe = transport::connect(&Paths::new(dir).socket).ok()?;
+            if !started_under(&probe) {
+                return None;
+            }
+            drop(probe);
+            let listed = Host::connect(dir).ok()?.list().ok()?;
+            let me = std::process::id();
+            let lineage = loomfox_core::platform::lineage(me);
+            let leader = loomfox_core::platform::session_of(me);
+            let live = listed.iter().filter(|info| info.exited.is_none()).map(|info| (info.id, info.pid, &info.meta));
+            crate::server::nearest(&lineage, leader, live)
+        },
+        Err(_) => None,
+    }
+}
+
+/// Asks the host in `dir` to keep `post`, written in the channel whose folder is `channel`,
+/// as this process's session's own (`KEEP`): it does only when the post is by that session's
+/// bot. Whether it was kept.
+pub fn keep_post(dir: &Path, channel: &Path, post: &Value) -> Result<(), String> {
+    let answer = ask_once(dir, kind::KEEP, &json!({ "kind": "post", "channel": channel, "post": post }), kind::KEPT).map_err(|error| error.to_string())?;
+    if answer["ok"].as_bool() == Some(true) { Ok(()) } else { Err(answer["why"].as_str().unwrap_or("The session host kept nothing.").to_string()) }
+}
+
+/// One question on a connection of its own: `HELLO`, then `ask`, then the first `reply`. Fails
+/// for a host whose `WELCOME` doesn't say `identity` (it would never answer).
+fn ask_once(dir: &Path, ask: u8, body: &Value, reply: u8) -> io::Result<Value> {
+    let mut stream = transport::connect(&Paths::new(dir).socket)?;
+    // Any program can listen at a folder the caller names: only the host this process was
+    // started under (its parents, or its session's) can say which session it is in.
+    if !started_under(&stream) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "this session host didn't start this process"));
+    }
+    stream.set_read_timeout(Some(REPLY))?;
+    Frame::json(kind::HELLO, 0, &json!({ "version": VERSION, "build": crate::BUILD })).write(&mut stream)?;
+    let welcome = Frame::read(&mut stream)?.filter(|frame| frame.kind == kind::WELCOME).ok_or_else(|| io::Error::other("no welcome from the session host"))?.value();
+    if welcome["version"].as_u64() != Some(VERSION) || welcome["identity"].as_bool() != Some(true) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "this session host can't tell who is calling"));
+    }
+    Frame::json(ask, 0, body).write(&mut stream)?;
+    while let Some(frame) = Frame::read(&mut stream)? {
+        if frame.kind == reply {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return Ok(frame.value());
+        }
+    }
+    Err(io::Error::other("the session host went away"))
+}
+
+/// Whether the program at the other end of `stream` is one this process was started under: one
+/// of its parents, or of its session leader's, as the kernel keeps them.
+fn started_under(stream: &transport::Stream) -> bool {
+    let Some(peer) = transport::peer_pid(stream).filter(|pid| *pid > 1) else { return false };
+    let me = std::process::id();
+    let mut chain = loomfox_core::platform::lineage(me);
+    if let Some(leader) = loomfox_core::platform::session_of(me).filter(|leader| *leader > 1) {
+        chain.extend(loomfox_core::platform::lineage(leader));
+    }
+    chain.contains(&peer)
+}
+
 /// Starts this executable as the session host for `dir` ([`start_host`]).
 fn start(dir: &Path) -> io::Result<()> {
     start_host(dir, &std::env::current_exe()?)

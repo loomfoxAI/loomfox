@@ -245,7 +245,7 @@ fn is_ours(sid: &[u8]) -> bool {
     current_user().is_some_and(|ours| ours == sid)
 }
 
-fn peer_pid(stream: &Stream) -> Option<u32> {
+pub fn peer_pid(stream: &Stream) -> Option<u32> {
     let mut pid: u32 = 0;
     let mut returned: u32 = 0;
     // SAFETY: SIO_AF_UNIX_GETPEERPID writes one u32 into `pid` for a connected socket we own.

@@ -341,12 +341,23 @@ impl Event {
     }
 }
 
-/// Who is acting: the worker an agent runs as, else you.
+/// Who is acting: as the process that writes says ([`tell_actor`]: the CLI asks the session
+/// host); in the app and the host, which bots don't run, the worker in `LOOMFOX_FOX`, else you.
 pub fn actor() -> String {
+    if let Some(told) = ACTOR.get() {
+        return told();
+    }
     std::env::var("LOOMFOX_FOX").ok().map(|fox| fox.trim().to_string()).filter(|fox| !fox.is_empty()).unwrap_or_else(
         || crate::fox::GOD.to_string(),
     )
 }
+
+/// How this process tells who is acting ([`actor`]), set once at start.
+pub fn tell_actor(actor: fn() -> String) {
+    let _ = ACTOR.set(actor);
+}
+
+static ACTOR: std::sync::OnceLock<fn() -> String> = std::sync::OnceLock::new();
 
 pub fn file(company: &Path) -> PathBuf {
     company.join("activity.jsonl")

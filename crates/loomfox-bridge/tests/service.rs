@@ -412,16 +412,17 @@ fn a_question_shows_only_its_own_bots_post_never_one_written_to_look_like_it() {
         NeedView::Message { choices, .. } => Some(choices),
         _ => None,
     });
-    assert_eq!(offered, Some(choices), "the post the mail was written from");
-    // The same post twice: which one asked can't be told, so no answers to tap.
+    assert_eq!(offered, Some(choices.clone()), "the post the mail was written from");
+    // The same post twice: one record was kept for it, so the copy is unverified and the
+    // question still offers its own answers, once.
     let twin = asked.post.clone();
-    loomfox_core::channel::append_to(&channel, &twin).unwrap();
+    write_as_a_bot(&channel, &twin);
     let shown = service.needs().into_iter().find_map(|need| match need {
         NeedView::Message { choices, thread, body, .. } => Some((choices, thread, body)),
         _ => None,
     });
     let (offered, thread, body) = shown.unwrap();
-    assert!(offered.is_empty() && thread.is_none(), "{offered:?} {thread:?}");
+    assert_eq!((offered, thread), (choices, Some(asked.post.id.clone())));
     assert!(body.contains("Test first?"));
 }
 
@@ -826,4 +827,11 @@ fn the_phone_moves_a_task_only_from_what_it_saw_and_starts_one_through_the_macs_
 #[ctor::ctor(unsafe)]
 fn vouch() {
     loomfox_core::channel::vouch_for_own_posts();
+}
+
+/// A line a bot writes straight into a channel's file, with no record kept for it.
+fn write_as_a_bot(channel: &loomfox_core::channel::Channel, post: &loomfox_core::channel::Post) {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().append(true).open(channel.messages_file()).unwrap();
+    file.write_all(format!("{}\n", serde_json::to_string(post).unwrap()).as_bytes()).unwrap();
 }

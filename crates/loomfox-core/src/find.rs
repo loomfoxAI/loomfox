@@ -342,7 +342,8 @@ mod tests {
                 (Kind::Task, "Fix the signup form's time zones"),
                 (Kind::Task, "Add Stripe checkout"),
                 (Kind::Bot, "Timo"),
-                (Kind::Message, "#launch · ren"),
+                // Written straight into the file, never kept by a session host: unverified.
+                (Kind::Message, "#launch · ren (unverified)"),
                 (Kind::Message, "KTS-2 · you"),
                 (Kind::File, "tasks/2-stripe.report.md"),
             ]

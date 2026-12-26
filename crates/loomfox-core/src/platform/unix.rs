@@ -167,6 +167,119 @@ pub fn process_born(pid: u32) -> Option<String> {
     Some(format!("{}.{:06}", info.pbi_start_tvsec, info.pbi_start_tvusec))
 }
 
+/// `pid`'s `kinfo_proc` (`sysctl` `KERN_PROC_PID`), which the kernel gives for any process, one
+/// of another user's too (`proc_pidinfo` doesn't: `login` is root's): its parent and its name.
+/// Read at the struct's fixed offsets, as the libc crate has no `kinfo_proc` for macOS: 648
+/// bytes, `kp_proc.p_comm` at 243 and `kp_eproc.e_ppid` at 560 on both x86_64 and arm64.
+#[cfg(target_os = "macos")]
+fn kinfo(pid: u32) -> Option<(u32, String)> {
+    const SIZE: usize = 648;
+    const COMM: usize = 243;
+    const COMM_LEN: usize = 17;
+    const PPID: usize = 560;
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, i32::try_from(pid).ok()?];
+    let mut buffer = [0u8; SIZE];
+    let mut size: libc::size_t = SIZE;
+    // SAFETY: the kernel writes at most `size` bytes into `buffer`, and says how many it wrote.
+    unsafe {
+        if libc::sysctl(mib.as_mut_ptr(), 4, buffer.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) != 0 {
+            return None;
+        }
+    }
+    // No such process: the kernel writes nothing.
+    if size != SIZE {
+        return None;
+    }
+    let ppid = i32::from_ne_bytes(buffer[PPID..PPID + 4].try_into().ok()?);
+    let comm = &buffer[COMM..COMM + COMM_LEN];
+    let comm = &comm[..comm.iter().position(|byte| *byte == 0).unwrap_or(COMM_LEN)];
+    Some((u32::try_from(ppid).ok()?, String::from_utf8_lossy(comm).into_owned()))
+}
+
+/// The process that started `pid`, as the kernel keeps it.
+#[cfg(target_os = "macos")]
+pub fn parent_of(pid: u32) -> Option<u32> {
+    kinfo(pid).map(|(ppid, _)| ppid)
+}
+
+/// The short name the kernel keeps for `pid`'s program (at most 16 bytes), any user's.
+#[cfg(target_os = "macos")]
+pub fn name_of(pid: u32) -> Option<String> {
+    kinfo(pid).map(|(_, name)| name)
+}
+
+/// The short name the kernel keeps for `pid`'s program (`/proc/<pid>/comm`).
+#[cfg(target_os = "linux")]
+pub fn name_of(pid: u32) -> Option<String> {
+    Some(std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?.trim_end().to_string())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn name_of(_pid: u32) -> Option<String> {
+    None
+}
+
+/// The process that started `pid`: the fourth field of `/proc/<pid>/stat`.
+#[cfg(target_os = "linux")]
+pub fn parent_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn parent_of(_pid: u32) -> Option<u32> {
+    None
+}
+
+/// The arguments `pid` was started with, its program first, as the kernel keeps them
+/// (`KERN_PROCARGS2`: argc, the executable's path, then the arguments, each NUL-ended).
+#[cfg(target_os = "macos")]
+pub fn args_of(pid: u32) -> Option<Vec<String>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, i32::try_from(pid).ok()?];
+    let mut size: libc::size_t = 0;
+    // SAFETY: the first call only reads the size needed; the second writes at most `size` bytes
+    // into a buffer of that size.
+    unsafe {
+        if libc::sysctl(mib.as_mut_ptr(), 3, std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0) != 0 {
+            return None;
+        }
+    }
+    let mut buffer = vec![0u8; size];
+    // SAFETY: as above.
+    unsafe {
+        if libc::sysctl(mib.as_mut_ptr(), 3, buffer.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) != 0 {
+            return None;
+        }
+    }
+    buffer.truncate(size);
+    let argc = usize::try_from(i32::from_ne_bytes(buffer.get(..4)?.try_into().ok()?)).ok()?;
+    let rest = &buffer[4..];
+    // The executable's path, then NUL padding, then argv.
+    let path_end = rest.iter().position(|byte| *byte == 0)?;
+    let args_start = path_end + rest[path_end..].iter().position(|byte| *byte != 0)?;
+    let args: Vec<String> = rest[args_start..].split(|byte| *byte == 0).take(argc).map(|arg| String::from_utf8_lossy(arg).into_owned()).collect();
+    (args.len() == argc).then_some(args)
+}
+
+/// The arguments `pid` was started with, its program first (`/proc/<pid>/cmdline`).
+#[cfg(target_os = "linux")]
+pub fn args_of(pid: u32) -> Option<Vec<String>> {
+    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    Some(bytes.split(|byte| *byte == 0).filter(|arg| !arg.is_empty()).map(|arg| String::from_utf8_lossy(arg).into_owned()).collect())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn args_of(_pid: u32) -> Option<Vec<String>> {
+    None
+}
+
+pub fn session_of(pid: u32) -> Option<u32> {
+    let pid = i32::try_from(pid).ok()?;
+    // SAFETY: getsid only reads its argument.
+    let sid = unsafe { libc::getsid(pid) };
+    u32::try_from(sid).ok().filter(|sid| *sid > 0)
+}
+
 /// Clock ticks from the computer's start to the process's, with which start of the computer.
 #[cfg(target_os = "linux")]
 pub fn process_born(pid: u32) -> Option<String> {

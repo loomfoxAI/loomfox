@@ -91,6 +91,12 @@ pub fn connect(socket: &Path) -> io::Result<Stream> {
 }
 
 /// Whether the peer runs as this user.
+/// The process at the other end, as the kernel says ([`sys::peer_pid`]). None where it can't
+/// be told (Windows).
+pub fn peer_pid(stream: &Stream) -> Option<u32> {
+    sys::peer_pid(stream)
+}
+
 pub fn same_user(stream: &Stream) -> bool {
     sys::same_user(stream)
 }

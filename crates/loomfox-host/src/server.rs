@@ -101,7 +101,14 @@ struct Session {
     last_output: Instant,
     /// What the watcher last looked at: the output count and the session file's mtime.
     checked: (u64, Option<std::time::SystemTime>),
+    /// What its program was started with that says how agents are found and run ([`STARTED_WITH`]),
+    /// told to commands run in it ([`placed`]) in place of their own, which they could change.
+    started_with: serde_json::Map<String, Value>,
 }
+
+/// The variables a command in a session takes from how its session was started, never from its
+/// own environment: the shell agents start in, and where stub agents are found (tests).
+pub const STARTED_WITH: [&str; 2] = ["SHELL", "LOOMFOX_AGENT_PATH"];
 
 /// What someone typed that may still be at the prompt, not sent. A key that answers a choice on
 /// screen isn't; whatever can't be told from a draft is.
@@ -312,7 +319,10 @@ pub fn run_in(dir: &Path, root: Option<PathBuf>) -> io::Result<()> {
                 }
                 let _ = stream.set_nonblocking(false);
                 let state = state.clone();
-                std::thread::spawn(move || serve(stream, state));
+                // Who is at the other end, as the kernel says: the only thing a caller's identity
+                // comes from ([`placed`]).
+                let peer = transport::peer_pid(&stream);
+                std::thread::spawn(move || serve(stream, state, peer));
             },
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(100));
@@ -370,7 +380,7 @@ fn stop(state: &Shared) {
 }
 
 /// One app: frames in on this thread, frames out on a writer thread.
-fn serve(stream: Stream, state: Shared) {
+fn serve(stream: Stream, state: Shared, peer: Option<u32>) {
     let Ok(out) = stream.try_clone() else { return };
     let (sender, frames) = mpsc::channel::<Frame>();
     let writer = std::thread::spawn(move || {
@@ -402,7 +412,35 @@ fn serve(stream: Stream, state: Shared) {
     };
     let mut input = stream;
     while let Ok(Some(frame)) = Frame::read(&mut input) {
-        handle(&state, client, &sender, frame);
+        match frame.kind {
+            kind::WHOAMI => {
+                let answer = placed(&state, peer).map_or_else(|| json!({}), |(id, meta)| json!({ "session": id, "meta": meta }));
+                let _ = sender.send(Frame::json(kind::IDENTITY, frame.id, &answer));
+            },
+            kind::KEEP => {
+                let answer = match placed(&state, peer) {
+                    Some((_, meta)) => match crate::keep::keep(&meta, &frame.value()) {
+                        Ok(()) => json!({ "ok": true }),
+                        Err(why) => json!({ "ok": false, "why": why }),
+                    },
+                    None => json!({ "ok": false, "why": "Not in a session Loomfox started." }),
+                };
+                let _ = sender.send(Frame::json(kind::KEPT, frame.id, &answer));
+            },
+            // What starts a session from inside another is said in it (`spawned_by`, never the
+            // caller's word): a session a bot's session started is never yours.
+            kind::SPAWN => {
+                let mut request = frame.value();
+                if let Some(meta) = request.get_mut("meta").and_then(Value::as_object_mut) {
+                    meta.remove("spawned_by");
+                    if let Some((id, by)) = placed(&state, peer) {
+                        meta.insert("spawned_by".into(), json!({ "session": id, "fox": by["fox"], "file": by["session"] }));
+                    }
+                }
+                spawn(&state, client, &sender, frame.id, &request);
+            },
+            _ => handle(&state, client, &sender, frame),
+        }
     }
     {
         let mut state = lock(&state);
@@ -421,10 +459,35 @@ fn serve(stream: Stream, state: Shared) {
     let _ = writer.join();
 }
 
+/// The live session the process `peer` runs in, with its description: the nearest of `peer`
+/// and its parents that is a session's program, else the session leading the `setsid` session
+/// `peer` is in. None for a process outside every session (a terminal of yours, or one that left
+/// its session), or one the kernel didn't name.
+fn placed(state: &Shared, peer: Option<u32>) -> Option<(u64, Value)> {
+    let peer = peer?;
+    let lineage = loomfox_core::platform::lineage(peer);
+    let leader = loomfox_core::platform::session_of(peer);
+    let state = lock(state);
+    let live = state.sessions.iter().filter(|(_, session)| session.info.exited.is_none()).map(|(id, session)| (*id, session.info.pid, &session.info.meta));
+    let (id, mut meta) = nearest(&lineage, leader, live)?;
+    if let (Some(session), Some(meta)) = (state.sessions.get(&id), meta.as_object_mut()) {
+        meta.insert("started_with".into(), Value::Object(session.started_with.clone()));
+    }
+    Some((id, meta))
+}
+
+/// Of the `live` sessions (id, program's pid, description), the one whose program is the first
+/// of `lineage` (a process, then the ones it was started under), else the one leading `leader`.
+pub(crate) fn nearest<'a>(lineage: &[u32], leader: Option<u32>, live: impl Iterator<Item = (u64, u32, &'a Value)>) -> Option<(u64, Value)> {
+    let live: Vec<(u64, u32, &Value)> = live.filter(|(_, pid, _)| *pid > 1).collect();
+    lineage.iter().copied().chain(leader).find_map(|pid| live.iter().find(|(_, program, _)| *program == pid)).map(|(id, _, meta)| (*id, (*meta).clone()))
+}
+
 fn handle(state: &Shared, client: u64, sender: &Sender<Frame>, frame: Frame) {
     match frame.kind {
         kind::HELLO => {
-            let mut welcome = json!({ "version": VERSION, "pid": std::process::id() });
+            // `identity`: this host answers WHOAMI and KEEP.
+            let mut welcome = json!({ "version": VERSION, "pid": std::process::id(), "identity": true });
             if let Some(build) = crate::host_build() {
                 welcome["build"] = build.into();
             }
@@ -616,6 +679,10 @@ fn spawn(state: &Shared, client: u64, sender: &Sender<Frame>, token: u64, reques
             output_seq: 0,
             last_output: Instant::now(),
             checked: (0, None),
+            started_with: STARTED_WITH
+                .iter()
+                .filter_map(|key| spec.env.get(*key).cloned().or_else(|| std::env::var(key).ok()).map(|value| (key.to_string(), Value::String(value))))
+                .collect(),
         },
     );
     drop(guard);
@@ -1334,5 +1401,36 @@ mod choice_tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         terminal.kill();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod placed_tests {
+    use serde_json::{Value, json};
+
+    /// The kernel names the process at the other end, and a session is told by the processes a
+    /// caller was started under, nearest first: never by anything the caller says.
+    #[test]
+    fn a_caller_is_placed_in_the_nearest_session_it_was_started_under() {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert_eq!(crate::transport::peer_pid(&ours), Some(std::process::id()));
+        drop(theirs);
+        let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+        let lineage = loomfox_core::platform::lineage(child.id());
+        assert_eq!(lineage[..2], [child.id(), std::process::id()], "{lineage:?}");
+        let parent = lineage.get(2).copied().unwrap_or(1);
+        let (mine, above, elsewhere) = (json!({ "fox": "ren" }), json!({ "fox": "kit" }), json!({ "fox": "sora" }));
+        let (mine, above, elsewhere): (&Value, &Value, &Value) = (&mine, &above, &elsewhere);
+        let live = vec![(1, parent, above), (2, std::process::id(), mine), (3, 999_999, elsewhere)];
+        let found = super::nearest(&lineage, None, live.clone().into_iter());
+        assert_eq!(found.map(|(id, meta)| (id, meta["fox"].clone())), Some((2, json!("ren"))), "the nearest, not the first listed");
+        // Outside every session: nothing, whatever it was started with.
+        assert_eq!(super::nearest(&lineage, None, vec![(3, 999_999, elsewhere)].into_iter()), None);
+        // A process that left its parents behind is still in the session its leader leads.
+        assert_eq!(super::nearest(&[child.id()], Some(999_999), live.into_iter()).map(|(id, _)| id), Some(3));
+        // The first process (pid 1) is never a session's.
+        assert_eq!(super::nearest(&lineage, Some(1), vec![(4, 1, elsewhere)].into_iter()), None);
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

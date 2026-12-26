@@ -96,6 +96,12 @@ fn main() {
     }
     // `loomfox session-host`: the background process that keeps tabs' programs (see host.rs).
     if args.first().map(String::as_str) == Some("session-host") {
+        // Never one host inside another's session: a bot could start one there, on a folder of
+        // its own, to vouch for what it writes.
+        if loomfox_core::platform::under_a_session_host() == Some(true) {
+            eprintln!("loomfox session-host: refused inside a Loomfox session");
+            std::process::exit(1);
+        }
         let Some(dir) = host::dir() else {
             eprintln!("loomfox session-host: no HOME");
             std::process::exit(1);

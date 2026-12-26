@@ -155,10 +155,7 @@ pub fn project(global: &Global, command: ProjectCommand) -> Result<Out> {
             if let Some(repo) = project.repo() {
                 text.push_str(&format!("Repository: {}\n", repo.display()));
                 if !loomfox_core::git::trusted(&repo) {
-                    text.push_str(&format!(
-                        "The repository's own hooks and filters are off. To let them run: loomfox project trust {}\n",
-                        project.id
-                    ));
+                    text.push_str("The repository's own hooks and filters are off. To let them run, trust it in Loomfox: Settings › the project › Trust repository.\n");
                 }
             }
             if let Some(lead) = &project.lead {
@@ -306,8 +303,8 @@ fn absolute(path: &Path) -> Result<PathBuf> {
 /// A fox's `reports_to`, from its `fox.toml`.
 /// Trusting a repository lets its own hooks, filters and Codex project settings run: the
 /// user's decision, never an agent's.
-const LANDING_IS_YOURS: &str = "Only you can choose how approved work lands: run `loomfox project land-on-main` in your own terminal, or use Loomfox.";
-const TRUST_IS_YOURS: &str = "Only you can trust a project's repository: run `loomfox project trust` in your own terminal, or use Loomfox.";
+const LANDING_IS_YOURS: &str = "Only you can choose how approved work lands.";
+const TRUST_IS_YOURS: &str = "Only you can trust a project's repository.";
 
 /// The agent a worker's sessions start with when a launch names none: its own, else (with
 /// `probe`, which reads the login shell's PATH) the default installed agent
@@ -518,8 +515,9 @@ pub fn fox(global: &Global, command: FoxCommand) -> Result<Out> {
                 }),
             };
             let id = fox::unique_id(&fox::slug(&name), &here.fox_ids());
-            // An agent asking for a fox files a hire for the user to approve; the fox waits.
-            let session = crate::approval::agent_session();
+            // Hiring is yours to decide, in the app: from the command line (which can't tell you
+            // from a bot) it files a hire for you to approve, and the bot waits.
+            let session = Some(crate::approval::agent_session().unwrap_or_else(|| loomfox_core::usage::Session { fox: Some(fox::GOD.into()), ..Default::default() }));
             let new = fox::NewFox {
                 id: id.clone(),
                 name: name.clone(),
@@ -980,11 +978,9 @@ pub fn task(global: &Global, command: TaskCommand) -> Result<Out> {
         },
         TaskCommand::Say { task, text, project } => {
             let (project, item) = find_task(&here, project.as_deref(), &task)?;
-            // A session running as a bot says it as that bot; anyone else, as you.
-            let by = std::env::var("LOOMFOX_FOX")
-                .ok()
-                .filter(|id| here.company.foxes().iter().any(|each| each.id == *id))
-                .unwrap_or_else(|| fox::GOD.to_string());
+            // A bot's session says it as its bot, a session of yours as you, anywhere else as an
+            // unregistered agent ([`crate::approval::author`]).
+            let by = crate::approval::author();
             let said = task::post(&project, &item, &by, &text)?;
             let id = item.id.clone().unwrap_or_else(|| item.key.clone());
             let who = if by == fox::GOD { "you".to_string() } else { here.fox_name(&by) };
@@ -995,11 +991,9 @@ pub fn task(global: &Global, command: TaskCommand) -> Result<Out> {
         },
         TaskCommand::Edit { task, project, title, body, body_file, append } => {
             let (project, item) = find_task(&here, project.as_deref(), &task)?;
-            // A session running as a bot edits as that bot; anyone else, as you.
-            let by = std::env::var("LOOMFOX_FOX")
-                .ok()
-                .filter(|id| here.company.foxes().iter().any(|each| each.id == *id))
-                .unwrap_or_else(|| fox::GOD.to_string());
+            // A bot's session edits as its bot, a session of yours as you, anywhere else as an
+            // unregistered agent ([`crate::approval::author`]).
+            let by = crate::approval::author();
             let body = if body.is_some() || body_file.is_some() { Some(body_text(body, body_file)?) } else { None };
             let edited = task::edit(&project, &item, title.as_deref(), body.as_deref(), append.as_deref(), &by)?;
             let id = edited.id.clone().unwrap_or_else(|| edited.key.clone());

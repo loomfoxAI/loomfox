@@ -358,9 +358,8 @@ pub enum ProjectCommand {
         /// Use this existing folder where it is.
         #[arg(long, value_name = "DIR")]
         path: Option<PathBuf>,
-        /// Let the repository's own git hooks and filters run when tasks start, commit or merge
-        /// (with --clone or --path). Leave it off for code you don't know: git still works, with
-        /// them switched off.
+        /// Refused: trusting a repository is done in the Loomfox app (Settings, the project, Trust
+        /// repository). Until then git works there with its hooks and filters off.
         #[arg(long)]
         trust_hooks: bool,
     },
@@ -382,15 +381,13 @@ pub enum ProjectCommand {
         /// The project's id.
         project: String,
     },
-    /// Let a project's repository run its own git hooks and filters when tasks start, commit or
-    /// merge. Until then git runs there with them switched off; background reads never run them.
+    /// Refused: trusting a repository is done in the Loomfox app (Settings, the project, Trust
+    /// repository). Until then git runs there with its hooks and filters off.
     Trust {
         /// The project's id.
         project: String,
     },
-    /// Land on main when approved: your approval of a task in review merges its branch into
-    /// main and pushes main to origin, with no pull request. --off goes back to merging or
-    /// opening a pull request yourself. Only you can change it, not a bot.
+    /// Land on main when approved: refused here. Only you change it, in the Loomfox app.
     LandOnMain {
         /// The project's id.
         project: String,
@@ -419,7 +416,8 @@ pub enum FoxCommand {
         #[arg(value_name = "WORKER")]
         fox: String,
     },
-    /// Create a bot.
+    /// Ask to hire a bot: files a hire approval, which you approve in the Loomfox app. The bot
+    /// waits until then.
     Create {
         /// Display name; the id is made from it.
         #[arg(long)]
@@ -465,7 +463,7 @@ pub enum FoxCommand {
         /// The bot's id.
         #[arg(value_name = "WORKER")]
         fox: String,
-        /// A Markdown file to write as its SOUL.md (an empty file removes it). Only you can.
+        /// A Markdown file to write as its SOUL.md: refused here. A soul is written in the app.
         #[arg(long, value_name = "FILE")]
         set: Option<PathBuf>,
     },
@@ -477,7 +475,7 @@ pub enum FoxCommand {
         #[arg(long)]
         name: String,
     },
-    /// Change who a bot reports to, or its monthly budget.
+    /// Change who a bot reports to, or its monthly budget: refused here. Done in the Loomfox app.
     Set {
         /// The bot's id.
         #[arg(value_name = "WORKER")]
@@ -727,41 +725,36 @@ pub enum ApprovalCommand {
     },
     /// One approval.
     Show { approval: String },
-    /// Approve (the user only). Approving a hire makes the bot; an approved plan step becomes a
-    /// task for its assignee, who starts on it.
+    /// Approve: refused here. Only you decide, in the Loomfox app (Needs you): the command line
+    /// runs as the same user as every bot and can't tell you from one.
     Approve {
         approval: String,
         #[arg(long)]
         note: Option<String>,
-        /// A folder request: let the bots waiting on it work in all the company's channel
-        /// folders, not just this one.
+        /// Refused with the rest: folder access is given in the app.
         #[arg(long, conflicts_with = "everyone")]
         all_folders: bool,
-        /// A folder request: let every bot of the company work in its channel folders, those
-        /// hired later too. Without a flag, only the bots waiting on the request are let in,
-        /// and only in the folder it names.
+        /// Refused with the rest: folder access is given in the app.
         #[arg(long)]
         everyone: bool,
-        /// A command a bot asks to run: the code `approval show N` printed with the whole call.
-        /// It is allowed once, that call only.
+        /// Refused with the rest: a command a bot asks to run is allowed in the app.
         #[arg(long)]
         code: Option<String>,
     },
-    /// Send it back with what to change (the user only). The note goes to the bot that asked, as
-    /// mail; one with no run going is woken with it.
+    /// Send it back with what to change: refused here, as Approve. Done in the Loomfox app.
     RequestChanges {
         approval: String,
         #[arg(long)]
         note: String,
     },
-    /// Try again on an answer that was cut short (the user only): does what isn't done yet.
+    /// Try again on an answer that was cut short: refused here, as Approve. Done in the Loomfox app.
     Retry {
         approval: String,
-        /// Go on even though Loomfox can't tell how far it got. Check first.
+        /// Refused with the rest.
         #[arg(long)]
         yes: bool,
     },
-    /// Decline (the user only). A declined hire's folder goes to the Trash.
+    /// Decline: refused here, as Approve. Done in the Loomfox app.
     Decline {
         approval: String,
         #[arg(long)]
@@ -776,7 +769,7 @@ pub enum ApprovalCommand {
         /// The answer, in a few sentences.
         text: String,
     },
-    /// Put it aside until a time (the user only). Default: tomorrow at this time.
+    /// Put it aside until a time: refused here, as Approve. Done in the Loomfox app.
     Snooze {
         approval: String,
         #[arg(long, value_name = "TIME")]
@@ -945,16 +938,18 @@ pub enum TaskCommand {
         #[arg(long)]
         project: Option<String>,
     },
-    /// Say TEXT in the task's chat, as the bot this session runs as (LOOMFOX_FOX), else as you:
-    /// how a bot answers what the user wrote in the task's chat. It never moves the task.
+    /// Say TEXT in the task's chat, as the bot this session runs as (as Loomfox's session host
+    /// tells it), else as you: how a bot answers what the user wrote in the task's chat. It
+    /// never moves the task.
     Say {
         task: String,
         text: String,
         #[arg(long)]
         project: Option<String>,
     },
-    /// Change the task's title or description, as the bot this session runs as (LOOMFOX_FOX),
-    /// else as you. Everything else about the task stays, and it never moves the task.
+    /// Change the task's title or description, as the bot this session runs as (as Loomfox's
+    /// session host tells it), else as you. Everything else about the task stays, and it never
+    /// moves the task.
     Edit {
         task: String,
         #[arg(long)]
