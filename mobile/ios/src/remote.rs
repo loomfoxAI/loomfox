@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use gpui::{Context, Image, ImageFormat, Task};
 use loomfox_link::proto::Request;
-use loomfox_link::view::{About, CompanyView, NeedView, Portrait, REVISION};
-use loomfox_link::{CallError, Failure, Keys, Link};
+use loomfox_link::view::{About, CompanyView, NeedView, NEEDS, Portrait};
+use loomfox_link::{CallError, Failure, Keys, Link, Roam, Route};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -40,17 +40,26 @@ pub struct Computer {
     pub revision: Option<u32>,
     pub companies: Vec<CompanyView>,
     pub needs: Vec<NeedView>,
-    link: Arc<Mutex<Option<Link>>>,
+    link: Arc<Mutex<Conn>>,
+}
+
+/// A computer's connection, used from one background thread at a time: the link, the routes
+/// it is reached by (kept up to date as they change) and the move to the Wi-Fi.
+struct Conn {
+    link: Option<Link>,
+    paired: Paired,
+    roam: Roam,
 }
 
 impl Computer {
     fn new(paired: Paired) -> Self {
-        Self { paired, reach: Reach::Connecting, revision: None, companies: Vec::new(), needs: Vec::new(), link: Arc::new(Mutex::new(None)) }
+        let conn = Conn { link: None, paired: paired.clone(), roam: Roam::default() };
+        Self { paired, reach: Reach::Connecting, revision: None, companies: Vec::new(), needs: Vec::new(), link: Arc::new(Mutex::new(conn)) }
     }
 
-    /// Whether it is too old for requests since revision 2.
+    /// Whether it is too old for a request the phone makes (before `NEEDS`).
     pub fn outdated(&self) -> bool {
-        self.revision.is_some_and(|revision| revision < REVISION)
+        self.revision.is_some_and(|revision| revision < NEEDS)
     }
 }
 
@@ -98,7 +107,7 @@ impl Hub {
             && !keep::computers().iter().any(|each| each.key == loomfox_link::code::hex(&code.mac_key))
             && let Ok((link, _)) = Link::pair(&code, keys, PHONE_NAME)
         {
-            let _ = keep::set_paired(&code.mac_key, &code.name, &[link.at()]);
+            let _ = keep::set_paired(Paired::from_code(&code, link.route()));
         }
         let poll = cx.spawn(async move |this, cx| {
             let mut round: u32 = 0;
@@ -118,7 +127,9 @@ impl Hub {
         let mut asks = Vec::new();
         for ix in 0..self.computers.len() {
             let key = self.computers[ix].paired.key.clone();
-            if self.computers[ix].revision.is_none() {
+            // Asked again now and then too: its answer names the routes it has now (Tailscale
+            // turned on there since), which the link keeps.
+            if self.computers[ix].revision.is_none() || round.is_multiple_of(10) {
                 let about = self.ask::<About>(&key, Request::About {}, cx);
                 let key = key.clone();
                 asks.push(cx.spawn(async move |this, cx| {
@@ -129,7 +140,10 @@ impl Hub {
                         Err(_) => None,
                     };
                     this.update(cx, |this, cx| {
-                        if let Some(computer) = this.computer_mut(&key) {
+                        // Asked again now and then: a try that got no answer keeps what it said.
+                        if let Some(computer) = this.computer_mut(&key)
+                            && revision.is_some()
+                        {
                             computer.revision = revision;
                         }
                         cx.notify();
@@ -289,8 +303,7 @@ impl Hub {
             return Task::ready(Err(Asked::Lost("That computer isn't paired.".into())));
         };
         let link = computer.link.clone();
-        let paired = computer.paired.clone();
-        let answer = cx.background_executor().spawn(async move { call_blocking(&link, &paired, &keys, request) });
+        let answer = cx.background_executor().spawn(async move { call_blocking(&link, &keys, request) });
         let key = key.to_string();
         cx.spawn(async move |this, cx| {
             let (reach, answer) = answer.await;
@@ -365,13 +378,26 @@ impl Asked {
 }
 
 /// One request on the computer's link, connecting (again) when there is none or it broke.
-fn call_blocking(link: &Mutex<Option<Link>>, paired: &Paired, keys: &Keys, request: Request) -> (Reach, Result<Value, Asked>) {
-    let mut link = link.lock().unwrap_or_else(|poison| poison.into_inner());
+fn call_blocking(conn: &Mutex<Conn>, keys: &Keys, request: Request) -> (Reach, Result<Value, Asked>) {
+    let mut conn = conn.lock().unwrap_or_else(|poison| poison.into_inner());
+    let Conn { link, paired, roam } = &mut *conn;
+    let Some(mac_key) = paired.mac_key() else { return (Reach::Refused, Err(Asked::Refused)) };
+    // Between requests: a link over Tailscale moves to the Wi-Fi once the computer's LAN
+    // address works (tried on a thread of its own, so this request never waits on it).
+    if let Some(open) = link.as_ref()
+        && let Some((near, about)) = roam.check(open, &paired.routes(), &mac_key, keys, PHONE_NAME)
+    {
+        noted(paired, near.route(), about.map(|about| about.routes));
+        *link = Some(near);
+    }
+    let asked_about = matches!(request, Request::About {});
     for attempt in 0..2 {
         if link.is_none() {
-            let Some(mac_key) = unhex32(&paired.key) else { return (Reach::Refused, Err(Asked::Refused)) };
-            match Link::connect(&paired.addrs, &mac_key, keys, PHONE_NAME) {
-                Ok(open) => *link = Some(open),
+            match Link::connect(&paired.routes(), &mac_key, keys, PHONE_NAME) {
+                Ok(open) => {
+                    noted(paired, open.route(), None);
+                    *link = Some(open);
+                },
                 // Turned away for a moment (too many phones connecting): not a phone it forgot.
                 Err(Failure::Unreachable | Failure::Busy) => return (Reach::Unreachable, Err(Asked::Unreachable)),
                 Err(Failure::Refused) => return (Reach::Refused, Err(Asked::Refused)),
@@ -380,7 +406,13 @@ fn call_blocking(link: &Mutex<Option<Link>>, paired: &Paired, keys: &Keys, reque
         }
         let open = link.as_mut().expect("connected above");
         match open.call(request.clone()) {
-            Ok(value) => return (Reach::Connected, Ok(value)),
+            Ok(value) => {
+                if asked_about && let Ok(about) = serde_json::from_value::<About>(value.clone()) {
+                    let route = open.route().clone();
+                    noted(paired, &route, Some(about.routes));
+                }
+                return (Reach::Connected, Ok(value));
+            },
             Err(CallError::Declined(why)) => return (Reach::Connected, Err(Asked::Declined(why))),
             // A link idle too long was closed: connect again once.
             Err(CallError::Lost(why)) => {
@@ -394,15 +426,13 @@ fn call_blocking(link: &Mutex<Option<Link>>, paired: &Paired, keys: &Keys, reque
     (Reach::Unreachable, Err(Asked::Unreachable))
 }
 
-fn unhex32(text: &str) -> Option<[u8; 32]> {
-    if text.len() != 64 {
-        return None;
+/// Takes in `learned` (an about's routes) and notes that `worked` worked, so it is tried first
+/// next time; kept when anything changed.
+fn noted(paired: &mut Paired, worked: &Route, learned: Option<Vec<String>>) {
+    let learned = learned.is_some_and(|routes| paired.learn(&routes));
+    if paired.worked(worked) || learned {
+        keep::set_routes(&paired.key, &paired.routes());
     }
-    let mut out = [0u8; 32];
-    for (ix, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(text.get(ix * 2..ix * 2 + 2)?, 16).ok()?;
-    }
-    Some(out)
 }
 
 /// Standard base64, as the computer sends portraits.

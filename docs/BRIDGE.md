@@ -109,9 +109,55 @@ What makes a code stop working:
 | Two phones racing with one code | The first to burn it is paired; the other gets no answer |
 | The listener stopping (Settings closed, app quitting) | The code is cleared, and connections still in their handshake are closed |
 
+## Routes
+
+A route is where a phone connects: an address (`192.168.1.20:7468`, `[fd7a:115c:a1e0::1]:7468`)
+or a MagicDNS name and port (`studio.tail1234.ts.net:7468`). Routes only decide where to
+connect. Who answers is the computer's pinned key, which the handshake checks on every route
+alike, so a route a phone learned can never make another computer pass as yours.
+(`loomfox_link::route`, used by both phone apps.)
+
+- **What a phone keeps.** Every route from the pairing code (`at` and `dns`), and the routes each
+  `about` names (revision 6), merged in: the route that worked last first, then the newest ones
+  learned, then older ones. At most 8 LAN addresses, 4 tailnet addresses and 4 names, so old LAN
+  addresses never push out a tailnet route. Both apps keep it as `loomfox_link::Paired`: the
+  first builds' fields (`key`, `name`, `addrs`) are unchanged, and `hosts` and `last` (the name
+  that worked last) have defaults, so a pairing kept by an older build loads, and an older
+  build still reads `addrs`.
+- **The order it tries.** The route that worked last, then LAN addresses, tailnet addresses and
+  names. A name is resolved when it is tried, and each address it resolves to is dialled in
+  turn; an address already dialled in this pass is skipped (MagicDNS usually resolves to the
+  tailnet address just tried). A LAN address gets 2 seconds to take the connection, others 4,
+  and the handshake 5 seconds to answer.
+- **Never a bare probe.** Each route gets a whole handshake. The listener makes an address wait
+  after any connection that doesn't prove itself (see [The listener](#the-listener)), so bare
+  TCP probes, or connections opened and dropped before their first request, would lock the
+  phone out.
+- **A failed handshake moves on.** A stale address now used by another device (a web server,
+  something that closes at once, another computer's Loomfox) fails its handshake; the phone
+  tries the next route. When pairing this is safe: the computer burns a code only on the first
+  request after a handshake, so a failed handshake burned nothing. Once a handshake works, the
+  pinned key has answered and no other route is tried.
+- **What it reports when none works.** The most telling failure of all the routes: Refused (a
+  route went through the WebSocket upgrade, then ended the connection unanswered), then Busy
+  (ended before the upgrade, as the listener does while an address waits), then Lost, then
+  Unreachable. Refused outranks Busy because a refusal on one route makes the same computer turn
+  the phone's address away on the next. A route that answers as some other web server (an HTTP
+  answer that isn't the upgrade) counts as Unreachable: it isn't Loomfox.
+- **Moving to the Wi-Fi.** A link over a tailnet address or a name stays up while the phone
+  comes home. Every 45 seconds, between requests and on a thread of its own, the phone opens a
+  whole link over the computer's LAN addresses and asks `about` on it, so the computer counts it
+  as proven. When that works, the phone swaps it in and drops the old link (a phone may hold two
+  links, so the old one keeps answering meanwhile). LAN addresses that took the connection and
+  didn't work make the next try wait twice as long, up to 10 minutes, since each costs that
+  address a wait on the computer it reached; ones that didn't take it (away from home) don't.
+  (`loomfox_link::Roam`.)
+- **What a phone shows.** Android's Settings says "Connected over Tailscale" while the open
+  link goes over a tailnet address or a name, and "Connected on this network" otherwise.
+
 ## Wire format
 
-The phone opens a WebSocket on TCP port **7468**, at an address from the QR code. Only binary
+The phone opens a WebSocket on TCP port **7468**, over one of its [routes](#routes). Only binary
 messages are used.
 
 1. **Handshake:** `Noise_IK_25519_ChaChaPoly_BLAKE2s` from the `snow` crate, with prologue
@@ -158,6 +204,10 @@ inside it by revision, `loomfox_link::view::REVISION`:
   computer can be reached now (the same rule as a code shown now), so a phone paired earlier, or
   before Tailscale came up, learns new routes without pairing again. Routes come only from a
   computer whose key the phone pinned, and they decide only where to connect, never who answers.
+  Both phones keep every route, try them in turn with a whole handshake each (a stale address
+  that fails its handshake moves on to the next), ask `about` again every 30 seconds to learn
+  new ones, and move a link over Tailscale to the Wi-Fi without dropping it. See
+  [Routes](#routes).
 - Revision 4: **Make and Start act only on what the phone showed.** `ProposedTask::brief`
   carries each proposed task's brief, drawn under its title through `visible::shown`.
   `make_tasks` sends `shown`, the card's tasks as the phone was given them (`title`, `brief`,

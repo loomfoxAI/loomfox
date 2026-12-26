@@ -112,9 +112,9 @@ impl Pairing {
         let paired = cx.background_executor().spawn(async move {
             let keys = keep::keys().map_err(Failure::Lost)?;
             let (link, _companies) = pair_waiting(&code, &keys, &phone)?;
-            let mut addrs = vec![link.at()];
-            addrs.extend(code.addrs.iter().copied().filter(|at| *at != link.at()));
-            keep::add_computer(Computer { key: loomfox_link::code::hex(&code.mac_key), name: code.name.clone(), addrs }).map_err(Failure::Lost)?;
+            // Every route the code names, the one that answered first so the next connection
+            // tries it first.
+            keep::add_computer(Computer::from_code(&code, link.route())).map_err(Failure::Lost)?;
             Ok::<_, Failure>(())
         });
         cx.spawn(async move |this, cx| {

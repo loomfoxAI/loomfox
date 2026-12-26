@@ -1,12 +1,13 @@
 //! What the phone keeps between launches, sealed by a Keystore key (Keep.java) in the
 //! no-backup folder: its own Noise key pair, and the computers it trusts, each with the key it
-//! pinned when it paired (like `known_hosts`), its name and the addresses to try. One phone can
-//! pair with several computers, so they are a list.
+//! pinned when it paired (like `known_hosts`), its name and the routes to try (addresses and
+//! MagicDNS names, the one that answered last first). One phone can pair with several
+//! computers, so they are a list.
 
-use std::net::SocketAddr;
+use std::sync::Mutex;
 
-use loomfox_link::Keys;
 use loomfox_link::code::{hex, unhex32};
+use loomfox_link::{Keys, Route};
 use serde::{Deserialize, Serialize};
 
 use crate::jvm;
@@ -14,15 +15,13 @@ use crate::jvm;
 const KEYS: &str = "phone-key";
 const COMPUTERS: &str = "computers";
 
-/// A computer this phone is paired with.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Computer {
-    /// Its public key, hex: pinned at pairing.
-    pub key: String,
-    pub name: String,
-    /// The address that answered last comes first.
-    pub addrs: Vec<SocketAddr>,
-}
+/// A computer this phone is paired with, kept as both phone apps keep it: a pairing kept by an
+/// older build (addresses only, no names) still loads.
+pub use loomfox_link::Paired as Computer;
+
+/// Held while the computers kept are read and written again: pairing, each computer's link
+/// thread and signing out all change them.
+static COMPUTERS_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Serialize, Deserialize)]
 struct KeptKeys {
@@ -50,6 +49,7 @@ pub fn computers() -> Vec<Computer> {
 
 /// Adds a computer, or updates it when the phone paired with it before.
 pub fn add_computer(computer: Computer) -> Result<(), String> {
+    let _lock = COMPUTERS_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut all = computers();
     match all.iter_mut().find(|kept| kept.key == computer.key) {
         Some(kept) => *kept = computer,
@@ -58,32 +58,27 @@ pub fn add_computer(computer: Computer) -> Result<(), String> {
     save(&all)
 }
 
-/// Puts the address that answered first, so the next connection tries it first.
-pub fn reached(key: &str, at: SocketAddr) {
+/// Keeps `routes` for computer `key`, the first (the one that answered last) tried first next
+/// time. A computer forgotten meanwhile stays forgotten.
+pub fn set_routes(key: &str, routes: &[Route]) {
+    let _lock = COMPUTERS_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut all = computers();
     let Some(computer) = all.iter_mut().find(|kept| kept.key == key) else { return };
-    if computer.addrs.first() == Some(&at) {
-        return;
-    }
-    computer.addrs.retain(|addr| *addr != at);
-    computer.addrs.insert(0, at);
-    if let Err(error) = save(&all) {
+    let before = computer.clone();
+    computer.set_routes(routes);
+    if *computer != before
+        && let Err(error) = save(&all)
+    {
         log::error!("keep: {error}");
     }
 }
 
 /// Forgets a computer: it signed this phone out, or you did.
 pub fn forget(key: &str) -> Result<(), String> {
+    let _lock = COMPUTERS_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut all = computers();
     all.retain(|kept| kept.key != key);
     save(&all)
-}
-
-impl Computer {
-    /// The key the computer proves itself with.
-    pub fn mac_key(&self) -> Option<[u8; 32]> {
-        unhex32(&self.key)
-    }
 }
 
 fn save(all: &[Computer]) -> Result<(), String> {
