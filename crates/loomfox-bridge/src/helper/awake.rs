@@ -37,6 +37,7 @@ impl Inhibit for System {
 }
 
 /// What the hold says it is for, where the system shows it (`pmset -g assertions`).
+#[cfg(not(windows))]
 const WHY: &str = "Loomfox: a bot is working";
 
 #[cfg(target_os = "macos")]

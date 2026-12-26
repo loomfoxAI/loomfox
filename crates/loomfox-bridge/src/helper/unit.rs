@@ -476,8 +476,8 @@ mod tests {
         let unit = unit(Os::Mac, home.path());
         let stub = Stub::default();
         unit.install(&stub).unwrap();
-        let file = home.path().join("Library/LaunchAgents/si.loomfox.phone-helper.plist");
-        assert_eq!(unit.file(), file);
+        let file = unit.file();
+        assert_eq!(file, home.path().join("Library/LaunchAgents").join("si.loomfox.phone-helper.plist"));
         let plist = std::fs::read_to_string(&file).unwrap();
         for part in [
             "<key>Label</key>\n  <string>si.loomfox.phone-helper</string>",
