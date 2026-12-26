@@ -70,6 +70,7 @@ fn android_main(app: android_activity::AndroidApp) {
     Application::with_platform(platform.into_rc()).run(|cx| {
         load_fonts(cx);
         theme::init(cx);
+        ui::haptics::init(android::haptics::Vibrator, cx);
         dark_system_bars();
         cx.open_window(WindowOptions::default(), |window, cx| cx.new(|cx| app::Root::new(window, cx))).detach_and_log_err(cx);
     });

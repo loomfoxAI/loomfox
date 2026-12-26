@@ -340,3 +340,44 @@ pub fn day(text: &str) -> String {
         },
     }
 }
+
+/// How fast a bar follows the keyboard: critically damped and quicker than UIKit's default
+/// spring, close to the keyboard's own slide.
+const KEYBOARD_SPRING: gpui::SpringConfig = gpui::SpringConfig::new(500.0, 44.7, 1.0);
+
+/// The keyboard's height as the bars above it see it, eased toward where iOS says it is going.
+struct KeyboardLift(crate::touch::Motion);
+
+impl Default for KeyboardLift {
+    fn default() -> Self {
+        Self(crate::touch::Motion::new(0.0))
+    }
+}
+
+impl gpui::Global for KeyboardLift {}
+
+/// How far the keyboard covers the window from the bottom, in points, 0 while it's down. iOS
+/// gives only where the keyboard ends up, so the value eases there and asks for frames until it
+/// does.
+pub fn keyboard(window: &mut gpui::Window, cx: &mut gpui::App) -> gpui::Pixels {
+    let target = window.insets().ime.bottom.as_f32().max(0.0);
+    let now = crate::touch::clock(cx);
+    let lift = &mut cx.default_global::<KeyboardLift>().0;
+    if lift.target() != target {
+        lift.animate_with(target, KEYBOARD_SPRING);
+    }
+    lift.tick(now);
+    let value = lift.value();
+    if !lift.is_settled() {
+        window.request_animation_frame();
+        // The screen tests wait for it, so they never tap where a bar is still sliding.
+        crate::probe::moving();
+    }
+    px(value.max(0.0))
+}
+
+/// The bottom padding of a bar holding a text field: `rest` over the home indicator, or `gap`
+/// above the keyboard while it's up. The keyboard's height already counts the home indicator.
+pub fn above_keyboard(rest: f32, gap: f32, window: &mut gpui::Window, cx: &mut gpui::App) -> gpui::Pixels {
+    px(rest).max(keyboard(window, cx) + px(gap))
+}
