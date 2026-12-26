@@ -2815,7 +2815,7 @@ dependencies = [
 
 [[package]]
 name = "loomfox-link"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "serde",
  "serde_json",
