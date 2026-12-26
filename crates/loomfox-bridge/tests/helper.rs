@@ -398,6 +398,42 @@ fn a_failed_install_leaves_nothing_behind() {
     assert!(!unit.file().exists() && helper::record(&computer.paths).is_none());
 }
 
+/// launchctl as a stand-in that notes whether the record said on when the service was started.
+struct Starts {
+    paths: Paths,
+    on_at_start: Mutex<Vec<bool>>,
+    fail: bool,
+}
+
+impl Runner for Starts {
+    fn run(&self, _program: &str, args: &[String]) -> Result<Ran, String> {
+        if matches!(args[0].as_str(), "bootstrap" | "kickstart") {
+            self.on_at_start.lock().unwrap().push(helper::in_use(&self.paths));
+            if self.fail {
+                return Ok(Ran { ok: false, out: "Bootstrap failed: 5: Input/output error".into() });
+            }
+        }
+        Ok(Ran { ok: true, out: String::new() })
+    }
+}
+
+#[test]
+fn turning_it_on_says_on_before_the_service_starts_it() {
+    let computer = computer();
+    let unit = mac_unit(&computer);
+    helper::write_record(&computer.paths, &helper::Record { on: false, program: unit.program.to_string_lossy().into_owned(), installed: String::new() }).unwrap();
+    // The helper exits cleanly when the record says off, and a clean exit isn't started again.
+    let starts = Starts { paths: computer.paths.clone(), on_at_start: Mutex::default(), fail: false };
+    let _ = helper::set_on(&unit, &starts, &computer.paths, true, Duration::from_millis(200));
+    assert!(!starts.on_at_start.lock().unwrap().is_empty());
+    assert!(starts.on_at_start.lock().unwrap().iter().all(|on| *on), "started while the record said off");
+    // A service that won't start leaves it off, so the app listens itself.
+    helper::write_record(&computer.paths, &helper::Record { on: false, ..Default::default() }).unwrap();
+    let failing = Starts { paths: computer.paths.clone(), on_at_start: Mutex::default(), fail: true };
+    assert!(helper::set_on(&unit, &failing, &computer.paths, true, Duration::from_millis(200)).is_err());
+    assert!(!helper::in_use(&computer.paths));
+}
+
 #[test]
 fn tests_never_use_your_home_folder() {
     state();

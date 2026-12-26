@@ -148,9 +148,15 @@ pub fn set_on(unit: &unit::Unit, runner: &dyn unit::Runner, paths: &Paths, on: b
         unit.set_on(runner, false)?;
         return Ok(None);
     }
-    unit.set_on(runner, true)?;
+    // The record first: a helper the service starts while it still says off exits cleanly, and
+    // a clean exit isn't started again.
     record.on = true;
     write_record(paths, &record)?;
+    if let Err(error) = unit.set_on(runner, true) {
+        record.on = false;
+        let _ = write_record(paths, &record);
+        return Err(error);
+    }
     wait_ready(paths, wait).map(Some)
 }
 
