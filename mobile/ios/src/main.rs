@@ -109,6 +109,7 @@ fn main() {
     gpui_platform::application().with_assets(assets::Assets).run(|cx| {
         load_fonts(cx);
         theme::init(cx);
+        ui::haptics::init(ios::haptics::Taptic::new(), cx);
         gpui_platform_ios::ios::set_status_bar_style(gpui_platform_ios::StatusBarContentStyle::Light);
         cx.open_window(WindowOptions::default(), |window, cx| {
             probe::listen(window, cx);
