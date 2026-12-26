@@ -3321,7 +3321,7 @@ helper.tailscale_unknown: "Tailscale이 응답하지 않았어요. 지금은 집
 helper.get_tailscale: "Tailscale 받기"
 helper.no_linger: "이 컴퓨터에서는 로그인해 있는 동안에만 도우미가 실행돼요."
 helper.awake: "봇이 일하는 동안 이 컴퓨터가 잠들지 않게 하고 있어요."
-setup.phone_lead: "휴대폰에서도"
+setup.phone_lead: "휴대폰이나 다른 컴퓨터에서도"
 setup.phone_accent: "Loomfox를 쓸까요?"
 setup.phone_line: "휴대폰이나 다른 컴퓨터에서 봇에게 답하고, 작업을 보고, 승인할 수 있어요. 설정 › 컴퓨터와 휴대폰에서 언제든 바꿀 수 있어요."
 setup.phone_cloud: "Loomfox Cloud"

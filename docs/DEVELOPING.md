@@ -2569,7 +2569,7 @@ notice (`dx self-update` would break the match).
   [BRIDGE.md](BRIDGE.md)): phones pair in the app and connect over Wi-Fi or Tailscale on port
   7468; there is no phone app or push alert yet. `loomfox bridge` prints what waits on you each
   time it changes (`--once` once); it never listens. The app listens for phones, on macOS, Windows
-  and Linux, or the phone helper does while the app is closed (`loomfox_bridge::helper`, started as
+  and Linux, or the phone helper does, open or closed, once it is installed and on (`loomfox_bridge::helper`, started as
   `loomfox-app phone-helper` by a LaunchAgent, a Task Scheduler task or a systemd user unit that
   the app installs; one listener per state folder, held by `phone-listener.lock`). The phone
   helper's install was checked on macOS with stand-in commands and once with a test label (see

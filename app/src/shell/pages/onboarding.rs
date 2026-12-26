@@ -553,6 +553,8 @@ pub(in crate::shell) struct OnboardingUi {
     /// How the user reaches this computer from a phone, picked on the phone step (nothing until
     /// they pick).
     pub phone: Option<PhoneChoice>,
+    /// The window's height at the last draw, so the phone step's body scrolls in a small window.
+    pub view_h: std::cell::Cell<f32>,
 }
 
 /// One Install of the Loomfox skills: what each folder's write did, in row order. The writes
@@ -691,6 +693,7 @@ impl OnboardingUi {
             brought: None,
             skill_run: None,
             phone: None,
+            view_h: std::cell::Cell::new(0.0),
         }
     }
 }
@@ -1719,7 +1722,8 @@ impl Shell {
     /// The full-window flow, over everything: the wordmark and "Set up later" along the top,
     /// then the step on the left (progress marks, title, its controls, Back and the step's
     /// button) and its illustration on the right, both centred.
-    pub(in crate::shell) fn setup_overlay(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(in crate::shell) fn setup_overlay(&self, height: gpui::Pixels, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.onboarding.view_h.set(f32::from(height));
         if !self.onboarding.open {
             return None;
         }
@@ -1757,7 +1761,14 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_6()
-            .child(body)
+            .child(if kind == PHONE {
+                // The phone step grows with its pairing code; in a small window its body scrolls
+                // and the buttons under it stay in reach (the bar, the marks, the nav and gaps).
+                let room = (self.onboarding.view_h.get() - 52.0 - 44.0 - 77.0 - 72.0).max(240.0);
+                crate::ui::scroll_area::ScrollArea::new("setup-phone-body").max_h(px(room)).child(body).into_any_element()
+            } else {
+                body
+            })
             .children(message)
             .child(self.setup_nav(kind, theme, cx))
             .with_animation(("setup-step", self.onboarding.generation), motion::enter(cx), move |this, t| {
@@ -2249,6 +2260,7 @@ impl Shell {
     /// Three cards with nothing picked; under them what the pick means, and for This computer
     /// the helper's install, then how a phone reaches it and a code to pair one.
     fn phone_body(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let running = self.onboarding.phone == Some(PhoneChoice::ThisComputer) && self.helper_running();
         let cards = div()
             .flex()
             .gap_4()
@@ -2264,7 +2276,8 @@ impl Shell {
                     .flex_col()
                     .gap(px(6.0))
                     .child(headline(&t!("setup.phone_lead"), &t!("setup.phone_accent")))
-                    .child(div().text_size(px(15.0)).text_color(theme.muted_foreground).child(t!("setup.phone_line").into_owned())),
+                    // Once the helper runs, the line gives way to its pairing.
+                    .when(!running, |head| head.child(div().text_size(px(15.0)).text_color(theme.muted_foreground).child(t!("setup.phone_line").into_owned()))),
             )
             .child(cards)
             .children(self.phone_choice_detail(self.onboarding.phone, theme, cx))

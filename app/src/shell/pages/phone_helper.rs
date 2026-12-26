@@ -559,11 +559,9 @@ impl Shell {
             )
             .child(title)
             .child(control);
-        let why = match probe.map(|probe| &probe.helper) {
-            Some(Helper::NotRunning(why)) if !busy => Some(why.clone()),
-            _ => None,
-        };
-        let error = ui.error.clone().or(why).map(|error| div().text_sm().text_color(theme.destructive).child(error));
+        // A helper that doesn't answer says so in its line, with Repair; the socket's own error
+        // adds nothing a person can act on.
+        let error = ui.error.clone().map(|error| div().text_sm().text_color(theme.destructive).child(error));
         let reach = probe.filter(|_| !busy).and_then(|probe| probe.running().map(|status| (probe, status))).map(|(probe, status)| self.reach_lines(probe, status, theme, cx));
         let lingers = probe.filter(|probe| probe.installed() && probe.lingers == Some(false)).map(|_| line_with(MOON, t!("helper.no_linger").into_owned(), theme));
         let awake = probe.and_then(Probe::running).filter(|status| status.awake).map(|_| line_with(MOON, t!("helper.awake").into_owned(), theme));

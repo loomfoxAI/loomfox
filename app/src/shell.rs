@@ -2387,7 +2387,7 @@ impl Render for Shell {
                 None => this.when_some(self.setup_card(&theme, cx).filter(|_| code), |this, card| this.child(card)),
             })
             .when_some(self.company_find_overlay(&theme, cx), |this, overlay| this.child(overlay))
-            .when_some(self.setup_overlay(&theme, cx), |this, overlay| this.child(overlay))
+            .when_some(self.setup_overlay(window.viewport_size().height, &theme, cx), |this, overlay| this.child(overlay))
             .child(self.install_sheet(&theme, cx))
             .children(toasts)
             .children(self.flash_toast(&theme, cx))

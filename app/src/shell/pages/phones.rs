@@ -445,7 +445,7 @@ impl Shell {
                     }
                     card.child(probed(
                         "phones-show-code",
-                        Button::new("phones-show-code", t!("phones.show_code").to_string()).on_click(cx.listener(|this, _, _, cx| this.show_phone_code(cx))),
+                        Button::new("phones-show-code", t!("phones.show_code").to_string()).disabled(self.phones.helper.busy.is_some()).on_click(cx.listener(|this, _, _, cx| this.show_phone_code(cx))),
                     ))
                 }),
             Some(code) => {
