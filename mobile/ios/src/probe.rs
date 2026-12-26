@@ -190,6 +190,36 @@ pub fn target<S: Into<SharedString>>(id: impl FnOnce() -> S) -> Option<AnyElemen
     }
 }
 
+/// An invisible child that notes `text` only while its parent shows: its middle inside what
+/// clips it (a large title scrolled under the bar doesn't count). Goes in like [`target`].
+pub fn shown(text: impl Into<SharedString>) -> Option<AnyElement> {
+    #[cfg(debug_assertions)]
+    {
+        use gpui::{IntoElement, Styled, canvas};
+        let text: SharedString = text.into();
+        Some(
+            canvas(
+                move |bounds, window, _| {
+                    if window.content_mask().bounds.contains(&bounds.center()) {
+                        say(&text);
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .into_any_element(),
+        )
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = text;
+        None
+    }
+}
+
 /// The root's last child: painted after every target has been placed, it writes the frame.
 pub fn end() -> Option<AnyElement> {
     #[cfg(debug_assertions)]

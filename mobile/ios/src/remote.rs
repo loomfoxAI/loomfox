@@ -372,7 +372,8 @@ fn call_blocking(link: &Mutex<Option<Link>>, paired: &Paired, keys: &Keys, reque
             let Some(mac_key) = unhex32(&paired.key) else { return (Reach::Refused, Err(Asked::Refused)) };
             match Link::connect(&paired.addrs, &mac_key, keys, PHONE_NAME) {
                 Ok(open) => *link = Some(open),
-                Err(Failure::Unreachable) => return (Reach::Unreachable, Err(Asked::Unreachable)),
+                // Turned away for a moment (too many phones connecting): not a phone it forgot.
+                Err(Failure::Unreachable | Failure::Busy) => return (Reach::Unreachable, Err(Asked::Unreachable)),
                 Err(Failure::Refused) => return (Reach::Refused, Err(Asked::Refused)),
                 Err(Failure::Lost(why)) => return (Reach::Unreachable, Err(Asked::Lost(why))),
             }

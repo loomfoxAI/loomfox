@@ -19,12 +19,13 @@ pub struct Switch {
     on: bool,
     disabled: bool,
     tint: Option<Hsla>,
+    haptics: bool,
     on_toggle: Option<ToggleHandler>,
 }
 
 impl Switch {
     pub fn new(id: impl Into<ElementId>, on: bool) -> Self {
-        Self { id: id.into(), on, disabled: false, tint: None, on_toggle: None }
+        Self { id: id.into(), on, disabled: false, tint: None, haptics: true, on_toggle: None }
     }
 
     pub fn disabled(mut self, disabled: bool) -> Self {
@@ -35,6 +36,13 @@ impl Switch {
     /// The track color when on. Defaults to iOS system green.
     pub fn tint(mut self, color: impl Into<Hsla>) -> Self {
         self.tint = Some(color.into());
+        self
+    }
+
+    /// Plays a light tap as it flips, as UISwitch does, through `crate::ui::haptics`. On by
+    /// default.
+    pub fn haptics(mut self, haptics: bool) -> Self {
+        self.haptics = haptics;
         self
     }
 
@@ -49,6 +57,7 @@ impl RenderOnce for Switch {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
         let on = self.on;
+        let haptics = self.haptics;
         let track_on = self.tint.unwrap_or_else(system::green);
         // UISwitch's off track: systemFill.
         let track_off = if is_dark(theme) {
@@ -105,7 +114,12 @@ impl RenderOnce for Switch {
             )
             .children(probe)
             .when_some(self.on_toggle.filter(|_| !self.disabled), |this, handler| {
-                this.cursor_pointer().on_click(move |_, window, cx| handler(&!on, window, cx))
+                this.cursor_pointer().on_click(move |_, window, cx| {
+                    if haptics {
+                        crate::ui::haptics::toggle(!on, cx);
+                    }
+                    handler(&!on, window, cx)
+                })
             })
     }
 }

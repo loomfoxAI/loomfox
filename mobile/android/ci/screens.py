@@ -37,8 +37,11 @@ ANDROID = REPO / "mobile" / "android"
 WAIT = 25.0
 # How often the probe file is read while waiting.
 POLL = 0.25
-# Rules from the product that hold on every screen with hired bots.
-NEVER = ["Nobody answers"]
+# Rules from the product that hold on every screen with hired bots. The fixture writes nothing
+# a bot could have forged, so an unverified author means the computer lost track of its own.
+NEVER = ["Nobody answers", "Unverified note"]
+# Ids that must never show where a name belongs: a note from Loomfox is a note line.
+RAW = ["loomfox:note", "loomfox:unverified"]
 BOTS = ["Mira", "Nadia", "Reed", "Theo"]
 
 
@@ -82,6 +85,10 @@ class Phone:
                 if never in text:
                     self.frame = frame
                     raise Failed(f"{frame['screen']} shows “{text}” while the company has hired bots")
+            for raw in RAW:
+                if raw in text:
+                    self.frame = frame
+                    raise Failed(f"{frame['screen']} shows the id “{raw}” where a name belongs: “{text}”")
         self.frame = frame
         return frame
 

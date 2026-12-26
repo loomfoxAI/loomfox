@@ -1,5 +1,26 @@
 use std::path::{Path, PathBuf};
 
+/// A key for the folder at `path` as it is now: its real path, and which folder on disk it is
+/// (device and inode; the creation time on Windows). A folder removed and made again at the
+/// same path gets another key, so records kept for the old one never vouch for the new one.
+/// None for a folder that isn't there.
+pub(crate) fn folder_key(path: &Path) -> Option<String> {
+    let real = std::fs::canonicalize(path).ok()?;
+    let meta = std::fs::metadata(&real).ok().filter(std::fs::Metadata::is_dir)?;
+    // An inode can be reused, so its birth time goes in too where the system keeps one.
+    #[cfg(unix)]
+    let which = {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}:{:?}", meta.dev(), meta.ino(), meta.created().ok())
+    };
+    #[cfg(not(unix))]
+    let which = format!("{:?}", meta.created().ok()?);
+    let text = format!("{}\n{which}", real.display());
+    // FNV-1a: stable across runs, unlike the std hasher.
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+    Some(format!("{hash:016x}"))
+}
+
 /// One entry of a folder listing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirEntry {

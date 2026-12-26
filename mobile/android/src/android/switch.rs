@@ -25,16 +25,24 @@ pub struct Switch {
     id: ElementId,
     on: bool,
     disabled: bool,
+    haptics: bool,
     on_toggle: Option<ToggleHandler>,
 }
 
 impl Switch {
     pub fn new(id: impl Into<ElementId>, on: bool) -> Self {
-        Self { id: id.into(), on, disabled: false, on_toggle: None }
+        Self { id: id.into(), on, disabled: false, haptics: true, on_toggle: None }
     }
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Plays Android's toggle haptic as it flips (TOGGLE_ON or TOGGLE_OFF from Android 14),
+    /// through `crate::ui::haptics`. On by default.
+    pub fn haptics(mut self, haptics: bool) -> Self {
+        self.haptics = haptics;
         self
     }
 
@@ -50,6 +58,7 @@ impl RenderOnce for Switch {
         let c = colors(cx);
         let on = self.on;
         let disabled = self.disabled;
+        let haptics = self.haptics;
         let group: gpui::SharedString = format!("android-switch-{:?}", self.id).into();
 
         // Track, track border, thumb and thumb icon, off and on.
@@ -153,6 +162,9 @@ impl RenderOnce for Switch {
             .when_some(self.on_toggle.filter(|_| !disabled), |this, handler| {
                 this.cursor_pointer().on_click(move |_, window, cx| {
                     cx.stop_propagation();
+                    if haptics {
+                        crate::ui::haptics::toggle(!on, cx);
+                    }
                     handler(&!on, window, cx)
                 })
             })

@@ -17,6 +17,11 @@ struct Action {
     handler: Handler,
 }
 
+enum Trailing {
+    Button(Action),
+    Element(AnyElement),
+}
+
 /// The bar at the top of a screen: a navigation button, the title and up to a few actions.
 ///
 /// Given content with `child`, it becomes the whole screen: the content scrolls under the bar, and
@@ -28,7 +33,7 @@ pub struct TopAppBar {
     title: SharedString,
     large: bool,
     navigation: Option<Action>,
-    actions: Vec<Action>,
+    actions: Vec<Trailing>,
     content: Vec<AnyElement>,
     // Loomfox: the boards' titles are bold.
     weight: gpui::FontWeight,
@@ -82,7 +87,14 @@ impl TopAppBar {
         icon: &'static [u8],
         handler: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
-        self.actions.push(Action { id: id.into(), icon, handler: Rc::new(handler) });
+        self.actions.push(Trailing::Button(Action { id: id.into(), icon, handler: Rc::new(handler) }));
+        self
+    }
+
+    /// Your own element at the end of the bar, 48dp wide: an [`icon_button`] wrapped in a menu or
+    /// a tooltip, for example.
+    pub fn action_element(mut self, element: impl IntoElement) -> Self {
+        self.actions.push(Trailing::Element(element.into_any_element()));
         self
     }
 
@@ -201,11 +213,15 @@ impl RenderOnce for TopAppBar {
                             }))
                             .children(self.lead.map(|lead| div().pl(px(12.0)).child(lead)))
                             .child(div().flex_1())
-                            .children(self.actions.into_iter().map(|action| {
-                                let handler = action.handler;
-                                icon_button(action.id, action.icon, c.on_surface_variant, move |window, cx| {
-                                    handler(window, cx)
-                                })
+                            .children(self.actions.into_iter().map(|action| match action {
+                                Trailing::Button(action) => {
+                                    let handler = action.handler;
+                                    icon_button(action.id, action.icon, c.on_surface_variant, move |window, cx| {
+                                        handler(window, cx)
+                                    })
+                                    .into_any_element()
+                                }
+                                Trailing::Element(element) => element,
                             })),
                     ),
             );

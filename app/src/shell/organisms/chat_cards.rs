@@ -231,10 +231,14 @@ impl Shell {
 
     /// The face and name over a card: the bot that asked (with AI), or what asked when no bot
     /// did ("Run #4 (no bot)").
-    fn card_header(&self, company: &CompanyView, by: &str, at: u64, key: &str, theme: &Theme, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
+    /// `shown`: the name `channel::posts` resolved for a post's author, used as it is.
+    #[allow(clippy::too_many_arguments)]
+    fn card_header(&self, company: &CompanyView, by: &str, shown: Option<&str>, at: u64, key: &str, theme: &Theme, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
         let you = by == loomfox_core::fox::GOD;
         let fox = company.profile(by);
-        let name = if you {
+        let name = if let Some(shown) = shown.filter(|_| !you) {
+            shown.to_string()
+        } else if you {
             self.user_label()
         } else {
             fox.map(|fox| fox.name.clone())
@@ -278,7 +282,7 @@ impl Shell {
     /// and summary with Preview (its approval page) and Approve. Once decided, the outcome.
     pub(in crate::shell) fn approval_post(&self, company: &CompanyView, item: &Approval, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let at = loomfox_core::time::parse_rfc3339(&item.created).unwrap_or(0);
-        let (face, header) = self.card_header(company, &item.requested_by, at, &format!("ch-ask-{}", item.n), theme, cx);
+        let (face, header) = self.card_header(company, &item.requested_by, None, at, &format!("ch-ask-{}", item.n), theme, cx);
         let card = self.approval_card(company, item, now, theme, cx);
         probed(
             format!("ch-approval-{}", item.n),
@@ -683,7 +687,7 @@ impl Shell {
                 .child(card)
                 .into_any_element();
         }
-        let (face, header) = self.card_header(company, &post.by, at, &format!("ch-skills-{}", post.id), theme, cx);
+        let (face, header) = self.card_header(company, &post.by, Some(&post.by_name), at, &format!("ch-skills-{}", post.id), theme, cx);
         div().flex().items_start().gap_3().px_2().py_1().child(face).child(div().flex_1().min_w_0().child(header).child(card)).into_any_element()
     }
 
@@ -736,7 +740,7 @@ impl Shell {
     pub(in crate::shell) fn run_post(&self, company: &CompanyView, run: &crate::data::ChannelRun, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let n = run.n;
         let by = run.fox.clone().unwrap_or_default();
-        let (face, header) = self.card_header(company, &by, run.ended, &format!("ch-run-{}", run.n), theme, cx);
+        let (face, header) = self.card_header(company, &by, None, run.ended, &format!("ch-run-{}", run.n), theme, cx);
         let open = {
             let (fox, file) = (by.clone(), run.session.file.clone());
             move |this: &mut Shell, cx: &mut Context<Shell>| {

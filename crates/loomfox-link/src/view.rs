@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 /// - 3: the fields and requests marked "since 3".
 /// - 4: [`ProposedTask::brief`], and `make_tasks` / `start_task` carry what the phone showed
 ///   ([`ShownTask`]: title, brief, bot and project), which the computer checks before it acts.
-pub const REVISION: u32 = 4;
+/// - 5: [`PostView::yours`].
+pub const REVISION: u32 = 5;
 
 /// The computer: its name ("MacBook Pro") and the revision it speaks. Since 2.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,6 +257,17 @@ pub struct PostView {
     /// A bot's question: the answers it offers. Since 2.
     #[serde(default)]
     pub choices: Vec<String>,
+    /// Yours, as the computer verified it: the one thing that says so. Missing (an older
+    /// computer) reads `by == "you"`. Since 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yours: Option<bool>,
+}
+
+impl PostView {
+    /// Whether the post is yours ([`PostView::yours`]).
+    pub fn mine(&self) -> bool {
+        self.yours.unwrap_or(self.by == "you")
+    }
 }
 
 /// A post of yours, written: who it called (by name), how many started, what went wrong.
@@ -301,6 +313,17 @@ pub struct TurnView {
     /// The tasks this answer proposed, or the ones made from it. Since 3.
     #[serde(default)]
     pub proposal: Option<ProposalView>,
+    /// Yours, as the computer verified it: the one thing that says so. Missing (an older
+    /// computer) reads `by == "you"`. Since 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yours: Option<bool>,
+}
+
+impl TurnView {
+    /// Whether the turn is yours ([`TurnView::yours`]).
+    pub fn mine(&self) -> bool {
+        self.yours.unwrap_or(self.by == "you")
+    }
 }
 
 /// What a bot's DM answer proposed: tasks you make with `make_tasks` (nothing starts), then

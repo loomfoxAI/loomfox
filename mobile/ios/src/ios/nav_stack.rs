@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    div, point, prelude::*, px, relative, AnyElement, AnyView, App, BackGestureEvent, BackGesturePhase,
+    canvas, div, point, prelude::*, px, relative, AnyElement, AnyView, App, BackGestureEvent, BackGesturePhase,
     BoxShadow, Context, FontWeight, Hsla, ScrollHandle, SharedString, Window,
 };
 
@@ -160,6 +160,14 @@ impl NavStack {
         self.pop(cx);
     }
 
+    /// Slides `page` in straight above the first page, dropping the pages in between, as a deep
+    /// link or a notification does: Back then leads to the first page, not to wherever the user was.
+    pub fn push_from_root(&mut self, page: NavPage, cx: &mut Context<Self>) {
+        self.finish_pop();
+        self.pages.truncate(1);
+        self.push(page, cx);
+    }
+
     fn finish_pop(&mut self) {
         if self.popping {
             self.popping = false;
@@ -200,6 +208,11 @@ impl NavStack {
             1.0
         };
         let bar_fill = (scrolled / 10.0).clamp(0.0, 1.0);
+        // Loomfox: noted for the Simulator screen tests, once for each title that shows: the
+        // bar's while it is visible here, the large one where layout puts it (below).
+        if ix + 1 == self.pages.len() && inline_title > 0.5 {
+            crate::probe::say(&page.title);
+        }
         let back_label: Option<SharedString> = ix.checked_sub(1).map(|prev| {
             let title = &self.pages[prev].title;
             if title.len() > 12 { "Back".into() } else { title.clone() }
@@ -282,11 +295,27 @@ impl NavStack {
                         .text_size(px(text::LARGE_TITLE))
                         .line_height(px(41.0))
                         .font_weight(FontWeight::BOLD)
-                        .child(page.title.clone()),
+                        .relative()
+                        .child(page.title.clone())
+                        .children(if ix + 1 == self.pages.len() { crate::probe::shown(page.title.clone()) } else { None }),
                 )
             })
             .when_some(page.subtitle.as_ref(), |this, item| this.child(item(window, cx)))
             .child(page.view.clone());
+        // Loomfox: the bar's title was worked out from the scroll offset before layout, which
+        // pulls the offset back in when the content got shorter (a long list became an empty
+        // state). Then the large title shows and so does the bar's: draw again with the offset
+        // as laid out.
+        let scroll = page.scroll.clone();
+        let settle = canvas(
+            move |_, window, _| {
+                if (-scroll.offset().y).as_f32().max(0.0) != scrolled {
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute();
         let footer = page.footer.as_ref().map(|item| item(window, cx));
 
         div()
@@ -297,6 +326,7 @@ impl NavStack {
             .text_color(theme.foreground)
             .child(bar)
             .child(content)
+            .child(settle)
             .children(footer)
     }
 }
@@ -306,6 +336,9 @@ impl Render for NavStack {
         let moving = self.progress.tick(clock(cx));
         if self.popping && !moving && self.progress.is_settled() {
             self.finish_pop();
+            // Loomfox: the depth changed while drawing, after a parent that reads it (a tab bar
+            // shown only on a first page) already drew this frame. Tell it, so it draws again.
+            cx.defer_in(window, |_, _, cx| cx.notify());
         }
         if moving {
             window.request_animation_frame();
@@ -317,7 +350,6 @@ impl Render for NavStack {
         if moving || transitioning {
             crate::probe::moving();
         }
-        crate::probe::say(&self.pages[top].title);
 
         div()
             .id("nav-stack")

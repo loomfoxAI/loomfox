@@ -22,6 +22,28 @@ enum Screen {
     Paired,
     Expired,
     Unreachable,
+    /// The computer still turns this phone away after a wrong code.
+    Busy,
+}
+
+/// A wrong code makes the computer turn this phone's address away for a moment (1 second, then
+/// longer after each), without reading what it sends. A good code scanned in that moment waits
+/// it out, this long at most, rather than being called expired.
+const BUSY_FOR: Duration = Duration::from_secs(10);
+const BUSY_STEP: Duration = Duration::from_millis(500);
+
+/// [`Link::pair`], waiting out the moment a computer turns this phone away.
+fn pair_waiting(code: &PairCode, keys: &loomfox_link::Keys, name: &str) -> Result<(Link, serde_json::Value), Failure> {
+    let mut waited = Duration::ZERO;
+    loop {
+        match Link::pair(code, keys, name) {
+            Err(Failure::Busy) if waited < BUSY_FOR => {
+                std::thread::sleep(BUSY_STEP);
+                waited += BUSY_STEP;
+            },
+            result => return result,
+        }
+    }
 }
 
 /// Told to the app once the phone is paired and the alerts question is answered.
@@ -89,7 +111,7 @@ impl Pairing {
         let phone = jvm::phone_name();
         let paired = cx.background_executor().spawn(async move {
             let keys = keep::keys().map_err(Failure::Lost)?;
-            let (link, _companies) = Link::pair(&code, &keys, &phone)?;
+            let (link, _companies) = pair_waiting(&code, &keys, &phone)?;
             let mut addrs = vec![link.at()];
             addrs.extend(code.addrs.iter().copied().filter(|at| *at != link.at()));
             keep::add_computer(Computer { key: loomfox_link::code::hex(&code.mac_key), name: code.name.clone(), addrs }).map_err(Failure::Lost)?;
@@ -102,6 +124,7 @@ impl Pairing {
                 this.screen = match result {
                     Ok(()) => Screen::Paired,
                     Err(Failure::Refused) => Screen::Expired,
+                    Err(Failure::Busy) => Screen::Busy,
                     Err(Failure::Unreachable) => Screen::Unreachable,
                     Err(Failure::Lost(why)) => {
                         log::error!("pairing: {why}");
@@ -136,6 +159,7 @@ impl Render for Pairing {
             Screen::Paired => "pair-paired",
             Screen::Expired => "pair-expired",
             Screen::Unreachable => "pair-unreachable",
+            Screen::Busy => "pair-busy",
         });
         let state = |data, tint, heading: String, line: String| {
             div().flex_1().min_h_0().flex().flex_col().justify_center().pt(safe.top).pb(px(64.)).child(style::state(data, tint, heading, line))
@@ -170,6 +194,17 @@ impl Render for Pairing {
                     "This code has expired".into(),
                     "Codes last 10 minutes and work once. On your computer, press Show new code, then scan again.".into(),
                 ))
+                .child(style::bottom_bar(
+                    safe.bottom,
+                    vec![
+                        style::primary("scan-again", "Scan again")
+                            .leading(icon(SCAN_LINE).size(px(20.)).text_color(color(ON_ORANGE)))
+                            .on_click(cx.listener(|this, _, _, cx| this.scan_again(cx)))
+                            .into_any_element(),
+                    ],
+                )),
+            Screen::Busy => page
+                .child(state(CLOCK, ORANGE, "Try again in a moment".into(), format!("{} turns this phone away for a moment after a code that didn’t work. Scan again in a few seconds.", self.computer)))
                 .child(style::bottom_bar(
                     safe.bottom,
                     vec![
