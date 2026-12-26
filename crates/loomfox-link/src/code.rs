@@ -55,6 +55,12 @@ impl PairCode {
         let hosts = get("dns").and_then(unpercent).map(|dns| dns.split(',').filter_map(host_route).collect()).unwrap_or_default();
         Ok(Self { mac_key, token: token.to_string(), name, addrs, hosts })
     }
+
+    /// Every route the code names, in the order pairing tries them: the addresses, then the
+    /// MagicDNS names.
+    pub fn routes(&self) -> Vec<crate::route::Route> {
+        self.addrs.iter().copied().map(crate::route::Route::Addr).chain(self.hosts.iter().cloned().map(crate::route::Route::Host)).collect()
+    }
 }
 
 /// `name:port` as a route to try: a host name (letters, digits and hyphens in dot-separated

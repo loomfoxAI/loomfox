@@ -3,10 +3,17 @@
 //!
 //! Blocking, one request at a time: the apps run it on a thread of their own. The phone's
 //! private key is the app's to keep (Keychain, Keystore): this crate only uses it.
+//!
+//! A computer can have several routes (LAN addresses, tailnet addresses, MagicDNS names). Each
+//! is tried in turn with a whole handshake, never a bare probe: the computer makes an address
+//! wait after each connection that doesn't prove itself, so probing would lock the phone out.
+//! A route whose handshake fails (a stale address now used by another device) moves on to the
+//! next. Once a handshake succeeds the pinned key has answered, so nothing else is tried.
 
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tungstenite::Message;
@@ -14,12 +21,21 @@ use tungstenite::protocol::WebSocketConfig;
 
 use crate::code::PairCode;
 use crate::proto::{self, Call, Hello, Reply, Request};
+use crate::route::{Route, dial_order};
+use crate::view::About;
 
-/// How long to try each address before the next.
-const CONNECT: Duration = Duration::from_secs(4);
+/// How long the computer gets to answer the handshake: it answers at once, or ends it.
+const HANDSHAKE: Duration = Duration::from_secs(5);
 
 /// How long to wait for the computer to answer.
 const ANSWER: Duration = Duration::from_secs(15);
+
+/// How often a phone connected over Tailscale tries its computer's LAN addresses, to move to
+/// the Wi-Fi they share ([`Roam`]).
+pub const ROAM_EVERY: Duration = Duration::from_secs(45);
+/// The longest [`Roam`] waits between tries after LAN addresses that took the connection and
+/// didn't work: each such try costs that address a wait on the computer it reached.
+const ROAM_MOST: Duration = Duration::from_secs(10 * 60);
 
 /// The phone's static key pair.
 #[derive(Clone)]
@@ -46,21 +62,44 @@ impl Keys {
 }
 
 /// Why pairing or connecting didn't work, sorted by what the phone should tell its owner.
+///
+/// With several routes, each is tried until one works; when none does, the most telling
+/// failure among them is reported: Refused, then Busy, then Lost, then Unreachable. A route
+/// that answered as some other web server counts as Unreachable: it isn't Loomfox.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
-    /// No address took the connection: not on the same Wi-Fi, Tailscale off, or the computer
+    /// No route took the connection: not on the same Wi-Fi, Tailscale off, or the computer
     /// asleep or not running Loomfox.
     Unreachable,
-    /// The computer took the connection, then ended it without an answer. When pairing: the
-    /// code ran out, was used, or was replaced. When connecting: this phone was signed out
-    /// there, or the computer's key changed.
+    /// A route took the connection, went through the WebSocket upgrade as Loomfox does, then
+    /// ended it without an answer, and no route worked. When pairing: the code ran out, was
+    /// used, or was replaced. When connecting: this phone was signed out there, or the
+    /// computer's key changed (or the only Loomfox reached is another computer).
     Refused,
-    /// The computer took the connection and ended it before reading anything from this phone:
-    /// it turns an address away for a moment after a code that didn't work, and while too many
+    /// A route took the connection and ended it before reading anything from this phone: it
+    /// turns an address away for a moment after a code that didn't work, and while too many
     /// phones are connecting. Nothing was checked, so try the same code again in a moment.
     Busy,
-    /// The connection broke after it was up.
+    /// A connection broke, or stalled, after it was up.
     Lost(String),
+}
+
+impl Failure {
+    /// How much it says about the computer, for picking one to report among several routes.
+    fn weight(&self) -> u8 {
+        match self {
+            Failure::Unreachable => 0,
+            Failure::Lost(_) => 1,
+            Failure::Busy => 2,
+            Failure::Refused => 3,
+        }
+    }
+
+    /// The more telling of two (the first on a tie). Refused outranks Busy: a refusal on one
+    /// route makes the computer turn this phone's address away on the next.
+    fn or(self, other: Failure) -> Failure {
+        if other.weight() > self.weight() { other } else { self }
+    }
 }
 
 /// What a request got back.
@@ -74,11 +113,16 @@ pub enum CallError {
 
 type Socket = tungstenite::WebSocket<TcpStream>;
 
+/// A link over a LAN address, and the `about` asked on it (None from a computer before
+/// revision 2).
+pub type Nearer = (Link, Option<About>);
+
 /// A connection that has finished its handshake.
 pub struct Link {
     socket: Socket,
     noise: snow::TransportState,
     next: u32,
+    route: Route,
     at: SocketAddr,
     buf: Vec<u8>,
 }
@@ -87,8 +131,12 @@ impl Link {
     /// Pairs with the computer that shows `code`: connects, proves this phone with the code's
     /// token, and asks for the companies, the request that completes pairing on the computer.
     /// Returns the link and the companies.
+    ///
+    /// Tries every route the code names. The computer burns the code only on the first request
+    /// after a handshake, so a route whose handshake failed burned nothing. Once a handshake
+    /// works, no other route is tried.
     pub fn pair(code: &PairCode, keys: &Keys, name: &str) -> Result<(Self, Value), Failure> {
-        let mut link = Self::open(&code.addrs, &code.mac_key, keys, &Hello { name: name.into(), token: Some(code.token.clone()) })?;
+        let mut link = Self::open(&code.routes(), &code.mac_key, keys, &Hello { name: name.into(), token: Some(code.token.clone()) })?;
         // An answer here means the computer burned the code and stored this phone; no answer
         // means another phone used it first, or it ran out meanwhile.
         match link.call(Request::Companies {}) {
@@ -98,14 +146,52 @@ impl Link {
         }
     }
 
-    /// Connects again as a phone the computer with `mac_key` already knows.
-    pub fn connect(addrs: &[SocketAddr], mac_key: &[u8; 32], keys: &Keys, name: &str) -> Result<Self, Failure> {
-        Self::open(addrs, mac_key, keys, &Hello { name: name.into(), token: None })
+    /// Connects again as a phone the computer with `mac_key` already knows, over the first of
+    /// `routes` that works: the first given (the one that worked last), then in
+    /// [`dial_order`]. Ask something on it before dropping it: the computer counts a link
+    /// dropped before its first request as one that didn't prove itself, and makes the address
+    /// wait.
+    pub fn connect(routes: &[Route], mac_key: &[u8; 32], keys: &Keys, name: &str) -> Result<Self, Failure> {
+        Self::open(&dial_order(routes), mac_key, keys, &Hello { name: name.into(), token: None })
+    }
+
+    /// Connects over the first LAN address among `routes` that works, and asks `about` on it,
+    /// so the computer counts the link as proven (one dropped before its first request costs
+    /// the address a wait). The about is None from a computer before revision 2.
+    pub fn nearer(routes: &[Route], mac_key: &[u8; 32], keys: &Keys, name: &str) -> Result<Nearer, Failure> {
+        let lan: Vec<Route> = routes.iter().filter(|route| route.lan()).cloned().collect();
+        let mut link = Self::connect(&lan, mac_key, keys, name)?;
+        match link.about() {
+            Ok(about) => Ok((link, Some(about))),
+            Err(CallError::Declined(_)) => Ok((link, None)),
+            Err(CallError::Lost(why)) => Err(Failure::Lost(why)),
+        }
+    }
+
+    /// While this link goes over Tailscale, a link over a LAN address among `routes` when one
+    /// works now, to swap in for this one (see [`Roam`] to try it off the request path). None
+    /// on a LAN route already, or when none works.
+    pub fn better(&self, routes: &[Route], mac_key: &[u8; 32], keys: &Keys, name: &str) -> Option<Nearer> {
+        if !self.route.tailnet() {
+            return None;
+        }
+        Self::nearer(routes, mac_key, keys, name).ok()
     }
 
     /// The address this link reached.
     pub fn at(&self) -> SocketAddr {
         self.at
+    }
+
+    /// The route this link went over: a MagicDNS name stays a name.
+    pub fn route(&self) -> &Route {
+        &self.route
+    }
+
+    /// Asks `about`: the computer's name, revision and routes now.
+    pub fn about(&mut self) -> Result<About, CallError> {
+        let value = self.call(Request::About {})?;
+        serde_json::from_value(value).map_err(lost)
     }
 
     /// Asks `request` and waits for its answer.
@@ -146,14 +232,36 @@ impl Link {
         }
     }
 
-    fn open(addrs: &[SocketAddr], mac_key: &[u8; 32], keys: &Keys, hello: &Hello) -> Result<Self, Failure> {
-        let (stream, at) = addrs.iter().find_map(|at| TcpStream::connect_timeout(at, CONNECT).ok().map(|stream| (stream, *at))).ok_or(Failure::Unreachable)?;
-        // From here on the computer took the connection: a close is a refusal, not distance.
+    /// Tries `routes` in order, each address a name resolves to in turn (an address already
+    /// tried this time isn't dialled again), until a handshake works.
+    fn open(routes: &[Route], mac_key: &[u8; 32], keys: &Keys, hello: &Hello) -> Result<Self, Failure> {
+        let mut failure = Failure::Unreachable;
+        let mut dialled: Vec<SocketAddr> = Vec::new();
+        for route in routes {
+            for at in route.resolve() {
+                if dialled.contains(&at) {
+                    continue;
+                }
+                dialled.push(at);
+                match Self::open_at(route, at, mac_key, keys, hello) {
+                    Ok(link) => return Ok(link),
+                    Err(next) => failure = failure.or(next),
+                }
+            }
+        }
+        Err(failure)
+    }
+
+    fn open_at(route: &Route, at: SocketAddr, mac_key: &[u8; 32], keys: &Keys, hello: &Hello) -> Result<Self, Failure> {
+        let stream = TcpStream::connect_timeout(&at, route.patience()).map_err(|_| Failure::Unreachable)?;
+        // From here on something took the connection: a close is a refusal, not distance.
         let _ = stream.set_nodelay(true);
-        stream.set_read_timeout(Some(ANSWER)).map_err(|error| Failure::Lost(error.to_string()))?;
+        stream.set_read_timeout(Some(HANDSHAKE)).map_err(|error| Failure::Lost(error.to_string()))?;
         stream.set_write_timeout(Some(ANSWER)).map_err(|error| Failure::Lost(error.to_string()))?;
         let config = WebSocketConfig::default().max_message_size(Some(proto::MAX_NOISE)).max_frame_size(Some(proto::MAX_NOISE));
         let (mut socket, _) = tungstenite::client::client_with_config(format!("ws://{at}/"), stream, Some(config)).map_err(|error| match error {
+            // Some other web server answered: not Loomfox, so this route doesn't reach it.
+            tungstenite::HandshakeError::Failure(tungstenite::Error::Http(_) | tungstenite::Error::HttpFormat(_)) => Failure::Unreachable,
             // The listener ends a connection it won't serve before the WebSocket handshake, and
             // checks a code or a phone only after it.
             tungstenite::HandshakeError::Failure(error) => busy_or_lost(&error),
@@ -171,10 +279,79 @@ impl Link {
         let n = noise.write_message(&hello, &mut buf).map_err(|error| Failure::Lost(error.to_string()))?;
         socket.send(Message::binary(buf[..n].to_vec())).map_err(|error| refused_or_lost(&error))?;
         // The computer answers the handshake only for a phone it knows or a token it shows.
-        let second = read_binary(&mut socket).map_err(|_| Failure::Refused)?;
+        // A stall is a connection lost, not a refusal.
+        let second = loop {
+            match socket.read() {
+                Ok(Message::Binary(bytes)) => break bytes.to_vec(),
+                Ok(Message::Ping(_) | Message::Pong(_)) => continue,
+                Ok(_) => return Err(Failure::Refused),
+                Err(error) => return Err(refused_or_lost(&error)),
+            }
+        };
         noise.read_message(&second, &mut buf).map_err(|_| Failure::Refused)?;
         let noise = noise.into_transport_mode().map_err(|error| Failure::Lost(error.to_string()))?;
-        Ok(Self { socket, noise, next: 1, at, buf })
+        socket.get_ref().set_read_timeout(Some(ANSWER)).map_err(|error| Failure::Lost(error.to_string()))?;
+        Ok(Self { socket, noise, next: 1, route: route.clone(), at, buf })
+    }
+}
+
+/// Moves a link that goes over Tailscale to the Wi-Fi the phone shares with its computer,
+/// without dropping it: every [`ROAM_EVERY`], between requests, it tries the computer's LAN
+/// addresses on a thread of its own with a whole link ([`Link::nearer`]), and hands back the
+/// new link to swap in. The old one stays up meanwhile (the computer allows a phone two). LAN
+/// addresses that took the connection and didn't work make it wait twice as long each time, up
+/// to 10 minutes; ones that didn't take it don't, since the computer never saw them.
+pub struct Roam {
+    every: Duration,
+    wait: Duration,
+    next: Instant,
+    trying: Option<mpsc::Receiver<Result<Nearer, Failure>>>,
+}
+
+impl Default for Roam {
+    fn default() -> Self {
+        Self::every(ROAM_EVERY)
+    }
+}
+
+impl Roam {
+    /// One that tries every `every` (tests use a short one).
+    pub fn every(every: Duration) -> Self {
+        Self { every, wait: every, next: Instant::now() + every, trying: None }
+    }
+
+    /// Called between requests with the link in use and the routes kept. Never blocks: it
+    /// starts a try when one is due, and returns a try's link when it has worked. Swap it in
+    /// and drop the old one; take in the about's routes.
+    pub fn check(&mut self, link: &Link, routes: &[Route], mac_key: &[u8; 32], keys: &Keys, name: &str) -> Option<Nearer> {
+        if let Some(trying) = &self.trying {
+            let result = match trying.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => Err(Failure::Lost("the try ended".into())),
+            };
+            self.trying = None;
+            self.wait = match &result {
+                Ok(_) | Err(Failure::Unreachable) => self.every,
+                Err(_) => (self.wait * 2).min(ROAM_MOST),
+            };
+            self.next = Instant::now() + self.wait;
+            // Connected again over the Wi-Fi meanwhile: the new link isn't needed.
+            return result.ok().filter(|_| link.route.tailnet());
+        }
+        if !link.route.tailnet() || Instant::now() < self.next || !routes.iter().any(Route::lan) {
+            return None;
+        }
+        let (send, receive) = mpsc::channel();
+        let (routes, mac_key, keys, name) = (routes.to_vec(), *mac_key, keys.clone(), name.to_string());
+        let started = std::thread::Builder::new().name("loomfox-roam".into()).spawn(move || {
+            let _ = send.send(Link::nearer(&routes, &mac_key, &keys, &name));
+        });
+        match started {
+            Ok(_) => self.trying = Some(receive),
+            Err(_) => self.next = Instant::now() + self.wait,
+        }
+        None
     }
 }
 
@@ -231,6 +408,57 @@ mod tests {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let keys = Keys::generate().unwrap();
         assert_ne!(keys.private, keys.public);
-        assert!(matches!(Link::connect(&[port], &[7u8; 32], &keys, "Test phone"), Err(Failure::Unreachable)));
+        assert!(matches!(Link::connect(&[Route::Addr(port)], &[7u8; 32], &keys, "Test phone"), Err(Failure::Unreachable)));
+        assert!(matches!(Link::connect(&[], &[7u8; 32], &keys, "Test phone"), Err(Failure::Unreachable)));
+    }
+
+    #[test]
+    fn the_most_telling_failure_is_reported() {
+        use Failure::*;
+        assert_eq!(Unreachable.or(Busy), Busy);
+        assert_eq!(Refused.or(Busy), Refused, "a refusal makes the next route of the same computer busy");
+        assert_eq!(Busy.or(Refused), Refused);
+        assert_eq!(Lost("a".into()).or(Unreachable), Lost("a".into()));
+        assert_eq!(Lost("a".into()).or(Lost("b".into())), Lost("a".into()));
+        assert_eq!(Unreachable.or(Lost("b".into())).or(Busy).or(Unreachable), Busy);
+    }
+
+    #[test]
+    fn a_web_server_at_a_stale_address_is_not_the_computer() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = server.local_addr().unwrap();
+        let answer = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = server.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n");
+        });
+        assert_eq!(Link::connect(&[Route::Addr(at)], &[7u8; 32], &Keys::generate().unwrap(), "Test phone").err(), Some(Failure::Unreachable));
+        answer.join().unwrap();
+    }
+
+    #[test]
+    fn a_handshake_that_stalls_is_lost_not_refused() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = server.local_addr().unwrap();
+        let (done, wait) = mpsc::channel::<()>();
+        let held = std::thread::spawn(move || {
+            let (stream, _) = server.accept().unwrap();
+            // Takes the upgrade, then never answers the handshake.
+            let _socket = tungstenite::accept(stream).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(30));
+        });
+        let failure = Link::connect(&[Route::Addr(at)], &[7u8; 32], &Keys::generate().unwrap(), "Test phone").err();
+        assert!(matches!(failure, Some(Failure::Lost(_))), "{failure:?}");
+        done.send(()).unwrap();
+        held.join().unwrap();
+    }
+
+    #[test]
+    fn links_and_tries_can_move_between_threads() {
+        fn send<T: Send>() {}
+        send::<Link>();
+        send::<Roam>();
     }
 }

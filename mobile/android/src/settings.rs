@@ -3,7 +3,6 @@
 //! answers that it forgot the phone; a computer that doesn't confirm keeps it, and the phone
 //! says so.
 
-use std::net::IpAddr;
 
 use gpui::{Context, Div, FontWeight, SharedString, Window, div, prelude::*, px};
 use loomfox_link::proto::Request;
@@ -269,12 +268,9 @@ fn state_line(computer: &Computer) -> String {
         Net::Opening => "Connecting…".into(),
         Net::Unreachable => "Can’t reach it just now".into(),
         Net::Connected => {
-            let tailnet = computer.mac.computer.addrs.first().is_some_and(|addr| match addr.ip() {
-                // Tailscale hands out 100.64.0.0/10 and fd7a:115c:a1e0::/48.
-                IpAddr::V4(ip) => ip.octets()[0] == 100 && (ip.octets()[1] & 0xC0) == 64,
-                IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
-            });
-            if tailnet { "Connected over Tailscale".into() } else { "Connected on this network".into() }
+            // The route the link goes over now: a tailnet address or a MagicDNS name is
+            // Tailscale.
+            if computer.mac.over_tailnet() { "Connected over Tailscale".into() } else { "Connected on this network".into() }
         },
     }
 }

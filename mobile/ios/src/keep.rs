@@ -1,13 +1,12 @@
 //! What the phone keeps between launches, in the Keychain, on this device only: its own key
-//! pair, and once paired, the computers it trusts (each one's pinned key, name and addresses).
+//! pair, and once paired, the computers it trusts (each one's pinned key, name and routes:
+//! addresses and MagicDNS names, the one that worked last first).
 
-use std::net::SocketAddr;
+use std::sync::Mutex;
 
-use loomfox_link::Keys;
-use loomfox_link::code::hex;
+use loomfox_link::{Keys, Route};
 use security_framework::access_control::{ProtectionMode, SecAccessControl};
 use security_framework::passwords::{PasswordOptions, delete_generic_password, generic_password, set_generic_password_options};
-use serde::{Deserialize, Serialize};
 
 const SERVICE: &str = "si.loomfox.mobile";
 const KEYS: &str = "phone-key";
@@ -18,14 +17,13 @@ const ALERTS: &str = "alerts";
 const READ: &str = "read-marks";
 const PLACE: &str = "company";
 
-/// The computer this phone is paired with.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Paired {
-    /// Its public key, hex: pinned like `known_hosts`.
-    pub key: String,
-    pub name: String,
-    pub addrs: Vec<SocketAddr>,
-}
+/// A computer this phone is paired with, kept as both phone apps keep it: a pairing kept by an
+/// older build (one address, no names) still loads.
+pub use loomfox_link::Paired;
+
+/// Held while the computers kept are read and written again: pairing, the links' threads and
+/// signing out all change them.
+static COMPUTERS_LOCK: Mutex<()> = Mutex::new(());
 
 /// The phone's key pair, made and kept the first time it is asked for.
 pub fn keys() -> Result<Keys, String> {
@@ -49,9 +47,9 @@ pub fn computers() -> Vec<Paired> {
     read(PAIRED).and_then(|bytes| serde_json::from_slice::<Paired>(&bytes).ok()).into_iter().collect()
 }
 
-/// Keeps computer `mac_key` (paired again, it replaces the one kept).
-pub fn set_paired(mac_key: &[u8; 32], name: &str, addrs: &[SocketAddr]) -> Result<(), String> {
-    let paired = Paired { key: hex(mac_key), name: name.into(), addrs: addrs.to_vec() };
+/// Keeps a computer just paired (paired again, it replaces the one kept).
+pub fn set_paired(paired: Paired) -> Result<(), String> {
+    let _lock = COMPUTERS_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut all = computers();
     match all.iter_mut().find(|each| each.key == paired.key) {
         Some(kept) => *kept = paired,
@@ -63,6 +61,7 @@ pub fn set_paired(mac_key: &[u8; 32], name: &str, addrs: &[SocketAddr]) -> Resul
 /// Forgets computer `key`, as after signing this phone out of it.
 /// With the last one gone, the phone's key pair goes too: pairing again starts afresh.
 pub fn forget(key: &str) -> Result<(), String> {
+    let _lock = COMPUTERS_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut all = computers();
     all.retain(|each| each.key != key);
     save(&all)?;
@@ -77,6 +76,21 @@ pub fn forget(key: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Keeps `routes` for computer `key`, the first as the one that worked last. A computer
+/// forgotten meanwhile stays forgotten.
+pub fn set_routes(key: &str, routes: &[Route]) {
+    let _lock = COMPUTERS_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut all = computers();
+    let Some(kept) = all.iter_mut().find(|each| each.key == key) else { return };
+    let before = kept.clone();
+    kept.set_routes(routes);
+    if *kept != before
+        && let Err(error) = save(&all)
+    {
+        eprintln!("routes: {error}");
+    }
 }
 
 /// Whether you want an alert when a bot needs you. On unless turned off.

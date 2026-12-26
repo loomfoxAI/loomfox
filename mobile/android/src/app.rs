@@ -65,7 +65,13 @@ pub struct Computer {
     pub turned_away: bool,
     /// The revision it speaks (`About`), once it has said; one too old to say is 1.
     pub revision: Option<u32>,
+    /// When `About` was last asked: asked again every [`ABOUT_EVERY`], since its answer names
+    /// the routes the computer has now (Tailscale turned on there since), which the link keeps.
+    pub asked_about: Option<Instant>,
 }
+
+/// How often `About` is asked again.
+const ABOUT_EVERY: Duration = Duration::from_secs(30);
 
 impl Computer {
     pub fn name(&self) -> &str {
@@ -231,6 +237,7 @@ impl Root {
                 refused: None,
                 turned_away: false,
                 revision: None,
+                asked_about: None,
             })
             .collect();
         self.refresh(cx);
@@ -268,7 +275,10 @@ impl Root {
             let mac = self.computers[ix].mac.clone();
             let key = mac.computer.key.clone();
             let need_companies = self.computers[ix].companies.is_empty();
-            let need_revision = self.computers[ix].revision.is_none();
+            let need_revision = self.computers[ix].revision.is_none() || self.computers[ix].asked_about.is_none_or(|at| at.elapsed() >= ABOUT_EVERY);
+            if need_revision {
+                self.computers[ix].asked_about = Some(Instant::now());
+            }
             cx.spawn(async move |this, cx| {
                 // A computer too old to know `About` refuses it in words: revision 1.
                 let revision = if need_revision {

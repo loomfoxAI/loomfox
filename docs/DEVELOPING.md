@@ -2536,6 +2536,10 @@ notice (`dx self-update` would break the match).
   BRIDGE.md); the Task Scheduler task and the systemd unit are checked only as files and command
   lines, not yet installed on a real Windows or Linux computer. A code names tailnet routes only
   while `tailscale status --json` says Running; that is checked against a stand-in `tailscale`.
+  The phones keep every route (addresses and MagicDNS names), try each with a whole handshake,
+  and move a link over Tailscale to the Wi-Fi when a LAN address works (BRIDGE.md, Routes);
+  that is checked against the real listener on 127.0.0.1 (`loomfox-bridge/tests/phone_client.rs`),
+  with `localhost` standing in for a MagicDNS name, not yet on a real tailnet.
   The list covers what is read from the folder
   (approvals, messages to you, bots at their budget's stop and clashing memory, the last two to
   settle on the Mac); a session's question read from its terminal and failed Setup tabs show only
