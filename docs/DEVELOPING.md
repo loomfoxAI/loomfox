@@ -969,6 +969,11 @@ Integration tests run `/bin/sh` and check:
   - when the window comes to the front,
   - when a tab's process exits,
   - after a bot gets a folder.
+
+  The first two redraw only if what was read (companies, git status, file letters, globes)
+  differs from what is shown, or the window has gone 30 seconds undrawn, so "3m ago" moves on.
+  The others always redraw. A text field blinks its caret only while it has focus and the
+  window is active.
 - **New fox** opens a dialog with these fields:
   - name (checked as in loomfox-core), role, reports to (you or a fox), and model (optional);
   - skills: a checklist of the company's and globe's skills, each marked with its level. The

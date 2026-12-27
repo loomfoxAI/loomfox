@@ -35,6 +35,29 @@ use crate::ui::input::{InputEvent, TextInput};
 
 /// Time between screen captures. Each capture also waits for the previous one to finish.
 const FRAME_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Takes away a passing status (one that ends in "…"), as a frame does: whether there was one.
+fn clear_passing(status: &mut Option<String>) -> bool {
+    let passing = status.as_deref().is_some_and(|status| status.ends_with('…'));
+    if passing {
+        *status = None;
+    }
+    passing
+}
+
+/// Whether `shot` is the same picture as the last one taken; remembers it if not. A failed
+/// shot never counts as the same.
+fn same_shot(last: &mut Option<Vec<u8>>, shot: &Result<Vec<u8>, String>) -> bool {
+    let Ok(png) = shot else {
+        *last = None;
+        return false;
+    };
+    if last.as_ref() == Some(png) {
+        return true;
+    }
+    *last = Some(png.clone());
+    false
+}
 /// The log lines the strip shows.
 const LOG_ROWS: usize = 4;
 /// The log lines kept.
@@ -516,9 +539,24 @@ impl SimulatorView {
                 this.dark = dark;
                 cx.notify();
             });
+            let mut last = None;
             loop {
                 let (shoot, id) = (backend.clone(), udid.clone());
                 let shot = cx.background_executor().spawn(async move { shoot.screenshot(&id) }).await;
+                // A still screen: the same picture again, nothing to decode or redraw, unless a
+                // passing status ("Starting…") is up, which a frame takes away.
+                if same_shot(&mut last, &shot) {
+                    let alive = this.update(cx, |this, cx| {
+                        if this.frame.is_some() && clear_passing(&mut this.status) {
+                            cx.notify();
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                    cx.background_executor().timer(FRAME_INTERVAL).await;
+                    continue;
+                }
                 let frame = shot.as_ref().ok().and_then(|png| decode(png));
                 let alive = this.update(cx, |this, cx| {
                     match (frame, shot) {
@@ -526,9 +564,7 @@ impl SimulatorView {
                             if let Some(old) = this.frame.replace(frame) {
                                 this.stale.push(old);
                             }
-                            if this.status.as_deref().is_some_and(|status| status.ends_with('…')) {
-                                this.status = None;
-                            }
+                            clear_passing(&mut this.status);
                         },
                         (None, Err(error)) => this.status = Some(format!("No screen yet: {error}")),
                         (None, Ok(_)) => this.status = Some("Couldn't read the screen image.".into()),
@@ -2112,6 +2148,28 @@ impl Render for SimulatorView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_still_screen_is_not_drawn_again() {
+        let mut last = None;
+        let shot = |bytes: &[u8]| Ok::<Vec<u8>, String>(bytes.to_vec());
+        assert!(!super::same_shot(&mut last, &shot(b"a")), "the first picture is drawn");
+        assert!(super::same_shot(&mut last, &shot(b"a")), "the same picture again is not");
+        assert!(!super::same_shot(&mut last, &shot(b"b")), "a new picture is");
+        assert!(!super::same_shot(&mut last, &Err("gone".into())), "a failed shot is shown");
+        assert!(!super::same_shot(&mut last, &shot(b"b")), "and the picture after it drawn again");
+    }
+
+    #[test]
+    fn a_frame_takes_away_only_a_passing_status() {
+        let mut status = Some("Starting…".to_string());
+        assert!(super::clear_passing(&mut status));
+        assert_eq!(status, None);
+        assert!(!super::clear_passing(&mut status), "nothing to take away");
+        let mut error = Some("No screen yet: gone".to_string());
+        assert!(!super::clear_passing(&mut error));
+        assert!(error.is_some(), "an error stays");
+    }
 
     #[test]
     fn a_short_press_is_a_tap_and_a_drag_a_swipe() {
