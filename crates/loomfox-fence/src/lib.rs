@@ -116,6 +116,7 @@ fn look(home: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     for path in protected(home) {
         out.push(path.clone());
         let end = follow(&path, &mut out, &mut passed)?;
+        single_name(&end)?;
         if end.is_dir() {
             walk(&end, WALK_DEPTH, &mut seen, &mut budget, &mut out, &mut passed)?;
         }
@@ -144,6 +145,16 @@ fn in_real_folder(path: &Path) -> PathBuf {
 /// Follow `path` one part at a time, as the kernel does: every link met on the way, in
 /// the middle of the path or at its end, is noted (as itself, in its real folder) and its
 /// target spliced in. Returns where the path ends, noted too, even when nothing is there yet.
+/// A file kept by name is only kept if that is its only name: a hard link made before the
+/// session is another way in.
+fn single_name(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && meta.nlink() > 1 => Err(format!("{} has other names (hard links)", path.display())),
+        _ => Ok(()),
+    }
+}
+
 fn follow(path: &Path, out: &mut Vec<PathBuf>, passed: &mut Vec<PathBuf>) -> Result<PathBuf, String> {
     use std::ffi::OsString;
     let parts = |path: &Path| -> Vec<OsString> {
@@ -162,6 +173,10 @@ fn follow(path: &Path, out: &mut Vec<PathBuf>, passed: &mut Vec<PathBuf>) -> Res
     let mut hops = 0;
     while let Some(part) = todo.pop() {
         if part == ".." {
+            // Going up leaves a folder that must be there, so nothing can be put in its place.
+            if !std::fs::symlink_metadata(&at).is_ok_and(|meta| meta.is_dir()) {
+                return Err(format!("{} goes up through {}, which isn't a folder", path.display(), at.display()));
+            }
             passed.push(at.clone());
             at.pop();
             continue;
@@ -201,9 +216,12 @@ fn walk(dir: &Path, depth: usize, seen: &mut std::collections::HashSet<PathBuf>,
         let kind = entry.file_type().map_err(|error| format!("{} can't be read: {error}", path.display()))?;
         if kind.is_symlink() {
             let end = follow(&path, out, passed)?;
+            single_name(&end)?;
             if end.is_dir() {
                 walk(&end, depth - 1, seen, budget, out, passed)?;
             }
+        } else if kind.is_file() {
+            single_name(&path)?;
         } else if kind.is_dir() {
             walk(&path, depth - 1, seen, budget, out, passed)?;
         }
@@ -257,6 +275,19 @@ impl Plan {
                 return Err(format!("{} resolves elsewhere", path.display()));
             }
         }
+        // Nor any of the lock and temp files next to the agents' files.
+        for file in self.agent_writable().1 {
+            let (Some(parent), Some(name)) = (file.parent(), file.file_name()) else { continue };
+            let Ok(entries) = std::fs::read_dir(parent) else { continue };
+            let name = name.to_string_lossy();
+            for entry in entries.flatten() {
+                let sibling = entry.file_name().to_string_lossy().into_owned();
+                let Some(rest) = sibling.strip_prefix(&*name) else { continue };
+                if [".tmp", ".lock", ".bak", ".backup"].iter().any(|kind| rest.starts_with(kind)) && entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                    return Err(format!("{} is a link", entry.path().display()));
+                }
+            }
+        }
         let (shielded, passed) = look(&self.home)?;
         let closed: Vec<PathBuf> = [&self.root, &self.state, &self.host].iter().filter(|path| !path.as_os_str().is_empty()).map(|path| real(path)).collect();
         for path in self.open.iter().chain(&self.git_dirs).chain(self.bot_folder.iter()).chain(self.tmp.iter()) {
@@ -270,7 +301,14 @@ impl Plan {
             if resolved != real(parent).join(name) {
                 return Err(format!("{} resolves elsewhere", path.display()));
             }
-            if let Some(dir) = closed.iter().find(|dir| dir.starts_with(&resolved)) {
+        }
+        // Nothing the session can write in may hold, or sit inside, what is kept: Loomfox's
+        // folders, agent settings with every link and folder their paths go through.
+        let roots = self.open.iter().chain(&self.git_dirs).chain(self.bot_folder.iter()).chain(self.tmp.iter()).map(|path| real(path));
+        let writable: Vec<PathBuf> = roots.chain(self.agent_entries().iter().map(|path| in_real_folder(path))).collect();
+        for resolved in &writable {
+            let path = resolved;
+            if let Some(dir) = closed.iter().find(|dir| dir.starts_with(resolved)) {
                 return Err(format!("{} holds {}", path.display(), dir.display()));
             }
             // A link is kept as itself (its folder made real), not as where it points.
@@ -280,7 +318,7 @@ impl Plan {
             if let Some(file) = shielded.iter().map(|file| in_real_folder(file)).find(|file| resolved.starts_with(file)) {
                 return Err(format!("{} is inside {}", path.display(), file.display()));
             }
-            if let Some(dir) = passed.iter().find(|dir| dir.starts_with(&resolved)) {
+            if let Some(dir) = passed.iter().find(|dir| dir.starts_with(resolved)) {
                 return Err(format!("{} holds {}", path.display(), dir.display()));
             }
         }
@@ -344,19 +382,21 @@ impl Plan {
         let folders: Vec<PathBuf> = folders.iter().map(|path| in_real_folder(path)).collect();
         let files: Vec<PathBuf> = files.iter().map(|path| in_real_folder(path)).collect();
         let mut agent: Vec<String> = folders.iter().map(|path| format!("(subpath {})", param(path))).collect();
+        let mut named: Vec<String> = Vec::new();
         for path in &files {
-            agent.push(format!("(literal {})", param(path)));
+            named.push(format!("(literal {})", param(path)));
             // Its lock and temp files, next to it only. check() refuses quotes, backslashes and
             // control characters; a path with one gets no pattern even without check().
             let text = path.to_string_lossy();
             if !text.chars().any(|ch| ch == '"' || ch == '\\' || ch.is_control()) {
-                agent.push(format!("(regex #\"^{}\\.(tmp|lock|bak|backup)[^/]*$\")", regex_escape(&text)));
+                named.push(format!("(regex #\"^{}\\.(tmp|lock|bak|backup)[^/]*$\")", regex_escape(&text)));
             }
         }
+        agent.extend(named.iter().cloned());
         lines.push(rule("allow file-write*", agent.iter().cloned()));
-        // None of the files may be made a link, by `ln -s` or moved into place.
-        if !files.is_empty() {
-            let named: Vec<String> = files.iter().map(|path| format!("(literal {})", param(path))).collect();
+        // None of the files, nor their lock and temp files, may be made a link, by `ln -s` or
+        // moved into place.
+        if !named.is_empty() {
             lines.push(format!("(deny file-write-create (require-all (vnode-type SYMLINK) (require-any {})))", named.join(" ")));
         }
 

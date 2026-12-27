@@ -853,3 +853,33 @@ fn a_folder_a_link_passes_through_is_kept() {
         assert!(has(&out, line), "{line}: {}", said(&out));
     }
 }
+
+// The lock and temp files next to an agent's file can't be links either.
+#[test]
+fn an_agent_lock_file_cant_be_a_link() {
+    let world = World::new("locklink");
+    let lock = world.home.join(".claude/history.jsonl.lock");
+    std::os::unix::fs::symlink(world.home.join(".zshrc"), &lock).unwrap();
+    assert!(world.plan("ren").check().unwrap_err().contains("history.jsonl.lock"));
+    std::fs::remove_file(&lock).unwrap();
+    let script = "t() { n=$1; shift; if \"$@\" 2>/dev/null; then echo \"ok $n\"; else echo \"no $n\"; fi; }\nt make-link ln -s \"$HOME/.zshrc\" \"$HOME/.claude/history.jsonl.lock\"\nt move-link sh -c 'ln -s \"$HOME/.zshrc\" \"$TMPDIR/l\" && mv \"$TMPDIR/l\" \"$HOME/.claude/history.jsonl.tmp.1\"'\nt plain-lock sh -c 'echo x > \"$HOME/.claude/history.jsonl.lock\"'\n";
+    let out = world.fenced("ren", script);
+    for line in ["no make-link", "no move-link", "ok plain-lock"] {
+        assert!(has(&out, line), "{line}: {}", said(&out));
+    }
+    assert_eq!(std::fs::read_to_string(world.home.join(".zshrc")).unwrap(), "true\n");
+}
+
+// A link that goes up through something that isn't a folder, or a kept file with a second
+// name, refuses the plan.
+#[test]
+fn a_link_up_through_a_missing_folder_or_a_second_name_is_refused() {
+    let world = World::new("upmissing");
+    let missing = world.work.join("not-yet");
+    let target = format!("{}/../hook.sh", missing.display());
+    std::os::unix::fs::symlink(&target, world.home.join(".claude/hooks/up.sh")).unwrap();
+    assert!(world.plan("ren").check().unwrap_err().contains("isn't a folder"));
+    std::fs::remove_file(world.home.join(".claude/hooks/up.sh")).unwrap();
+    std::fs::hard_link(world.home.join(".zshrc"), world.base.join("zshrc-again")).unwrap();
+    assert!(world.plan("ren").check().unwrap_err().contains("other names"));
+}
