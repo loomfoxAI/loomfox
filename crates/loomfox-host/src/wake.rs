@@ -416,7 +416,7 @@ fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) 
     }
     let mailbox = mail::Mailbox::Dispatch(run.n);
     let wanted = |mail: &mail::Mail| match how {
-        How::Answer(conversation) => mail.from == loomfox_core::fox::GOD && mail.about.as_deref().map(turn::conversation) == Some(conversation),
+        How::Answer(conversation) => mail.is_yours_from_app() && mail.about.as_deref().map(turn::conversation) == Some(conversation),
         _ => true,
     };
     let waiting = mail::waiting(&company, &mailbox).iter().filter(|mail| wanted(mail)).count();
@@ -518,7 +518,7 @@ fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) 
     // rest is read when that turn ends.
     // Not once it was handed something since the stop.
     let halted = stops || stopped(&records) && on.heard(session_file);
-    let yours = |mail: &mail::Mail| wanted(mail) && mail.from == loomfox_core::fox::GOD;
+    let yours = |mail: &mail::Mail| wanted(mail) && mail.is_yours_from_app();
     let again = |mail: &mail::Mail| yours(mail) && mail.about.as_deref().is_some_and(|about| on.conversations().contains(&turn::conversation(about)));
     let mut mails = if halted { mail::take_where(&company, &mailbox, again) } else { Vec::new() };
     let lead = match (halted, mails.is_empty()) {
@@ -603,7 +603,7 @@ fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) 
         // prompt there can push the box's top off the screen: then its end is all there is to see.
         if !shows_choice(&screen) && !says(&outside_the_box(&screen), "esc to interrupt") && !prompt_is_empty(&shot) {
             let fox = run.worker.clone().unwrap_or_default();
-            for mail in mails.iter_mut().filter(|mail| mail.from == loomfox_core::fox::GOD) {
+            for mail in mails.iter_mut().filter(|mail| mail.is_yours_from_app()) {
                 let message = mail.about.as_deref().and_then(|about| about.strip_prefix(turn::DM)?.strip_prefix('@'));
                 if let Some(alone) = message.and_then(|message| loomfox_core::workflow_chat::follow_up_alone(&company, &fox, message, &mail.body)) {
                     mail.body = alone;

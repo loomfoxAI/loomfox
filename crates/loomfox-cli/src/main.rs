@@ -81,7 +81,7 @@ fn keep_item(kind: loomfox_core::kept::Kind, _scope: &std::path::Path, item: &se
     // Yours from Terminal: a message, or an approval you filed (a hire), outside every session.
     let yours = match kind {
         loomfox_core::kept::Kind::Mail => item["mail"]["from"] == loomfox_core::fox::GOD && item["mail"]["origin"].is_string(),
-        loomfox_core::kept::Kind::Request => item["requested_by"] == loomfox_core::fox::GOD,
+        loomfox_core::kept::Kind::Request => item["requested_by"] == loomfox_core::approval::YOU_FROM_TERMINAL,
         _ => false,
     };
     if yours && loomfox_core::activity::you_at_terminal() {

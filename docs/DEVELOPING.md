@@ -1980,10 +1980,17 @@ notice (`dx self-update` would break the match).
   `keep::keep_terminal`) only when the kernel says the caller has no session host among its
   parents (`platform::under_a_session_host_of`, on the socket's peer pid) and only as you with
   that origin, in a company's channel or mail. It shows as "You, from Terminal", never as plain
-  you, and a copy written into the file is unverified. With no session host running (the app
-  closed), nothing can keep it, so it is unverified. A bot that leaves its session (`setsid`
-  after its parent ends) can post as you from Terminal, but it can't decide anything: every
-  decision waits for your yes in the app. A process whose parent ended is still placed by its session leader's
+  you, and a copy written into the file is unverified. A message from there reads as yours but
+  gets nothing only the app's do (`Mail::is_yours_from_app`): it stops no turn (`--interrupt` is
+  dropped), answers none of your conversations (`about`), and waits its turn behind other mail;
+  the host refuses to keep one that says otherwise. A hire filed there names
+  `approval::YOU_FROM_TERMINAL` ("You, from Terminal") as its asker, and the host keeps that
+  asker only for a pending hire with no record yet (`approval::keep_terminal_request`). With no session host running (the app
+  closed), nothing can keep it, so it is unverified. A process cut loose from what started it
+  (`setsid`, or its parent gone) keeps nothing from there (see below), but a bot that leaves
+  its session that way and then runs `loomfox` as a child of what it left running can still
+  post as you from Terminal; it can't decide anything: every decision waits for your yes in
+  the app. A process whose parent ended is still placed by its session leader's
   parents, and the command line asks only the outermost session host among its own parents (else
   its session leader's), and only when the socket's peer pid is that very process and the file
   it runs, as the kernel resolved it (`platform::exe_of`: `proc_pidpath`, `/proc/<pid>/exe`),
@@ -1998,8 +2005,16 @@ notice (`dx self-update` would break the match).
   post counts as its own only when the host keeps it (`KEEP`, `keep.rs`): the post's `by` must be
   the session's own bot or run. An unverified post keeps what it claims in `claimed_by`, used
   only to end that run's "working". Not closed: a process that leaves its session (`setsid`
-  after its parent ends) is outside every session, so it is you from Terminal, and it decides
-  nothing without your yes in the app; a
+  after its parent ends) is outside every session only while its parent is a process other than
+  the system's first and it leads no session of its own (`platform::cut_loose`); one cut loose
+  is an unknown caller unless it is the app (`server::is_the_app`: the process that started this
+  host while still its parent, or one running the same file on disk as this host, when the host
+  is the app's, so the app opened from the Finder and its background helper count; for a host
+  the command line started, the app beside it or in its bundle); `KEEP` from such a caller is
+  refused too. Only the caller itself is looked at: a child of a process cut loose (an escaped
+  shell running `loomfox`) has a living parent and leads no session, so it is still you from
+  Terminal, and decides nothing without your yes in the app. That residual was accepted for
+  "you, but confirm in the app". A
   client speaking raw socket frames can start a session (`SPAWN`) as any bot with a program and
   arguments of its own (the host doesn't build the spawn itself yet); a session host started on Windows inside a session isn't refused (it can't tell), and
   vouches; a host's program is told by its file's name, not its code signature, so a program a
@@ -2012,7 +2027,15 @@ notice (`dx self-update` would break the match).
   caller to the same, whatever it sends (`server::caller` and `may_touch` on `TAKE`, `INPUT`,
   `INJECT` and `KILL`): a caller it can't place (under some session host but in none of its
   sessions, or a chain that can't be read) is refused, and a program in a session never counts
-  as a person typing, so its input never answers a trust prompt (refused while one waits). A
+  as a person typing, so its input never answers a trust prompt (refused while one waits). Nor
+  does a terminal of yours (`Caller::Outside { app: false }`): it touches any session, but its
+  `INPUT` and `INJECT` are refused while the session waits on you (its trust prompt, or Needs
+  you in its session file: a permission or a choice its agent asks, from its hooks or the
+  host's reading of its screen), so only the app answers those. A session started by another than its own bot (a
+  bot's session waking another bot, `spawned_by.fox` not its `fox`) is lent: it touches only
+  itself and sessions it started, and no session of that bot touches it as its own (`may_touch`
+  in the host and in `agent send`, `agent keys`, `agent kill`). A spawn whose description is
+  missing or isn't one gets an empty one, so who started it is always said. A
   session started from inside another (`SPAWN`) is marked `spawned_by` with that session, and
   starts with its parent's `SHELL` and `LOOMFOX_AGENT_PATH`, not the caller's; one started by a
   caller the host can't place is marked `spawned_by = { unknown = true }` and is no one's, nor
@@ -2555,17 +2578,22 @@ notice (`dx self-update` would break the match).
     append one `terminal_ask` line (`activity::ask_from_terminal`: by you, the `terminal`
     detail, a fresh move id, and the act in `ask`, `activity::TerminalAct`) and change nothing.
     It never shows in the feed (`activity::recent` leaves it out). Needs you shows it as its own
-    item only while its act applies now (`TerminalAct::shown`: the approval is waiting, or a
-    folder request set aside; the bot or project is there; every text prints as itself, line
-    breaks and tabs aside): "Set Mira's monthly budget to $20.00?", with what it comes to read
-    from the records it names (an approval's kind, who asked, its whole text and a digest of its
-    file; a value from → to; the repository's resolved folder; how far a folder Allow reaches;
-    what is known of an answer cut short). Its Yes, do it waits the decision delay like a move's,
+    item only while its act applies now (`TerminalAct::shown`: the approval is waiting; the bot
+    or project is there; every text prints as itself, line breaks and tabs aside): "Set Mira's
+    monthly budget to $20.00?", with what it comes to read from the records it names (an
+    approval's kind, who asked, its whole text and a digest of the very file text it was read
+    from; a value from → to; the folder git trusts for the repository, its common git folder's,
+    and which folder on disk that is, `git::repo_identity`, checked again right before trusting;
+    what is known of an answer cut short). An approval that grants something (a hire, folder
+    access, a browser step, a connector, held mail, a simulator: by its kind or by any of those
+    parts in its file) is never asked this way: it is decided on its own page, where all of it
+    shows, and the command line's ask for it is refused. Its Yes, do it waits the decision delay like a move's,
     restarted whenever what it shows changes, and `activity::confirm_ask` keeps the yes only
     while the line still waits and what it comes to, read again at the click, is what the card
-    showed; then the app does it as its own buttons do (`Shell::do_terminal_ask`: decisions
-    through `decide_step_in`, a folder Allow through `allow_folder` with the reach asked,
-    anything else through `TerminalAct::apply`). A bot can write the same line: it is just an
+    showed, and hands back the approval as read for that check (`activity::Confirmed`); then the
+    app does it as its own buttons do, on that approval (`Shell::do_terminal_ask`: a decision
+    through `decide_verified`, which refuses if what is on disk no longer matches it, a retry
+    through `retry_item`, anything else through `TerminalAct::apply`). A bot can write the same line: it is just an
     ask, and nothing is done without your yes on the card that shows it in full. A yes is kept
     once, so it is never replayed. Nothing decides anything on a line's `by`. Left out: Reconnect (Loomfox can't tell that a connector's
     sign-in ran out) and the connectors count in Waiting on you. Needs you lists an approval as

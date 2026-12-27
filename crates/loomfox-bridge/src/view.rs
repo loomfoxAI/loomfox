@@ -47,9 +47,12 @@ pub fn names(company: &Company, ids: &[String]) -> Vec<String> {
 pub fn needs_of(root: &Path, waiting: &Waiting, _now: u64) -> Vec<NeedView> {
     let key = loomfox_core::needs::key_of(root, &waiting.company).unwrap_or_default();
     let company = Company::open(&waiting.company);
-    let name_of = |id: &str| match &company {
-        Some(company) => names(company, &[id.to_string()]).remove(0),
-        None => id.to_string(),
+    // You (from Terminal too), a run or an unverified asker in words; a bot by its name; an id
+    // that names no one is unknown, never shown as if it were a name.
+    let name_of = |id: &str| {
+        loomfox_core::approval::requester_words(id)
+            .or_else(|| company.as_ref().and_then(|company| company.foxes().into_iter().find(|fox| fox.id == id).map(|fox| fox.name)))
+            .unwrap_or_else(|| loomfox_core::fox::UNKNOWN_NAME.to_string())
     };
     let mut out: Vec<NeedView> = waiting.approvals.iter().map(|item| approval_view(&key, &waiting.name, company.as_ref(), &waiting.company, item, &name_of)).collect();
     out.extend(waiting.mail.iter().map(|mail| mail_view(&key, &waiting.name, company.as_ref(), mail)));

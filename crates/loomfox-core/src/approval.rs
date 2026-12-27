@@ -467,6 +467,9 @@ pub fn requester_words(requested_by: &str) -> Option<String> {
     if requested_by == crate::fox::GOD {
         return Some("You".into());
     }
+    if requested_by == YOU_FROM_TERMINAL {
+        return Some(crate::channel::YOU_FROM_TERMINAL.into());
+    }
     if requested_by == crate::orchestrate::UNREGISTERED_HANDLE {
         return Some("An unregistered agent session".into());
     }
@@ -875,6 +878,39 @@ fn resolve_meta(records: &Records, stem: &str, meta: &mut Meta, body: &str) -> b
     true
 }
 
+/// Who asked, for an approval you file from the `loomfox` command line outside every session
+/// ([`crate::activity::your_origin`]): you, from Terminal, never plain you, as nothing there
+/// shows it was you at the keyboard rather than a program a bot left running.
+pub const YOU_FROM_TERMINAL: &str = "you:terminal";
+
+/// Who an approval being filed names as asking: you from Terminal when you file it from there.
+fn asked_by(requested_by: &str) -> String {
+    let requested_by = requested_by.trim();
+    if requested_by == crate::fox::GOD && crate::activity::your_origin().is_some() {
+        return YOU_FROM_TERMINAL.into();
+    }
+    requested_by.to_string()
+}
+
+/// Keeps, as the session host vouches, that you, from Terminal, filed the hire `stem` of
+/// `company` ([`YOU_FROM_TERMINAL`]). Only a hire, only while its file says so, and only once:
+/// a record already there (another's ask, or this one's) is never written over.
+pub fn keep_terminal_request(company: &Path, stem: &str) -> Result<(), String> {
+    if stem.contains(['/', '\\']) || stem.starts_with('.') {
+        return Err("No such approval.".into());
+    }
+    let file = dir(company).join(format!("{stem}.md"));
+    let (meta, _) = crate::read_regular(&file).as_deref().and_then(parse_file).ok_or("No such approval.")?;
+    if meta.requested_by != YOU_FROM_TERMINAL || meta.kind != Kind::Hire || meta.status != Status::Pending {
+        return Err("Only a hire you filed from Terminal, still waiting, is kept from there.".into());
+    }
+    if crate::kept::all(crate::kept::Kind::Request, company).contains_key(stem) {
+        return Err("That approval's asker is kept already.".into());
+    }
+    crate::kept::keep_vouched(crate::kept::Kind::Request, company, stem, &request_digest(stem, &meta.requested_by, meta.kind));
+    Ok(())
+}
+
 /// Keeps, as the session host vouches, that `requested_by` asked for the approval `stem` of
 /// `company`: only when its file is there and says so.
 pub fn keep_request(company: &Path, stem: &str, requested_by: &str, kind: Kind) -> Result<(), String> {
@@ -975,7 +1011,7 @@ pub fn create(company: &Path, new: &NewApproval) -> Result<Approval, String> {
         summary: clean(&new.summary),
         on_approval: clean(&new.on_approval),
         risks: clean(&new.risks),
-        requested_by: clean(&new.requested_by),
+        requested_by: asked_by(&new.requested_by),
         channel: some(&new.channel),
         project: some(&new.project),
         task: some(&new.task),

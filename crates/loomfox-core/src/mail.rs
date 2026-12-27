@@ -124,6 +124,16 @@ pub struct Mail {
     pub origin: Option<String>,
 }
 
+impl Mail {
+    /// Yours, sent in the app (or the phone): kept as yours and not from the command line.
+    /// Only these get what your own messages do in a bot's session (stopping its turn, going in
+    /// ahead of other mail, answering one of your conversations). One of yours from Terminal
+    /// reads as yours ([`crate::channel::YOU_FROM_TERMINAL`]) and waits its turn like any other.
+    pub fn is_yours_from_app(&self) -> bool {
+        self.verified && self.from == crate::fox::GOD && self.origin.is_none()
+    }
+}
+
 pub fn root(company: &Path) -> PathBuf {
     company.join("mail")
 }
@@ -302,6 +312,12 @@ fn post_as(company: &Path, mailbox: &Mailbox, new: NewMail, id: String) -> Resul
     };
     if mail.from == crate::fox::GOD {
         mail.origin = crate::activity::your_origin();
+        // From the command line it stops no turn and answers none of your conversations: only
+        // the app's messages do ([`Mail::is_yours_from_app`]).
+        if mail.origin.is_some() {
+            mail.interrupt = false;
+            mail.about = None;
+        }
     }
     let text = toml::to_string(&mail).map_err(|error| error.to_string())?;
     // Oldest first by name: the second, then its nanoseconds, as an id fixed by what it is for

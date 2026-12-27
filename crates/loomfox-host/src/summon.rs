@@ -2659,6 +2659,45 @@ mod tests {
             assert!(theirs.contains("go with blue") && !theirs.contains("The user wrote again") && !theirs.contains("was stopped"), "{theirs}");
         }
 
+        /// Your message from Terminal reads as yours but gets nothing only the app's do: a stop
+        /// for it isn't said to be for you, and it doesn't go in ahead of other mail.
+        #[test]
+        fn your_message_from_terminal_is_handed_over_like_any_other() {
+            let (tmp, host, company) = fixture();
+            let keys = tmp.path().join("keys");
+            let run = dm(tmp.path(), &host, &company, &claude(&keys, false, &[]), "message-one");
+            says(&run, Working);
+            // Sent from the command line outside every session, and kept so by the host.
+            let sent = loomfox_core::mail::post(&company.path, &Mailbox::Dispatch(run.n), loomfox_core::mail::NewMail {
+                from: loomfox_core::fox::GOD.into(),
+                from_name: "You".into(),
+                to: format!("dispatch:{}", run.n),
+                kind: loomfox_core::mail::Kind::Message,
+                subject: String::new(),
+                body: "look at this".into(),
+                reply_to: None,
+                task: None,
+                interrupt: false,
+                about: None,
+            })
+            .unwrap();
+            // The same message, as one from Terminal: another id, with its origin, and its record.
+            let id = format!("{}t", sent.id);
+            let text = std::fs::read_to_string(&sent.file).unwrap().replace(&sent.id, &id);
+            let name = sent.file.file_name().unwrap().to_string_lossy().replace(&sent.id, &id);
+            std::fs::remove_file(&sent.file).unwrap();
+            std::fs::write(sent.file.with_file_name(name), format!("{text}origin = \"terminal\"\n")).unwrap();
+            let terminal = loomfox_core::mail::Mail { id: id.clone(), origin: Some(loomfox_core::activity::TERMINAL.into()), ..sent.clone() };
+            loomfox_core::kept::keep_vouched(loomfox_core::kept::Kind::Mail, &company.path, &id, &loomfox_core::mail::kept_digest(&terminal));
+            let mail = loomfox_core::mail::find(&company.path, &id).unwrap();
+            assert!(mail.verified && mail.origin.is_some() && !mail.is_yours_from_app(), "{mail:?}");
+            std::thread::sleep(wake::QUIET_FOR);
+            assert_eq!(wake::deliver(&host.dir, &run.session_file, true), Delivery::Typed(1));
+            let prompts = prompts_once(&keys, 2);
+            let new = prompts[1].strip_prefix(prompts[0].as_str()).unwrap();
+            assert!(new.starts_with("\n\nYour last step was stopped") && new.contains("look at this") && !new.contains("The user wrote again"), "{new}");
+        }
+
         /// A turn another bot stops isn't said to be stopped by you, and its mail stays apart from
         /// a prompt of yours that was put back.
         #[test]

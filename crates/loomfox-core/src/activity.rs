@@ -204,6 +204,8 @@ pub struct AskShown {
     pub place: Option<String>,
     /// What is known of an answer cut short, said before trying it again.
     pub warning: Option<String>,
+    /// The files an approval names, as its file lists them.
+    pub files: Vec<String>,
     /// A digest of the approval's whole file: any change to it, shown or not, makes a yes given
     /// before it count for nothing.
     pub digest: String,
@@ -235,6 +237,12 @@ impl TerminalAct {
     /// doesn't print as itself. A command a bot asks to run, and a git or macOS block, are
     /// answered on their own page, never from here.
     pub fn shown(&self, company: &Path, now: u64) -> Option<AskShown> {
+        self.shown_with(company, now).map(|(shown, _)| shown)
+    }
+
+    /// [`Self::shown`], with the approval it read (one read: its text, its digest and the item
+    /// parsed from it agree), for a decision to be made on that very item.
+    fn shown_with(&self, company: &Path, now: u64) -> Option<(AskShown, Option<crate::approval::Approval>)> {
         let plain = |text: &str| !crate::visible::needs_escape(text);
         let view = crate::Company::open(company)?;
         let foxes = view.foxes();
@@ -242,14 +250,19 @@ impl TerminalAct {
         let project = |id: &str| view.projects().into_iter().find(|project| project.id == id && plain(&project.id) && plain(&project.name));
         let base = AskShown { act: self.tag(), ..AskShown::default() };
         let approval = |n: u32| {
+            // Its text, then the item, then its text again: the digest shown is of the very text
+            // the item was read from.
+            let text = |item: &crate::approval::Approval| crate::read_regular(&item.file);
             let item = crate::approval::get(company, &n.to_string()).ok()?;
-            let blocked = item.kind == crate::approval::Kind::Access
-                && item.access.as_ref().is_some_and(|ask| matches!(ask.kind, crate::approval::AccessKind::Git | crate::approval::AccessKind::Macos));
+            let before = text(&item)?;
+            let again = crate::approval::get(company, &n.to_string()).ok()?;
+            (again.file == item.file && text(&again).as_deref() == Some(before.as_str()) && again == item).then_some(())?;
             let command = crate::approval::command::is_command(&item) || crate::approval::command::record(company, item.n).is_some();
             let texts = [&item.summary, &item.on_approval, &item.risks, &item.body];
-            (!blocked && !command && plain(&item.title) && texts.iter().all(|text| readable(text))).then_some(item)
+            let named = item.files.iter().all(|file| plain(file));
+            (!asked_on_its_page(&item) && !command && named && plain(&item.title) && texts.iter().all(|text| readable(text))).then_some((item, before))
         };
-        let of_item = |item: &crate::approval::Approval| {
+        let of_item = |(item, text): &(crate::approval::Approval, String)| {
             // What it says, as its page has it: the summary, what approving does, the risks, then
             // the rest of its text.
             let body = [&item.summary, &item.on_approval, &item.risks, &item.body].iter().map(|part| part.trim()).filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
@@ -259,85 +272,83 @@ impl TerminalAct {
                 kind: Some(item.kind),
                 asker: Some(item.requested_by.clone()),
                 body,
-                digest: crate::kept::digest(&crate::read_regular(&item.file).unwrap_or_default()),
+                files: item.files.clone(),
+                digest: crate::kept::digest(text),
                 ..base.clone()
             }
         };
         match self {
             Self::Decide { n, status, note, reach } => {
                 use crate::approval::Status;
-                if !matches!(status, Status::Approved | Status::ChangesRequested | Status::Declined) || !note.as_deref().is_none_or(readable) {
+                // How far an Allow reaches is a folder request's, and those are decided on their
+                // own page only.
+                if !matches!(status, Status::Approved | Status::ChangesRequested | Status::Declined) || !note.as_deref().is_none_or(readable) || reach.is_some() {
                     return None;
                 }
-                // A folder request you set aside (Not now) can still be allowed, as on its page.
-                let set_aside = |item: &crate::approval::Approval| {
-                    item.kind == crate::approval::Kind::Access && item.status == Status::Declined && item.decision_note.as_deref() == Some(crate::approval::NOT_NOW) && *status == Status::Approved
-                };
-                let item = approval(*n).filter(|item| item.waiting(now) || set_aside(item))?;
-                // How far an Allow reaches is a folder request's alone, and only when it allows.
-                if reach.is_some() && (item.kind != crate::approval::Kind::Access || *status != Status::Approved) {
-                    return None;
-                }
-                let reach = match reach.unwrap_or(Reach::Waiting) {
-                    Reach::Waiting => "waiting",
-                    Reach::AllFolders => "all_folders",
-                    Reach::Everyone => "everyone",
-                };
-                let place = (item.kind == crate::approval::Kind::Access && *status == Status::Approved).then(|| reach.to_string());
-                Some(AskShown { before: note.clone(), after: Some(status.as_str().to_string()), place, ..of_item(&item) })
+                let found = approval(*n).filter(|(item, _)| item.waiting(now))?;
+                Some((AskShown { before: note.clone(), after: Some(status.as_str().to_string()), ..of_item(&found) }, Some(found.0)))
             },
             Self::Retry { n } => {
-                let item = approval(*n).filter(crate::approval::Approval::can_retry)?;
-                Some(AskShown { warning: crate::approval::outcome::warning(&item), after: Some(item.status.as_str().to_string()), ..of_item(&item) })
+                let found = approval(*n).filter(|(item, _)| item.can_retry())?;
+                Some((AskShown { warning: crate::approval::outcome::warning(&found.0), after: Some(found.0.status.as_str().to_string()), ..of_item(&found) }, Some(found.0)))
             },
             Self::Snooze { n, until } => {
                 time::parse_rfc3339(until).filter(|at| *at > now)?;
-                let item = approval(*n).filter(|item| item.waiting(now))?;
-                Some(AskShown { after: Some(until.clone()), ..of_item(&item) })
+                let found = approval(*n).filter(|(item, _)| item.waiting(now))?;
+                Some((AskShown { after: Some(until.clone()), ..of_item(&found) }, Some(found.0)))
             },
+            // The repository as git trusts it: the folder its common git folder is in, and which
+            // folder on disk that is ([`crate::git::repo_identity`]), so one put in its place after
+            // the card was shown is another.
             Self::TrustRepo { project: id } => {
                 let project = project(id)?;
                 let repo = project.repo()?;
-                let place = std::fs::canonicalize(&repo).ok()?.to_string_lossy().into_owned();
+                let identity = crate::git::repo_identity(&repo)?;
+                let place = crate::git::trusted_top(&repo)?.to_string_lossy().into_owned();
                 plain(&place).then_some(())?;
-                Some(AskShown { target: project.name.clone(), id: project.id.clone(), place: Some(place), ..base })
+                Some((AskShown { target: project.name.clone(), id: project.id.clone(), place: Some(place), digest: identity, ..base }, None))
             },
             Self::LandOnMain { project: id, on } => {
                 let project = project(id)?;
-                Some(AskShown { target: project.name.clone(), id: project.id.clone(), before: Some(project.land_on_main.to_string()), after: Some(on.to_string()), ..base })
+                Some((AskShown { target: project.name.clone(), id: project.id.clone(), before: Some(project.land_on_main.to_string()), after: Some(on.to_string()), ..base }, None))
             },
             Self::ReportsTo { fox, to } => {
                 let current = bot(fox)?;
                 let manager = if to == crate::fox::GOD { crate::fox::GOD.to_string() } else { bot(to).map(|manager| manager.id.clone())? };
                 (manager != current.id).then_some(())?;
-                Some(AskShown { target: current.name.clone(), id: current.id.clone(), before: Some(current.reports_to.clone()), after: Some(manager), ..base })
+                Some((AskShown { target: current.name.clone(), id: current.id.clone(), before: Some(current.reports_to.clone()), after: Some(manager), ..base }, None))
             },
             Self::Budget { fox, cents } => {
                 let current = bot(fox)?;
                 let before = current.budget.map(|budget| budget.limit.to_string()).unwrap_or_default();
-                Some(AskShown { target: current.name.clone(), id: current.id.clone(), before: Some(before), after: Some(cents.to_string()), ..base })
+                Some((AskShown { target: current.name.clone(), id: current.id.clone(), before: Some(before), after: Some(cents.to_string()), ..base }, None))
             },
             Self::Soul { fox, text } => {
                 let current = bot(fox)?;
                 readable(text).then_some(())?;
-                Some(AskShown { target: current.name.clone(), id: current.id.clone(), body: text.clone(), ..base })
+                Some((AskShown { target: current.name.clone(), id: current.id.clone(), body: text.clone(), ..base }, None))
             },
             Self::GrantFolders { fox } => {
                 let current = bot(fox)?;
-                Some(AskShown { target: current.name.clone(), id: current.id.clone(), before: Some(current.trust_folders.to_string()), ..base })
+                Some((AskShown { target: current.name.clone(), id: current.id.clone(), before: Some(current.trust_folders.to_string()), ..base }, None))
             },
         }
     }
 
     /// Does the act, for what the app doesn't do itself: everything but deciding and trying an
     /// approval again, which go through the app's own decision ([`Self::is_decision`]).
-    pub fn apply(&self, company: &Path) -> Result<(), String> {
+    /// `shown` is the card you said yes to: a repository is trusted only while it is still the
+    /// one the card named ([`crate::git::repo_identity`]), checked right before.
+    pub fn apply(&self, company: &Path, shown: &AskShown) -> Result<(), String> {
         match self {
             Self::Decide { .. } | Self::Retry { .. } => Err("Decisions are made by the app's own decision.".into()),
             Self::Snooze { n, until } => crate::approval::get(company, &n.to_string()).and_then(|item| crate::approval::snooze(&item, until)).map(|_| ()),
             Self::TrustRepo { project } => {
                 let view = crate::Company::open(company).ok_or("The company's folder is gone.")?;
                 let repo = view.projects().into_iter().find(|found| found.id == *project).and_then(|found| found.repo()).ok_or("That project has no git repository.")?;
+                if crate::git::repo_identity(&repo).as_deref() != Some(shown.digest.as_str()) || shown.digest.is_empty() {
+                    return Err("That repository changed since it was shown.".into());
+                }
                 crate::git::trust(&repo).map(|_| ())
             },
             Self::LandOnMain { project, on } => crate::project::set_land_on_main(company, project, *on).map(|_| ()),
@@ -361,13 +372,40 @@ impl TerminalAct {
 /// [`pending_terminal`] gave it) as the card showed it (`shown`): it is kept as yours, and its
 /// act comes back for the app to do. Only while that very line still waits, unchanged, and what
 /// it comes to still reads exactly as shown; otherwise nothing is written and nothing is done.
-pub fn confirm_ask(company: &Path, event: &Event, shown: &AskShown, now: u64) -> Result<TerminalAct, String> {
+///
+/// What comes back holds the approval as it was read for this very check: the decision is made
+/// on that one, never on a copy read again after.
+pub fn confirm_ask(company: &Path, event: &Event, shown: &AskShown, now: u64) -> Result<Confirmed, String> {
     let act = event.ask.clone().ok_or("That isn't an ask.")?;
-    if act.shown(company, now).as_ref() != Some(shown) {
+    let Some((now_shown, approval)) = act.shown_with(company, now) else { return Err("What that ask comes to changed since it was shown.".into()) };
+    if now_shown != *shown {
         return Err("What that ask comes to changed since it was shown.".into());
     }
     confirm_terminal(company, event, now)?;
-    Ok(act)
+    Ok(Confirmed { act, shown: now_shown, approval })
+}
+
+/// An ask you said yes to ([`confirm_ask`]): its act, the card as checked, and the approval it
+/// names as read for that check.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Confirmed {
+    pub act: TerminalAct,
+    pub shown: AskShown,
+    pub approval: Option<crate::approval::Approval>,
+}
+
+/// Approvals a card from the command line doesn't decide: what they grant (a folder, a browser
+/// step, a connector, a hire, mail held for sending, a simulator) is read on their own page,
+/// where every part of it shows.
+pub fn asked_on_its_page(item: &crate::approval::Approval) -> bool {
+    use crate::approval::Kind;
+    matches!(item.kind, Kind::Access | Kind::Hire | Kind::Browser | Kind::Connector | Kind::Simulator)
+        || item.access.is_some()
+        || item.browser.is_some()
+        || item.connector.is_some()
+        || item.hire.is_some()
+        || item.mail.is_some()
+        || item.simulator.is_some()
 }
 
 /// Asks you in the app to confirm `act` (the command line, as you, outside every session): one

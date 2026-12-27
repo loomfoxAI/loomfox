@@ -833,6 +833,7 @@ fn who_words(company: &CompanyView, id: &str) -> String {
     let shown = loomfox_core::visible::escaped;
     match id {
         GOD => t!("common.you").into_owned(),
+        loomfox_core::approval::YOU_FROM_TERMINAL => t!("common.you_from_terminal").into_owned(),
         "" => t!("needs.ask_no_one").into_owned(),
         id => company.profile(id).map(|profile| shown(&profile.name)).unwrap_or_else(|| loomfox_core::fox::UNKNOWN_NAME.to_string()),
     }
@@ -872,12 +873,8 @@ impl AskWords {
             };
             facts.push(t!("appr.kind_from", kind = crate::shell::pages::approval_detail::kind_word(kind), who = who).into_owned());
         }
-        match (ask.act, ask.place.as_deref()) {
-            ("decide", Some("everyone")) => facts.push(t!("needs.ask_reach_everyone").into_owned()),
-            ("decide", Some("all_folders")) => facts.push(t!("needs.ask_reach_all").into_owned()),
-            ("decide", Some(_)) => facts.push(t!("needs.ask_reach_waiting").into_owned()),
-            (_, Some(place)) => facts.push(t!("needs.ask_place", place = shown(place)).into_owned()),
-            _ => {},
+        if let Some(place) = ask.place.as_deref() {
+            facts.push(t!("needs.ask_place", place = shown(place)).into_owned());
         }
         match ask.act {
             "reports_to" => facts.push(t!("needs.ask_from_to", from = who_words(company, before), to = who_words(company, after)).into_owned()),
@@ -887,6 +884,9 @@ impl AskWords {
         }
         if let Some(warning) = &ask.warning {
             facts.push(shown(warning));
+        }
+        if !ask.files.is_empty() {
+            facts.push(t!("needs.ask_files", files = ask.files.iter().map(|file| shown(file)).collect::<Vec<_>>().join(", ")).into_owned());
         }
         // An approval's text, then your note; a soul alone.
         let body = match (ask.act, ask.before.as_deref()) {
@@ -1236,8 +1236,8 @@ impl Shell {
             Err(_) => Some(t!("needs.terminal_changed").into_owned()),
             Ok(_) => None,
         };
-        if let Ok(Some(act)) = answered {
-            self.do_terminal_ask(company, act, cx);
+        if let Ok(Some(confirmed)) = answered {
+            self.do_terminal_ask(company, confirmed, cx);
         }
         self.reload(cx);
         cx.notify();
@@ -1245,34 +1245,25 @@ impl Shell {
 
     /// Does what an ask from the command line asked, once you said yes to it: a decision on an
     /// approval through the app's own decision, as its buttons make it; anything else directly.
-    fn do_terminal_ask(&mut self, company: PathBuf, act: loomfox_core::activity::TerminalAct, cx: &mut Context<Self>) {
-        use loomfox_core::activity::{Reach, TerminalAct};
+    fn do_terminal_ask(&mut self, company: PathBuf, confirmed: loomfox_core::activity::Confirmed, cx: &mut Context<Self>) {
+        use loomfox_core::activity::TerminalAct;
         let failed = |why: String| t!("needs.ask_failed", why = why).into_owned();
-        match act {
-            TerminalAct::Decide { n, status, note, reach } => {
-                let item = loomfox_core::approval::get(&company, &n.to_string());
-                match item {
-                    Ok(item) if item.kind == Kind::Access && status == Status::Approved => {
-                        use crate::host::summon::Scope;
-                        let waiting = || item.access.as_ref().map(|ask| ask.waiters().into_iter().map(|waiter| waiter.fox).collect()).unwrap_or_default();
-                        let scope = match reach.unwrap_or(Reach::Waiting) {
-                            Reach::Waiting => Scope::Folder(waiting()),
-                            Reach::AllFolders => Scope::Bots(waiting()),
-                            Reach::Everyone => Scope::Everyone,
-                        };
-                        if self.co.nyd.decisions.begin(&company, n, crate::shell::pages::approval_detail::now_ms()) {
-                            self.allow_folder(company, item, scope, true, cx);
-                        }
-                    },
-                    Ok(_) => {
-                        self.decide_step_in(company, n, status, note.as_deref(), cx);
-                    },
-                    Err(why) => self.co.ny.notice = Some(failed(why)),
-                }
+        match &confirmed.act {
+            // On the approval as it was checked against the card (never read again): folder
+            // requests and other grants are never asked here (`TerminalAct::shown`), so this is
+            // the app's own decision as its buttons make it.
+            TerminalAct::Decide { n, status, note, .. } => match &confirmed.approval {
+                Some(item) if item.n == *n && !loomfox_core::activity::asked_on_its_page(item) => {
+                    self.decide_verified(company, item, *status, note.as_deref(), cx);
+                },
+                _ => self.co.ny.notice = Some(t!("needs.ask_changed").into_owned()),
             },
-            TerminalAct::Retry { n } => self.retry_approval(n, cx),
+            TerminalAct::Retry { n } => match confirmed.approval.clone() {
+                Some(item) if item.n == *n => self.retry_item(company, item, cx),
+                _ => self.co.ny.notice = Some(t!("needs.ask_changed").into_owned()),
+            },
             act => {
-                if let Err(why) = act.apply(&company) {
+                if let Err(why) = act.apply(&company, &confirmed.shown) {
                     self.co.ny.notice = Some(failed(why));
                 }
             },
