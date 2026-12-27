@@ -306,13 +306,13 @@ impl Plan {
         // folders, agent settings with every link and folder their paths go through.
         let roots = self.open.iter().chain(&self.git_dirs).chain(self.bot_folder.iter()).chain(self.tmp.iter()).map(|path| real(path));
         let writable: Vec<PathBuf> = roots.chain(self.agent_entries().iter().map(|path| in_real_folder(path))).collect();
-        for resolved in &writable {
-            let path = resolved;
+        for path in &writable {
+            let resolved = path;
             if let Some(dir) = closed.iter().find(|dir| dir.starts_with(resolved)) {
                 return Err(format!("{} holds {}", path.display(), dir.display()));
             }
             // A link is kept as itself (its folder made real), not as where it points.
-            if let Some(file) = shielded.iter().map(|file| in_real_folder(file)).find(|file| file.starts_with(&resolved)) {
+            if let Some(file) = shielded.iter().map(|file| in_real_folder(file)).find(|file| file.starts_with(resolved)) {
                 return Err(format!("{} holds {}", path.display(), file.display()));
             }
             if let Some(file) = shielded.iter().map(|file| in_real_folder(file)).find(|file| resolved.starts_with(file)) {
