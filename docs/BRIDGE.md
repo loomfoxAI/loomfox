@@ -356,12 +356,15 @@ a build being worked on never replaces the installed app's.
   `mac_key`) from the app first, under `phones.lock` like any change, and only then ask the
   helper to cut the phone's links. So a helper that hangs or is gone never keeps a phone you
   removed: its listener reads the list at every handshake and every request, and every few
-  seconds it cuts the links of phones that are no longer listed. A helper that doesn't answer
-  Remove all phones is turned off, record first and then its service, so no listener keeps the
-  old key; the files are reset once more after it stops, in case a pairing it had under way
-  wrote a phone back. If the service can't be stopped either, Settings says so.
+  seconds it cuts the links of phones that are no longer listed (it only cuts links and never
+  writes the list, so a phone that paired again meanwhile keeps its new record). A helper that
+  doesn't answer Remove all phones, or answers with an error, is turned off, record first and
+  then its service, where every step must work (`launchctl bootout`, `schtasks /End`). It counts
+  as stopped only once nothing holds `phone-listener.lock`, within 5 seconds; only then are the
+  files reset once more, in case a pairing it had under way wrote a phone back. Otherwise
+  Settings says it may still be running.
 - **Installed only from a place that stays yours.** The service starts the app's program at
-  every sign-in, so Install, Repair, turning it on and the reinstall after an update refuse a
+  every sign-in, so Install, Repair, turning it on and the restart or reinstall after an update refuse a
   program others could swap. Its real path must not be in a temporary folder (`/tmp`,
   `/var/tmp`, `/private/tmp`, `/private/var/tmp`, `/dev/shm`, the system's temp folder,
   `%TEMP%`), on a disk image or translocated (macOS). On macOS and Linux every folder up to it,

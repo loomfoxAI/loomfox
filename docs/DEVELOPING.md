@@ -2641,11 +2641,12 @@ notice (`dx self-update` would break the match).
   (`loomfox_bridge::helper::forget`): the app changes the shared `authorized_phones` (and for
   Remove all phones `mac_key`) itself first, then asks the helper to cut the phone's links. A
   helper that hangs or is gone can't keep a phone: its listener reads the list at every
-  handshake and every request, and every 3 seconds it cuts the links of phones no longer listed.
-  A helper that doesn't answer Remove all phones is turned off (record first, then the service),
-  and the files are reset once more after it stops; Settings says so, and says plainly when the
-  service couldn't be stopped either. Install, Repair, turning it on and the reinstall after an
-  update refuse a program in a place others can change (`stable_location`, `check_location`):
+  handshake and every request, and every 3 seconds it cuts the links of phones no longer listed
+  (`Listener::cut_unlisted`, which never writes the list). A helper that doesn't answer Remove
+  all phones, or fails it, is turned off (record first, then the service, every step required);
+  it counts as stopped only once `phone-listener.lock` is free (within 5 seconds), and only then
+  are the files reset once more. Settings says so, and says plainly when it may still be
+  running. Install, Repair, turning it on and the restart or reinstall after an update refuse a program in a place others can change (`stable_location`, `check_location`):
   the real path must not be in a temporary folder (`/tmp`, `/var/tmp`, `/private/tmp`,
   `/private/var/tmp`, `/dev/shm`, the system's temp folder, `%TEMP%`), not on a disk image or
   translocated on macOS, and on Unix every folder up to the program, and the program, must be

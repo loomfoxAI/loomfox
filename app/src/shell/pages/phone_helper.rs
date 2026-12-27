@@ -441,8 +441,8 @@ fn set_on_now(root: Option<PathBuf>, on: bool) -> Result<(), String> {
     helper::set_on(&unit, &*runner()?, &paths, on, READY).map(drop)
 }
 
-/// Stops a helper that didn't answer Remove all phones: its record says off and its service is
-/// stopped, so no listener keeps the old key. Runs off the UI thread.
+/// Stops a helper that didn't answer Remove all phones (or failed it): its record says off and
+/// its service is stopped, every step required ([`forget::stop`]). Runs off the UI thread.
 pub(in crate::shell) fn stop_helper_now(root: Option<PathBuf>) -> Result<(), String> {
     if cfg!(feature = "screenshot") {
         return fake::set_on(false);
@@ -450,7 +450,7 @@ pub(in crate::shell) fn stop_helper_now(root: Option<PathBuf>) -> Result<(), Str
     let paths = paths()?;
     // Stopping uses only the service's name, never the program's place.
     let unit = this_unit(Some(root.as_deref().unwrap_or(Path::new("/"))), &paths, false)?;
-    helper::set_on(&unit, &*runner()?, &paths, false, READY).map(drop)
+    helper::forget::stop(&unit, &*runner()?, &paths)
 }
 
 fn uninstall_now(root: Option<PathBuf>) -> Result<(), String> {
@@ -552,14 +552,11 @@ impl Shell {
             let done = cx
                 .background_executor()
                 .spawn(async move {
-                    // A reinstall points the service at this program: refused before anything
-                    // changes when it is in a place others can change. The helper keeps running.
-                    if update == Update::Reinstall
-                        && let Err(why) = this_location()
-                    {
-                        return Err(why);
-                    }
-                    Ok(update_now(root, update).map(drop))
+                    // A reinstall points the service at this program and a restart starts it again:
+                    // both refused before anything changes when it is in a place others can
+                    // change. The helper keeps running as it is.
+                    this_location()?;
+                    Ok::<_, String>(update_now(root, update).map(drop))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| match done {

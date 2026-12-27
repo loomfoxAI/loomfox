@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled, canvas, div, point, prelude::FluentBuilder, px, size};
-use loomfox_bridge::helper::control;
+use loomfox_bridge::helper::control::{self, Unanswered};
 use loomfox_bridge::helper::forget::{self, HelperReset};
 use loomfox_bridge::listen::{self, Listener};
 use loomfox_bridge::store::{self, Phone, State, Store};
@@ -367,24 +367,35 @@ impl Shell {
             let (reset, helper, listed) = cx
                 .background_executor()
                 .spawn(async move {
-                    let (reset, helper) = match (&listener, helper_client()) {
-                        (_, Some(client)) => {
-                            let done = forget::reset(&store, &client, || stop_helper_now(root));
+                    let (reset, helper) = match helper_client() {
+                        Some(client) => {
+                            // A listener of the app's own (there shouldn't be one) would hold the
+                            // lock that tells a stopped helper is gone.
+                            drop(listener);
+                            let done = forget::reset(&store, &client, || stop_helper_now(root), forget::GONE_WITHIN);
                             (done.store, Some(done.helper))
                         },
-                        (Some(listener), None) => (listener.reset(), None),
-                        (None, None) => (store.reset(), None),
+                        None => {
+                            let reset = match &listener {
+                                Some(listener) => listener.reset(),
+                                None => store.reset(),
+                            };
+                            drop(listener);
+                            (reset, None)
+                        },
                     };
-                    drop(listener);
                     (reset, helper, store.list())
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.phones.busy = false;
                 let helper = match helper {
-                    Some(HelperReset::Stopped(_)) => {
+                    Some(HelperReset::Stopped(asked)) => {
                         this.helper_turned_off(cx);
-                        Some(t!("phones.reset_helper_off").into_owned())
+                        Some(match asked {
+                            Unanswered::NoAnswer(_) => t!("phones.reset_helper_off").into_owned(),
+                            Unanswered::Failed(error) => t!("phones.reset_helper_failed_off", error = error).into_owned(),
+                        })
                     },
                     Some(HelperReset::Stuck { .. }) => Some(t!("phones.reset_helper_stuck").into_owned()),
                     Some(HelperReset::Done) | None => None,
