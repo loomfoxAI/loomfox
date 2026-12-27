@@ -388,11 +388,14 @@ impl Shell {
                 this.cloud.reading = match read {
                     Ok(Some(known)) => Reading::Fresh(known),
                     Ok(None) => Reading::NoComputer,
-                    Err(_) => before.failed(),
+                    Err(_) => before.clone().failed(),
                 };
                 this.cloud.read_at.set(Some(Instant::now()));
                 this.cloud.reading_now.set(false);
-                cx.notify();
+                // The same as the last read: nothing to redraw.
+                if this.cloud.reading != before {
+                    cx.notify();
+                }
             });
         })
         .detach();

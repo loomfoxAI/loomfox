@@ -549,7 +549,11 @@ impl Shell {
             let thread = open.then(|| {
                 let lines = posts.iter().filter(|post| post.in_channel()).map(|post| {
                     // `channel::posts` named the author from trusted state.
-                    let who = if post.by == GOD { t!("common.you").into_owned() } else { post.by_name.clone() };
+                    let who = match post.by == GOD {
+                        true if post.origin.is_some() => t!("common.you_from_terminal").into_owned(),
+                        true => t!("common.you").into_owned(),
+                        false => post.by_name.clone(),
+                    };
                     div()
                         .flex()
                         .flex_col()

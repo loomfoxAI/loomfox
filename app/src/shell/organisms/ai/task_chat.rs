@@ -1200,6 +1200,7 @@ mod tests {
             at: at.into(),
             file: Default::default(),
             verified: true,
+            origin: None,
         }
     }
 

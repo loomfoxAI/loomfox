@@ -168,7 +168,8 @@ pub fn project(global: &Global, command: ProjectCommand) -> Result<Out> {
             Ok(Out::new(text, value))
         },
         ProjectCommand::Create { name, kind, init: _, clone, path, trust_hooks } => {
-            if trust_hooks {
+            // Trusting its hooks is yours, asked in the app once the project is made.
+            if trust_hooks && !crate::approval::may_ask() {
                 crate::approval::refuse_agents(TRUST_IS_YOURS)?;
             }
             if trust_hooks && clone.is_none() && path.is_none() {
@@ -209,17 +210,21 @@ pub fn project(global: &Global, command: ProjectCommand) -> Result<Out> {
                 (None, None) if kind == ProjectKind::Folder => Source::Empty,
                 (None, None) => Source::Init,
             };
-            let new = NewProject { name, kind, source, lead: None, trust_hooks };
+            let new = NewProject { name, kind, source, lead: None, trust_hooks: false };
             let quiet = global.json;
             let made = project::create_project(&here.company.path, &new, &mut |line| {
                 if !quiet {
                     eprintln!("{line}");
                 }
             })?;
-            Ok(Out::new(
-                format!("Created project {} ({}) in {}.", made.name, made.id, here.company.name),
-                project_json(&made),
-            ))
+            let mut text = format!("Created project {} ({}) in {}.", made.name, made.id, here.company.name);
+            let mut value = project_json(&made);
+            if trust_hooks {
+                let asked = crate::approval::ask(&here, loomfox_core::activity::TerminalAct::TrustRepo { project: made.id.clone() }, TRUST_IS_YOURS)?;
+                text.push_str(" Its own hooks and filters run once you say yes in the Loomfox app (Needs you).");
+                value["asked"] = asked.json["asked"].clone();
+            }
+            Ok(Out::new(text, value))
         },
         ProjectCommand::Rename { project, name } => {
             let made = project::set_name(&here.company.path, &project, &name)?;
@@ -234,30 +239,16 @@ pub fn project(global: &Global, command: ProjectCommand) -> Result<Out> {
             Ok(Out::new(format!("{} shows in the sidebar again.", made.name), project_json(&made)))
         },
         ProjectCommand::LandOnMain { project, off } => {
-            crate::approval::refuse_agents(LANDING_IS_YOURS)?;
-            let made = project::set_land_on_main(&here.company.path, &project, !off)?;
-            let text = if made.land_on_main {
-                format!("{}: approving a task now lands it on main and pushes main. No pull request.", made.name)
-            } else {
-                format!("{}: approving a task only marks it done. You merge it or open a pull request.", made.name)
-            };
-            Ok(Out::new(text, project_json(&made)))
+            let made = here.project(&project)?;
+            crate::approval::ask(&here, loomfox_core::activity::TerminalAct::LandOnMain { project: made.id, on: !off }, LANDING_IS_YOURS)
         },
         ProjectCommand::Trust { project } => {
-            crate::approval::refuse_agents(TRUST_IS_YOURS)?;
             let project = here.project(&project)?;
             let repo = project.repo().ok_or_else(|| format!("{} has no git repository.", project.name))?;
-            let text = if loomfox_core::git::trusted(&repo) {
-                format!("{} already runs its own hooks and filters.", repo.display())
-            } else {
-                let top = loomfox_core::git::trust(&repo)?;
-                format!(
-                    "Trusted {}. Its own hooks and filters now run when you start, commit or merge tasks; \
-                     background reads still never run them.",
-                    top.display()
-                )
-            };
-            Ok(Out::new(text, project_json(&project)))
+            if loomfox_core::git::trusted(&repo) {
+                return Ok(Out::new(format!("{} already runs its own hooks and filters.", repo.display()), project_json(&project)));
+            }
+            crate::approval::ask(&here, loomfox_core::activity::TerminalAct::TrustRepo { project: project.id }, TRUST_IS_YOURS)
         },
         ProjectCommand::Remove { project, trash } => {
             let listed = here.project(&project)?;
@@ -491,7 +482,9 @@ pub fn fox(global: &Global, command: FoxCommand) -> Result<Out> {
             Ok(Out::new(text, value))
         },
         FoxCommand::Create { name, role, reports_to, portrait, why, skills, connectors, budget_usd, channel, trust_folders } => {
-            if trust_folders {
+            // Folder access is yours: from outside every session it is asked in the app with the
+            // hire; from anywhere else refused.
+            if trust_folders && !crate::approval::may_ask() {
                 crate::approval::refuse_grants()?;
             }
             let others: Vec<String> = here.foxes().into_iter().map(|fox| fox.name).collect();
@@ -532,26 +525,30 @@ pub fn fox(global: &Global, command: FoxCommand) -> Result<Out> {
                 ..Default::default()
             };
             if let Some(session) = session {
-                return crate::approval::request_hire(&here, &session, new, why, budget_usd, channel);
+                let mut hired = crate::approval::request_hire(&here, &session, new, why, budget_usd, channel)?;
+                if trust_folders {
+                    let asked = crate::approval::ask(&here, loomfox_core::activity::TerminalAct::GrantFolders { fox: id.clone() }, "Folder access is given in the Loomfox app.")?;
+                    hired.text.push_str(" Its folder access is asked in the Loomfox app too: choose Yes, do it in Needs you.");
+                    hired.json["asked"] = asked.json["asked"].clone();
+                }
+                return Ok(hired);
             }
             fox::create_fox(&here.company.path, &new)?;
             let made = here.fox(&id)?;
             Ok(Out::new(format!("Created bot {name} ({id})."), fox_json(&here, &made)))
         },
         FoxCommand::Set { fox, reports_to, monthly_usd } => {
-            crate::approval::refuse_agents("Only you can change reporting lines and budgets.")?;
+            const REFUSED: &str = "Only you can change reporting lines and budgets.";
             let current = here.fox(&fox)?;
-            if reports_to.is_none() && monthly_usd.is_none() {
-                return Err("Give --reports-to or --monthly-usd.".into());
-            }
-            if let Some(to) = &reports_to {
-                fox::set_reports_to(&here.company.path, &current.id, &manager_id(to))?;
-            }
-            if let Some(usd) = monthly_usd {
-                fox::set_monthly_budget(&here.company.path, &current.id, usd)?;
-            }
-            let changed = here.fox(&current.id)?;
-            Ok(Out::new(format!("Updated {}.", changed.name), fox_json(&here, &changed)))
+            use loomfox_core::activity::TerminalAct;
+            let act = match (reports_to, monthly_usd) {
+                (Some(_), Some(_)) => return Err("Give --reports-to or --monthly-usd, one at a time: each is asked in the Loomfox app on its own.".into()),
+                (None, None) => return Err("Give --reports-to or --monthly-usd.".into()),
+                (Some(to), None) => TerminalAct::ReportsTo { fox: current.id.clone(), to: manager_id(&to) },
+                (None, Some(usd)) if usd.is_finite() && usd > 0.0 => TerminalAct::Budget { fox: current.id.clone(), cents: (usd * 100.0).round() as u64 },
+                (None, Some(_)) => return Err("A budget is a number of dollars above 0.".into()),
+            };
+            crate::approval::ask(&here, act, REFUSED)
         },
         FoxCommand::Skill { command } => match command {
             WorkerSkillCommand::Add { fox, names, copy, channel } => {
@@ -566,15 +563,9 @@ pub fn fox(global: &Global, command: FoxCommand) -> Result<Out> {
         FoxCommand::Soul { fox, set } => {
             let current = here.fox(&fox)?;
             if let Some(file) = set {
-                crate::approval::refuse_agents("Only you can change a bot's soul.")?;
                 let file = absolute(&file)?;
                 let text = std::fs::read_to_string(&file).map_err(|error| format!("{}: {error}", file.display()))?;
-                loomfox_core::worker::set_soul(&here.company.path, &current.id, &text)?;
-                let word = if text.trim().is_empty() { "Removed" } else { "Wrote" };
-                return Ok(Out::new(
-                    format!("{word} {}'s soul.", current.name),
-                    json!({ "worker": current.id, "soul": text.trim() }),
-                ));
+                return crate::approval::ask(&here, loomfox_core::activity::TerminalAct::Soul { fox: current.id.clone(), text }, "Only you can change a bot's soul.");
             }
             let soul = loomfox_core::worker::settings(&here.company.path, &current.id).map(|s| s.soul).unwrap_or_default();
             let text = if soul.trim().is_empty() { format!("{} has no soul yet.", current.name) } else { soul.trim_end().to_string() };

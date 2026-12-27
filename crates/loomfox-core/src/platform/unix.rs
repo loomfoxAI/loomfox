@@ -273,6 +273,29 @@ pub fn args_of(_pid: u32) -> Option<Vec<String>> {
     None
 }
 
+/// The file `pid` runs, as the kernel resolved it when it started (`proc_pidpath`): never what
+/// its arguments say.
+#[cfg(target_os = "macos")]
+pub fn exe_of(pid: u32) -> Option<PathBuf> {
+    let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: proc_pidpath writes at most `buffer.len()` bytes and returns how many.
+    let written = unsafe { libc::proc_pidpath(i32::try_from(pid).ok()?, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+    let written = usize::try_from(written).ok().filter(|written| *written > 0)?;
+    buffer.truncate(written);
+    Some(PathBuf::from(<OsString as std::os::unix::ffi::OsStringExt>::from_vec(buffer)))
+}
+
+/// The file `pid` runs (`/proc/<pid>/exe`).
+#[cfg(target_os = "linux")]
+pub fn exe_of(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn exe_of(_pid: u32) -> Option<PathBuf> {
+    None
+}
+
 pub fn session_of(pid: u32) -> Option<u32> {
     let pid = i32::try_from(pid).ok()?;
     // SAFETY: getsid only reads its argument.

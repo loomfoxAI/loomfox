@@ -1065,6 +1065,7 @@ mod tests {
             at: "2026-12-12T05:00:00Z".into(),
             file: PathBuf::new(),
             verified: true,
+            origin: None,
         };
         company.home.mail = vec![
             mail("piper", loomfox_core::mail::Kind::Question, "Keep the dev server up overnight?"),

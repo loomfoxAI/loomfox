@@ -1155,8 +1155,9 @@ fn carry_out(company: &Path, item: &Approval, trash: Option<&Path>) -> Result<()
     match (item.kind, item.status, &item.hire, &item.connector) {
         (Kind::Hire, Status::Approved, Some(hire), _) => {
             // Each is one write, so it failed whole.
-            if crate::fox::is_pending(company, &hire.fox).map_err(Stop::Nothing)? {
+            if crate::fox::is_pending(company, &hire.fox).map_err(Stop::Nothing)? || crate::kept::hiring(company).contains(&hire.fox) {
                 crate::fox::set_pending(company, &hire.fox, false).map_err(Stop::Nothing)?;
+                crate::kept::clear_hiring(company, &hire.fox);
                 let event = crate::activity::Event::new(crate::activity::verb::HIRED).fox(Some(&hire.fox));
                 crate::activity::append(company, &event.detail(hire.name.clone()));
             }
@@ -1165,7 +1166,12 @@ fn carry_out(company: &Path, item: &Approval, trash: Option<&Path>) -> Result<()
             // Gone already on a try before this one.
             let gone = !item.tries.is_empty() && crate::fox::is_pending(company, &hire.fox).is_err();
             if let Some(trash) = trash.filter(|_| !gone) {
+                // A hire that dropped its own `pending` line goes too.
+                if crate::kept::hiring(company).contains(&hire.fox) {
+                    let _ = crate::fox::set_pending(company, &hire.fox, true);
+                }
                 crate::fox::trash_pending(company, &hire.fox, trash).map_err(Stop::Nothing)?;
+                crate::kept::clear_hiring(company, &hire.fox);
             }
         },
         (Kind::Connector, Status::Approved, _, Some(ask)) => grant_connector(company, ask)?,
@@ -1822,6 +1828,7 @@ pub fn file_hire(
 ) -> Result<(Approval, String), String> {
     let dir = crate::fox::create_fox(company, &crate::fox::NewFox { pending: true, ..new.clone() })?;
     let id = dir.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
+    crate::kept::mark_hiring(company, &id);
     let hire = Hire {
         fox: id.clone(),
         name: new.name.clone(),
@@ -1988,6 +1995,52 @@ mod tests {
         .unwrap();
         edit_file(&yes, "status = \"pending\"", &format!("status = \"approved\"\ndecided_at = \"{decided_at}\""));
         assert_eq!(get(company, &yes.n.to_string()).unwrap().status, Status::Pending);
+    }
+
+    /// A bot whose hire Loomfox filed stays a hire waiting for you until you decide that hire,
+    /// whatever its own `fox.toml` or the approval's file says; your decline still takes it away.
+    #[test]
+    fn a_hire_ends_only_with_your_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path().join("co");
+        std::fs::create_dir_all(&company).unwrap();
+        std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
+        let pending = |id: &str| crate::Company::open(&company).unwrap().foxes().into_iter().find(|fox| fox.id == id).map(|fox| fox.pending);
+        let trash = dir.path().join("trash");
+        let edit_file = |item: &Approval, from: &str, to: &str| {
+            let text = std::fs::read_to_string(&item.file).unwrap();
+            assert!(text.contains(from), "{text}");
+            std::fs::write(&item.file, text.replacen(from, to, 1)).unwrap();
+        };
+        let drop_pending = |id: &str| {
+            let toml = company.join("foxes").join(id).join("fox.toml");
+            std::fs::write(&toml, std::fs::read_to_string(&toml).unwrap().replace("status = \"pending\"", "")).unwrap();
+        };
+        let (item, id) = file_hire(&company, &crate::fox::NewFox { name: "Tess".into(), ..Default::default() }, "Busy.", None, "fern", None, Some(&trash)).unwrap();
+        assert_eq!(pending(&id), Some(true));
+        // The bot drops its own `pending` line, then forges its hire's file every way it can.
+        drop_pending(&id);
+        assert_eq!(pending(&id), Some(true), "its own word ends nothing");
+        let stamp = format!("status = \"approved\"\ndecided_at = \"{}\"", time::now());
+        edit_file(&item, "status = \"pending\"", &stamp);
+        assert_eq!(pending(&id), Some(true), "nor a decision with no record");
+        edit_file(&item, "requested_by = \"fern\"", "requested_by = \"ren\"");
+        assert_eq!(pending(&id), Some(true), "nor another asker");
+        edit_file(&item, "kind = \"hire\"", "kind = \"decision\"");
+        assert_eq!(pending(&id), Some(true), "nor another kind");
+        std::fs::remove_file(&item.file).unwrap();
+        assert_eq!(pending(&id), Some(true), "nor no approval at all");
+        // Your decline takes it away even with its `pending` line gone; the same name hired
+        // again, and approved, is hired.
+        let new = crate::fox::NewFox { name: "Wren".into(), ..Default::default() };
+        let (item, id) = file_hire(&company, &new, "Busy.", None, "fern", None, Some(&trash)).unwrap();
+        drop_pending(&id);
+        decide(&company, &item, Status::Declined, None, Some(&trash)).unwrap();
+        assert_eq!(pending(&id), None, "declined: gone");
+        let (item, again) = file_hire(&company, &new, "Busy.", None, "fern", None, Some(&trash)).unwrap();
+        assert_eq!(pending(&again), Some(true));
+        decide(&company, &item, Status::Approved, None, Some(&trash)).unwrap();
+        assert_eq!(pending(&again), Some(false));
     }
 
     /// Bots called `names`, each in its own folder, with its id the name in lower case.
@@ -2301,6 +2354,7 @@ mod tests {
             at: String::new(),
             file: PathBuf::new(),
             verified: true,
+            origin: None,
         };
         let found = about_mail(&approvals, &mail("Re: Approval #1: Start: Reproduce the iss", Some("m-told"))).unwrap();
         assert_eq!((found.0.n, found.1), (1, None));

@@ -497,9 +497,13 @@ impl Shell {
                 if this.phones.helper.changes.get() != changes || this.phones.helper.busy.is_some() {
                     return;
                 }
+                // The same as the last read, and nothing set going: nothing to redraw.
+                let changed = this.phones.helper.probe.as_ref() != Some(&probe);
                 this.phones.helper.probe = Some(probe);
                 this.update_helper_once(cx);
-                cx.notify();
+                if changed || this.phones.helper.busy.is_some() {
+                    cx.notify();
+                }
             });
         })
         .detach();

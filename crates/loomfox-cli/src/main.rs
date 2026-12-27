@@ -67,13 +67,28 @@ pub type Result<T> = std::result::Result<T, Fail>;
 /// Has the session host keep a bot's post this command writes, as its session's own: the host
 /// tells the session from the kernel, and keeps it only when it is by that session's bot.
 fn keep_post(channel: &std::path::Path, post: &loomfox_core::channel::Post) -> bool {
-    let (Some(dir), Ok(post)) = (loomfox_host::dir(), serde_json::to_value(post)) else { return false };
-    loomfox_host::client::keep_post(&dir, channel, &post).is_ok()
+    let (Some(dir), Ok(value)) = (loomfox_host::dir(), serde_json::to_value(post)) else { return false };
+    // Yours from Terminal: outside every session, so no host is among this process's parents.
+    if post.by == loomfox_core::fox::GOD {
+        return loomfox_host::client::keep_terminal(&dir, &serde_json::json!({ "kind": "post", "channel": channel, "post": value })).is_ok();
+    }
+    loomfox_host::client::keep_post(&dir, channel, &value).is_ok()
 }
 
 /// [`keep_post`], for mail, task chat, activity and approval requests ([`loomfox_core::kept`]).
 fn keep_item(kind: loomfox_core::kept::Kind, _scope: &std::path::Path, item: &serde_json::Value) -> bool {
     let Some(dir) = loomfox_host::dir() else { return false };
+    // Yours from Terminal: a message, or an approval you filed (a hire), outside every session.
+    let yours = match kind {
+        loomfox_core::kept::Kind::Mail => item["mail"]["from"] == loomfox_core::fox::GOD && item["mail"]["origin"].is_string(),
+        loomfox_core::kept::Kind::Request => item["requested_by"] == loomfox_core::fox::GOD,
+        _ => false,
+    };
+    if yours && loomfox_core::activity::you_at_terminal() {
+        let mut body = item.clone();
+        body["kind"] = kind.as_str().into();
+        return loomfox_host::client::keep_terminal(&dir, &body).is_ok();
+    }
     loomfox_host::client::keep_item(&dir, kind.as_str(), item).is_ok()
 }
 
@@ -115,21 +130,26 @@ fn main() -> ExitCode {
             };
         },
         Some("session-host") => {
-            // Never one host inside another's session: a bot could start one there, on a folder
-            // of its own, to vouch for what it writes.
-            if loomfox_core::platform::under_a_session_host() == Some(true) {
-                eprintln!("loomfox session-host: refused inside a Loomfox session");
-                return ExitCode::FAILURE;
-            }
             let Some(dir) = loomfox_host::dir() else {
                 eprintln!("loomfox session-host: no HOME");
                 return ExitCode::FAILURE;
+            };
+            // Never one host inside another's session: a bot could start one there, on a folder
+            // of its own, to vouch for what it writes.
+            let vouches = match loomfox_host::may_serve(&dir) {
+                Ok(vouches) => vouches,
+                Err(why) => {
+                    eprintln!("loomfox session-host: {why}");
+                    return ExitCode::FAILURE;
+                },
             };
             // SIGTERM, SIGINT and SIGHUP stop it tidily: its sessions end, then it exits 0.
             loomfox_core::platform::catch_stop();
             // The same host as the app's (which starts it the same way): it keeps what sessions
             // write as their own bots, and the notes it writes are Loomfox's.
-            loomfox_core::channel::vouch_for_own_posts();
+            if vouches {
+                loomfox_core::channel::vouch_for_own_posts();
+            }
             return match loomfox_host::server::run_in(&dir, loomfox_host::data_root()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
@@ -172,6 +192,11 @@ fn run(cli: Cli) -> Result<Out> {
     // it was you. The phone's bridge names its own moves.
     if !matches!(cli.command, Command::Bridge { .. }) {
         loomfox_core::activity::set_from_terminal();
+        // Outside every session, what it posts and sends as you is yours "from Terminal", once
+        // the session host has checked the same from the kernel.
+        if approval::agent_session().is_none() {
+            loomfox_core::activity::set_you_at_terminal();
+        }
     }
     match cli.command {
         Command::Status => context::status(&global),

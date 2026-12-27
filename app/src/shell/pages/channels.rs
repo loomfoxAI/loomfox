@@ -3835,7 +3835,10 @@ impl Shell {
         }
         let you = post.by == GOD;
         let fox = company.profile(&post.by);
-        let name = if you {
+        let name = if you && post.origin.is_some() {
+            // Yours from the command line, kept by the session host: said where it came from.
+            t!("common.you_from_terminal").into_owned()
+        } else if you {
             { let you = self.user_label(); if you == "You" { t!("common.you").into_owned() } else { you } }
         } else {
             // Resolved by `channel::posts` from trusted state only.

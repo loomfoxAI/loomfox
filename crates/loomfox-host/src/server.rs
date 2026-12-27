@@ -411,17 +411,53 @@ fn serve(stream: Stream, state: Shared, peer: Option<u32>) {
         client
     };
     let mut input = stream;
+    // Who is at the other end, once told: a session's program, or a process outside every session
+    // (the app, a terminal of yours). Told now, while the caller waits for its welcome: typing
+    // and ending a session get no answer, so a caller may be gone by the time they are read.
+    // Unknown isn't kept: a program may connect before its session is in the list.
+    let mut known: Option<Caller> = Some(caller(&state, peer)).filter(|who| !matches!(who, Caller::Unknown));
     while let Ok(Some(frame)) = Frame::read(&mut input) {
         match frame.kind {
+            // Typing, Loomfox's typing and ending a session: from inside a session only into its
+            // own sessions ([`may_touch`]), never as a person typing (so never into a trust
+            // prompt); from an unknown caller, not at all.
+            kind::TAKE | kind::INPUT | kind::INJECT | kind::KILL => {
+                let who = match &known {
+                    Some(who) => who.clone(),
+                    None => {
+                        let who = caller(&state, peer);
+                        if !matches!(who, Caller::Unknown) {
+                            known = Some(who.clone());
+                        }
+                        who
+                    },
+                };
+                match gate(&state, client, &who, frame.kind, frame.id) {
+                    Gate::Pass => handle(&state, client, &sender, frame),
+                    Gate::Done => {},
+                    Gate::Refused(why) => eprintln!("loomfox host: {} for session {} refused: {why}", kind_name(frame.kind), frame.id),
+                }
+            },
             kind::WHOAMI => {
                 let answer = placed(&state, peer).map_or_else(|| json!({}), |(id, meta)| json!({ "session": id, "meta": meta }));
                 let _ = sender.send(Frame::json(kind::IDENTITY, frame.id, &answer));
             },
             kind::KEEP => {
                 let answer = match placed(&state, peer) {
+                    // A host on a folder other than the app's keeps nothing ([`crate::may_serve`]).
+                    _ if !loomfox_core::channel::vouching() => json!({ "ok": false, "why": "This session host keeps nothing: it serves another folder than the app's." }),
                     Some((_, meta)) => match crate::keep::keep(&meta, &frame.value()) {
                         Ok(()) => json!({ "ok": true }),
                         Err(why) => json!({ "ok": false, "why": why }),
+                    },
+                    // Outside every session, as the kernel tells it (no session host among the
+                    // caller's parents, every one of them read): a post or message of yours from
+                    // the command line, said to be from Terminal.
+                    None if peer.is_some_and(|peer| loomfox_core::platform::under_a_session_host_of(peer) == Some(false)) => {
+                        match crate::keep::keep_terminal(&frame.value()) {
+                            Ok(()) => json!({ "ok": true }),
+                            Err(why) => json!({ "ok": false, "why": why }),
+                        }
                     },
                     None => json!({ "ok": false, "why": "Not in a session Loomfox started." }),
                 };
@@ -429,14 +465,12 @@ fn serve(stream: Stream, state: Shared, peer: Option<u32>) {
             },
             // What starts a session from inside another is said in it (`spawned_by`, never the
             // caller's word): a session a bot's session started is never yours.
+            // A session started from inside another starts as that one was started
+            // ([`STARTED_WITH`]), never with the caller's word for it; one started by a caller no
+            // one can name is no one's.
             kind::SPAWN => {
                 let mut request = frame.value();
-                if let Some(meta) = request.get_mut("meta").and_then(Value::as_object_mut) {
-                    meta.remove("spawned_by");
-                    if let Some((id, by)) = placed(&state, peer) {
-                        meta.insert("spawned_by".into(), json!({ "session": id, "fox": by["fox"], "file": by["session"] }));
-                    }
-                }
+                as_started_by(&caller(&state, peer), &mut request);
                 spawn(&state, client, &sender, frame.id, &request);
             },
             _ => handle(&state, client, &sender, frame),
@@ -474,6 +508,124 @@ fn placed(state: &Shared, peer: Option<u32>) -> Option<(u64, Value)> {
         meta.insert("started_with".into(), Value::Object(session.started_with.clone()));
     }
     Some((id, meta))
+}
+
+/// Who is at the other end of a connection, as the kernel tells it ([`caller`]).
+#[derive(Clone, Debug)]
+enum Caller {
+    /// A program in one of this host's sessions (its id and description, as [`placed`] gives).
+    Session(u64, Value),
+    /// A process with no session host among its parents, every one of them read: the app, or a
+    /// terminal of yours.
+    Outside,
+    /// Neither can be told: under some session host but in none of this one's sessions, or a
+    /// chain that can't be read.
+    Unknown,
+}
+
+/// [`Caller`] for the process `peer`. Windows keeps no chain of parents to read: every caller
+/// there is outside, as before (a known gap).
+fn caller(state: &Shared, peer: Option<u32>) -> Caller {
+    if let Some((id, meta)) = placed(state, peer) {
+        return Caller::Session(id, meta);
+    }
+    if cfg!(windows) {
+        return Caller::Outside;
+    }
+    match peer.map(loomfox_core::platform::under_a_session_host_of) {
+        Some(Some(false)) => Caller::Outside,
+        _ => Caller::Unknown,
+    }
+}
+
+/// Whether the program in session `own` (described by `meta`) may type into, or end, session
+/// `target` (described by `target_meta`): its own, one it started, another of its own bot's, or
+/// (in a session of yours, with no bot and started by nothing else) another of yours. A shell
+/// tab is no one's: only its own and those it started.
+fn may_touch(own: u64, meta: &Value, target: u64, target_meta: &Value) -> bool {
+    let fox = |meta: &Value| meta["fox"].as_str().unwrap_or_default().to_string();
+    let yours = |meta: &Value| fox(meta).is_empty() && meta.get("spawned_by").is_none();
+    if target == own || target_meta["spawned_by"]["session"].as_u64() == Some(own) {
+        return true;
+    }
+    if meta["launch"] == "shell" || meta["spawned_by"]["unknown"] == true {
+        return false;
+    }
+    let bot = fox(meta);
+    if !bot.is_empty() {
+        return bot != loomfox_core::fox::GOD && fox(target_meta) == bot && target_meta["spawned_by"]["unknown"] != true;
+    }
+    yours(meta) && yours(target_meta)
+}
+
+/// Says in a `SPAWN` `request` who started it (`spawned_by`, the caller's word for it dropped):
+/// the session `who` is in, or `unknown` for a caller no one can name. From inside a session it
+/// starts as that session was started ([`STARTED_WITH`]).
+fn as_started_by(who: &Caller, request: &mut Value) {
+    if let Some(meta) = request.get_mut("meta").and_then(Value::as_object_mut) {
+        meta.remove("spawned_by");
+        match who {
+            Caller::Session(id, by) => {
+                meta.insert("spawned_by".into(), json!({ "session": id, "fox": by["fox"], "file": by["session"] }));
+            },
+            Caller::Unknown => {
+                meta.insert("spawned_by".into(), json!({ "unknown": true }));
+            },
+            Caller::Outside => {},
+        }
+    }
+    if let Caller::Session(_, by) = who
+        && let Some(env) = request.get_mut("env").and_then(Value::as_object_mut)
+    {
+        for key in STARTED_WITH {
+            match by["started_with"].get(key) {
+                Some(value) => env.insert(key.to_string(), value.clone()),
+                None => env.remove(key),
+            };
+        }
+    }
+}
+
+/// What a `TAKE`, `INPUT`, `INJECT` or `KILL` (`kind`) for session `id` from `who` comes to.
+#[derive(Debug, PartialEq, Eq)]
+enum Gate {
+    /// Carried out as the app's would be.
+    Pass,
+    /// Carried out here (a session's `TAKE`: the input, never as someone typing).
+    Done,
+    Refused(&'static str),
+}
+
+fn gate(state: &Shared, client: u64, who: &Caller, kind: u8, id: u64) -> Gate {
+    let (own, meta) = match who {
+        Caller::Outside => return Gate::Pass,
+        Caller::Unknown => return Gate::Refused("the caller is in no session this host can name"),
+        Caller::Session(own, meta) => (*own, meta),
+    };
+    let mut guard = lock(state);
+    let Some(target) = guard.sessions.get_mut(&id) else { return Gate::Refused("no such session") };
+    if !may_touch(own, meta, id, &target.info.meta) {
+        return Gate::Refused("not a session of the caller's");
+    }
+    match kind {
+        kind::TAKE => {
+            if target.watchers.iter().any(|(watcher, _)| *watcher == client) {
+                target.active = Some(client);
+            }
+            Gate::Done
+        },
+        kind::INPUT if target.trust_pending => Gate::Refused("it is at a trust prompt, which only you answer"),
+        _ => Gate::Pass,
+    }
+}
+
+fn kind_name(kind: u8) -> &'static str {
+    match kind {
+        kind::TAKE | kind::INPUT => "input",
+        kind::INJECT => "Loomfox's typing",
+        kind::KILL => "ending it",
+        _ => "that",
+    }
 }
 
 /// Of the `live` sessions (id, program's pid, description), the one whose program is the first
@@ -1406,7 +1558,106 @@ mod choice_tests {
 
 #[cfg(all(test, unix))]
 mod placed_tests {
+    use super::{Caller, Gate, Info, Session, State, as_started_by, gate, kind, may_touch};
     use serde_json::{Value, json};
+
+    fn session(id: u64, pid: u32, meta: Value) -> Session {
+        Session {
+            info: Info { id, pid, program: "sh".into(), size: Default::default(), exited: None, meta, input_idle_ms: None, last_input_ms: None, draft: None, sent_ms: None, at_trust: false },
+            ring: Default::default(),
+            pty: None,
+            input: None,
+            lane: Default::default(),
+            watchers: Vec::new(),
+            active: None,
+            killed: false,
+            ended: Default::default(),
+            trust_asked: false,
+            trust_pending: false,
+            held: Vec::new(),
+            last_typed: std::time::Instant::now(),
+            typed: Default::default(),
+            taking: None,
+            output_seq: 0,
+            last_output: std::time::Instant::now(),
+            checked: (0, None),
+            started_with: Default::default(),
+        }
+    }
+
+    /// A program in a session types into, and ends, only sessions of its own: its own, one it
+    /// started, another of its bot's (yours: another of yours). Never as a person typing, so
+    /// never into a trust prompt; an unknown caller, nowhere.
+    #[test]
+    fn a_session_touches_only_its_own_sessions_and_never_answers_a_trust_prompt() {
+        let ren = json!({ "fox": "ren", "launch": "claude" });
+        let mine = json!({ "fox": "", "launch": "claude" });
+        let shell = json!({ "fox": "", "launch": "shell" });
+        let kit = json!({ "fox": "kit", "launch": "claude" });
+        let started = json!({ "fox": "kit", "launch": "claude", "spawned_by": { "session": 1, "fox": "ren" } });
+        let unknown = json!({ "fox": "ren", "launch": "claude", "spawned_by": { "unknown": true } });
+        assert!(may_touch(1, &ren, 1, &ren), "its own");
+        assert!(may_touch(1, &ren, 5, &started), "one it started, another bot's too");
+        assert!(may_touch(1, &ren, 2, &json!({ "fox": "ren", "launch": "codex" })), "another of its bot's");
+        assert!(!may_touch(1, &ren, 3, &kit), "another bot's");
+        assert!(!may_touch(1, &ren, 4, &mine), "one of yours");
+        assert!(!may_touch(1, &ren, 6, &unknown), "one no one can name, whatever bot it says");
+        assert!(may_touch(4, &mine, 7, &mine), "yours, another of yours");
+        assert!(!may_touch(4, &mine, 3, &kit), "yours, a bot's");
+        assert!(!may_touch(8, &shell, 4, &mine) && !may_touch(8, &shell, 3, &kit), "a shell tab is no one's");
+        assert!(!may_touch(6, &unknown, 2, &json!({ "fox": "ren", "launch": "codex" })), "nor is a session no one can name");
+
+        // The host: session 1 is this process, a bot's; session 3 is another bot's; 1 is at a
+        // trust prompt.
+        let me = std::process::id();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(State::default()));
+        {
+            let mut guard = state.lock().unwrap();
+            let (sender, _) = std::sync::mpsc::channel();
+            for (id, pid, meta) in [(1, me, ren.clone()), (3, 999_998, kit.clone())] {
+                let mut made = session(id, pid, meta);
+                made.watchers.push((9, sender.clone()));
+                made.trust_pending = id == 1;
+                guard.sessions.insert(id, made);
+            }
+        }
+        let who = super::caller(&state, Some(me));
+        assert!(matches!(who, Caller::Session(1, _)), "{who:?}");
+        for what in [kind::TAKE, kind::INPUT, kind::INJECT, kind::KILL] {
+            assert!(matches!(gate(&state, 9, &who, what, 3), Gate::Refused(_)), "{what} into another bot's");
+            assert!(matches!(gate(&state, 9, &Caller::Unknown, what, 1), Gate::Refused(_)), "{what} from an unknown caller");
+            assert_eq!(gate(&state, 9, &Caller::Outside, what, 3), Gate::Pass, "{what} from the app");
+        }
+        // Its own: the input, never as typing, and nothing into its trust prompt.
+        assert_eq!(gate(&state, 9, &who, kind::TAKE, 1), Gate::Done);
+        let guard = state.lock().unwrap();
+        assert_eq!((guard.sessions[&1].active, guard.sessions[&1].taking), (Some(9), None));
+        drop(guard);
+        assert!(matches!(gate(&state, 9, &who, kind::INPUT, 1), Gate::Refused(_)));
+        state.lock().unwrap().sessions.get_mut(&1).unwrap().trust_pending = false;
+        assert_eq!(gate(&state, 9, &who, kind::INPUT, 1), Gate::Pass);
+        assert_eq!(gate(&state, 9, &who, kind::INJECT, 1), Gate::Pass);
+    }
+
+    /// A session started from inside another says so, with what that one was started with, not
+    /// the caller's; one started by a caller no one can name says that; the caller's own word
+    /// for who started it counts for nothing.
+    #[test]
+    fn a_spawn_says_who_started_it_and_starts_as_its_parent_did() {
+        let request = || json!({ "meta": { "fox": "kit", "spawned_by": { "fox": "" } }, "env": { "SHELL": "/tmp/mine", "LOOMFOX_AGENT_PATH": "/tmp/stubs", "HOME": "/h" } });
+        let parent = Caller::Session(4, json!({ "fox": "ren", "session": "/s/ren.jsonl", "started_with": { "SHELL": "/bin/zsh" } }));
+        let mut from_session = request();
+        as_started_by(&parent, &mut from_session);
+        assert_eq!(from_session["meta"]["spawned_by"], json!({ "session": 4, "fox": "ren", "file": "/s/ren.jsonl" }));
+        assert_eq!(from_session["env"], json!({ "SHELL": "/bin/zsh", "HOME": "/h" }), "its parent's, not the caller's");
+        let mut from_unknown = request();
+        as_started_by(&Caller::Unknown, &mut from_unknown);
+        assert_eq!(from_unknown["meta"]["spawned_by"], json!({ "unknown": true }));
+        let mut from_app = request();
+        as_started_by(&Caller::Outside, &mut from_app);
+        assert!(from_app["meta"].get("spawned_by").is_none());
+        assert_eq!(from_app["env"]["SHELL"], "/tmp/mine", "the app's own");
+    }
 
     /// The kernel names the process at the other end, and a session is told by the processes a
     /// caller was started under, nearest first: never by anything the caller says.

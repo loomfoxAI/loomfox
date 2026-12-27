@@ -636,11 +636,17 @@ impl Shell {
                         .await;
                     let _ = this.update(cx, |this, cx| {
                         let (seen, reload) = seen;
-                        this.tasks.prs.extend(seen);
+                        // The same pull requests as last time: nothing to redraw.
+                        let mut changed = false;
+                        for (path, pr) in seen {
+                            changed |= this.tasks.prs.insert(path, pr.clone()).as_ref() != Some(&pr);
+                        }
                         if let Some(read) = reload {
                             this.show_read(read, cx);
                         }
-                        cx.notify();
+                        if changed {
+                            cx.notify();
+                        }
                     });
                 }
                 cx.background_executor().timer(every).await;

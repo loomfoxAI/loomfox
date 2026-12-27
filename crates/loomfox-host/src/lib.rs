@@ -242,6 +242,37 @@ pub fn dir() -> Option<PathBuf> {
     loomfox_core::platform::state_dir()
 }
 
+/// Whether `loomfox session-host` may serve `dir`, and whether it vouches there (keeps what
+/// sessions write as their own, writes Loomfox's notes): never inside a Loomfox session, nor
+/// where who started it can't be told (the kernel's chain of its parents can't all be read); it
+/// vouches only for the app's own state folder (`LOOMFOX_STATE_DIR`, else the platform's), as
+/// the app starts it, so a host on a folder of a bot's choosing keeps nothing that counts. Debug
+/// builds (tests, which run hosts on folders of their own) always vouch. On Windows, where no
+/// parents are read, it always may (a known gap).
+pub fn may_serve(dir: &std::path::Path) -> Result<bool, &'static str> {
+    if !cfg!(windows) {
+        // Started apart from the program that started it, which may still be ending: its chain
+        // reads once that program is gone.
+        let mut under = loomfox_core::platform::under_a_session_host();
+        for _ in 0..40 {
+            if under.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            under = loomfox_core::platform::under_a_session_host();
+        }
+        match under {
+            Some(false) => {},
+            Some(true) => return Err("refused inside a Loomfox session"),
+            None => return Err("refused: what started it can't be told"),
+        }
+    }
+    let real = |path: &std::path::Path| std::fs::canonicalize(path).ok();
+    let state = std::env::var_os("LOOMFOX_STATE_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from);
+    let canonical = [state, loomfox_core::platform::state_dir()].into_iter().flatten().any(|state| real(&state).is_some_and(|state| Some(state) == real(dir)));
+    Ok(cfg!(debug_assertions) || canonical)
+}
+
 /// The Loomfox folder whose runs a starting host settles: `LOOMFOX_ROOT`, else `~/loomfox`.
 pub fn data_root() -> Option<PathBuf> {
     std::env::var_os("LOOMFOX_ROOT").filter(|root| !root.is_empty()).map(PathBuf::from).or_else(loomfox_core::Loomfox::default_root)

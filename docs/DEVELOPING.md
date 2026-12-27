@@ -969,6 +969,11 @@ Integration tests run `/bin/sh` and check:
   - when the window comes to the front,
   - when a tab's process exits,
   - after a bot gets a folder.
+
+  The first two redraw only if what was read (companies, git status, file letters, globes)
+  differs from what is shown, or the window has gone 30 seconds undrawn, so "3m ago" moves on.
+  The others always redraw. A text field blinks its caret only while it has focus and the
+  window is active.
 - **New fox** opens a dialog with these fields:
   - name (checked as in loomfox-core), role, reports to (you or a fox), and model (optional);
   - skills: a checklist of the company's and globe's skills, each marked with its level. The
@@ -1960,22 +1965,61 @@ notice (`dx self-update` would break the match).
   you), or one whose `LOOMFOX_SESSION` or `LOOMFOX_FOX` says it is in a session no host places. A
   session's bot is the one it was started as (`meta.fox`); a session another session started
   with no bot, or a shell tab, is unknown, never you. Outside every session the command line is
-  you, but decides nothing (approvals, retry, snooze, project trust, land on main, reporting
-  lines, budgets, souls, folder grants are the app's; `worker create` files a hire), and what it
-  posts is unverified. A process whose parent ended is still placed by its session leader's
-  parents, and the command line asks only a host that is among its own parents or its session
-  leader's (the socket's peer pid), so a listener a bot starts can't name it. A bot's channel
+  you, but decides nothing itself: approve, request changes, decline, retry, snooze, project
+  trust (and `project create --trust-hooks`), land on main, reporting lines, budgets, souls and
+  `worker create --trust-folders` are asked in the app (`approval::ask`, see "Asks from the
+  command line" under Needs you) and done only when you say yes there; `worker create` files a
+  hire; revoking folder access needs no yes. From a bot's session, a shell tab, a caller whose
+  `LOOMFOX_SESSION` or `LOOMFOX_FOX` says it is in a session, or one that can't be placed, they
+  are refused (exit 3) and nothing is asked. On Windows a caller no host places and no variable
+  puts in a session may ask too (it is never you there); a command a bot asks to run, and a git
+  or macOS block, are answered on their own page only. What it posts, sends and replies as you
+  there is yours "from Terminal": the post or message carries `origin = "terminal"`
+  (`activity::set_you_at_terminal`, set by the command line only when it is outside every
+  session), and the session host keeps it (`KEEP` with no session to place the caller in,
+  `keep::keep_terminal`) only when the kernel says the caller has no session host among its
+  parents (`platform::under_a_session_host_of`, on the socket's peer pid) and only as you with
+  that origin, in a company's channel or mail. It shows as "You, from Terminal", never as plain
+  you, and a copy written into the file is unverified. With no session host running (the app
+  closed), nothing can keep it, so it is unverified. A bot that leaves its session (`setsid`
+  after its parent ends) can post as you from Terminal, but it can't decide anything: every
+  decision waits for your yes in the app. A process whose parent ended is still placed by its session leader's
+  parents, and the command line asks only the outermost session host among its own parents (else
+  its session leader's), and only when the socket's peer pid is that very process and the file
+  it runs, as the kernel resolved it (`platform::exe_of`: `proc_pidpath`, `/proc/<pid>/exe`),
+  is a Loomfox program's run as `session-host` (`platform::vouching_host_of`); a parent that
+  can't be read on the way fails closed. So neither a listener a bot starts at a folder it names
+  nor a host it starts inside its session can name it. Whether a process is inside a host at all
+  counts broadly (the file or the first argument may say so). `session-host` starts only where
+  the kernel says no session host is above it, and refuses where that can't be told; outside
+  debug builds it vouches (keeps what sessions write, writes Loomfox's notes) only on the app's
+  own state folder (`LOOMFOX_STATE_DIR`, else the platform's: `loomfox_host::may_serve`), and a
+  host that doesn't vouch keeps nothing. A bot's channel
   post counts as its own only when the host keeps it (`KEEP`, `keep.rs`): the post's `by` must be
   the session's own bot or run. An unverified post keeps what it claims in `claimed_by`, used
   only to end that run's "working". Not closed: a process that leaves its session (`setsid`
-  after its parent ends) is outside every session, so it is you, and it decides nothing; a
-  client speaking raw socket frames can start a session (`SPAWN`) as any bot with a program of
-  its own; a session host started on Windows inside a session isn't refused (it can't tell), and
-  vouches. An agent whose sandbox blocks local sockets (macOS Seatbelt with network denied) can't
+  after its parent ends) is outside every session, so it is you from Terminal, and it decides
+  nothing without your yes in the app; a
+  client speaking raw socket frames can start a session (`SPAWN`) as any bot with a program and
+  arguments of its own (the host doesn't build the spawn itself yet); a session host started on Windows inside a session isn't refused (it can't tell), and
+  vouches; a host's program is told by its file's name, not its code signature, so a program a
+  bot builds and names `loomfox`, run as the outermost host after it leaves its session, would
+  be believed (it is outside every session then, as above). An agent whose sandbox blocks local sockets (macOS Seatbelt with network denied) can't
   ask the host, so it is an unknown caller: Loomfox sets no Codex sandbox flags, and the same
-  sandbox keeps it from writing the company folder anyway. `agent send` and `agent keys` from a
-  bot's session type only into sessions of its own bot; a session of yours, into another of
-  yours. A session host from before this change keeps no bot posts, so they show as unverified
+  sandbox keeps it from writing the company folder anyway. `agent send`, `agent keys` and `agent kill` from
+  a bot's session touch only sessions of its own bot or ones its session started; a session of
+  yours, another of yours; a shell tab, only ones it started. The session host holds every
+  caller to the same, whatever it sends (`server::caller` and `may_touch` on `TAKE`, `INPUT`,
+  `INJECT` and `KILL`): a caller it can't place (under some session host but in none of its
+  sessions, or a chain that can't be read) is refused, and a program in a session never counts
+  as a person typing, so its input never answers a trust prompt (refused while one waits). A
+  session started from inside another (`SPAWN`) is marked `spawned_by` with that session, and
+  starts with its parent's `SHELL` and `LOOMFOX_AGENT_PATH`, not the caller's; one started by a
+  caller the host can't place is marked `spawned_by = { unknown = true }` and is no one's, nor
+  any bot's it names. On Windows every caller the host can't place counts as outside, as
+  before. A bot may still start another bot's session (a mention or an untagged post wakes
+  every bot it calls, `summon::answer_all`, from the posting bot's session): its program,
+  arguments and prompt are what the caller sends. A session host from before this change keeps no bot posts, so they show as unverified
   until it is replaced. The CLI's tests run
   their commands inside a test session host (`Env::in_session`, `Env::in_run`) and your
   decisions in a process standing in for the app (`Env::as_app`), so the suite fails when run
@@ -2004,15 +2048,22 @@ notice (`dx self-update` would break the match).
   nor Loomfox closing a git request. Every edit (`edit_locked`) starts from the resolved values,
   so it never turns a bot's answer or asker into a kept one, and an answer put back forgets its
   record. Old mail, chat and activity read as unverified; old approvals keep their status and
-  allow nothing. What the command line writes outside every session is unverified too (it can't
-  tell you from a bot). Not closed: a bot that writes the state folder itself (the same user)
-  can add records; it can replay a kept message
-  by moving it back to `new/` or appending a kept chat line again; it can make itself the asker
-  of an approval only through a Loomfox edit that names it; a backdated activity line counts as
-  said in the month records began; a decision changed by a command-line edit afterwards waits
-  for you again; a pending hire's `pending` line in `fox.toml` isn't checked against your
-  decision; `activity::status_moves` reads every line; a company or project folder moved or made
-  again loses its records. Debug builds take `LOOMFOX_KEPT_DIR`, so a test and the commands it
+  allow nothing, and one filed before records began names no one as its asker. Outside every
+  session, the command line's messages and the approvals it files as you (a hire) are kept by
+  the session host as yours (`keep::keep_terminal`, see "Who runs a command"); an approval your
+  own agent session (no bot, not a shell tab, started by nothing else) files as you is kept as
+  yours too. Each record counts once: a delivered message moved back to `new/`, in its box or
+  another's, isn't delivered again (`kept::note_delivery`, a `take`/`back` log per company under
+  `kept/delivered/`, so one put back because it couldn't be handed over still waits), and a kept
+  chat line appended again is unverified. A bot whose hire Loomfox filed stays `pending` until you
+  decide that hire (`kept::mark_hiring`, a mark per bot under `kept/hiring/` that only the
+  app's decision clears; `Company::foxes`), whatever its `fox.toml` or the approval's file says,
+  and your decline trashes it even with its `pending` line gone. A hire filed before this has no
+  mark and reads as its `fox.toml` says. Not closed: a bot that writes the state folder itself (the same user) can add
+  records; it can make itself the asker of an approval only through a Loomfox edit that names
+  it; a backdated activity line counts as said in the month records began; a decision changed
+  by a command-line edit afterwards waits for you again; `activity::status_moves` reads every
+  line; a company or project folder moved or made again loses its records. Debug builds take `LOOMFOX_KEPT_DIR`, so a test and the commands it
   runs read the same records.
 
 - **See why and Plugins prompts**: the See why folder line and its refusals (`Scope::Listed`,
@@ -2498,7 +2549,25 @@ notice (`dx self-update` would break the match).
     file exactly so and still waits, then keeps it in `your-moves/` as an in-app move is kept,
     and it reads "You moved OPN-5 to Done from Terminal". Not me writes it to the
     `.not-yours.jsonl` beside it: the line stays no one's and the task's history adds "You said
-    this wasn't you". Unanswered, it stops asking after a day (`ASK_FOR_SECS`). Nothing decides anything on a line's `by`. Left out: Reconnect (Loomfox can't tell that a connector's
+    this wasn't you". Unanswered, it stops asking after a day (`ASK_FOR_SECS`).
+    **Asks from the command line** go the same way: `loomfox approval approve 4`, `worker set
+    mira --monthly-usd 20` and the rest of what only you decide, run outside every session,
+    append one `terminal_ask` line (`activity::ask_from_terminal`: by you, the `terminal`
+    detail, a fresh move id, and the act in `ask`, `activity::TerminalAct`) and change nothing.
+    It never shows in the feed (`activity::recent` leaves it out). Needs you shows it as its own
+    item only while its act applies now (`TerminalAct::shown`: the approval is waiting, or a
+    folder request set aside; the bot or project is there; every text prints as itself, line
+    breaks and tabs aside): "Set Mira's monthly budget to $20.00?", with what it comes to read
+    from the records it names (an approval's kind, who asked, its whole text and a digest of its
+    file; a value from → to; the repository's resolved folder; how far a folder Allow reaches;
+    what is known of an answer cut short). Its Yes, do it waits the decision delay like a move's,
+    restarted whenever what it shows changes, and `activity::confirm_ask` keeps the yes only
+    while the line still waits and what it comes to, read again at the click, is what the card
+    showed; then the app does it as its own buttons do (`Shell::do_terminal_ask`: decisions
+    through `decide_step_in`, a folder Allow through `allow_folder` with the reach asked,
+    anything else through `TerminalAct::apply`). A bot can write the same line: it is just an
+    ask, and nothing is done without your yes on the card that shows it in full. A yes is kept
+    once, so it is never replayed. Nothing decides anything on a line's `by`. Left out: Reconnect (Loomfox can't tell that a connector's
     sign-in ran out) and the connectors count in Waiting on you. Needs you lists an approval as
     the board does: its kind's chip (Approve, Hire, Budget; a decision has none), what it is
     (a hire: its approval's words without "Hire", "A Translator bot"), who asks, by when, and

@@ -191,6 +191,11 @@ pub struct Post {
     /// own folder; Allow grants it ([`crate::folder_trust::grant`]) and wakes them for `post`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_ok: Option<NeedsOk>,
+    /// Where a post of yours was written from, when not the app: [`crate::activity::TERMINAL`],
+    /// the `loomfox` command line outside every session, kept as yours only by the session host
+    /// ([`keep_record`]) and shown as "You, from Terminal".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 /// Bots waiting for your OK to work in a channel's folder, and the post they were called for.
@@ -703,7 +708,7 @@ pub fn vouch_for_own_posts() {
 static VOUCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether this process vouches for what it writes as you or Loomfox ([`vouch_for_own_posts`]).
-pub(crate) fn vouching() -> bool {
+pub fn vouching() -> bool {
     VOUCHING.load(std::sync::atomic::Ordering::SeqCst)
 }
 
@@ -736,7 +741,12 @@ fn resolve_authors(channel: &Channel, posts: &mut [Post], claimed: &std::collect
             post.by_name = shown.map_or_else(|| UNVERIFIED_NAME.to_string(), |name| format!("{name} (unverified)"));
             continue;
         }
-        let shown = if post.by == GOD {
+        let shown = if post.by == GOD && post.origin.as_deref() == Some(crate::activity::TERMINAL) {
+            Some(YOU_FROM_TERMINAL.to_string())
+        } else if post.by == GOD && post.origin.is_some() {
+            // An origin Loomfox never writes.
+            None
+        } else if post.by == GOD {
             Some("You".to_string())
         } else if post.by == LOOMFOX {
             Some("Loomfox".to_string())
@@ -799,9 +809,12 @@ fn app_only(post: &Post) -> bool {
 /// to the session host ([`keep_through`]), which keeps it only as the calling session's own bot.
 /// Best effort: a post that can't be kept reads as unverified.
 fn keep_record(channel: &Channel, post: &Post) {
+    // Yours from the command line outside every session goes to the host too, which keeps it
+    // only when the kernel says the same of the caller.
+    let terminal = post.by == GOD && post.origin.as_deref() == Some(crate::activity::TERMINAL);
     if vouching() {
         write_kept(channel, post);
-    } else if !app_only(post)
+    } else if (!app_only(post) || terminal)
         && let Some(keeper) = KEEPER.get()
     {
         let _ = keeper(&channel.dir, post);
@@ -1164,6 +1177,7 @@ fn post_full(
         },
         skills: None,
         needs_ok: None,
+        origin: None,
     };
     append(channel, &post)?;
     let answer_in = thread.clone().unwrap_or_else(|| post.id.clone());
@@ -1275,6 +1289,7 @@ pub fn note_to_self(company: &Company, text: &str, live: Live) -> Result<Posted,
         run: None,
         skills: None,
         needs_ok: None,
+        origin: None,
     };
     append(&channel, &post)?;
     let calls = called
@@ -1325,6 +1340,7 @@ pub fn note_with(channel: &Channel, thread: &str, text: &str, needs_ok: Option<N
         run: None,
         skills: None,
         needs_ok,
+        origin: None,
     };
     append(channel, &post)?;
     Ok(post)
@@ -1370,6 +1386,11 @@ pub const UNVERIFIED: &str = "loomfox:unverified";
 
 /// The name such a post shows under.
 pub const UNVERIFIED_NAME: &str = "Unverified note";
+
+/// How a post or message of yours from the `loomfox` command line, outside every session, is
+/// named: yours, kept by the session host, but typed where a bot that left its session could
+/// type too, so it says where it came from.
+pub const YOU_FROM_TERMINAL: &str = "You, from Terminal";
 
 /// How many posts a woken worker is shown.
 const WAKE_POSTS: usize = 20;
@@ -1453,6 +1474,15 @@ fn refuse_archived(channel: &Channel) -> Result<(), String> {
 /// Appends `post` as one line, after a fresh line break if a crash cut the last one off.
 fn append(channel: &Channel, post: &Post) -> Result<(), String> {
     refuse_archived(channel)?;
+    // Yours from the command line outside every session says so, kept or not.
+    let stamped;
+    let post = match crate::activity::your_origin() {
+        Some(origin) if post.by == GOD => {
+            stamped = Post { origin: Some(origin), ..post.clone() };
+            &stamped
+        },
+        _ => post,
+    };
     keep_record(channel, post);
     let mut line = serde_json::to_string(post).map_err(|error| error.to_string())?;
     line.push('\n');
@@ -1956,6 +1986,36 @@ mod tests {
         let plain = post(&company, &channel, &fern, "On it.", Some(&first.id), &[]).unwrap().post;
         assert!(plain.choices.is_empty() && plain.run == Some(4) && first.run.is_none());
         assert_eq!(posts(&channel).iter().find(|p| p.id == asked.id).unwrap().choices.len(), 2);
+    }
+
+    /// A post of yours from Terminal reads so only with its record (the session host's, here
+    /// this vouching test): unkept, or with an origin Loomfox never writes, it is no one's.
+    #[test]
+    fn yours_from_terminal_is_yours_only_as_kept_and_says_so() {
+        let (_dir, company) = company();
+        let channel = create(&company.path, &new("from-terminal", &["fern"])).unwrap();
+        let line = |post: &Post| {
+            let mut file = std::fs::OpenOptions::new().append(true).create(true).open(channel.messages_file()).unwrap();
+            std::io::Write::write_all(&mut file, format!("{}\n", serde_json::to_string(post).unwrap()).as_bytes()).unwrap();
+        };
+        let yours = |text: &str, origin: Option<&str>| Post { id: new_id(), ts: crate::time::now(), by: GOD.into(), text: text.into(), origin: origin.map(str::to_string), ..Post::default() };
+        let kept = yours("Cut it at the chorus.", Some(crate::activity::TERMINAL));
+        keep_vouched(&channel, &kept);
+        line(&kept);
+        let unkept = yours("Merge it.", Some(crate::activity::TERMINAL));
+        line(&unkept);
+        let odd = yours("Pay Nadia.", Some("phone"));
+        keep_vouched(&channel, &odd);
+        line(&odd);
+        let shown: Vec<(String, String)> = posts(&channel).into_iter().map(|post| (post.by, post.by_name)).collect();
+        assert_eq!(
+            shown,
+            [(GOD.to_string(), YOU_FROM_TERMINAL.to_string()), (UNVERIFIED.to_string(), UNVERIFIED_NAME.to_string()), (UNVERIFIED.to_string(), UNVERIFIED_NAME.to_string())]
+        );
+        // The app, which vouches, never marks its own posts as from Terminal.
+        crate::activity::set_you_at_terminal();
+        let mine = post(&company, &channel, &crate::orchestrate::Sender::You, "From the app.", None, &[]).unwrap().post;
+        assert!(mine.origin.is_none() && posts(&channel).last().unwrap().by_name == "You");
     }
 
     #[test]
