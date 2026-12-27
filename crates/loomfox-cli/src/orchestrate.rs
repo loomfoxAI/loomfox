@@ -126,6 +126,8 @@ pub fn send(
     let live = crate::agent::live_session_files();
     let message = Message { to: &to, kind: mail::Kind::Message, subject, body, reply_to: None, task, interrupt, about: None };
     let sent = orchestrate::send(&here.company, &sender, message, &live)?;
+    // Yours from Terminal stops no turn (only the app's messages do).
+    let interrupt = interrupt && !(matches!(sender, Sender::You) && loomfox_core::activity::you_at_terminal());
     Ok(sent_out(&here, sent, "Sent", interrupt))
 }
 

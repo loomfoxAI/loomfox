@@ -118,6 +118,18 @@ pub fn session_id() -> Option<u64> {
     told().map(|(id, _)| *id)
 }
 
+/// Whether a session (described by `meta`, as the host keeps it) was started by another than
+/// its own bot, or by a caller the host couldn't name: lent, it is no bot's to act for.
+pub fn lent(meta: &Value) -> bool {
+    let fox = meta["fox"].as_str().unwrap_or_default();
+    meta["spawned_by"]["unknown"] == true || meta.get("spawned_by").is_some_and(|by| by["fox"].as_str().unwrap_or_default() != fox)
+}
+
+/// Whether the session this command runs in is [`lent`].
+pub fn in_lent_session() -> bool {
+    told().is_some_and(|(_, meta)| lent(meta))
+}
+
 /// The session file of the session this command runs in ([`agent_session`]), if it has one.
 pub fn session_file() -> Option<std::path::PathBuf> {
     agent_session().map(|session| session.file).filter(|file| !file.as_os_str().is_empty())
@@ -506,14 +518,27 @@ fn decide(here: &Here, key: &str, status: Status, note: Option<String>, reach: O
     if code.is_some() || approval::command::is_command(&item) || approval::command::record(&here.company.path, item.n).is_some() {
         return Err(Fail { message: "A command a bot asks to run is allowed or denied in the Loomfox app, where it is shown whole: open Needs you.".into(), code: 3 });
     }
+    on_its_page(&item)?;
     let act = loomfox_core::activity::TerminalAct::Decide { n: item.n, status, note, reach };
     ask(here, act, REFUSED)
 }
 
+/// An approval that grants something is decided in the app on its own page, never asked from
+/// here ([`loomfox_core::activity::asked_on_its_page`]).
+fn on_its_page(item: &approval::Approval) -> Result<()> {
+    if loomfox_core::activity::asked_on_its_page(item) {
+        return Err(Fail { message: "This approval grants something (a hire, folder access, a browser step, a connector, a message, a simulator): decide it in the Loomfox app, on its page, where all of it shows.".into(), code: 3 });
+    }
+    Ok(())
+}
+
 /// Trying a cut-short answer again is yours too: asked in the app, which shows what is known.
 fn retry(here: &Here, key: &str) -> Result<Out> {
-    let n = approval::get(&here.company.path, key)?.n;
-    ask(here, loomfox_core::activity::TerminalAct::Retry { n }, "Only you can try an approval again.")
+    let item = approval::get(&here.company.path, key)?;
+    if may_ask() {
+        on_its_page(&item)?;
+    }
+    ask(here, loomfox_core::activity::TerminalAct::Retry { n: item.n }, "Only you can try an approval again.")
 }
 
 
@@ -698,6 +723,9 @@ pub fn approval(global: &Global, command: ApprovalCommand) -> Result<Out> {
         },
         ApprovalCommand::Snooze { approval: key, until } => {
             let item = approval::get(&here.company.path, &key)?;
+            if may_ask() {
+                on_its_page(&item)?;
+            }
             let until = until.unwrap_or_else(|| {
                 time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(time::now_secs() + 86_400))
             });

@@ -916,7 +916,11 @@ impl Shell {
                 // when, and Review to its page. The first row's Review stands out.
                 Need::Approval(item) if item.kind != Kind::Browser => {
                     let n = item.n;
-                    let who = if item.requested_by == GOD { t!("common.you").into_owned() } else { name_of(&item.requested_by) };
+                    let who = match item.requested_by.as_str() {
+                        GOD => t!("common.you").into_owned(),
+                        loomfox_core::approval::YOU_FROM_TERMINAL => t!("common.you_from_terminal").into_owned(),
+                        by => name_of(by),
+                    };
                     let mut about = vec![who];
                     let title = match &item.hire {
                         Some(hire) => {

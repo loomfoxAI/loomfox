@@ -52,6 +52,11 @@ pub(crate) fn keep_terminal(body: &Value) -> Result<(), String> {
             if mail.from != fox::GOD || mail.origin.as_deref() != terminal {
                 return Err("Only your own message from Terminal is kept from outside every session.".into());
             }
+            // What only the app's messages do (stop a turn, answer one of your conversations)
+            // isn't kept from here.
+            if mail.interrupt || mail.about.is_some() {
+                return Err("A message from Terminal can't stop a turn or answer a conversation.".into());
+            }
             let dir = body["company"].as_str().map(PathBuf::from).ok_or("No company.")?;
             let company = Company::open(&dir).ok_or("That isn't a company.")?;
             if !is_company(&company, body["company"].as_str()) {
@@ -60,16 +65,16 @@ pub(crate) fn keep_terminal(body: &Value) -> Result<(), String> {
             loomfox_core::kept::keep_vouched(loomfox_core::kept::Kind::Mail, &company.path, &mail.id, &loomfox_core::mail::kept_digest(&mail));
             Ok(())
         },
-        // An approval you filed from here (a hire): asked by you. It still waits for your decision.
+        // A hire you filed from here: asked by you, from Terminal. It still waits for your
+        // decision; nothing else is kept from here, and never over a record already there.
         Some("request") => {
             let dir = body["company"].as_str().map(PathBuf::from).ok_or("No company.")?;
             let company = Company::open(&dir).ok_or("That isn't a company.")?;
-            if !is_company(&company, body["company"].as_str()) || body["requested_by"].as_str() != Some(fox::GOD) {
+            if !is_company(&company, body["company"].as_str()) || body["requested_by"].as_str() != Some(loomfox_core::approval::YOU_FROM_TERMINAL) {
                 return Err("Only an approval you filed is kept from outside every session.".into());
             }
             let stem = body["stem"].as_str().ok_or("No approval.")?;
-            let kind: loomfox_core::approval::Kind = serde_json::from_value(body["approval_kind"].clone()).map_err(|error| format!("Not an approval kind: {error}"))?;
-            loomfox_core::approval::keep_request(&company.path, stem, fox::GOD, kind)
+            loomfox_core::approval::keep_terminal_request(&company.path, stem)
         },
         _ => Err("From outside every session only your posts, messages and approvals are kept.".into()),
     }
@@ -279,6 +284,31 @@ mod tests {
         assert!(request(&json!({ "fox": "", "launch": "shell", "session": session })).is_err());
         assert!(request(&json!({ "fox": "", "launch": "claude", "session": session, "spawned_by": { "fox": "ren" } })).is_err());
         assert!(request(&ren).is_err(), "a bot's session asks as its bot");
+
+        // From outside every session: only a hire, filed as you from Terminal, kept once.
+        let from_here = loomfox_core::approval::YOU_FROM_TERMINAL;
+        let filed = loomfox_core::approval::create(&company, &loomfox_core::approval::NewApproval { kind: loomfox_core::approval::Kind::Decision, title: "Hire Mira".into(), requested_by: from_here.into(), ..Default::default() }).unwrap();
+        let terminal_request = |stem: &str, by: &str| super::keep_terminal(&json!({ "kind": "request", "company": company, "stem": stem, "requested_by": by }));
+        assert!(terminal_request(&filed.stem, from_here).is_err(), "not a hire, and kept already");
+        // A hire the command line filed (it keeps nothing itself): kept once from here.
+        let text = std::fs::read_to_string(&filed.file).unwrap().replace("kind = \"decision\"", "kind = \"hire\"");
+        let stem = "99-hire-mira";
+        std::fs::write(filed.file.with_file_name(format!("{stem}.md")), text).unwrap();
+        assert!(terminal_request(stem, loomfox_core::fox::GOD).is_err(), "plain you");
+        assert!(terminal_request(&mine.stem, from_here).is_err(), "an approval that names someone else");
+        terminal_request(stem, from_here).unwrap();
+        assert!(terminal_request(stem, from_here).is_err(), "kept once, never over a record");
+        let read = loomfox_core::approval::get(&company, "99").unwrap();
+        assert_eq!((read.requested_by.as_str(), loomfox_core::approval::requester_words(&read.requested_by).as_deref()), (from_here, Some(channel::YOU_FROM_TERMINAL)));
+
+        // Mail from Terminal: yours, but never one that stops a turn or answers a conversation.
+        let mail = |id: &str, interrupt: bool, about: Option<&str>| {
+            json!({ "id": id, "from": loomfox_core::fox::GOD, "from_name": "You", "to": "worker:ren", "type": "message", "interrupt": interrupt, "about": about, "at": "2026-12-27T01:00:00Z", "origin": loomfox_core::activity::TERMINAL })
+        };
+        let send = |mail: &serde_json::Value| super::keep_terminal(&json!({ "kind": "mail", "company": company, "mail": mail }));
+        assert!(send(&mail("m1", false, None)).is_ok());
+        assert!(send(&mail("m2", true, None)).is_err(), "stops a turn");
+        assert!(send(&mail("m3", false, Some("dm:@ren"))).is_err(), "answers a conversation");
 
         // What the channel shows: ren's own post as Ren; the one written for Kit as unverified.
         let lines: Vec<String> = [&own, &as_kit].iter().map(|post| serde_json::to_string(post).unwrap()).collect();

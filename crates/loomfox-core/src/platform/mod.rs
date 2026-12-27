@@ -233,6 +233,41 @@ fn host_among_parents(pid: u32) -> Option<bool> {
     None
 }
 
+/// Whether the process `pid` left the processes that started it: its parent is the system's
+/// first process (its own ended, or it forked twice), or it leads a session of its own
+/// (`setsid`). Such a process may be anything a session's program left running, so outside
+/// every session it is told from nothing; None when that can't be read.
+pub fn cut_loose(pid: u32) -> Option<bool> {
+    if pid <= 1 {
+        return None;
+    }
+    let parent = sys::parent_of(pid)?;
+    Some(parent <= 1 || sys::session_of(pid) == Some(pid))
+}
+
+/// The file the process `pid` runs, as the kernel resolved it. None where it can't be read.
+pub fn exe_of(pid: u32) -> Option<PathBuf> {
+    if pid == 0 { None } else { sys::exe_of(pid) }
+}
+
+/// Whether the process `pid` runs the very file `program` is (the same file on disk, as the
+/// kernel resolved what it runs), never by its name or its arguments.
+pub fn runs_file(pid: u32, program: &Path) -> bool {
+    let id = |path: &Path| std::fs::metadata(path).ok().map(|meta| file_key(&meta));
+    sys::exe_of(pid).is_some_and(|exe| id(&exe).is_some() && id(&exe) == id(program))
+}
+
+#[cfg(unix)]
+fn file_key(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn file_key(meta: &std::fs::Metadata) -> (u64, u64) {
+    (meta.len(), meta.modified().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |at| at.as_nanos() as u64))
+}
+
 /// Whether a process seen before still runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Running {

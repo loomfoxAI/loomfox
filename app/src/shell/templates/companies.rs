@@ -1735,16 +1735,31 @@ impl Shell {
         if !self.co.nyd.decisions.begin(&company, n, now_ms()) {
             return false;
         }
-        let pending = self.decide_once(company.clone(), n, status, note, cx);
+        let pending = self.decide_once(company.clone(), n, status, note, None, cx);
         if !pending {
             self.co.nyd.decisions.finish(&company, n, now_ms());
         }
         true
     }
 
+    /// [`Self::decide_step_in`] on `item`, the approval as it was read and checked against what
+    /// you said yes to ([`loomfox_core::activity::confirm_ask`]): decided only while what is on
+    /// disk is still that one for this decision, never on a copy read again.
+    pub(in crate::shell) fn decide_verified(&mut self, company: std::path::PathBuf, item: &Approval, status: Status, note: Option<&str>, cx: &mut Context<Self>) -> bool {
+        use crate::shell::pages::approval_detail::now_ms;
+        if !self.co.nyd.decisions.begin(&company, item.n, now_ms()) {
+            return false;
+        }
+        let pending = self.decide_once(company.clone(), item.n, status, note, Some(item), cx);
+        if !pending {
+            self.co.nyd.decisions.finish(&company, item.n, now_ms());
+        }
+        true
+    }
+
     /// The decision itself: true while it goes on off the UI thread (a folder Allow), which
     /// then ends it in the guard itself.
-    fn decide_once(&mut self, company: std::path::PathBuf, n: u32, status: Status, note: Option<&str>, cx: &mut Context<Self>) -> bool {
+    fn decide_once(&mut self, company: std::path::PathBuf, n: u32, status: Status, note: Option<&str>, verified: Option<&Approval>, cx: &mut Context<Self>) -> bool {
         // A repeat of what it already is (a double click on a row that was just decided): nothing
         // to do, and no "already decided" error for it.
         if loomfox_core::approval::get(&company, &n.to_string()).is_ok_and(|item| item.status == status) {
@@ -1752,7 +1767,11 @@ impl Shell {
             return false;
         }
         // Routed by what was shown, not by what is on disk now, which the agent can swap.
-        let displayed = self.companies.iter().find(|view| view.path == company).and_then(|view| view.home.approvals.iter().find(|item| item.n == n).cloned());
+        // An approval you said yes to on a card is what was shown, as checked then.
+        let displayed = match verified {
+            Some(item) => Some(item.clone()),
+            None => self.companies.iter().find(|view| view.path == company).and_then(|view| view.home.approvals.iter().find(|item| item.n == n).cloned()),
+        };
         let on_disk = loomfox_core::approval::get(&company, &n.to_string()).ok().map(|item| loomfox_core::approval::command::shown(&company, item));
         let route = decide_route(displayed.as_ref(), on_disk.as_ref(), loomfox_core::approval::command::record(&company, n).is_some());
         if route == DecideRoute::Refuse {
@@ -1871,10 +1890,20 @@ impl Shell {
     /// isn't done yet runs, once ([`crate::host::actions::retry`]). The page said what is known
     /// first, so an unknown one goes on.
     pub(in crate::shell) fn retry_approval(&mut self, n: u32, cx: &mut Context<Self>) {
-        use crate::shell::pages::approval_detail::now_ms;
         let Some(company) = self.current_company().map(|company| company.path.clone()) else { return };
         let shown = self.companies.iter().find(|view| view.path == company).and_then(|view| view.home.approvals.iter().find(|item| item.n == n).cloned());
-        let Some(item) = shown.filter(Approval::can_retry) else { return };
+        let Some(item) = shown else { return };
+        self.retry_item(company, item, cx);
+    }
+
+    /// Tries approval `item` of `company` again, as it was shown (or checked against a card you
+    /// said yes to): never a copy read again.
+    pub(in crate::shell) fn retry_item(&mut self, company: std::path::PathBuf, item: Approval, cx: &mut Context<Self>) {
+        use crate::shell::pages::approval_detail::now_ms;
+        if !item.can_retry() {
+            return;
+        }
+        let n = item.n;
         if !self.co.nyd.decisions.begin(&company, n, now_ms()) {
             return;
         }

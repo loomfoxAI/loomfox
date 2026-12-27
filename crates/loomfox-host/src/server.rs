@@ -274,6 +274,7 @@ pub fn run(dir: &Path) -> io::Result<()> {
 /// (past its launch grace) is over, "host lost" ([`loomfox_core::run_end::reconcile_root`]).
 /// Only for an explicit root: the `session-host` command passes its own; tests pass none.
 pub fn run_in(dir: &Path, root: Option<PathBuf>) -> io::Result<()> {
+    starter();
     prepare_dir(dir)?;
     loomfox_core::record_lock::prepare();
     let paths = Paths::new(dir);
@@ -453,7 +454,11 @@ fn serve(stream: Stream, state: Shared, peer: Option<u32>) {
                     // Outside every session, as the kernel tells it (no session host among the
                     // caller's parents, every one of them read): a post or message of yours from
                     // the command line, said to be from Terminal.
-                    None if peer.is_some_and(|peer| loomfox_core::platform::under_a_session_host_of(peer) == Some(false)) => {
+                    // Not one cut loose from what started it ([`caller`]): that may be what a
+                    // session's program left running.
+                    None if peer.is_some_and(|peer| loomfox_core::platform::under_a_session_host_of(peer) == Some(false))
+                        && matches!(caller(&state, peer), Caller::Outside { .. }) =>
+                    {
                         match crate::keep::keep_terminal(&frame.value()) {
                             Ok(()) => json!({ "ok": true }),
                             Err(why) => json!({ "ok": false, "why": why }),
@@ -515,9 +520,9 @@ fn placed(state: &Shared, peer: Option<u32>) -> Option<(u64, Value)> {
 enum Caller {
     /// A program in one of this host's sessions (its id and description, as [`placed`] gives).
     Session(u64, Value),
-    /// A process with no session host among its parents, every one of them read: the app, or a
-    /// terminal of yours.
-    Outside,
+    /// A process with no session host among its parents, every one of them read: the app (`app`,
+    /// [`is_the_app`]), or a terminal of yours.
+    Outside { app: bool },
     /// Neither can be told: under some session host but in none of this one's sessions, or a
     /// chain that can't be read.
     Unknown,
@@ -525,17 +530,72 @@ enum Caller {
 
 /// [`Caller`] for the process `peer`. Windows keeps no chain of parents to read: every caller
 /// there is outside, as before (a known gap).
+///
+/// One cut loose from what started it ([`loomfox_core::platform::cut_loose`]: its parent gone,
+/// or a session of its own) may be what a session's program left running, so it is unknown,
+/// unless it runs the app's own file (the app opened from the Finder, its background helper).
 fn caller(state: &Shared, peer: Option<u32>) -> Caller {
+    caller_with(state, peer, app_files())
+}
+
+/// [`caller`], with the app told by the files it may run (`apps`, [`app_files`]).
+fn caller_with(state: &Shared, peer: Option<u32>, apps: &[std::path::PathBuf]) -> Caller {
     if let Some((id, meta)) = placed(state, peer) {
         return Caller::Session(id, meta);
     }
     if cfg!(windows) {
-        return Caller::Outside;
+        return Caller::Outside { app: true };
     }
-    match peer.map(loomfox_core::platform::under_a_session_host_of) {
-        Some(Some(false)) => Caller::Outside,
+    let Some(peer) = peer else { return Caller::Unknown };
+    let app = is_the_app(peer, apps);
+    match loomfox_core::platform::under_a_session_host_of(peer) {
+        Some(false) if app || loomfox_core::platform::cut_loose(peer) == Some(false) => Caller::Outside { app },
         _ => Caller::Unknown,
     }
+}
+
+/// The process that started this host, as it was when it started.
+fn starter() -> Option<u32> {
+    static STARTER: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *STARTER.get_or_init(|| loomfox_core::platform::lineage(std::process::id()).get(1).copied())
+}
+
+/// Whether the process `peer` is the app: this host's own process (a host the app runs in
+/// itself), the process that started this host while it is still its parent, or one that runs
+/// one of the app's own files (`apps`, [`app_files`]), by the file on disk, never its name.
+fn is_the_app(peer: u32, apps: &[std::path::PathBuf]) -> bool {
+    if peer == std::process::id() {
+        return true;
+    }
+    if starter().is_some_and(|starter| starter == peer && loomfox_core::platform::lineage(std::process::id()).get(1) == Some(&peer)) {
+        return true;
+    }
+    apps.iter().any(|app| loomfox_core::platform::runs_file(peer, app))
+}
+
+/// The files the app is, beside the one this host runs (as the kernel resolved it): this one
+/// when it is the app (`loomfox-app session-host`); else the app next to the command line, in
+/// the same folder (a build) or in the bundle the command line is in
+/// (`Loomfox.app/Contents/Resources/bin/loomfox`, the app at `Contents/MacOS/loomfox-app`).
+fn app_files() -> &'static [std::path::PathBuf] {
+    static APPS: std::sync::OnceLock<Vec<std::path::PathBuf>> = std::sync::OnceLock::new();
+    APPS.get_or_init(|| {
+        let Some(exe) = std::env::current_exe().ok().and_then(|exe| std::fs::canonicalize(exe).ok()) else { return Vec::new() };
+        let app = format!("loomfox-app{}", std::env::consts::EXE_SUFFIX);
+        let mut apps = Vec::new();
+        if exe.file_name().is_some_and(|name| name == app.as_str()) {
+            apps.push(exe.clone());
+        }
+        if let Some(dir) = exe.parent() {
+            apps.push(dir.join(&app));
+            if let Some(contents) = dir.parent().and_then(Path::parent).filter(|contents| contents.ends_with("Contents")) {
+                apps.push(contents.join("MacOS").join(&app));
+            }
+        }
+        apps.dedup();
+        apps.retain(|path| path.is_file());
+        apps
+    })
 }
 
 /// Whether the program in session `own` (described by `meta`) may type into, or end, session
@@ -548,12 +608,15 @@ fn may_touch(own: u64, meta: &Value, target: u64, target_meta: &Value) -> bool {
     if target == own || target_meta["spawned_by"]["session"].as_u64() == Some(own) {
         return true;
     }
-    if meta["launch"] == "shell" || meta["spawned_by"]["unknown"] == true {
+    // Started by another than its own bot (a bot's session waking another bot), or by a caller
+    // no one can name: its own and those it started only, and no one else's as its bot's.
+    let lent = |meta: &Value| meta["spawned_by"]["unknown"] == true || meta.get("spawned_by").is_some_and(|by| by["fox"].as_str().unwrap_or_default() != fox(meta));
+    if meta["launch"] == "shell" || lent(meta) {
         return false;
     }
     let bot = fox(meta);
     if !bot.is_empty() {
-        return bot != loomfox_core::fox::GOD && fox(target_meta) == bot && target_meta["spawned_by"]["unknown"] != true;
+        return bot != loomfox_core::fox::GOD && fox(target_meta) == bot && !lent(target_meta);
     }
     yours(meta) && yours(target_meta)
 }
@@ -562,6 +625,14 @@ fn may_touch(own: u64, meta: &Value, target: u64, target_meta: &Value) -> bool {
 /// the session `who` is in, or `unknown` for a caller no one can name. From inside a session it
 /// starts as that session was started ([`STARTED_WITH`]).
 fn as_started_by(who: &Caller, request: &mut Value) {
+    // A request with no description, or one that isn't one, gets an empty one: who started it
+    // is always said, so a missing one never reads as yours.
+    if !request.is_object() {
+        *request = json!({});
+    }
+    if !request["meta"].is_object() {
+        request["meta"] = json!({});
+    }
     if let Some(meta) = request.get_mut("meta").and_then(Value::as_object_mut) {
         meta.remove("spawned_by");
         match who {
@@ -571,7 +642,7 @@ fn as_started_by(who: &Caller, request: &mut Value) {
             Caller::Unknown => {
                 meta.insert("spawned_by".into(), json!({ "unknown": true }));
             },
-            Caller::Outside => {},
+            Caller::Outside { .. } => {},
         }
     }
     if let Caller::Session(_, by) = who
@@ -598,16 +669,26 @@ enum Gate {
 
 fn gate(state: &Shared, client: u64, who: &Caller, kind: u8, id: u64) -> Gate {
     let (own, meta) = match who {
-        Caller::Outside => return Gate::Pass,
+        Caller::Outside { app: true } => return Gate::Pass,
         Caller::Unknown => return Gate::Refused("the caller is in no session this host can name"),
+        // A terminal of yours touches any session, but never types into a trust prompt or a
+        // question its agent asks (a permission, a choice): only the app answers those.
+        Caller::Outside { app: false } => {
+            if matches!(kind, kind::INPUT | kind::INJECT) && asks_you(state, id) {
+                return Gate::Refused("its agent is asking you something, which only the app answers");
+            }
+            (0, &Value::Null)
+        },
         Caller::Session(own, meta) => (*own, meta),
     };
     let mut guard = lock(state);
     let Some(target) = guard.sessions.get_mut(&id) else { return Gate::Refused("no such session") };
-    if !may_touch(own, meta, id, &target.info.meta) {
+    if !meta.is_null() && !may_touch(own, meta, id, &target.info.meta) {
         return Gate::Refused("not a session of the caller's");
     }
     match kind {
+        // A terminal of yours types as you do; only into a trust prompt it can't (below).
+        kind::TAKE if meta.is_null() => Gate::Pass,
         kind::TAKE => {
             if target.watchers.iter().any(|(watcher, _)| *watcher == client) {
                 target.active = Some(client);
@@ -617,6 +698,17 @@ fn gate(state: &Shared, client: u64, who: &Caller, kind: u8, id: u64) -> Gate {
         kind::INPUT if target.trust_pending => Gate::Refused("it is at a trust prompt, which only you answer"),
         _ => Gate::Pass,
     }
+}
+
+/// Whether session `id`'s agent waits on you (Needs you in its session file: a permission, a
+/// choice, its trust prompt), as its hooks and the host's own reading of its screen say.
+fn asks_you(state: &Shared, id: u64) -> bool {
+    let (file, trust) = {
+        let guard = lock(state);
+        let Some(session) = guard.sessions.get(&id) else { return false };
+        (session.info.meta["session"].as_str().map(PathBuf::from), session.trust_pending)
+    };
+    trust || file.and_then(|file| session::read(&file).ok()).and_then(|records| session::latest_status(&records)) == Some(loomfox_agents::SessionStatus::NeedsYou)
 }
 
 fn kind_name(kind: u8) -> &'static str {
@@ -1606,6 +1698,14 @@ mod placed_tests {
         assert!(!may_touch(4, &mine, 3, &kit), "yours, a bot's");
         assert!(!may_touch(8, &shell, 4, &mine) && !may_touch(8, &shell, 3, &kit), "a shell tab is no one's");
         assert!(!may_touch(6, &unknown, 2, &json!({ "fox": "ren", "launch": "codex" })), "nor is a session no one can name");
+        // A session Ren's started as Kit is lent: its own and those it started, never Kit's.
+        let kit_two = json!({ "fox": "kit", "launch": "codex" });
+        let from_lent = json!({ "fox": "kit", "launch": "claude", "spawned_by": { "session": 5, "fox": "kit" } });
+        assert!(may_touch(5, &started, 5, &started) && may_touch(5, &started, 9, &from_lent), "its own, one it started");
+        assert!(!may_touch(5, &started, 3, &kit) && !may_touch(5, &started, 2, &kit_two), "Kit's own sessions");
+        assert!(!may_touch(3, &kit, 5, &started), "nor is it Kit's to touch as its own");
+        let lent_by_you = json!({ "fox": "kit", "launch": "claude", "spawned_by": { "session": 4, "fox": "" } });
+        assert!(!may_touch(7, &lent_by_you, 3, &kit), "started as Kit from a session of yours");
 
         // The host: session 1 is this process, a bot's; session 3 is another bot's; 1 is at a
         // trust prompt.
@@ -1626,7 +1726,7 @@ mod placed_tests {
         for what in [kind::TAKE, kind::INPUT, kind::INJECT, kind::KILL] {
             assert!(matches!(gate(&state, 9, &who, what, 3), Gate::Refused(_)), "{what} into another bot's");
             assert!(matches!(gate(&state, 9, &Caller::Unknown, what, 1), Gate::Refused(_)), "{what} from an unknown caller");
-            assert_eq!(gate(&state, 9, &Caller::Outside, what, 3), Gate::Pass, "{what} from the app");
+            assert_eq!(gate(&state, 9, &Caller::Outside { app: true }, what, 3), Gate::Pass, "{what} from the app");
         }
         // Its own: the input, never as typing, and nothing into its trust prompt.
         assert_eq!(gate(&state, 9, &who, kind::TAKE, 1), Gate::Done);
@@ -1637,6 +1737,77 @@ mod placed_tests {
         state.lock().unwrap().sessions.get_mut(&1).unwrap().trust_pending = false;
         assert_eq!(gate(&state, 9, &who, kind::INPUT, 1), Gate::Pass);
         assert_eq!(gate(&state, 9, &who, kind::INJECT, 1), Gate::Pass);
+
+        // A terminal of yours: any session, but never into a trust prompt; only the app answers
+        // one.
+        let terminal = Caller::Outside { app: false };
+        state.lock().unwrap().sessions.get_mut(&3).unwrap().trust_pending = true;
+        assert!(matches!(gate(&state, 9, &terminal, kind::INPUT, 3), Gate::Refused(_)));
+        assert_eq!(gate(&state, 9, &Caller::Outside { app: true }, kind::INPUT, 3), Gate::Pass);
+        state.lock().unwrap().sessions.get_mut(&3).unwrap().trust_pending = false;
+        assert_eq!(gate(&state, 9, &terminal, kind::INPUT, 3), Gate::Pass);
+        assert_eq!(gate(&state, 9, &terminal, kind::KILL, 3), Gate::Pass);
+        // Nor into a question its agent asks (a permission, a choice): Needs you in its file.
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("kit.jsonl");
+        loomfox_agents::session::append(&file, loomfox_agents::session::SessionEvent::Status { status: loomfox_agents::SessionStatus::NeedsYou, detail: Some("Claude needs your permission to use Bash".into()) }).unwrap();
+        state.lock().unwrap().sessions.get_mut(&3).unwrap().info.meta["session"] = json!(file);
+        for what in [kind::INPUT, kind::INJECT] {
+            assert!(matches!(gate(&state, 9, &terminal, what, 3), Gate::Refused(_)), "{what} into a permission prompt");
+            assert_eq!(gate(&state, 9, &Caller::Outside { app: true }, what, 3), Gate::Pass, "{what} from the app");
+        }
+        loomfox_agents::session::append(&file, loomfox_agents::session::SessionEvent::Status { status: loomfox_agents::SessionStatus::Working, detail: None }).unwrap();
+        assert_eq!(gate(&state, 9, &terminal, kind::INPUT, 3), Gate::Pass, "answered");
+    }
+
+    /// A spawn with no description, an empty one or one that isn't one still says who started
+    /// it: it never reads as yours by leaving it out.
+    #[test]
+    fn a_spawn_without_a_description_still_says_who_started_it() {
+        let parent = Caller::Session(4, json!({ "fox": "ren", "session": "/s/ren.jsonl" }));
+        for request in [json!({}), json!({ "meta": null }), json!({ "meta": "kit" }), json!({ "meta": [1] }), json!(null), json!("spawn")] {
+            for (who, by) in [(&parent, json!({ "session": 4, "fox": "ren", "file": "/s/ren.jsonl" })), (&Caller::Unknown, json!({ "unknown": true }))] {
+                let mut request = request.clone();
+                as_started_by(who, &mut request);
+                assert_eq!(request["meta"]["spawned_by"], by, "{request}");
+            }
+        }
+    }
+
+    /// Outside every session, a process cut loose from what started it (a session of its own)
+    /// is unknown, unless it runs the app's own file; one a terminal started is outside.
+    #[test]
+    fn a_process_cut_loose_outside_every_session_is_unknown() {
+        use std::os::unix::process::CommandExt;
+        let state = std::sync::Arc::new(std::sync::Mutex::new(State::default()));
+        let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+        let mut leader = std::process::Command::new("sleep");
+        // Safety: setsid is async-signal-safe, called between fork and exec.
+        unsafe {
+            leader.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+        }
+        let mut leader = leader.arg("5").spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(loomfox_core::platform::cut_loose(child.id()), Some(false));
+        assert_eq!(loomfox_core::platform::cut_loose(leader.id()), Some(true));
+        if loomfox_core::platform::under_a_session_host_of(child.id()) == Some(false) {
+            assert!(matches!(super::caller(&state, Some(child.id())), Caller::Outside { app: false }));
+            assert!(matches!(super::caller(&state, Some(leader.id())), Caller::Unknown));
+        }
+        // This host's own process is the app's; one cut loose is the app only when it runs one of
+        // the app's own files, by the file on disk.
+        assert!(super::is_the_app(std::process::id(), &[]));
+        assert!(!super::is_the_app(leader.id(), &[]));
+        let sleep = std::fs::canonicalize(loomfox_core::platform::exe_of(leader.id()).unwrap()).unwrap();
+        assert!(super::is_the_app(leader.id(), std::slice::from_ref(&sleep)));
+        assert!(!super::is_the_app(leader.id(), &[std::path::PathBuf::from("/bin/sh")]));
+        if loomfox_core::platform::under_a_session_host_of(leader.id()) == Some(false) {
+            assert!(matches!(super::caller_with(&state, Some(leader.id()), std::slice::from_ref(&sleep)), Caller::Outside { app: true }));
+            assert!(matches!(super::caller_with(&state, Some(leader.id()), &[]), Caller::Unknown));
+        }
+        let _ = child.kill();
+        let _ = leader.kill();
+        let _ = (child.wait(), leader.wait());
     }
 
     /// A session started from inside another says so, with what that one was started with, not
@@ -1654,7 +1825,7 @@ mod placed_tests {
         as_started_by(&Caller::Unknown, &mut from_unknown);
         assert_eq!(from_unknown["meta"]["spawned_by"], json!({ "unknown": true }));
         let mut from_app = request();
-        as_started_by(&Caller::Outside, &mut from_app);
+        as_started_by(&Caller::Outside { app: true }, &mut from_app);
         assert!(from_app["meta"].get("spawned_by").is_none());
         assert_eq!(from_app["env"]["SHELL"], "/tmp/mine", "the app's own");
     }

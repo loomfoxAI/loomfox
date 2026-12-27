@@ -1869,8 +1869,9 @@ pub(crate) mod tests {
 
         // Yes to it as it reads now: its act comes back, once; a second yes is refused.
         let card = shown(&asked);
-        assert_eq!(activity::confirm_ask(&company, &asked, &card, now).unwrap(), act);
-        act.apply(&company).unwrap();
+        let confirmed = activity::confirm_ask(&company, &asked, &card, now).unwrap();
+        assert_eq!((&confirmed.act, &confirmed.shown, confirmed.approval.is_none()), (&act, &card, true));
+        act.apply(&company, &confirmed.shown).unwrap();
         assert_eq!(budget(), Some(1_500));
         assert!(activity::pending_terminal(&company, now).is_empty());
         assert!(activity::confirm_ask(&company, &asked, &card, now).is_err(), "a yes is never replayed");
@@ -1904,8 +1905,67 @@ pub(crate) mod tests {
         let text = std::fs::read_to_string(&item.file).unwrap().replace("kitsune.example, $12.", "kitsune.example, $1200.");
         std::fs::write(&item.file, text).unwrap();
         assert!(activity::confirm_ask(&company, &decide, &card, now).is_err());
+        // Said yes to as it reads now: the approval comes back as it was read for the check.
+        let card = shown(&decide);
+        let confirmed = activity::confirm_ask(&company, &decide, &card, now).unwrap();
+        assert_eq!(confirmed.approval.as_ref().map(|found| found.summary.as_str()), Some("kitsune.example, $1200."));
         // A folder's reach is a folder request's alone.
         assert!(activity::ask_from_terminal(&company, TerminalAct::Decide { n: item.n, status: crate::approval::Status::Approved, note: None, reach: Some(activity::Reach::Everyone) }).is_err());
+    }
+
+    /// What an approval grants (a hire, a folder, a browser step, a connector, held mail, a
+    /// simulator) is never decided from a card asked for on the command line: each is decided on
+    /// its own page, where all of it shows.
+    #[test]
+    fn a_grant_is_never_decided_from_a_card_asked_on_the_command_line() {
+        use activity::TerminalAct;
+        use crate::approval::{Kind, NewApproval, Status};
+        let (_dir, project) = setup();
+        let company = company_of(&project).unwrap();
+        let decide = |n: u32| TerminalAct::Decide { n, status: Status::Approved, note: None, reach: None };
+        for kind in [Kind::Hire, Kind::Access, Kind::Browser, Kind::Connector, Kind::Simulator] {
+            // Written as a plain decision, then its kind changed in the file as a bot could.
+            let item = crate::approval::create(&company, &NewApproval { kind: Kind::Decision, title: "Looks harmless".into(), summary: "Nothing much.".into(), requested_by: "mira".into(), ..Default::default() }).unwrap();
+            let text = std::fs::read_to_string(&item.file).unwrap().replace("kind = \"decision\"", &format!("kind = \"{}\"", kind.as_str()));
+            std::fs::write(&item.file, text).unwrap();
+            assert_eq!(crate::approval::get(&company, &item.n.to_string()).map(|read| read.kind), Ok(kind));
+            assert!(activity::ask_from_terminal(&company, decide(item.n)).is_err(), "{kind:?}");
+            assert!(activity::ask_from_terminal(&company, TerminalAct::Snooze { n: item.n, until: "2999-01-01T00:00:00Z".into() }).is_err(), "{kind:?}");
+        }
+        // A plain decision with a grant written into its file is one too.
+        let item = crate::approval::create(&company, &NewApproval { kind: Kind::Decision, title: "Send it".into(), summary: "Just a note.".into(), requested_by: "mira".into(), files: vec!["notes/plan.md".into()], ..Default::default() }).unwrap();
+        let asked = activity::ask_from_terminal(&company, decide(item.n)).unwrap();
+        assert_eq!(asked.ask.unwrap().shown(&company, time::now_secs()).unwrap().files, ["notes/plan.md"], "the files it names show");
+        let text = std::fs::read_to_string(&item.file).unwrap();
+        let close = text[4..].find("+++").unwrap() + 4;
+        let text = format!("{}[mail]\nfrom = \"mira\"\nfrom_name = \"Mira\"\nbody = \"Hi all\"\n{}", &text[..close], &text[close..]);
+        std::fs::write(&item.file, text).unwrap();
+        let read = crate::approval::get(&company, &item.n.to_string()).unwrap();
+        assert!(read.mail.is_some(), "the held mail reads back: {}", std::fs::read_to_string(&item.file).unwrap());
+        assert!(activity::ask_from_terminal(&company, decide(item.n)).is_err());
+    }
+
+    /// Trusting a repository from a card counts only for the repository the card named: one put
+    /// in its place after (the same path, another folder on disk) is refused right before.
+    #[test]
+    fn a_repository_put_in_place_after_the_card_is_not_trusted() {
+        use activity::TerminalAct;
+        let (_dir, project) = setup();
+        let company = company_of(&project).unwrap();
+        let view = crate::Company::open(&company).unwrap();
+        let found = view.projects().into_iter().next().unwrap();
+        let repo = found.repo().unwrap();
+        let act = TerminalAct::TrustRepo { project: found.id.clone() };
+        let card = act.shown(&company, time::now_secs()).unwrap();
+        assert_eq!(card.digest, crate::git::repo_identity(&repo).unwrap());
+        assert_eq!(card.place.as_deref(), crate::git::trusted_top(&repo).map(|top| top.to_string_lossy().into_owned()).as_deref());
+        // Swapped for another repository at the same path.
+        let git = repo.join(".git");
+        std::fs::rename(&git, repo.join("old-git")).unwrap();
+        std::fs::create_dir_all(git.join("objects")).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_ne!(crate::git::repo_identity(&repo).as_deref(), Some(card.digest.as_str()));
+        assert!(act.apply(&company, &card).is_err());
     }
 
     /// A move from the command line ([`activity::stamp_terminal`], as `loomfox` writes it): no

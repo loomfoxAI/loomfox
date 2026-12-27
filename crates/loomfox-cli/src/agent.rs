@@ -57,7 +57,9 @@ fn may_touch(info: &Info, what: &str) -> Result<()> {
     let started_it = crate::approval::session_id().is_some_and(|own| info.meta["spawned_by"]["session"].as_u64() == Some(own) || info.id == own);
     match caller.fox.as_deref() {
         _ if started_it => Ok(()),
-        Some(own) if !own.is_empty() && own == target && info.meta["spawned_by"]["unknown"] != true => Ok(()),
+        // Started by another than its own bot: its own and those it started only.
+        _ if crate::approval::in_lent_session() => Err(Fail { message: format!("This session was started by another bot: it can {what} only sessions it started."), code: 3 }),
+        Some(own) if !own.is_empty() && own == target && !crate::approval::lent(&info.meta) => Ok(()),
         // A session of yours (not a shell tab) into another of yours.
         None if caller.agent != "unknown" && yours(target) => Ok(()),
         _ => Err(Fail { message: format!("Only you can {what} another session. Send it mail instead: loomfox send."), code: 3 }),

@@ -921,6 +921,13 @@ pub fn repo_identity(dir: &Path) -> Option<String> {
     })
 }
 
+/// The folder [`trust`] says it trusts for `dir`: the one its common git folder is in, as it
+/// is on disk (a worktree's main repository, not the worktree).
+pub fn trusted_top(dir: &Path) -> Option<PathBuf> {
+    let (_, common) = locate(dir)?;
+    common.parent().map(Path::to_path_buf)
+}
+
 /// Takes back [`trust`]: `dir`'s repository runs with its hooks and filters off again.
 pub fn untrust(dir: &Path) -> Result<(), String> {
     let (_, common) = locate(dir).ok_or_else(|| format!("{} isn't a git repository.", dir.display()))?;
