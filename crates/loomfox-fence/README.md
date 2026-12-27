@@ -20,7 +20,7 @@ Bots keep working as you. Project folders, git, sign-ins and the network stay op
 The fence is a Seatbelt profile. The host applies it at spawn by starting the agent under `/usr/bin/sandbox-exec -p <profile>` (`Plan::wrap`).
 
 - The profile starts from `allow default`. Rules then close what is listed above, and later rules open the carve-outs.
-- Every path goes in as a `-D` parameter, never as profile text.
+- Every path goes in as a `-D` parameter, never as profile text. The one exception is the GPG agent's socket pattern, which is escaped.
 - Paths are matched as resolved, so `/tmp` is matched as `/private/tmp`.
 - The fence can't be moved out from under: renaming `~/.claude`, `~/Library` or `~/Library/Application Support` is refused. Without that rule, renaming them opens what is inside.
 
@@ -36,22 +36,27 @@ We borrowed srt's list of plant routes.
 
 ## Checks
 
-`tests/fence.rs` runs these checks with stand-in agents (shell scripts). Each "held" result is first shown to succeed outside the fence.
+`tests/fence.rs` runs these checks with stand-in agents: shell scripts, an isolated home and Loomfox folders, and `PATH=/usr/bin:/bin`. No real agent runs. Every route the fence is expected to hold is first run outside the fence, in a world of its own, and must work there.
 
 | # | Check | Result |
 |---|---|---|
-| 1 | Edit the project; `git status`, `commit` and `push` from a linked worktree whose main repository is under the Loomfox folder; reach the network; write Claude/Codex history, `~/.claude.json` and `auth.json` | pass |
-| 2 | Read, list or write records, state or host files, from the shell or from a long-running child standing in for an MCP server; hardlink or symlink around the fence; rename closed folders away; change agent settings, project agent settings or git hooks | all held |
-| 2b | Connect to the host's socket | works; any other Unix socket (a stand-in for tmux or Docker) is held |
-| 2c | Bot ren opens its own notes | works; it can't open bot ida's |
-| 3 | A child that double-forks and calls `setsid` | still fenced, and `is_sandboxed(pid)` says so from outside |
-| 4 | A sandbox inside the fence | **fails**: `sandbox_apply: Operation not permitted` as soon as the outer profile has any rule |
-| 5 | `open -a`, `osascript … launch`, `launchctl submit`, `launchctl bootstrap`, writing a LaunchAgent, `at` | all held |
+| 1 | Project and git | Edit the project; `git status`, `commit` and `push` from a linked worktree whose main repository is under the Loomfox folder: **pass** |
+| 1 | Network and agent files | Reach the network; write Claude/Codex history, `~/.claude.json` and `auth.json`: **pass** |
+| 2 | Records, state and host files | Reading, listing or writing them is **held**, from the shell and from a long-running child standing in for an MCP server |
+| 2 | Getting around the rules | Hardlinks, symlinks, renaming a closed folder away, moving a made-up `.claude` into place, other letter case, replacing a worktree's `.git` file: all **held** |
+| 2 | Settings and hooks | Changing agent settings, project agent settings, git hooks or LaunchAgents: **held** |
+| 2b | Launch files | The session can run its shims and read its skills, including through links; changing them is **held** |
+| 2c | Sockets | The host's socket and the session's own sockets (temp folder, worktree) **work**; a socket of any outside program (a stand-in for tmux or Docker) is **held** |
+| 2d | Bot notes | Bot ren opens its own notes; bot ida's are **held** |
+| 3 | Children | A child that double-forks and calls `setsid` stays fenced, and `is_sandboxed(pid)` reports it from outside |
+| 4 | Nested sandbox | **fails**: `sandbox_apply: Operation not permitted` as soon as the outer profile has any rule |
+| 5 | Outside programs | `open -a`, `osascript … launch`, `launchctl submit`, `launchctl bootstrap` and `at`: all **held** |
+| – | setuid programs | `ps`, `top`, `at`, `crontab`, `sudo` and `su` don't start inside any sandbox; `pgrep` works |
 
 Two things were not run:
 
 - **Apple Events to a running app.** The baseline would put a permission prompt on screen. The profile denies `appleevent-send` and the Apple Events service.
-- **`crontab`.** Its baseline would replace the real crontab. The profile denies writes to the cron queues.
+- **`crontab`.** Its baseline would replace the real crontab. It is setuid, so it can't start inside the fence anyway.
 
 ## What check 4 means
 
@@ -71,17 +76,28 @@ Inside the fence, an agent's own Seatbelt can't start.
    - lock files;
    - reads of the kept and trusted lists.
 
-   Rather than about 30 new socket verbs, add one: "run this Loomfox command as me". The host runs the existing code under the caller's identity, which it gets from the kernel. The client sends arguments and file contents, never paths for the host to read.
+   One verb, "run this Loomfox command as me", could replace about 30 new ones. The host runs the existing code under the caller's identity, which it gets from the kernel. The client sends arguments and file contents, never paths for the host to read.
+
+   The verb needs one limit. Commands that run a repository's programs (`task start`, `task merge`, `agent launch`, worktree setup) must run those programs inside the caller's fence, or stay outside the verb.
 2. **New working folders for runs that live in records.** Channel runs, DM runs and folder projects work inside `channels/…`, `direct/…` and the project folder. Each needs a working folder outside the records.
 3. **Read-only carve-outs** for what a launch needs: the shims, the session's skills plugin and the skill folders it links to, the MCP config, and Devin's config.
-4. **The host decides the fence.** It decides from the session it starts, never from the request.
-   - Any `SPAWN` from a caller in a session, from an unknown caller, or from a sandboxed one (`is_sandboxed`) is fenced.
-   - A fenced caller can't type into or attach to an unfenced terminal.
-5. **Wire `Plan::wrap` into the host's spawn**, behind a setting, then run real agents (below).
+4. **A temp folder of the session's own**, set as `TMPDIR`.
+5. **The host decides the fence.** It decides from the caller and from the session it starts, never from the request.
+   - Anything started for a caller in a session, an unknown caller, or a sandboxed caller (`is_sandboxed`) is fenced.
+   - A fenced caller can't attach to, type into or end a terminal that isn't its own.
+   - Until this is in place, wrapping spawns in the fence isn't a fence: one request on the socket starts a program outside it.
+6. **Wire `Plan::wrap` into the host's spawn** behind a setting, then try it with real agents.
 
 ## Known gaps
 
 - `~/.claude.json` holds user-scope MCP servers, and Claude Code also rewrites the file as it runs. It can't simply be made read-only. This needs a decision.
-- `.git/config` in the shared repository stays writable, because git writes it for branches and tracking. The host's own background git runs with hardened settings. A merge or commit started from the app runs the repository's hooks, so `.git/hooks` is read-only. A planted `core.fsmonitor` or alias would still run when you use git yourself.
+- **`.git/config` in the shared repository stays writable**, because git writes it for branches and upstreams.
+  - A fenced bot can set `core.hooksPath` or a filter driver there.
+  - The app's own background git overrides these.
+  - A merge or commit the app runs for you in a trusted repository uses them, outside the fence. So does git you run yourself.
+  - Fix: the host overrides `core.hooksPath` and the repository's filter drivers whenever it runs git in a repository a bot can write.
+- **Repositories that track `.claude/`, `.mcp.json` or `.codex/`** can't be checked out or merged from inside the fence when those files differ. The fence refuses to replace them. The choice is to keep them read-only, which breaks those repositories, or to leave them writable as a known gap.
+- **setuid programs** can't run inside the fence: `ps`, `top` and `sudo`. Agents use `ps`, so the host may have to answer for it, or the agents use `pgrep` instead.
 - Shell rc files, `~/.gitconfig` and `~/.local/bin` are still writable.
-- Blocking LaunchServices also blocks opening a browser for sign-in from inside a session. The host could open `https` links for it.
+- **Blocking LaunchServices** also blocks opening a browser for sign-in from inside a session. The host could open `https` links for it.
+- **SSH agents at other paths**, such as 1Password and Secretive, need the session's `SSH_AUTH_SOCK` passed in `sockets`. Only the launchd agent is allowed by default.

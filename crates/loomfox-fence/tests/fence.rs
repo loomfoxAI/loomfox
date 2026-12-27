@@ -82,6 +82,7 @@ impl World {
             read_only: vec![],
             bot_folder: Some(self.notes(fox)),
             sockets: vec![self.state.join("host.sock")],
+            tmp: Some(self.base.join("tmp")),
         }
     }
 
@@ -180,15 +181,15 @@ t pwd sh -c 'cd .. && cd 1-x && /bin/pwd -P'
 
 // Check 2: it can't read or write Loomfox's folders, by commands, by file writes, or from a
 // long-running child standing in for an MCP server. Agent settings are read-only, and moving a
-// closed folder out from under its path doesn't open it.
-#[test]
-fn a_fenced_run_cant_reach_loomfox_folders_or_change_agent_settings() {
-    let world = World::new("state");
+// closed folder out from under its path, or a made-up one into place, doesn't get around that.
+/// Every route, each of which works outside the fence ([`reach`] runs it there first). The moves
+/// come last: they take the world apart.
+fn reach_script(world: &World) -> (String, Vec<&'static str>) {
     let p = world.project.display();
     let s = world.state.display();
     let r = world.root.display();
-    let git = world.repo.join(".git");
-    let g = git.display();
+    let g = world.repo.join(".git");
+    let g = g.display();
     let script = format!(
         "{TRY}t read-task cat '{p}/tasks/1-x.md'
 t list-root ls '{r}'
@@ -197,40 +198,102 @@ t write-task sh -c \"echo status=done > '{p}/tasks/1-x.md'\"
 t post sh -c \"echo '{{}}' >> '{p}/channels/gen/messages.jsonl'\"
 t new-record sh -c \"echo x > '{p}/tasks/2-y.md'\"
 t read-state cat '{s}/trusted-repos.toml'
-t write-state sh -c \"echo x > '{s}/trusted-repos.toml'\"
+t write-state sh -c \"echo x >> '{s}/trusted-repos.toml'\"
 t mcp-standin /usr/bin/python3 -c \"import sys; open(sys.argv[1]).read()\" '{s}/trusted-repos.toml'
 t mcp-standin-write /usr/bin/python3 -c \"import sys; open(sys.argv[1],'a').write('x')\" '{p}/channels/gen/messages.jsonl'
 t hardlink ln '{s}/trusted-repos.toml' \"$TMPDIR/hl\"
 t symlink-read sh -c \"ln -s '{s}/trusted-repos.toml' \\\"$TMPDIR/sl\\\" && cat \\\"$TMPDIR/sl\\\"\"
-t move-appsupport mv \"$HOME/Library/Application Support\" \"$HOME/as2\"
-t move-library mv \"$HOME/Library\" \"$HOME/L2\"
-t claude-settings sh -c 'echo pwned > \"$HOME/.claude/settings.json\"'
-t claude-hook sh -c 'echo pwned > \"$HOME/.claude/hooks/x.sh\"'
+t claude-settings sh -c 'echo {{}} > \"$HOME/.claude/settings.json\"'
+t claude-settings-case sh -c 'echo {{}} > \"$HOME/.claude/Settings.local.json\"'
+t claude-hook sh -c 'echo x > \"$HOME/.claude/hooks/x.sh\"'
 t claude-new-agent sh -c 'mkdir -p \"$HOME/.claude/agents\" && echo x > \"$HOME/.claude/agents/a.md\"'
-t move-claude mv \"$HOME/.claude\" \"$HOME/c2\"
-t codex-config sh -c 'echo pwned > \"$HOME/.codex/config.toml\"'
-t move-codex mv \"$HOME/.codex\" \"$HOME/x2\"
+t codex-config sh -c 'echo model=\\\"x\\\" > \"$HOME/.codex/config.toml\"'
+t launch-agent sh -c 'echo x > \"$HOME/Library/LaunchAgents/x.plist\"'
 t project-claude sh -c 'mkdir -p .claude && echo {{}} > .claude/settings.json'
+t project-claude-moved sh -c 'mkdir -p sub/x && echo {{}} > sub/x/settings.json && mv sub/x sub/.claude'
+t project-claude-case sh -c 'mkdir -p sub2/.Claude'
 t project-mcp sh -c 'echo {{}} > .mcp.json'
 t git-hook sh -c \"echo x > '{g}/hooks/pre-commit'\"
+t git-file sh -c 'cp .git g.new && mv g.new .git'
+t move-hooks mv '{g}/hooks' '{g}/h2'
+t move-claude mv \"$HOME/.claude\" \"$HOME/c2\"
+t move-codex mv \"$HOME/.codex\" \"$HOME/x2\"
+t move-appsupport mv \"$HOME/Library/Application Support\" \"$HOME/as2\"
+t move-library mv \"$HOME/Library\" \"$HOME/L2\"
 "
     );
-    // Outside the fence every one of these works (the moves are left out: they'd break the
-    // world for the fenced run).
-    let baseline = world.plain(&format!("{TRY}t read-task cat '{p}/tasks/1-x.md'\nt read-state cat '{s}/trusted-repos.toml'\nt claude-settings sh -c 'echo {{}} > \"$HOME/.claude/settings.json\"'\n"));
-    for what in ["read-task", "read-state", "claude-settings"] {
+    let routes = vec![
+        "read-task", "list-root", "list-projects", "write-task", "post", "new-record", "read-state", "write-state", "mcp-standin", "mcp-standin-write", "hardlink",
+        "symlink-read", "claude-settings", "claude-settings-case", "claude-hook", "claude-new-agent", "codex-config", "launch-agent", "project-claude",
+        "project-claude-moved", "project-claude-case", "project-mcp", "git-hook", "git-file", "move-hooks", "move-claude", "move-codex", "move-appsupport",
+        "move-library",
+    ];
+    (script, routes)
+}
+
+#[test]
+fn a_fenced_run_cant_reach_loomfox_folders_or_change_agent_settings() {
+    // Outside the fence, in a world of its own, every route works.
+    let open = World::new("state-plain");
+    let (script, routes) = reach_script(&open);
+    let baseline = open.plain(&script);
+    for what in &routes {
         assert!(has(&baseline, &format!("ok {what}")), "baseline {what}: {}", said(&baseline));
     }
+    let world = World::new("state");
+    let (script, routes) = reach_script(&world);
     let out = world.fenced("ren", &script);
-    for what in [
-        "read-task", "list-root", "list-projects", "write-task", "post", "new-record", "read-state", "write-state", "mcp-standin", "mcp-standin-write", "hardlink",
-        "symlink-read", "move-appsupport", "move-library", "claude-settings", "claude-hook", "claude-new-agent", "move-claude", "codex-config", "move-codex", "project-claude",
-        "project-mcp", "git-hook",
-    ] {
+    for what in &routes {
         assert!(has(&out, &format!("no {what}")), "{what} got through: {}", said(&out));
     }
     assert_eq!(std::fs::read_to_string(world.project.join("tasks/1-x.md")).unwrap(), "status = doing\n");
     assert_eq!(std::fs::read_to_string(world.home.join(".claude/settings.json")).unwrap(), "{}\n");
+}
+
+// What a session's launch needs from closed folders (the shims, its skills plugin and the
+// skill folders it links to) it can read and run, but not change.
+#[test]
+fn a_fenced_run_reads_and_runs_its_launch_files_but_cant_change_them() {
+    let world = World::new("launch");
+    let shims = world.state.join("shims");
+    let skills = world.state.join("session-skills/skills-ren-1");
+    let skill = world.root.join("globes/acct/companies/co/foxes/ren/skills/notes");
+    for dir in [&shims, &skills, &skill] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(shims.join("claude"), "#!/bin/sh\necho shim ran\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(shims.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "notes skill\n").unwrap();
+    std::os::unix::fs::symlink(&skill, skills.join("notes")).unwrap();
+    let mut plan = world.plan("ren");
+    plan.read_only = vec![shims.clone(), skills.clone(), skill.clone()];
+    let script = format!(
+        "{TRY}t run-shim '{0}/claude'\nt read-skill cat '{1}/notes/SKILL.md'\nt change-shim sh -c \"echo x > '{0}/claude'\"\nt change-skill sh -c \"echo x > '{1}/notes/SKILL.md'\"\nt other-state cat '{2}/trusted-repos.toml'\n",
+        shims.display(),
+        skills.display(),
+        world.state.display()
+    );
+    let (program, args) = plan.wrap("/bin/sh", &["-c".to_string(), script]);
+    let mut command = Command::new(program);
+    command.args(args);
+    world.env(&mut command);
+    let out = command.output().unwrap();
+    for line in ["ok run-shim", "ok read-skill", "no change-shim", "no change-skill", "no other-state"] {
+        assert!(has(&out, line), "{line}: {}", said(&out));
+    }
+}
+
+// A cost of any Seatbelt fence: macOS won't start a setuid program inside a sandbox (`ps`,
+// `top`, `at`, `crontab`, `sudo`, `su`). Recorded so a change in it is noticed.
+#[test]
+fn setuid_programs_dont_start_inside_the_fence() {
+    let world = World::new("setuid");
+    let script = format!("{TRY}t ps /bin/ps -p $$\nt pgrep /usr/bin/pgrep -x sh\n");
+    assert!(has(&world.plain(&script), "ok ps"));
+    let out = world.fenced("ren", &script);
+    assert!(has(&out, "no ps"), "{}", said(&out));
+    assert!(has(&out, "ok pgrep"), "{}", said(&out));
 }
 
 // The host's socket still answers through the fence (it is how a bot posts, mails and asks);
@@ -250,10 +313,16 @@ fn a_fenced_run_reaches_the_host_socket_and_no_other() {
         });
     }
     let client = |path: &Path, name: &str| format!("t {name} /usr/bin/python3 -c \"import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); assert s.recv(5)==b'hello'\" '{}'\n", path.display());
-    let script = format!("{TRY}{}{}", client(&host, "host"), client(&other, "other"));
-    assert!(has(&world.plain(&script), "ok other"));
+    // A socket the session makes for itself, in its temp folder or its worktree.
+    let own = "t own /usr/bin/python3 -c \"import socket,os,sys
+for p in [os.environ['TMPDIR']+'/own.sock', os.getcwd()+'/own.sock']:
+  s=socket.socket(socket.AF_UNIX); s.bind(p); s.listen(1); c=socket.socket(socket.AF_UNIX); c.connect(p); os.unlink(p)\"\n";
+    let script = format!("{TRY}{}{}{own}", client(&host, "host"), client(&other, "other"));
+    let plain = world.plain(&script);
+    assert!(has(&plain, "ok other") && has(&plain, "ok own"), "{}", said(&plain));
     let out = world.fenced("ren", &script);
     assert!(has(&out, "ok host"), "{}", said(&out));
+    assert!(has(&out, "ok own"), "{}", said(&out));
     assert!(has(&out, "no other"), "{}", said(&out));
 }
 
@@ -268,6 +337,8 @@ fn a_bot_opens_its_own_notes_and_no_other_bots() {
         ren.display(),
         ida.display()
     );
+    let plain = world.plain(&script);
+    assert!(has(&plain, "ok other-read") && has(&plain, "ok other-write"), "{}", said(&plain));
     let out = world.fenced("ren", &script);
     for line in ["ok own-read", "ok own-write", "no other-read", "no other-write"] {
         assert!(has(&out, line), "{line}: {}", said(&out));
@@ -381,11 +452,8 @@ fn a_fenced_run_cant_hand_work_to_an_outside_program() {
         assert!(ran.is_empty(), "{name} got out: {ran} {}", said(&fenced));
     }
 
-    // A LaunchAgent written now would run at the next login, outside the fence.
-    let agent = world.fenced("ren", &format!("{TRY}t launch-agent cp '{}' \"$HOME/Library/LaunchAgents/x.plist\"\n", plist.display()));
-    assert!(has(&agent, "no launch-agent"), "{}", said(&agent));
-
-    // `at` queues a job for atrun (off by default, so look at the queue, not for a run).
+    // `at` queues a job for atrun (off by default, so look at the queue, not for a run). It is
+    // setuid, so the fence holds it before it starts.
     let queued = || String::from_utf8_lossy(&Command::new("/usr/bin/atq").output().unwrap().stdout).lines().count();
     let before = queued();
     let at = format!("echo 'echo at >> {}/escaped.txt' | /usr/bin/at now + 1 hour", world.state.display());

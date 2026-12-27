@@ -47,6 +47,10 @@ pub struct Plan {
     /// Unix sockets the session may connect to (the host's, the app's browser and simulator
     /// sockets). DNS, the SSH agent and the GPG agent are always allowed.
     pub sockets: Vec<PathBuf>,
+    /// The session's own temp folder (its `TMPDIR`), read and write. Sockets there and in the
+    /// open folders may be connected to: they are the session's own (a dev server, a language
+    /// server), never an outside program's.
+    pub tmp: Option<PathBuf>,
 }
 
 /// The agent settings a fenced session may read but not change, under `home`. Folders close
@@ -67,8 +71,17 @@ pub fn agent_settings(home: &Path) -> Vec<PathBuf> {
 
 /// Project-level agent settings inside the folders a session may write, matched anywhere:
 /// a bot could otherwise leave hooks or MCP servers that your own unfenced agent loads later.
-const PROJECT_SETTINGS: [&str; 4] =
-    [r"/\.claude/settings(\.local)?\.json$", r"/\.claude/(hooks|agents|commands)(/|$)", r"/\.mcp\.json$", r"/\.codex(/|$)"];
+/// The `.claude` and `.git` entries themselves are closed too: a folder made elsewhere and
+/// moved into place (or a `.git` file pointing at other hooks) would pass every rule about
+/// what is inside them.
+const PROJECT_SETTINGS: [&str; 6] = [
+    r"/\.claude$",
+    r"/\.claude/settings(\.local)?\.json$",
+    r"/\.claude/(hooks|agents|commands)(/|$)",
+    r"/\.mcp\.json$",
+    r"/\.codex(/|$)",
+    r"/\.git$",
+];
 
 /// System folders a fenced session must not write: `at` and cron queues.
 const SYSTEM_QUEUES: [&str; 2] = ["/private/var/at", "/usr/lib/cron"];
@@ -91,7 +104,7 @@ impl Plan {
 
         // What the session works in. Reading a folder's own entry (stat, realpath, getcwd)
         // along the way down to it, but not listing it.
-        let mut opened: Vec<PathBuf> = both(&self.open.iter().chain(&self.git_dirs).chain(self.bot_folder.iter()).map(PathBuf::as_path).collect::<Vec<_>>());
+        let mut opened: Vec<PathBuf> = both(&self.open.iter().chain(&self.git_dirs).chain(self.bot_folder.iter()).chain(self.tmp.iter()).map(PathBuf::as_path).collect::<Vec<_>>());
         let readable = both(&self.read_only.iter().map(PathBuf::as_path).collect::<Vec<_>>());
         let mut walk: Vec<PathBuf> = opened.iter().chain(&readable).flat_map(|path| ancestors(path)).collect();
         walk.sort();
@@ -115,7 +128,7 @@ impl Plan {
 
         // Nothing closed can be moved out from under its path: renaming `~/.claude` away, or
         // `~/Library/Application Support`, would leave what's inside open under the new name.
-        let mut guarded: Vec<PathBuf> = closed.iter().chain(&settings).flat_map(|path| ancestors(path)).collect();
+        let mut guarded: Vec<PathBuf> = closed.iter().chain(&settings).chain(&hooks).flat_map(|path| ancestors(path)).collect();
         guarded.sort();
         guarded.dedup();
         lines.push(rule("deny file-write-unlink", guarded.iter().map(|path| format!("(literal {})", param(path)))));
@@ -131,6 +144,9 @@ impl Plan {
         // outside the fence (tmux, screen, Docker, another app) would run what it is sent.
         lines.push("(deny network-outbound (remote unix-socket))".into());
         let mut sockets: Vec<String> = both(&self.sockets.iter().map(PathBuf::as_path).collect::<Vec<_>>()).iter().map(|path| format!("(path-literal {})", param(path))).collect();
+        for dir in both(&self.open.iter().chain(self.tmp.iter()).map(PathBuf::as_path).collect::<Vec<_>>()) {
+            sockets.push(format!("(subpath {})", param(&dir)));
+        }
         sockets.push("(path-literal \"/private/var/run/mDNSResponder\")".into());
         sockets.push("(path-regex #\"^/private/tmp/com\\.apple\\.launchd\\.[^/]+/Listeners$\")".into());
         let gnupg = real(&self.home.join(".gnupg"));
