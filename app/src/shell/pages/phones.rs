@@ -760,19 +760,25 @@ impl Shell {
 
     /// The policy to copy, in Tailscale's three steps, with this computer's tailnet addresses.
     fn tailnet_policy_dialog(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let ips = match self.tailnet_now() {
-            Some(Tailnet::Running { ips, .. }) => ips,
-            _ => Vec::new(),
+        let (ips, owner) = match self.tailnet_now() {
+            Some(Tailnet::Running { ips, owner, .. }) => (ips, owner),
+            _ => (Vec::new(), None),
         };
         let port = loomfox_bridge::proto::PORT;
-        let policy = tailscale::policy(&ips, port);
-        let rule = tailscale::phone_rule_for(&ips, port);
+        let policy = tailscale::policy(&ips, owner.as_deref(), port);
+        let rule = tailscale::phone_rule_for(&ips, owner.as_deref(), port);
+        // Who the policy lets in: the login it names, else each member's own devices.
+        let who = match &owner {
+            Some(owner) => t!("phones.tailnet_who_owner", owner = loomfox_core::visible::escaped(owner)).into_owned(),
+            None => t!("phones.tailnet_who_self").into_owned(),
+        };
         let text = |key: &str| div().text_sm().text_color(theme.muted_foreground).child(t!(key, port = port).to_string());
         let body = match (policy, rule) {
             (Some(policy), Some(rule)) => div()
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
+                .child(div().text_sm().text_color(theme.foreground).child(who))
                 .child(text("phones.tailnet_steps"))
                 .child(self.code_block("phones-tailnet-policy", Some("HuJSON"), &policy, theme, cx))
                 .child(text("phones.tailnet_backup"))

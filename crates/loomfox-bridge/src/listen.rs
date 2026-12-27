@@ -1068,11 +1068,11 @@ mod tests {
         for off in [Tailnet::Missing, Tailnet::Stopped { backend: "NeedsLogin".into() }, Tailnet::Unknown { why: "timed out".into() }] {
             assert_eq!(routes(&bound, &off), (lan.clone(), Vec::new()), "{off:?}");
         }
-        let running = Tailnet::Running { ips: vec!["100.101.102.103".parse().unwrap(), "fd7a:115c:a1e0::1".parse().unwrap()], name: Some("studio.tail1234.ts.net".into()) };
+        let running = Tailnet::Running { ips: vec!["100.101.102.103".parse().unwrap(), "fd7a:115c:a1e0::1".parse().unwrap()], name: Some("studio.tail1234.ts.net".into()), owner: None };
         assert_eq!(routes(&bound, &running), (bound.clone(), vec!["studio.tail1234.ts.net:7468".to_string()]));
         // An address Tailscale names but this computer hasn't bound is never a route; one bound
         // that Tailscale doesn't name as its own isn't either.
-        let other = Tailnet::Running { ips: vec!["100.64.0.9".parse().unwrap()], name: Some("studio.tail1234.ts.net".into()) };
+        let other = Tailnet::Running { ips: vec!["100.64.0.9".parse().unwrap()], name: Some("studio.tail1234.ts.net".into()), owner: None };
         assert_eq!(routes(&bound, &other), (lan, Vec::new()));
     }
 }

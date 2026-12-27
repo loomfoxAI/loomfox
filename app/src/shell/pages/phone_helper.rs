@@ -834,7 +834,7 @@ impl Shell {
         let (tailnet, download) = match &status.tailnet {
             None => (t!("helper.tailscale_checking").into_owned(), false),
             Some(Tailnet::Running { name: Some(name), .. }) => (t!("helper.tailscale_on", name = name).into_owned(), false),
-            Some(Tailnet::Running { ips, name: None }) => (t!("helper.tailscale_on", name = ips.first().map(ToString::to_string).unwrap_or_default()).into_owned(), false),
+            Some(Tailnet::Running { ips, name: None, .. }) => (t!("helper.tailscale_on", name = ips.first().map(ToString::to_string).unwrap_or_default()).into_owned(), false),
             Some(Tailnet::Missing) => (t!("helper.tailscale_missing").into_owned(), true),
             Some(tailnet @ Tailnet::Stopped { .. }) if tailnet.signed_out() => (t!("helper.tailscale_signed_out").into_owned(), true),
             Some(Tailnet::Stopped { .. }) => (t!("helper.tailscale_stopped").into_owned(), true),
@@ -1000,7 +1000,7 @@ mod fake {
     pub fn probe() -> Probe {
         let running = |tailnet| Helper::Running(Box::new(status(Some(tailnet))));
         let helper = match now().as_str() {
-            "installed" | "tailscale-running" => running(Tailnet::Running { ips: vec![IpAddr::from([100, 101, 102, 103])], name: Some("studio-mac.tail4f2a.ts.net".into()) }),
+            "installed" | "tailscale-running" => running(Tailnet::Running { ips: vec![IpAddr::from([100, 101, 102, 103])], name: Some("studio-mac.tail4f2a.ts.net".into()), owner: Some("you@example.com".into()) }),
             "tailscale-missing" => running(Tailnet::Missing),
             "tailscale-stopped" => running(Tailnet::Stopped { backend: "NeedsLogin".into() }),
             "off" => Helper::Off,

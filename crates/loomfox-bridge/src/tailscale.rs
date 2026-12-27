@@ -36,8 +36,14 @@ pub enum Tailnet {
     /// starting. `backend` is its own word for it.
     Stopped { backend: String },
     /// Connected: this computer's tailnet addresses and its MagicDNS name (without the dot at
-    /// the end), when it has one.
-    Running { ips: Vec<IpAddr>, name: Option<String> },
+    /// the end), when it has one; and the login of the Tailscale user it belongs to
+    /// ([`login_name`]), unless it carries tags or the login isn't plain.
+    Running {
+        ips: Vec<IpAddr>,
+        name: Option<String>,
+        #[serde(default)]
+        owner: Option<String>,
+    },
     /// It didn't answer in time, or not in a way Loomfox reads.
     Unknown { why: String },
 }
@@ -214,7 +220,25 @@ fn parse_value(value: &serde_json::Value) -> Tailnet {
         .unwrap_or_default();
     ips.dedup();
     let name = me.and_then(|me| me.get("DNSName")).and_then(serde_json::Value::as_str).and_then(dns_name);
-    Tailnet::Running { ips, name }
+    // The `User` map is keyed by the decimal user ID; a tagged computer belongs to no person.
+    let untagged = me.is_some_and(|me| matches!(me.get("Tags"), None | Some(serde_json::Value::Null)) || me.get("Tags").and_then(serde_json::Value::as_array).is_some_and(Vec::is_empty));
+    let owner = me
+        .filter(|_| untagged)
+        .and_then(|me| me.get("UserID"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|id| *id != 0)
+        .and_then(|id| value.get("User")?.get(id.to_string())?.get("LoginName")?.as_str().and_then(login_name));
+    Tailnet::Running { ips, name, owner }
+}
+
+/// A Tailscale login as a policy may name it: `name@domain` (`name@github` too), at most 254
+/// characters of letters, digits and `. _ % + -`, one `@` with something on both sides.
+/// Anything else: None, so nothing odd ever lands inside the policy's quotes.
+pub fn login_name(login: &str) -> Option<String> {
+    let login = login.trim();
+    let (user, domain) = login.split_once('@')?;
+    let plain = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._%+-".contains(&b));
+    (login.len() <= 254 && plain(user) && plain(domain)).then(|| login.to_string())
 }
 
 /// Who owns each tailnet device in a running answer. A device is yours when it has the same
@@ -302,34 +326,50 @@ fn policy_targets(hosts: &[(&str, IpAddr)], port: u16) -> String {
     hosts.iter().map(|(name, _)| format!("\"{name}:{port}\"")).collect::<Vec<_>>().join(", ")
 }
 
-/// The one rule a tailnet policy needs for your phones to reach Loomfox here: your own devices
-/// to this computer's `port`. Its addresses are named in the policy's `hosts`.
-fn phone_rule(hosts: &[(&str, IpAddr)], port: u16) -> String {
-    format!("{{\"action\": \"accept\", \"src\": [\"autogroup:member\"], \"dst\": [{}]}}", policy_targets(hosts, port))
+/// The one rule a tailnet policy needs for your phones to reach Loomfox here: from `owner`'s
+/// devices (this computer's Tailscale login, already checked by [`login_name`]) to `dst`. A
+/// user named in `src` covers only that person's untagged devices. Without a login it falls back
+/// to `autogroup:self`, each member's own devices, on `port`: still nobody else's, though it
+/// reaches the port on every device of yours, not this computer alone.
+fn phone_rule(owner: Option<&str>, dst: &str, port: u16) -> String {
+    match owner {
+        Some(owner) => format!("{{\"action\": \"accept\", \"src\": [\"{owner}\"], \"dst\": [{dst}]}}"),
+        None => format!("{{\"action\": \"accept\", \"src\": [\"autogroup:member\"], \"dst\": [\"autogroup:self:{port}\"]}}"),
+    }
 }
 
 /// [`phone_rule`] with this computer's addresses written in, for a policy of your own that
 /// blocks your phone: the rule to add. None without a tailnet address to name.
-pub fn phone_rule_for(ips: &[IpAddr], port: u16) -> Option<String> {
+pub fn phone_rule_for(ips: &[IpAddr], owner: Option<&str>, port: u16) -> Option<String> {
     let hosts = policy_hosts(ips);
     if hosts.is_empty() {
         return None;
     }
+    let owner = owner.and_then(login_name);
     let dst = hosts.iter().map(|(_, ip)| if ip.is_ipv6() { format!("\"[{ip}]:{port}\"") } else { format!("\"{ip}:{port}\"") }).collect::<Vec<_>>().join(", ");
-    Some(format!("{{\"action\": \"accept\", \"src\": [\"autogroup:member\"], \"dst\": [{dst}]}}"))
+    Some(phone_rule(owner.as_deref(), &dst, port))
 }
 
 /// A tailnet policy (HuJSON) in Tailscale's three steps: no allow-all rule (Tailscale has no
-/// deny rules, so whatever isn't allowed is blocked); one-way rules only, your own devices to
-/// this computer at `ips` on `port` and to your servers; and servers tagged `tag:server`, which
-/// can be reached and start nothing toward your devices. Its tests check that a server can't
-/// reach this computer. None without a tailnet address to name.
-pub fn policy(ips: &[IpAddr], port: u16) -> Option<String> {
+/// deny rules, so whatever isn't allowed is blocked); one-way rules only, from `owner`'s own
+/// devices (this computer's Tailscale login) to this computer at `ips` on `port` and to servers;
+/// and servers tagged `tag:server`, which can be reached and start nothing toward personal
+/// devices. Other members of the tailnet get no rule. Its tests check that the owner reaches
+/// Loomfox here and that a server can't. Without a plain login the phone rule falls back to
+/// `autogroup:self` ([`phone_rule`]) and the server rule is left as a comment to scope by hand.
+/// None without a tailnet address to name.
+pub fn policy(ips: &[IpAddr], owner: Option<&str>, port: u16) -> Option<String> {
     let hosts = policy_hosts(ips);
     if hosts.is_empty() {
         return None;
     }
+    let owner = owner.and_then(login_name);
     let to_port = |port: u16| policy_targets(&hosts, port);
+    let servers = match &owner {
+        Some(owner) => format!("{{\"action\": \"accept\", \"src\": [\"{owner}\"], \"dst\": [\"tag:server:*\"]}},"),
+        None => "// Add one rule per person: {\"action\": \"accept\", \"src\": [\"you@example.com\"], \"dst\": [\"tag:server:*\"]},".to_string(),
+    };
+    let owner_test = owner.as_ref().map(|owner| format!("    {{\"src\": \"{owner}\", \"accept\": [{}]}},\n", to_port(port))).unwrap_or_default();
     let host_lines: String = hosts.iter().map(|(name, ip)| format!("    \"{name}\": \"{ip}\",\n")).collect();
     Some(format!(
         "// 1. No allow-all rule: Tailscale has no deny rules, so whatever isn't allowed is blocked.\n\
@@ -343,17 +383,18 @@ pub fn policy(ips: &[IpAddr], port: u16) -> Option<String> {
          \x20   \"tag:server\": [\"autogroup:admin\"],\n\
          \x20 }},\n\
          \x20 \"acls\": [\n\
-         \x20   // Your phones and other devices reach Loomfox on this computer.\n\
+         \x20   // Only your own devices reach Loomfox on this computer; other members get nothing here.\n\
          \x20   {phone},\n\
          \x20   // Your devices reach your servers. Servers start nothing toward your devices.\n\
-         \x20   {{\"action\": \"accept\", \"src\": [\"autogroup:member\"], \"dst\": [\"tag:server:*\"]}},\n\
+         \x20   {servers}\n\
          \x20 ],\n\
          \x20 \"tests\": [\n\
+         {owner_test}\
          \x20   // A server can't reach this computer, on Loomfox's port or any other.\n\
          \x20   {{\"src\": \"tag:server\", \"deny\": [{loomfox}, {ssh}]}},\n\
          \x20 ],\n\
          }}\n",
-        phone = phone_rule(&hosts, port),
+        phone = phone_rule(owner.as_deref(), &to_port(port), port),
         loomfox = to_port(port),
         ssh = to_port(22),
     ))
@@ -369,7 +410,7 @@ mod tests {
     fn reads_a_running_tailnet() {
         assert_eq!(
             parse(RUNNING.as_bytes()),
-            Tailnet::Running { ips: vec!["100.101.102.103".parse().unwrap(), "fd7a:115c:a1e0::1".parse().unwrap()], name: Some("studio.tail1234.ts.net".into()) }
+            Tailnet::Running { ips: vec!["100.101.102.103".parse().unwrap(), "fd7a:115c:a1e0::1".parse().unwrap()], name: Some("studio.tail1234.ts.net".into()), owner: None }
         );
     }
 
@@ -388,7 +429,7 @@ mod tests {
             assert!(matches!(parse(garbage), Tailnet::Unknown { .. }), "{:?}", String::from_utf8_lossy(garbage));
         }
         // Running, with fields of the wrong kinds: no addresses, no name.
-        assert_eq!(parse(br#"{"BackendState":"Running","Self":{"DNSName":5,"TailscaleIPs":"100.101.102.103"}}"#), Tailnet::Running { ips: Vec::new(), name: None });
+        assert_eq!(parse(br#"{"BackendState":"Running","Self":{"DNSName":5,"TailscaleIPs":"100.101.102.103"}}"#), Tailnet::Running { ips: Vec::new(), name: None, owner: None });
         // Its own word for a state is kept short and plain.
         assert_eq!(parse(br#"{"BackendState":"Odd\u202eState<script>"}"#), Tailnet::Stopped { backend: "OddStatescript".into() });
     }
@@ -476,7 +517,7 @@ mod tests {
 
     /// The policy with its comments and trailing commas taken out (HuJSON to JSON).
     fn standard(hujson: &str) -> serde_json::Value {
-        let lines: Vec<&str> = hujson.lines().map(|line| line.split("//").next().unwrap_or("")).collect();
+        let lines: Vec<&str> = hujson.lines().map(|line| line.split("//").next().unwrap_or("").trim_end()).filter(|line| !line.is_empty()).collect();
         let json = lines.join("\n").replace(",\n  }", "\n  }").replace(",\n  ]", "\n  ]").replace(",\n}", "\n}");
         serde_json::from_str(&json).unwrap_or_else(|error| panic!("{error}: {json}"))
     }
@@ -484,26 +525,61 @@ mod tests {
     #[test]
     fn the_policy_names_this_computer_and_denies_servers() {
         let ips = [ip("fd7a:115c:a1e0::1"), ip("192.168.1.4"), ip("100.101.102.103"), ip("100.64.0.9")];
-        let text = policy(&ips, 7468).unwrap();
+        let text = policy(&ips, Some("ann@example.com"), 7468).unwrap();
         let value = standard(&text);
         assert_eq!(value["hosts"], serde_json::json!({"loomfox-computer": "100.101.102.103", "loomfox-computer-v6": "fd7a:115c:a1e0::1"}));
         assert_eq!(value["tagOwners"]["tag:server"], serde_json::json!(["autogroup:admin"]));
         let acls = value["acls"].as_array().unwrap();
-        assert_eq!(acls[0], serde_json::json!({"action": "accept", "src": ["autogroup:member"], "dst": ["loomfox-computer:7468", "loomfox-computer-v6:7468"]}));
-        // No rule starts at a server, or reaches past Loomfox's port on this computer.
-        assert!(acls.iter().all(|acl| acl["src"] == serde_json::json!(["autogroup:member"])), "{acls:?}");
-        assert!(!text.contains("\"*\"") && !text.contains("*:*") && !text.contains("autogroup:self"));
-        assert_eq!(value["tests"], serde_json::json!([{"src": "tag:server", "deny": ["loomfox-computer:7468", "loomfox-computer-v6:7468", "loomfox-computer:22", "loomfox-computer-v6:22"]}]));
+        assert_eq!(acls[0], serde_json::json!({"action": "accept", "src": ["ann@example.com"], "dst": ["loomfox-computer:7468", "loomfox-computer-v6:7468"]}));
+        // Every rule starts at the owner: another member, a group of everyone or a server gets
+        // none, and nothing reaches past Loomfox's port on this computer.
+        assert!(acls.iter().all(|acl| acl["src"] == serde_json::json!(["ann@example.com"])), "{acls:?}");
+        assert!(!text.contains("autogroup:member") && !text.contains("\"*\"") && !text.contains("*:*") && !text.contains("autogroup:self"));
+        // Its tests: the owner's phone reaches Loomfox here; a server reaches nothing.
+        assert_eq!(
+            value["tests"],
+            serde_json::json!([
+                {"src": "ann@example.com", "accept": ["loomfox-computer:7468", "loomfox-computer-v6:7468"]},
+                {"src": "tag:server", "deny": ["loomfox-computer:7468", "loomfox-computer-v6:7468", "loomfox-computer:22", "loomfox-computer-v6:22"]}
+            ])
+        );
         // Only an IPv4 address: no IPv6 host.
-        let v4 = standard(&policy(&[ip("100.101.102.103")], 7468).unwrap());
+        let v4 = standard(&policy(&[ip("100.101.102.103")], Some("ann@example.com"), 7468).unwrap());
         assert_eq!(v4["acls"][0]["dst"], serde_json::json!(["loomfox-computer:7468"]));
+        // No plain login: each member's own devices only, on Loomfox's port, and the server
+        // rule is left for the admin to scope.
+        for owner in [None, Some("ann\"],\"src\":[\"*@x"), Some("ann@"), Some("@x"), Some("a b@x"), Some("ann@exa\nmple.com")] {
+            let text = policy(&ips, owner, 7468).unwrap();
+            let value = standard(&text);
+            assert_eq!(value["acls"], serde_json::json!([{"action": "accept", "src": ["autogroup:member"], "dst": ["autogroup:self:7468"]}]), "{owner:?}");
+            assert_eq!(value["tests"].as_array().unwrap().len(), 1, "{owner:?}");
+            assert!(!text.contains("ann"), "{owner:?}");
+        }
         // The one rule for a policy that blocks your phone, addresses written in.
-        let rule: serde_json::Value = serde_json::from_str(&phone_rule_for(&ips, 7468).unwrap()).unwrap();
-        assert_eq!(rule, serde_json::json!({"action": "accept", "src": ["autogroup:member"], "dst": ["100.101.102.103:7468", "[fd7a:115c:a1e0::1]:7468"]}));
+        let rule: serde_json::Value = serde_json::from_str(&phone_rule_for(&ips, Some("ann@example.com"), 7468).unwrap()).unwrap();
+        assert_eq!(rule, serde_json::json!({"action": "accept", "src": ["ann@example.com"], "dst": ["100.101.102.103:7468", "[fd7a:115c:a1e0::1]:7468"]}));
         // Nothing on the tailnet to name: no policy.
-        assert_eq!(phone_rule_for(&[ip("192.168.1.4")], 7468), None);
-        assert_eq!(policy(&[ip("192.168.1.4")], 7468), None);
-        assert_eq!(policy(&[], 7468), None);
+        assert_eq!(phone_rule_for(&[ip("192.168.1.4")], None, 7468), None);
+        assert_eq!(policy(&[ip("192.168.1.4")], None, 7468), None);
+        assert_eq!(policy(&[], None, 7468), None);
+    }
+
+    #[test]
+    fn the_owner_is_this_computers_login_when_plain_and_untagged() {
+        let owner = |answer: &str| match parse(answer.as_bytes()) {
+            Tailnet::Running { owner, .. } => owner,
+            other => panic!("{other:?}: {answer}"),
+        };
+        let with = |login: &str, tags: &str| format!(r#"{{"BackendState":"Running","Self":{{"UserID":7001{tags},"TailscaleIPs":["100.101.102.103"]}},"User":{{"7001":{{"ID":7001,"LoginName":{login}}},"7002":{{"ID":7002,"LoginName":"bo@example.com"}}}}}}"#);
+        assert_eq!(owner(&with(r#""ann@example.com""#, "")), Some("ann@example.com".into()));
+        assert_eq!(owner(&with(r#""ann@github""#, r#","Tags":[]"#)), Some("ann@github".into()));
+        assert_eq!(owner(&with(r#""ann@example.com""#, r#","Tags":["tag:home"]"#)), None, "a tagged computer belongs to no person");
+        for odd in [r#""ann""#, r#""ann@ex\"ample.com""#, r#""ann@example.com\n""#, r#""an n@example.com""#, "7", r#""""#] {
+            let got = owner(&with(odd, ""));
+            assert!(got.is_none() || got.as_deref() == Some("ann@example.com"), "{odd}: {got:?}");
+        }
+        assert_eq!(owner(&with(r#""ann@ex\"ample.com""#, "")), None);
+        assert_eq!(owner(r#"{"BackendState":"Running","Self":{"UserID":7001,"TailscaleIPs":[]}}"#), None, "no User map");
     }
 
     /// A stand-in `tailscale` (a shell script) on a PATH of its own, with no known places.

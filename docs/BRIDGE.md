@@ -437,18 +437,24 @@ works around what your policy says.
   Tailscale's three steps:
   1. Remove the default allow-all rule. Tailscale has no deny rules, so whatever isn't allowed is
      blocked.
-  2. Allow one way only: your own devices (`autogroup:member`) to this computer on the bridge
-     port, and nothing back from servers.
+  2. Allow one way only: your own devices to this computer on the bridge port, and nothing back
+     from servers. "Your own" is this computer's Tailscale login (`Self.UserID` looked up in the
+     `User` map's `LoginName`, kept only if it is plain `name@domain` of letters, digits and
+     `. _ % + -`): a user in `src` covers only that person's untagged devices, so other members
+     of the tailnet get no rule. Without such a login the rule falls back to `autogroup:member`
+     to `autogroup:self:7468`, each member's own devices only, and the rule toward servers is
+     left as a comment to scope by hand.
   3. Give public-facing and cloud machines their own tag (`tag:server`), so they can be reached
      and never start connections to personal devices.
 
-  Its `tests` check that `tag:server` is denied on the bridge port and on 22. It says to back up
+  Its `tests` check that the owner reaches the bridge port and that `tag:server` is denied on it
+  and on 22. It says to back up
   the policy, keep a way back in before removing allow-all (from `acls` or `grants`), check with
   Preview rules, and links the policy editor.
 - **Your policy wins.** If your tailnet policy blocks the phone, Loomfox never works around it:
   no `tailscale serve` or Funnel, no relay, no asking you to open access again. The phone keeps
-  to the routes it can reach (home Wi-Fi), and Settings names the one rule to add: your own
-  devices to this computer's addresses on the bridge port.
+  to the routes it can reach (home Wi-Fi), and Settings names the one rule to add: your login
+  to this computer's addresses on the bridge port.
 - **Least exposure.** The computer never starts a connection over the tailnet; it only accepts
   them, on one port, while a phone is paired or a code is shown. Phones dial.
 
