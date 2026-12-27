@@ -494,7 +494,7 @@ impl Hires {
         let dir = self.company.join("foxes").join(id);
         crate::read_toml_str(&dir.join("fox.toml"), "status").as_deref() == Some("pending")
             || self.hiring.contains(id)
-            || self.hired.as_ref().is_some_and(|hired| !crate::fs::folder_key(&dir).is_some_and(|key| hired.contains(&key)))
+            || self.hired.as_ref().is_some_and(|hired| !crate::kept::hire_key(&dir).is_some_and(|key| hired.contains(&key)))
     }
 }
 

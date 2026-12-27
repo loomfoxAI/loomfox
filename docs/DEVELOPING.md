@@ -2080,14 +2080,18 @@ notice (`dx self-update` would break the match).
   and your decline trashes it even with its `pending` line gone. A hire filed before this has no
   mark and reads as its `fox.toml` says. Nor does a bot join by making its own folder: a bot is
   hired only with a record of its folder as it is on disk (`kept::note_hired`, one file per bot
-  folder key under `kept/hired/<company key>/`), kept when you hire it in the app (your yes on a
+  folder under `kept/hired/<company key>/`, keyed by real path, inode and birth time but not the
+  device number, which a disk may get anew when mounted again: `kept::hire_key`), kept when you hire it in the app (your yes on a
   hire, a bot you make, a fired bot you bring back) and dropped when it is fired. Records began
-  once, at the first start of a vouching app, host or helper after this change
-  (`kept::migrate_hired`, which records every bot hired then and writes `kept/hired/began`);
+  once, at the first start of a vouching app, host or helper after this change (release
+  builds; the app window in debug too; never a screenshot run), for every Loomfox folder the
+  state folder serves at once (`LOOMFOX_ROOT` and `~/loomfox`: `kept::roots_served`,
+  `kept::migrate_hired`, which records every bot hired then and writes `kept/hired/began`);
   from then on a bot folder with no record, or one put in a hired bot's place, waits as a hire
   whatever its `fox.toml` says (`fox::Hires::waits`, which `Company::foxes`, company leads and
   kickoff workers use), and the app files a hire for you to decide for it, asked by someone
-  unverified (`approval::ask_unasked_hires`). Not closed: a bot that writes the state folder itself (the same user) can add
+  unverified (`approval::ask_unasked_hires`: not for a folder made in the last minute, whose
+  own hire may not be filed yet, nor for a bot with a hire waiting or sent back for changes). Not closed: a bot that writes the state folder itself (the same user) can add
   records; it can make itself the asker of an approval only through a Loomfox edit that names
   it; a backdated activity line counts as said in the month records began; a decision changed
   by a command-line edit afterwards waits for you again; `activity::status_moves` reads every

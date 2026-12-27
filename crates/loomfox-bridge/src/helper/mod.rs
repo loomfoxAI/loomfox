@@ -631,7 +631,7 @@ pub fn run(args: &[String]) -> i32 {
     loomfox_core::channel::vouch_for_own_posts();
     // Debug builds (tests, whose bots come and go) leave records of hired bots to the test.
     if !cfg!(debug_assertions) {
-        loomfox_core::kept::migrate_hired(&root);
+        loomfox_core::kept::migrate_hired(&loomfox_core::kept::roots_served(Some(root.clone())));
     }
     loomfox_core::platform::catch_stop();
     let finder = tailscale::Finder::system();

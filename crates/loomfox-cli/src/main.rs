@@ -150,10 +150,8 @@ fn main() -> ExitCode {
             if vouches {
                 loomfox_core::channel::vouch_for_own_posts();
                 // Debug builds (tests, whose bots come and go) leave that to the test.
-                if !cfg!(debug_assertions)
-                    && let Some(root) = loomfox_host::data_root()
-                {
-                    loomfox_core::kept::migrate_hired(&root);
+                if !cfg!(debug_assertions) {
+                    loomfox_core::kept::migrate_hired(&loomfox_core::kept::roots_served(loomfox_host::data_root()));
                 }
             }
             return match loomfox_host::server::run_in(&dir, loomfox_host::data_root()) {

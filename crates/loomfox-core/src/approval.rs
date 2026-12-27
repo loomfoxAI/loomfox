@@ -1920,11 +1920,18 @@ pub fn ask_unasked_hires(company: &Path) {
     if !crate::channel::vouching() {
         return;
     }
+    // One at a time, so two reads of the company never file two.
+    static ASKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _asking = ASKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let hires = crate::fox::Hires::of(company);
-    let asked: std::collections::HashSet<String> =
-        list(company).into_iter().filter(|item| item.kind == Kind::Hire && !item.status.decided()).filter_map(|item| item.hire.map(|hire| hire.fox)).collect();
+    // A hire sent back for changes is still asked: it waits on its asker.
+    let asked: std::collections::HashSet<String> = list(company)
+        .into_iter()
+        .filter(|item| item.kind == Kind::Hire && matches!(item.status, Status::Pending | Status::Snoozed | Status::ChangesRequested))
+        .filter_map(|item| item.hire.map(|hire| hire.fox))
+        .collect();
     for (id, dir) in crate::subdirs(&company.join("foxes")) {
-        if asked.contains(&id) || !hires.waits(&id) {
+        if asked.contains(&id) || !hires.waits(&id) || just_made(&dir) {
             continue;
         }
         let toml = dir.join("fox.toml");
@@ -1944,6 +1951,15 @@ pub fn ask_unasked_hires(company: &Path) {
             },
         );
     }
+}
+
+/// Whether the bot folder `dir` was made less than a minute ago (none in this crate's tests): a
+/// hire filed with it, or a bot made in the app, may not be recorded yet.
+fn just_made(dir: &Path) -> bool {
+    const YOUNG: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 0 } else { 60 });
+    let born = std::fs::metadata(dir).ok().and_then(|meta| meta.created().or_else(|_| meta.modified()).ok());
+    // One born in the future (a clock set back) counts as just made.
+    born.is_none_or(|born| born.elapsed().map_or(!YOUNG.is_zero(), |age| age < YOUNG))
 }
 
 /// Changes the proposed fox of an open hire approval (Edit before hiring).

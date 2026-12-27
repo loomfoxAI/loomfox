@@ -261,14 +261,13 @@ fn hiring_dir(company: &Path) -> Option<PathBuf> {
 }
 
 /// Keeps that bot `fox` of `company` is hired: you hired it in the app, or it was hired when
-/// these records began ([`migrate_hired`]). By its folder as it is on disk
-/// ([`crate::fs::folder_key`]), so a folder a bot makes (or one put in its place) has none and
-/// waits as a hire ([`hired`]). Only a process that vouches keeps one.
+/// these records began ([`migrate_hired`]). By its folder as it is on disk ([`hire_key`]), so
+/// a folder a bot makes (or one put in its place) has none and waits as a hire ([`hired`]). Only a process that vouches keeps one.
 pub(crate) fn note_hired(company: &Path, fox: &str) {
     if !crate::channel::vouching() || !plain(fox) {
         return;
     }
-    let (Some(dir), Some(key)) = (hired_dir(company), crate::fs::folder_key(&company.join("foxes").join(fox))) else { return };
+    let (Some(dir), Some(key)) = (hired_dir(company), hire_key(&company.join("foxes").join(fox))) else { return };
     if std::fs::create_dir_all(&dir).is_ok() {
         let _ = crate::write_atomic(&dir.join(key), fox.as_bytes());
     }
@@ -279,13 +278,13 @@ pub(crate) fn note_hired(company: &Path, fox: &str) {
 pub(crate) fn forget_hired(company: &Path, fox: &str) {
     if crate::channel::vouching()
         && plain(fox)
-        && let (Some(dir), Some(key)) = (hired_dir(company), crate::fs::folder_key(&company.join("foxes").join(fox)))
+        && let (Some(dir), Some(key)) = (hired_dir(company), hire_key(&company.join("foxes").join(fox)))
     {
         let _ = std::fs::remove_file(dir.join(key));
     }
 }
 
-/// The folders (as [`crate::fs::folder_key`] names them) of `company`'s hired bots
+/// The folders (as [`hire_key`] names them) of `company`'s hired bots
 /// ([`note_hired`]); None until these records began ([`migrate_hired`]), when every bot is as
 /// its `fox.toml` says. Once they began, a company whose records can't be found has none.
 pub(crate) fn hired(company: &Path) -> Option<std::collections::HashSet<String>> {
@@ -297,8 +296,26 @@ pub(crate) fn hired(company: &Path) -> Option<std::collections::HashSet<String>>
 }
 
 fn hired_dir(company: &Path) -> Option<PathBuf> {
-    let key = crate::fs::folder_key(company)?;
+    let key = hire_key(company)?;
     Some(root()?.join("hired").join(key))
+}
+
+/// A key for the folder at `path` for records of hired bots: its real path, inode and birth
+/// time, as [`crate::fs::folder_key`] but without the device number, which the system may give
+/// a disk anew when it is mounted again: a lost key here would stop the whole team.
+pub(crate) fn hire_key(path: &Path) -> Option<String> {
+    let real = std::fs::canonicalize(path).ok()?;
+    let meta = std::fs::metadata(&real).ok().filter(std::fs::Metadata::is_dir)?;
+    #[cfg(unix)]
+    let which = {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{:?}", meta.ino(), meta.created().ok())
+    };
+    #[cfg(not(unix))]
+    let which = format!("{:?}", meta.created().ok()?);
+    let text = format!("{}\n{which}", real.display());
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+    Some(format!("{hash:016x}"))
 }
 
 /// The mark that [`migrate_hired`] ran, one for the whole state folder: from then on a bot is
@@ -324,17 +341,26 @@ thread_local! {
     static BEGAN_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Once, by a process that vouches: keeps every bot hired now in every company under `root` (a
-/// Loomfox folder, which may not be there yet) as hired ([`note_hired`]), but not one still
+/// The Loomfox folders a process's state folder serves, for [`migrate_hired`]: `root` (where it
+/// runs now) and the default `~/loomfox`, once each.
+pub fn roots_served(root: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = root.into_iter().chain(crate::Loomfox::default_root()).collect();
+    roots.dedup();
+    roots
+}
+
+/// Once, by a process that vouches: keeps every bot hired now in every company under each of
+/// `roots` (Loomfox folders, which may not be there yet; give every one this state folder
+/// serves, so none is left without records) as hired ([`note_hired`]), but not one still
 /// waiting for you (its `fox.toml`, a hiring mark, or a hire approval that waits), then marks
 /// that records of hired bots began. From then on a bot folder with no record waits as a hire,
 /// whatever its `fox.toml` says.
-pub fn migrate_hired(root: &Path) {
+pub fn migrate_hired(roots: &[PathBuf]) {
     let Some(marker) = began_file() else { return };
     if !crate::channel::vouching() || began_hiring() {
         return;
     }
-    if let Ok(loomfox) = crate::Loomfox::open(root) {
+    for loomfox in roots.iter().filter_map(|root| crate::Loomfox::open(root).ok()) {
         for company in loomfox.globes().iter().flat_map(crate::Globe::companies) {
             let waiting: std::collections::HashSet<String> = crate::approval::list(&company.path)
                 .into_iter()
@@ -430,14 +456,14 @@ mod tests {
         .unwrap();
         // Before: as each fox.toml says.
         assert!(!pending()["kit"]);
-        migrate_hired(&root);
+        migrate_hired(std::slice::from_ref(&root));
         assert_eq!(pending(), [("kit".into(), true), ("ren".into(), false), ("sora".into(), true)].into(), "the hire that waits isn't hired by the move");
         // A bot's own folder, and one put in Ren's place: waiting.
         bot("mira", "");
         std::fs::rename(company.join("foxes/ren"), tmp.path().join("ren-old")).unwrap();
         bot("ren", "");
         assert_eq!((pending()["mira"], pending()["ren"]), (true, true));
-        migrate_hired(&root);
+        migrate_hired(std::slice::from_ref(&root));
         assert!(pending()["mira"], "it runs once");
         // Each waits with a hire for you to decide, filed once.
         crate::approval::ask_unasked_hires(&company);
@@ -461,7 +487,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::rename(tmp.path().join("aside/globes"), root.join("globes")).unwrap();
         bot("pia", "");
-        migrate_hired(&root);
+        migrate_hired(std::slice::from_ref(&root));
         assert_eq!((pending()["nadia"], pending()["pia"]), (false, true));
         // A bot fired and then made again in its place by a bot waits; you bring it back hired.
         let fired = crate::fire::fire(&crate::Company::open(&company).unwrap(), "nadia", &crate::fire::Plan { successor: crate::fox::GOD.into(), new_lead: None }, &tmp.path().join("Trash"), None).unwrap();
@@ -470,5 +496,40 @@ mod tests {
         std::fs::remove_dir_all(company.join("foxes/nadia")).unwrap();
         crate::fire::undo(&crate::Company::open(&company).unwrap(), &fired, &tmp.path().join("Trash")).unwrap();
         assert!(!pending()["nadia"]);
+    }
+
+    /// Records begin for every Loomfox folder the state folder serves at once, so the bots of
+    /// one not open at the start never wait; a hire sent back for changes is asked once.
+    #[test]
+    fn records_begin_for_every_folder_at_once_and_a_hire_sent_back_stays_asked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let company = |root: &str| {
+            let globe = tmp.path().join(root).join("globes/demo");
+            std::fs::create_dir_all(&globe).unwrap();
+            let company = crate::project::create_company(&globe, "Kitsune Studio").unwrap();
+            let dir = company.join("foxes/ren");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("fox.toml"), "name = \"Ren\"\nreports_to = \"GOD\"\n").unwrap();
+            company
+        };
+        let (fixture, yours) = (company("fixture"), company("loomfox"));
+        migrate_hired(&[tmp.path().join("fixture"), tmp.path().join("loomfox"), tmp.path().join("missing")]);
+        for company in [&fixture, &yours] {
+            assert!(!crate::Company::open(company).unwrap().foxes()[0].pending);
+        }
+        let filed = crate::approval::create(&yours, &crate::approval::NewApproval {
+            kind: crate::approval::Kind::Hire,
+            title: "Hire Kit".into(),
+            requested_by: "ren".into(),
+            hire: Some(crate::approval::Hire { fox: "kit".into(), name: "Kit".into(), ..Default::default() }),
+            ..Default::default()
+        })
+        .unwrap();
+        let dir = yours.join("foxes/kit");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("fox.toml"), "name = \"Kit\"\nreports_to = \"GOD\"\nstatus = \"pending\"\n").unwrap();
+        crate::approval::decide(&yours, &filed, crate::approval::Status::ChangesRequested, Some("A lower budget"), None).unwrap();
+        crate::approval::ask_unasked_hires(&yours);
+        assert_eq!(crate::approval::list(&yours).len(), 1, "no second hire for Kit");
     }
 }
