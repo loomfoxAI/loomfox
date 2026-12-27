@@ -1152,6 +1152,7 @@ impl Focusable for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::render_stats::count("TerminalView");
         self.screen.read(cx);
         let background = hsla(self.palette.background);
         let root = div()
