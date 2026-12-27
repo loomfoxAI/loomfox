@@ -53,24 +53,45 @@ pub struct Plan {
 
 /// What Claude Code and Codex write as they run, under `home`: folders, then single files
 /// (with the temp files beside them they are written through). Everything else under
-/// `~/.claude` and `~/.codex` (settings, hooks, plugins, skills, config, rules) stays as it is.
+/// `~/.claude` and `~/.codex` stays as it is, including what later sessions run or source
+/// (shell snapshots, session environments, downloads).
 pub fn agent_writable(home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let claude = home.join(".claude");
     let codex = home.join(".codex");
     let mut folders: Vec<PathBuf> = [
-        "projects", "todos", "shell-snapshots", "statsig", "session-env", "sessions", "ide", "plans", "debug", "file-history", "paste-cache", "telemetry", "cache",
-        "backups", "tasks", "teams", "jobs", "downloads", "feedback", "child-logs",
+        "projects", "todos", "statsig", "sessions", "ide", "plans", "debug", "file-history", "paste-cache", "telemetry", "cache", "backups", "tasks", "teams", "jobs",
+        "feedback", "child-logs",
     ]
     .iter()
     .map(|name| claude.join(name))
     .collect();
-    folders.extend(["sessions", "archived_sessions", "log", "cache", "tmp", "shell_snapshots"].iter().map(|name| codex.join(name)));
+    folders.extend(["sessions", "archived_sessions", "log", "cache", "tmp"].iter().map(|name| codex.join(name)));
     // The lock each running Claude Code version holds, so an update elsewhere keeps it.
     folders.push(home.join(".local/state/claude/locks"));
     let mut files: Vec<PathBuf> =
         ["history.jsonl", "stats-cache.json", ".session-stats.json", "mcp-needs-auth-cache.json", ".last-update-result.json", ".last-cleanup"].iter().map(|name| claude.join(name)).collect();
     files.extend(["auth.json", "history.jsonl", "version.json", "models_cache.json"].iter().map(|name| codex.join(name)));
     (folders, files)
+}
+
+/// Agent settings and the files your shell, git and programs start from, under `home`: never
+/// written by a session, whatever folder they turn out to be in.
+pub fn protected(home: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = ["settings.json", "settings.local.json", "hooks", "plugins", "agents", "commands", "skills", "output-styles", "CLAUDE.md", "shell-snapshots", "session-env", "downloads"]
+        .iter()
+        .map(|name| home.join(".claude").join(name))
+        .collect();
+    out.extend(["config.toml", "rules", "hooks.json", "AGENTS.md", "prompts", "skills", "shell_snapshots"].iter().map(|name| home.join(".codex").join(name)));
+    out.extend(
+        [
+            ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout", ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile", ".inputrc", ".config/fish",
+            ".gitconfig", ".config/git", ".ssh/config", ".ssh/rc", ".local/bin", "bin", ".cargo/bin", "go/bin", ".bun/bin", ".deno/bin", ".npm-global/bin",
+            "Library/LaunchAgents",
+        ]
+        .iter()
+        .map(|name| home.join(name)),
+    );
+    out
 }
 
 /// Agent settings, matched in every folder a session may write; the agents' own entries in
@@ -80,10 +101,12 @@ const AGENT_NESTED: &str = r"/\.(claude|codex)/.+/(\.(claude|codex)(/|$)|\.mcp\.
 
 /// What the host keeps in git folders (submodules' and linked worktrees' too), matched in
 /// every folder a session may write.
-const GIT_KEPT: [&str; 3] = [
+const GIT_KEPT: [&str; 4] = [
     r"/\.git$",
     r"/\.git/(modules/.+/|worktrees/[^/]+/)?(config|config\.worktree|commondir|gitdir|info/attributes)$",
     r"/\.git/(modules/.+/)?hooks(/|$)",
+    // Submodules' git folders, at any depth and in linked worktrees: the host updates them.
+    r"/\.git/(.+/)?modules(/|$)",
 ];
 /// Folders in a git folder that stay where they are: not moved away, replaced, or made by a
 /// move.
@@ -111,6 +134,9 @@ impl Plan {
             }
             if let Some(dir) = closed.iter().find(|dir| dir.starts_with(&resolved)) {
                 return Err(format!("{} holds {}", path.display(), dir.display()));
+            }
+            if let Some(file) = protected(&self.home).iter().map(|file| real(file)).find(|file| file.starts_with(&resolved)) {
+                return Err(format!("{} holds {}", path.display(), file.display()));
             }
         }
         Ok(())
@@ -157,6 +183,15 @@ impl Plan {
         let mut agent: Vec<String> = folders.iter().map(|path| format!("(subpath {})", param(path))).collect();
         agent.extend(files.iter().map(|path| format!("(regex #\"^{}(\\.(tmp|lock|bak|backup)[^/]*)?$\")", regex_escape(&path.to_string_lossy()))));
         lines.push(rule("allow file-write*", agent.iter().cloned()));
+
+        // Agent settings and startup files: closed again after every opening above, as named
+        // and as resolved, and none of the folders above them moved away.
+        let shielded = paths(&protected(&self.home).iter().collect::<Vec<_>>());
+        lines.push(rule("deny file-write*", shielded.iter().map(|path| format!("(subpath {})", param(path)))));
+        let mut above: Vec<PathBuf> = shielded.iter().flat_map(|path| ancestors(path)).collect();
+        above.sort();
+        above.dedup();
+        lines.push(rule("deny file-write-unlink", above.iter().map(|path| format!("(literal {})", param(path)))));
 
         // Agent settings and what the host keeps in git folders, wherever they sit.
         lines.push(format!("(deny file-write* (require-all (regex #\"{AGENT_ANY}\") (require-not (require-any {}))))", if agent.is_empty() { "(literal \"/\")".to_string() } else { agent.join(" ") }));

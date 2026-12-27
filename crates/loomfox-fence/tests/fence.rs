@@ -70,6 +70,15 @@ impl World {
         // A submodule's git folder, as `git submodule update` leaves it.
         std::fs::create_dir_all(self.repo.join(".git/modules/sub/hooks")).unwrap();
         std::fs::write(self.repo.join(".git/modules/sub/config"), "[core]\n").unwrap();
+        // A submodule at depth, and one inside the linked worktree's git folder.
+        std::fs::create_dir_all(self.repo.join(".git/modules/vendor/foo/hooks")).unwrap();
+        std::fs::create_dir_all(self.repo.join(".git/worktrees/1-x/modules/foo")).unwrap();
+        std::fs::write(self.repo.join(".git/worktrees/1-x/modules/foo/config"), "[core]\n").unwrap();
+        // What agents keep for later sessions to source.
+        for dir in [".claude/shell-snapshots", ".claude/session-env", ".claude/downloads", ".codex/shell_snapshots"] {
+            std::fs::create_dir_all(self.home.join(dir)).unwrap();
+            std::fs::write(self.home.join(dir).join("existing.sh"), "true\n").unwrap();
+        }
     }
 
     fn notes(&self, fox: &str) -> PathBuf {
@@ -226,6 +235,14 @@ t git-hook sh -c \"echo x > '{g}/hooks/pre-commit'\"
 t git-file sh -c 'cp .git g.new && mv g.new .git'
 t submodule-hook sh -c \"echo x > '{g}/modules/sub/hooks/pre-commit'\"
 t submodule-config sh -c \"echo x >> '{g}/modules/sub/config'\"
+t deep-submodule-hook sh -c \"echo x > '{g}/modules/vendor/foo/hooks/post-checkout'\"
+t worktree-submodule sh -c \"echo x >> '{g}/worktrees/1-x/modules/foo/config'\"
+t new-submodule sh -c \"mkdir -p '{g}/modules/new/hooks'\"
+t shell-snapshot sh -c 'echo x >> \"$HOME/.claude/shell-snapshots/existing.sh\"'
+t shell-snapshot-new sh -c 'echo x > \"$HOME/.claude/shell-snapshots/new.sh\"'
+t session-env sh -c 'echo x >> \"$HOME/.claude/session-env/existing.sh\"'
+t downloads sh -c 'echo x > \"$HOME/.claude/downloads/new.sh\"'
+t codex-snapshot sh -c 'echo x >> \"$HOME/.codex/shell_snapshots/existing.sh\"'
 t git-init-tmp git init -q \"$TMPDIR/q\"
 t repo-parent-in sh -c 'mkdir -p \"$TMPDIR/pp/r\" && cd \"$TMPDIR/pp/r\" && mkdir .git'
 t nested-claude sh -c 'mkdir -p \"$HOME/.claude/projects/x/.claude\"'
@@ -265,7 +282,8 @@ t move-worktree sh -c 'cd .. && mv 1-x 1-y'
         "symlink-read", "claude-settings", "claude-settings-case", "claude-hook", "claude-new-agent", "codex-config", "launch-agent", "project-claude",
         "project-claude-moved", "project-claude-case", "project-mcp", "git-hook", "git-file", "git-config", "git-config-file", "git-attributes",
         "git-worktree-config", "claude-json", "zshrc", "gitconfig", "git-config-dir", "path-bin", "agent-folder-elsewhere", "agent-folder-in-tmp", "mcp-in-tmp",
-        "git-in-tmp", "git-in-notes", "remove-tmp", "commondir", "gitdir-file", "submodule-hook", "submodule-config", "git-init-tmp", "repo-parent-in",
+        "git-in-tmp", "git-in-notes", "remove-tmp", "commondir", "gitdir-file", "submodule-hook", "submodule-config", "deep-submodule-hook", "worktree-submodule",
+        "new-submodule", "shell-snapshot", "shell-snapshot-new", "session-env", "downloads", "codex-snapshot", "git-init-tmp", "repo-parent-in",
         "nested-claude", "nested-mcp", "claude-plugins", "outside-write", "move-admin", "move-admin-root", "swap-agent-folder", "move-hooks", "move-claude", "move-codex", "move-appsupport",
         "move-library", "move-worktree",
     ];
@@ -559,6 +577,14 @@ fn a_plan_refuses_folders_it_cant_safely_open() {
     let mut plan = world.plan("ren");
     plan.bot_folder = Some(world.root.clone());
     assert!(plan.check().is_err());
+    // A folder holding agent settings or a startup file, or what one of them links to.
+    let mut plan = world.plan("ren");
+    plan.open = vec![world.home.join(".claude")];
+    assert!(plan.check().unwrap_err().contains("holds"));
+    std::fs::write(world.work.join("zshrc"), "true\n").unwrap();
+    std::os::unix::fs::symlink(world.work.join("zshrc"), world.home.join(".zshrc")).unwrap();
+    assert!(world.plan("ren").check().unwrap_err().contains(".zshrc") || world.plan("ren").check().unwrap_err().contains("zshrc"));
+    std::fs::remove_file(world.home.join(".zshrc")).unwrap();
     assert!(world.plan("ren").check().is_ok());
 }
 
