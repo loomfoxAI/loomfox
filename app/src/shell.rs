@@ -2126,7 +2126,7 @@ impl Shell {
              add={} project_menu={:?} remove={} collapsed={} view={:?} panes={:?} focused={} tab_menu={:?} \
              pane_menu={:?} setup={} step={} kind={} skip_confirm={} rc_confirm={} replace_confirm={} setup_page={} \
              setup_done={:?} projects={} tab_sets={} settings_project={:?} ps_trusted={:?} ps_setup={:?} task_note={:?} fronts={:?} bar={:?} fire={:?} org_undo={:?} org_drag={:?} np_source={:?} np_trust={} \
-             globe={:?} globe_menu={} gs={:?} company_search={} company_find={} new_globe={:?} setup_detail={:?} user={:?} you_row={:?} group_edit={:?} welcome_company={:?} zero_counts={} nt={:?} tp={} tp_tab={:?} tp_panel={} nc={:?} wf={} mode={} unread={} needs={:?} {} co_page={:?} bots={:?}/{:?}/{:?} profile={} bot_tab={:?} bot_dirty={} bot_leave={:?} ch_thread={:?} portrait_open={} clipboard={:?} bot_card={:?} bot_sheet={:?} bot_draft={:?}",
+             globe={:?} globe_menu={} gs={:?} company_search={} company_find={} new_globe={:?} setup_detail={:?} user={:?} you_row={:?} group_edit={:?} welcome_company={:?} zero_counts={} nt={:?} tp={} tp_tab={:?} tp_panel={} nc={:?} wf={} mode={} unread={} needs={:?} {} co_page={:?} bots={:?}/{:?}/{:?} profile={} bot_tab={:?} bot_dirty={} bot_leave={:?} ch_thread={:?} portrait_open={} clipboard={:?} bot_card={:?} bot_sheet={:?} bot_draft={:?} web_hidden={:?}",
             self.menu.open,
             self.menu.submenu,
             self.agent_settings.open,
@@ -2266,6 +2266,7 @@ impl Shell {
             self.bot_card.card.as_ref().map(|(_, fox)| fox),
             self.bot_card.sheet.as_ref().map(|sheet| &sheet.fox),
             self.co.bot.fox,
+            self.tab_sets.values().flat_map(|set| set.tabs()).filter_map(OpenTab::browser).map(|view| view.read(cx).is_suppressed()).collect::<Vec<_>>(),
         )
     }
 
@@ -2474,29 +2475,6 @@ fn code_sidebar_subtitle(company: &CompanyView) -> Option<String> {
         .collect();
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
-
-/// A part of a sidebar row (the avatar or the name) that opens Edit profile for the row's fox
-/// instead of selecting the row. Your own row has no profile, so its parts stay plain.
-fn profile_target(
-    id: impl Into<gpui::ElementId>,
-    fox: Option<String>,
-    child: AnyElement,
-    cx: &mut Context<Shell>,
-) -> AnyElement {
-    let Some(fox) = fox else { return child };
-    div()
-        .id(id)
-        .flex_none()
-        .cursor_pointer()
-        .child(child)
-        .on_click(cx.listener(move |this, _, window, cx| {
-            cx.stop_propagation();
-            this.open_profile(fox.clone(), window, cx);
-        }))
-        .into_any_element()
-}
-
-
 
 /// A task state's shape ([`Glyph`](atoms::glyphs::Glyph)), `size` square, in its colour: the one
 /// mapping every surface calls. Working's ring turns and Monitoring's ring pulses, both still

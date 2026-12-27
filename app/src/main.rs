@@ -749,7 +749,8 @@ mod screenshot {
     /// - `LOOMFOX_SCREENSHOT_PROFILE=text` opens Edit profile for the first fox whose id or name
     ///   contains `text`.
     /// - `LOOMFOX_SCREENSHOT_BOT_CARD=text` opens the Bot profile card of the first fox whose id or
-    ///   name contains `text` (`sheet:text`: its full profile sheet).
+    ///   name contains `text` (`sheet:text`: its full profile sheet; `face:text`: the card beside the
+    ///   header's face).
     /// - `LOOMFOX_SCREENSHOT_TYPE=text` types `text` into the active tab (`\n` is Enter).
     /// - `LOOMFOX_SCREENSHOT_NEW_TASK=1` / `LOOMFOX_SCREENSHOT_NEW_PROJECT=1` open those dialogs (their
     ///   first field focused, for `LOOMFOX_SCREENSHOT_KEYS`).
@@ -899,9 +900,9 @@ mod screenshot {
             }
             // `fern` opens Fern's Bot profile card; `sheet:fern` its full profile sheet.
             if let Some(spec) = env("LOOMFOX_SCREENSHOT_BOT_CARD") {
-                let (sheet, needle) = spec.strip_prefix("sheet:").map_or((false, spec.as_str()), |needle| (true, needle));
-                let needle = needle.to_string();
-                let _ = window.update(cx, |shell, window, cx| shell.show_bot_card(&needle, sheet, window, cx));
+                let (how, needle) = spec.split_once(':').unwrap_or(("", spec.as_str()));
+                let (how, needle) = (how.to_string(), needle.to_string());
+                let _ = window.update(cx, |shell, window, cx| shell.show_bot_card(&needle, how == "sheet", &how, window, cx));
             }
             // code-right: the right panel's tab, Review changes, a diff tab from Source control.
             if let Some(tab) = env("LOOMFOX_SCREENSHOT_RIGHT_TAB").and_then(|tab| tab.parse().ok()) {
