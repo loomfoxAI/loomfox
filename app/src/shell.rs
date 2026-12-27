@@ -692,6 +692,19 @@ impl Shell {
                     this.refreshing = false;
                     let mut changed = this.file_status != files;
                     this.file_status = files;
+                    // A Markdown tab's relative links turn on and off as their files come and go.
+                    let markdown: Vec<_> = this
+                        .tab_sets
+                        .values()
+                        .flat_map(|set| set.tabs())
+                        .filter_map(|tab| match &tab.tab {
+                            Tab::Markdown(view) => Some(view.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    for view in markdown {
+                        view.update(cx, |view, cx| view.recheck_links(cx));
+                    }
                     // A newer read (a change the app made just now, a globe switch) is shown
                     // already: these companies are older than it.
                     if this.loads.land(read.n) {

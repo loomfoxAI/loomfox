@@ -166,10 +166,12 @@ impl FileViewer {
         &self.path
     }
 
-    /// Where the path bar starts from, and the file's git letter.
-    pub fn set_context(&mut self, base: Option<PathBuf>, letter: Option<(&'static str, gpui::Hsla)>) {
+    /// Where the path bar starts from, and the file's git letter. True when either changed.
+    pub fn set_context(&mut self, base: Option<PathBuf>, letter: Option<(&'static str, gpui::Hsla)>) -> bool {
+        let changed = base != self.base || letter != self.letter;
         self.base = base;
         self.letter = letter;
+        changed
     }
 
     pub fn title(&self) -> String {
@@ -261,8 +263,11 @@ impl Render for FileViewer {
             Content::Binary { bytes } => note(format!("Binary file, {bytes} bytes. Not shown.")).into_any_element(),
             Content::Error(error) => note(error.clone()).into_any_element(),
         };
+        // Full size: a cached tab is laid out on its own in its bounds.
         div()
             .track_focus(&self.focus)
+            .debug_selector(|| "file-viewer".into())
+            .size_full()
             .flex_1()
             .min_h_0()
             .min_w_0()
@@ -378,7 +383,13 @@ impl FileViewer {
             (left, top, content.0 * scale, content.1 * scale, scale)
         });
         let picture = placed.map(|(left, top, width, height, _)| {
-            img(self.path.clone()).absolute().left(px(left)).top(px(top)).w(px(width)).h(px(height))
+            img(self.path.clone())
+                .debug_selector(|| "viewer-image".into())
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(width))
+                .h(px(height))
         });
         let local = move |position: Point<Pixels>| {
             surface
@@ -389,6 +400,7 @@ impl FileViewer {
         let pinch_local = local.clone();
         let canvas = div()
             .id("image-surface")
+            .debug_selector(|| "viewer-surface".into())
             .relative()
             .size_full()
             .overflow_hidden()
@@ -500,8 +512,12 @@ impl FileViewer {
                         move |bounds, _, cx| {
                             let Some(bounds) = bounds.first().copied() else { return };
                             if surface.replace(Some(bounds)) != Some(bounds) {
-                                // Placing the image needs the surface's size: draw again.
-                                let _ = notify.update(cx, |_, cx| cx.notify());
+                                // Placing the image needs the surface's size: draw again once
+                                // this frame is done, as a notify while drawing schedules nothing.
+                                let notify = notify.clone();
+                                cx.defer(move |cx| {
+                                    let _ = notify.update(cx, |_, cx| cx.notify());
+                                });
                             }
                         }
                     })

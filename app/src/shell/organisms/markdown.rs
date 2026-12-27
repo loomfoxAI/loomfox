@@ -435,6 +435,9 @@ pub struct MarkdownView {
     root: Option<PathBuf>,
     /// Generated text with no file behind it (Release notes): Preview only, nothing to save.
     read_only: bool,
+    /// Where each link went when last drawn: a relative link turns on or off as its file
+    /// comes and goes, which nothing notifies (see [`Self::recheck_links`]).
+    links_drawn: Vec<LinkTarget>,
     _change: Subscription,
 }
 
@@ -476,6 +479,7 @@ impl MarkdownView {
             mono,
             root,
             read_only: false,
+            links_drawn: Vec::new(),
             _change: change,
         }
     }
@@ -509,6 +513,7 @@ impl MarkdownView {
             mono,
             root: None,
             read_only: false,
+            links_drawn: Vec::new(),
             _change: change,
         }
     }
@@ -555,6 +560,39 @@ impl MarkdownView {
             window.focus(&handle, cx);
         }
         cx.notify();
+    }
+
+    /// Where the links in the text go now, in order.
+    fn link_targets(&self) -> Vec<LinkTarget> {
+        fn spans<'a>(spans: &'a [Span], out: &mut Vec<&'a str>) {
+            out.extend(spans.iter().filter_map(|span| span.link.as_deref()));
+        }
+        fn blocks<'a>(list: &'a [Block], out: &mut Vec<&'a str>) {
+            for block in list {
+                match block {
+                    Block::Heading(_, line) | Block::Paragraph(line) => spans(line, out),
+                    Block::Quote(inner) => blocks(inner, out),
+                    Block::List { items, .. } => items.iter().for_each(|item| blocks(item, out)),
+                    Block::Table { head, rows } => {
+                        head.iter().chain(rows.iter().flatten()).for_each(|cell| spans(cell, out));
+                    },
+                    Block::Code { .. } | Block::Rule => {},
+                }
+            }
+        }
+        let mut dests = Vec::new();
+        blocks(&self.blocks, &mut dests);
+        let dir = self.path.parent().unwrap_or(Path::new(""));
+        dests.into_iter().map(|dest| classify_link(dest, dir, self.root.as_deref())).collect()
+    }
+
+    /// Draws the tab again when a link would now go somewhere else than where it went when
+    /// drawn (its file was created or removed since). The Shell calls it as its refresh lands,
+    /// since a cached tab isn't drawn again for that on its own.
+    pub fn recheck_links(&mut self, cx: &mut Context<Self>) {
+        if self.preview && self.link_targets() != self.links_drawn {
+            cx.notify();
+        }
     }
 
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -839,6 +877,7 @@ impl Render for MarkdownView {
                     )
                 });
         let body = if self.preview {
+            self.links_drawn = self.link_targets();
             let blocks = render_blocks(&self.blocks, "md", &colors, &self.mono);
             div().id("md-preview-body").flex_1().min_h_0().overflow_y_scroll().child(
                 div()
@@ -871,6 +910,9 @@ impl Render for MarkdownView {
             .key_context("Markdown")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::save))
+            .debug_selector(|| "markdown-view".into())
+            // Full size: a cached tab is laid out on its own in its bounds.
+            .size_full()
             .flex_1()
             .min_h_0()
             .min_w_0()
