@@ -874,6 +874,8 @@ pub fn migrate(root: Option<&std::path::Path>) {
 }
 
 fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
+    // A bot whose folder appeared without your hire gets a hire for you to decide.
+    loomfox_core::approval::ask_unasked_hires(&company.path);
     let (mut archived_channels, channels): (Vec<_>, Vec<_>) = loomfox_core::channel::list(&company.path).into_iter().partition(|channel| channel.is_archived());
     archived_channels.sort_by(|a, b| b.archived.cmp(&a.archived).then_with(|| a.name.cmp(&b.name)));
     let everyone_trusted = loomfox_core::folder_trust::everyone_trusted(&company.path);

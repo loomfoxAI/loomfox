@@ -132,7 +132,7 @@ pub fn set_company_lead(company: &Path, lead: Option<&str>) -> Result<(), String
     match lead.map(str::trim).filter(|lead| !lead.is_empty()) {
         Some(lead) => {
             let dir = crate::fox::fox_dir(company, lead).map_err(|_| format!("There is no bot {lead}."))?;
-            if crate::read_toml_str(&dir.join("fox.toml"), "status").as_deref() == Some("pending") {
+            if dir.file_name().and_then(|id| id.to_str()).is_none_or(|id| crate::fox::waits_as_hire(company, id)) {
                 return Err(format!("{lead} is waiting for your approval to be hired, so can't lead yet."));
             }
             crate::fox::set_top_level(&file, "lead", lead)
@@ -203,7 +203,11 @@ pub fn remove(company: &Company, id: &str, keep: bool, trash: Option<&Path>) -> 
     std::fs::create_dir_all(&into).map_err(|error| format!("{}: {error}", into.display()))?;
     let taken: Vec<String> = crate::list_dir(&into).into_iter().map(|entry| entry.name).collect();
     let target = into.join(crate::fox::unique_id(&base, &taken));
-    std::fs::rename(&dir, &target).map_err(|error| format!("Could not move {} to {}: {error}", dir.display(), into.display()))?;
+    crate::kept::forget_hired(&company.path, id);
+    if let Err(error) = std::fs::rename(&dir, &target) {
+        crate::kept::note_hired(&company.path, id);
+        return Err(format!("Could not move {} to {}: {error}", dir.display(), into.display()));
+    }
     removed.moved_to = target;
     // It is gone either way: a request of its that stays open can be set aside by hand.
     if let Err(error) = crate::approval::drop_access_requests(&company.path, id) {
