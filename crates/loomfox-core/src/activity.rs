@@ -109,6 +109,12 @@ pub fn set_you_at_terminal() {
     YOU_AT_TERMINAL.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether this process is the `loomfox` command line run outside every session
+/// ([`set_you_at_terminal`]).
+pub fn you_at_terminal() -> bool {
+    YOU_AT_TERMINAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The `origin` a post or message this process writes as you gets: [`TERMINAL`] from the command
 /// line outside every session ([`set_you_at_terminal`]), else none.
 pub(crate) fn your_origin() -> Option<String> {

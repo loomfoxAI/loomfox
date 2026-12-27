@@ -1268,7 +1268,7 @@ fn your_posts_and_mail_from_your_terminal_are_yours_from_terminal() {
 
     // No host runs yet: nothing can say it is you, so it is unverified.
     env.json(&["channel", "post", "studio", "--body", "Before the app is open."]);
-    assert_eq!(names(), [unverified.clone()]);
+    assert_eq!(names(), std::slice::from_ref(&unverified));
     env.host();
     env.json(&["channel", "post", "studio", "--body", "Cut it at the chorus."]);
     assert_eq!(names()[1], you, "kept by the host as yours, from Terminal");
@@ -1290,6 +1290,10 @@ fn your_posts_and_mail_from_your_terminal_are_yours_from_terminal() {
     let id = sent["ids"][0].as_str().unwrap_or_default().to_string();
     let mail = loomfox_core::mail::find(&env.company(), &id).unwrap_or_else(|| panic!("sent: {sent}"));
     assert!(mail.verified && mail.from == loomfox_core::fox::GOD && mail.from_name == loomfox_core::channel::YOU_FROM_TERMINAL, "{mail:?}");
+
+    // A hire you file from here names you as the one who asked.
+    let filed = env.json(&["worker", "create", "--name", "Mira"]);
+    assert_eq!(env.json(&["approval", "show", &filed["approval"]["number"].to_string()])["requested_by"], loomfox_core::fox::GOD);
 }
 
 /// A bot's mail, task chat and approval requests are kept as its own run's, whatever its

@@ -2007,15 +2007,22 @@ notice (`dx self-update` would break the match).
   nor Loomfox closing a git request. Every edit (`edit_locked`) starts from the resolved values,
   so it never turns a bot's answer or asker into a kept one, and an answer put back forgets its
   record. Old mail, chat and activity read as unverified; old approvals keep their status and
-  allow nothing. What the command line writes outside every session is unverified too (it can't
-  tell you from a bot). Not closed: a bot that writes the state folder itself (the same user)
-  can add records; it can replay a kept message
-  by moving it back to `new/` or appending a kept chat line again; it can make itself the asker
-  of an approval only through a Loomfox edit that names it; a backdated activity line counts as
-  said in the month records began; a decision changed by a command-line edit afterwards waits
-  for you again; a pending hire's `pending` line in `fox.toml` isn't checked against your
-  decision; `activity::status_moves` reads every line; a company or project folder moved or made
-  again loses its records. Debug builds take `LOOMFOX_KEPT_DIR`, so a test and the commands it
+  allow nothing, and one filed before records began names no one as its asker. Outside every
+  session, the command line's messages and the approvals it files as you (a hire) are kept by
+  the session host as yours (`keep::keep_terminal`, see "Who runs a command"); an approval your
+  own agent session (no bot, not a shell tab, started by nothing else) files as you is kept as
+  yours too. Each record counts once: a delivered message moved back to `new/`, in its box or
+  another's, isn't delivered again (`kept::note_delivery`, a `take`/`back` log per company under
+  `kept/delivered/`, so one put back because it couldn't be handed over still waits), and a kept
+  chat line appended again is unverified. A bot whose hire Loomfox filed stays `pending` until you
+  decide that hire (`kept::mark_hiring`, a mark per bot under `kept/hiring/` that only the
+  app's decision clears; `Company::foxes`), whatever its `fox.toml` or the approval's file says,
+  and your decline trashes it even with its `pending` line gone. A hire filed before this has no
+  mark and reads as its `fox.toml` says. Not closed: a bot that writes the state folder itself (the same user) can add
+  records; it can make itself the asker of an approval only through a Loomfox edit that names
+  it; a backdated activity line counts as said in the month records began; a decision changed
+  by a command-line edit afterwards waits for you again; `activity::status_moves` reads every
+  line; a company or project folder moved or made again loses its records. Debug builds take `LOOMFOX_KEPT_DIR`, so a test and the commands it
   runs read the same records.
 
 - **See why and Plugins prompts**: the See why folder line and its refusals (`Scope::Listed`,

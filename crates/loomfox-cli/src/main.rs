@@ -78,9 +78,15 @@ fn keep_post(channel: &std::path::Path, post: &loomfox_core::channel::Post) -> b
 /// [`keep_post`], for mail, task chat, activity and approval requests ([`loomfox_core::kept`]).
 fn keep_item(kind: loomfox_core::kept::Kind, _scope: &std::path::Path, item: &serde_json::Value) -> bool {
     let Some(dir) = loomfox_host::dir() else { return false };
-    if kind == loomfox_core::kept::Kind::Mail && item["mail"]["from"] == loomfox_core::fox::GOD && item["mail"]["origin"].is_string() {
+    // Yours from Terminal: a message, or an approval you filed (a hire), outside every session.
+    let yours = match kind {
+        loomfox_core::kept::Kind::Mail => item["mail"]["from"] == loomfox_core::fox::GOD && item["mail"]["origin"].is_string(),
+        loomfox_core::kept::Kind::Request => item["requested_by"] == loomfox_core::fox::GOD,
+        _ => false,
+    };
+    if yours && loomfox_core::activity::you_at_terminal() {
         let mut body = item.clone();
-        body["kind"] = "mail".into();
+        body["kind"] = kind.as_str().into();
         return loomfox_host::client::keep_terminal(&dir, &body).is_ok();
     }
     loomfox_host::client::keep_item(&dir, kind.as_str(), item).is_ok()

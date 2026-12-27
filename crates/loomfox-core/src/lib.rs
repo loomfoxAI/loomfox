@@ -186,10 +186,15 @@ impl Company {
         })
     }
 
+    /// The company's bots, each as its own folder says, but for what only Loomfox's records may
+    /// say (folder grants, a hire's end).
     pub fn foxes(&self) -> Vec<Fox> {
         let spend = usage::spend_by_fox(&self.path, &usage::this_month());
         // Folder grants count only when Loomfox kept them: a bot can write its own fox.toml.
         let kept = folder_trust::kept(&self.path);
+        // Nor does a hire end by its own word: one whose hire Loomfox filed waits until you
+        // decide it, whatever its `status` line or the approval's file says.
+        let hiring = kept::hiring(&self.path);
         subdirs(&self.path.join("foxes"))
             .into_iter()
             .map(|(id, path)| {
@@ -216,7 +221,7 @@ impl Company {
                     reports_to: text("reports_to").unwrap_or_default(),
                     model: text("model").unwrap_or_default(),
                     agent: text("agent").unwrap_or_default(),
-                    pending: text("status").as_deref() == Some("pending"),
+                    pending: text("status").as_deref() == Some("pending") || hiring.contains(&id),
                     paused_reason: text("paused_reason").filter(|reason| !reason.is_empty()),
                     kept_paused: table.get("kept_paused").and_then(|v| v.as_bool()).unwrap_or(false),
                     trust_folders: table.get("trust_folders").and_then(|v| v.as_bool()).unwrap_or(false) && folder_trust::kept_bot(&kept, &self.path, &id),

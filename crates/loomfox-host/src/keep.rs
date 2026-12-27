@@ -60,7 +60,18 @@ pub(crate) fn keep_terminal(body: &Value) -> Result<(), String> {
             loomfox_core::kept::keep_vouched(loomfox_core::kept::Kind::Mail, &company.path, &mail.id, &loomfox_core::mail::kept_digest(&mail));
             Ok(())
         },
-        _ => Err("From outside every session only your posts and messages are kept.".into()),
+        // An approval you filed from here (a hire): asked by you. It still waits for your decision.
+        Some("request") => {
+            let dir = body["company"].as_str().map(PathBuf::from).ok_or("No company.")?;
+            let company = Company::open(&dir).ok_or("That isn't a company.")?;
+            if !is_company(&company, body["company"].as_str()) || body["requested_by"].as_str() != Some(fox::GOD) {
+                return Err("Only an approval you filed is kept from outside every session.".into());
+            }
+            let stem = body["stem"].as_str().ok_or("No approval.")?;
+            let kind: loomfox_core::approval::Kind = serde_json::from_value(body["approval_kind"].clone()).map_err(|error| format!("Not an approval kind: {error}"))?;
+            loomfox_core::approval::keep_request(&company.path, stem, fox::GOD, kind)
+        },
+        _ => Err("From outside every session only your posts, messages and approvals are kept.".into()),
     }
 }
 
@@ -136,7 +147,10 @@ fn keep_request(meta: &Value, body: &Value, company: &Company, session: &Path) -
         return Err("That approval isn't the session's company's.".into());
     }
     let stem = body["stem"].as_str().ok_or("No approval.")?;
-    let own = own_author(meta, company, session)?;
+    // Your own agent session (no bot, not a shell tab, started by nothing else) asks as you, as
+    // the command line there says (a browser step of yours).
+    let yours = meta["launch"] != "shell" && meta["fox"].as_str().unwrap_or_default().is_empty() && meta.get("spawned_by").is_none();
+    let own = if yours && body["requested_by"].as_str() == Some(fox::GOD) { fox::GOD.to_string() } else { own_author(meta, company, session)? };
     if body["requested_by"].as_str() != Some(own.as_str()) {
         return Err(format!("An approval from this session is kept only as {own}'s."));
     }
@@ -252,6 +266,14 @@ mod tests {
         assert!(outside(&terminal("b4", channel::LOOMFOX, Some(loomfox_core::activity::TERMINAL))).is_err());
         assert!(super::keep_terminal(&json!({ "kind": "post", "channel": elsewhere, "post": terminal("b5", loomfox_core::fox::GOD, Some(loomfox_core::activity::TERMINAL)) })).is_err(), "no company's");
         assert!(super::keep_terminal(&json!({ "kind": "chat", "post": terminal("b6", loomfox_core::fox::GOD, Some(loomfox_core::activity::TERMINAL)) })).is_err());
+        // An approval asked as you from your own agent session (no bot, not a shell tab, started
+        // by nothing else) names you; from a shell tab or a session a bot started, it doesn't.
+        let mine = loomfox_core::approval::create(&company, &loomfox_core::approval::NewApproval { kind: loomfox_core::approval::Kind::Decision, title: "Use the browser".into(), requested_by: loomfox_core::fox::GOD.into(), ..Default::default() }).unwrap();
+        let request = |meta: &serde_json::Value| super::keep(meta, &json!({ "kind": "request", "company": company, "stem": mine.stem, "requested_by": loomfox_core::fox::GOD, "approval_kind": mine.kind }));
+        assert!(request(&json!({ "fox": "", "launch": "claude", "session": session })).is_ok());
+        assert!(request(&json!({ "fox": "", "launch": "shell", "session": session })).is_err());
+        assert!(request(&json!({ "fox": "", "launch": "claude", "session": session, "spawned_by": { "fox": "ren" } })).is_err());
+        assert!(request(&ren).is_err(), "a bot's session asks as its bot");
 
         // What the channel shows: ren's own post as Ren; the one written for Kit as unverified.
         let lines: Vec<String> = [&own, &as_kit].iter().map(|post| serde_json::to_string(post).unwrap()).collect();

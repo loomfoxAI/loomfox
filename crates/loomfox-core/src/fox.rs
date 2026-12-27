@@ -776,6 +776,13 @@ pub fn create_fox(company: &Path, fox: &NewFox) -> Result<PathBuf, String> {
     for source in &fox.linked_skills {
         crate::skills::add_skill(&dir, source, crate::skills::Mode::Link)?;
     }
+    // A bot made hired (by you, in the app) is no hire waiting, whatever an older one of that
+    // id left.
+    if !fox.pending
+        && let Some(id) = dir.file_name().and_then(|name| name.to_str())
+    {
+        crate::kept::clear_hiring(company, id);
+    }
     Ok(dir)
 }
 
