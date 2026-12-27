@@ -94,31 +94,86 @@ pub fn protected(home: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// [`protected`], with what the links inside its folders point to (a hook that is a link
-/// into a project), looked for a few folders deep.
-pub fn shielded(home: &Path) -> Vec<PathBuf> {
-    const DEPTH: usize = 4;
-    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(kind) = entry.file_type() else { continue };
-            if kind.is_symlink() {
-                if let Ok(target) = std::fs::canonicalize(&path) {
-                    out.push(target);
-                }
-            } else if kind.is_dir() && depth > 0 {
-                walk(&path, depth - 1, out);
-            }
-        }
-    }
-    let mut out = protected(home);
+/// How far [`shielded`] looks: folders deep, entries in all, links in one chain.
+const WALK_DEPTH: usize = 32;
+const WALK_ENTRIES: usize = 500_000;
+const LINK_HOPS: usize = 32;
+
+/// [`protected`], with every link in it or in its folders followed: each link on the way
+/// and what the last one points to (a hook that is a link into a project), and the folders
+/// links lead to looked through the same way. An error when that can't be done in full.
+pub fn shielded(home: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut budget = WALK_ENTRIES;
     for path in protected(home) {
-        if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
-            walk(&path, DEPTH, &mut out);
+        out.push(path.clone());
+        let end = follow(&path, &mut out)?;
+        if end.is_dir() {
+            walk(&end, WALK_DEPTH, &mut seen, &mut budget, &mut out)?;
         }
     }
-    out
+    // A folder's protection covers what is in it.
+    out.sort();
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for path in out {
+        if !kept.last().is_some_and(|folder| path.starts_with(folder)) {
+            kept.push(path);
+        }
+    }
+    Ok(kept)
+}
+
+/// `path` with its folder made real.
+fn in_real_folder(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => real(parent).join(name),
+        _ => real(path),
+    }
+}
+
+/// Follow `path` one link at a time, noting each link and where the chain ends; the end
+/// noted as it would resolve even when nothing is there yet. Returns the end.
+fn follow(path: &Path, out: &mut Vec<PathBuf>) -> Result<PathBuf, String> {
+    let mut at = in_real_folder(path);
+    for _ in 0..LINK_HOPS {
+        let is_link = std::fs::symlink_metadata(&at).is_ok_and(|meta| meta.file_type().is_symlink());
+        if !is_link {
+            let end = real(&at);
+            out.push(end.clone());
+            return Ok(end);
+        }
+        let target = std::fs::read_link(&at).map_err(|error| format!("{} can't be followed: {error}", at.display()))?;
+        out.push(at.clone());
+        let next = if target.is_absolute() { target } else { at.parent().unwrap_or(Path::new("/")).join(target) };
+        at = in_real_folder(&next);
+    }
+    Err(format!("{} links more than {LINK_HOPS} times", path.display()))
+}
+
+fn walk(dir: &Path, depth: usize, seen: &mut std::collections::HashSet<PathBuf>, budget: &mut usize, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if !seen.insert(real(dir)) {
+        return Ok(());
+    }
+    if depth == 0 {
+        return Err(format!("{} is more than {WALK_DEPTH} folders deep", dir.display()));
+    }
+    let entries = std::fs::read_dir(dir).map_err(|error| format!("{} can't be read: {error}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("{} can't be read: {error}", dir.display()))?;
+        *budget = budget.checked_sub(1).ok_or_else(|| format!("more than {WALK_ENTRIES} entries under the agent settings"))?;
+        let path = entry.path();
+        let kind = entry.file_type().map_err(|error| format!("{} can't be read: {error}", path.display()))?;
+        if kind.is_symlink() {
+            let end = follow(&path, out)?;
+            if end.is_dir() {
+                walk(&end, depth - 1, seen, budget, out)?;
+            }
+        } else if kind.is_dir() {
+            walk(&path, depth - 1, seen, budget, out)?;
+        }
+    }
+    Ok(())
 }
 
 /// Agent settings, matched in every folder a session may write; the agents' own entries in
@@ -147,6 +202,18 @@ impl Plan {
     /// last part not a link), resolving to its resolved parent plus its own name, and neither
     /// one of Loomfox's own folders nor holding one.
     pub fn check(&self) -> Result<(), String> {
+        self.checked().map(|_| ())
+    }
+
+    /// [`Plan::check`], returning the protected set it looked through.
+    fn checked(&self) -> Result<Vec<PathBuf>, String> {
+        let named = [&self.home, &self.root, &self.state, &self.host].into_iter().chain(&self.open).chain(&self.git_dirs).chain(&self.read_only).chain(self.bot_folder.iter()).chain(&self.sockets).chain(self.tmp.iter());
+        for path in named {
+            if path.to_string_lossy().chars().any(|ch| ch == '"' || ch == '\\' || ch.is_control()) {
+                return Err(format!("{path:?} has a quote, backslash or control character"));
+            }
+        }
+        let shielded = shielded(&self.home)?;
         let closed: Vec<PathBuf> = [&self.root, &self.state, &self.host].iter().filter(|path| !path.as_os_str().is_empty()).map(|path| real(path)).collect();
         for path in self.open.iter().chain(&self.git_dirs).chain(self.bot_folder.iter()).chain(self.tmp.iter()) {
             if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
@@ -162,17 +229,27 @@ impl Plan {
             if let Some(dir) = closed.iter().find(|dir| dir.starts_with(&resolved)) {
                 return Err(format!("{} holds {}", path.display(), dir.display()));
             }
-            if let Some(file) = shielded(&self.home).iter().map(|file| real(file)).find(|file| file.starts_with(&resolved)) {
+            // A link is kept as itself (its folder made real), not as where it points.
+            if let Some(file) = shielded.iter().map(|file| in_real_folder(file)).find(|file| file.starts_with(&resolved)) {
                 return Err(format!("{} holds {}", path.display(), file.display()));
             }
+            if let Some(file) = shielded.iter().map(|file| in_real_folder(file)).find(|file| resolved.starts_with(file)) {
+                return Err(format!("{} is inside {}", path.display(), file.display()));
+            }
         }
-        Ok(())
+        Ok(shielded)
     }
 
     /// The Seatbelt profile and its parameters (`-D` pairs). Reads are open but for Loomfox's
     /// own folders; writes are closed but for the folders the session works in and what the
     /// agents write as they run.
     pub fn profile(&self) -> (String, Vec<(String, String)>) {
+        // check() refuses a plan when the links can't be followed in full; the profile alone
+        // still closes what is named.
+        self.profile_with(shielded(&self.home).unwrap_or_else(|_| protected(&self.home)))
+    }
+
+    fn profile_with(&self, shielded: Vec<PathBuf>) -> (String, Vec<(String, String)>) {
         let mut params: Vec<(String, String)> = Vec::new();
         let mut param = |path: &Path| -> String {
             let key = format!("P{}", params.len());
@@ -208,12 +285,19 @@ impl Plan {
         let folders = paths(&folders.iter().collect::<Vec<_>>());
         let files = paths(&files.iter().collect::<Vec<_>>());
         let mut agent: Vec<String> = folders.iter().map(|path| format!("(subpath {})", param(path))).collect();
-        agent.extend(files.iter().map(|path| format!("(regex #\"^{}(\\.(tmp|lock|bak|backup)[^/]*)?$\")", regex_escape(&path.to_string_lossy()))));
+        for path in &files {
+            agent.push(format!("(literal {})", param(path)));
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                // The name is one of ours (agent_writable), never a user path.
+                let name = regex_escape(&name.to_string_lossy());
+                agent.push(format!("(require-all (subpath {}) (regex #\"/{name}\\.(tmp|lock|bak|backup)[^/]*$\"))", param(parent)));
+            }
+        }
         lines.push(rule("allow file-write*", agent.iter().cloned()));
 
         // Agent settings and startup files: closed again after every opening above, as named
         // and as resolved, and none of the folders above them moved away.
-        let shielded = paths(&shielded(&self.home).iter().collect::<Vec<_>>());
+        let shielded = paths(&shielded.iter().collect::<Vec<_>>());
         lines.push(rule("deny file-write*", shielded.iter().map(|path| format!("(subpath {})", param(path)))));
         let mut above: Vec<PathBuf> = shielded.iter().flat_map(|path| ancestors(path)).collect();
         above.sort();
@@ -227,16 +311,23 @@ impl Plan {
         // The same for each git folder by its own path, whatever it is named (a bare
         // repository's, a separate git folder).
         let git_dirs = paths(&self.git_dirs.iter().collect::<Vec<_>>());
-        let kept: Vec<String> = git_dirs
-            .iter()
-            .map(|dir| {
-                let at = regex_escape(&dir.to_string_lossy());
-                format!("(regex #\"^{at}/((worktrees/[^/]+/)?(config|config\\.worktree|commondir|gitdir|info/attributes)$|(worktrees/[^/]+/)?(modules|hooks)(/|$))\")")
-            })
-            .collect();
-        lines.push(rule("deny file-write*", kept.into_iter()));
+        let mut kept: Vec<String> = Vec::new();
         let mut folders_kept: Vec<String> = GIT_FOLDERS.iter().map(|regex| format!("(regex #\"{regex}\")")).collect();
-        folders_kept.extend(git_dirs.iter().map(|dir| format!("(regex #\"^{}/(worktrees|modules|hooks|info|worktrees/[^/]+)$\")", regex_escape(&dir.to_string_lossy()))));
+        for dir in &git_dirs {
+            for name in ["config", "config.worktree", "commondir", "gitdir", "info/attributes"] {
+                kept.push(format!("(literal {})", param(&dir.join(name))));
+            }
+            for name in ["hooks", "modules"] {
+                kept.push(format!("(subpath {})", param(&dir.join(name))));
+            }
+            let worktrees = param(&dir.join("worktrees"));
+            kept.push(format!("(require-all (subpath {worktrees}) (regex #\"/worktrees/[^/]+/((config|config\\.worktree|commondir|gitdir|info/attributes)$|(modules|hooks)(/|$))\"))"));
+            for name in ["worktrees", "modules", "hooks", "info"] {
+                folders_kept.push(format!("(literal {})", param(&dir.join(name))));
+            }
+            folders_kept.push(format!("(require-all (subpath {worktrees}) (regex #\"/worktrees/[^/]+$\"))"));
+        }
+        lines.push(rule("deny file-write*", kept.into_iter()));
         lines.push(rule("deny file-write-unlink file-write-create", folders_kept.into_iter()));
 
         // The roots the session writes in, and the agents' own entries, stay where they are.
@@ -269,8 +360,8 @@ impl Plan {
     /// `program args` run inside the fence: the program and arguments to start instead, once
     /// the plan passes [`Plan::check`].
     pub fn wrap(&self, program: &str, args: &[String]) -> Result<(String, Vec<String>), String> {
-        self.check()?;
-        let (profile, params) = self.profile();
+        let shielded = self.checked()?;
+        let (profile, params) = self.profile_with(shielded);
         let mut out: Vec<String> = Vec::new();
         for (key, value) in params {
             out.push("-D".into());

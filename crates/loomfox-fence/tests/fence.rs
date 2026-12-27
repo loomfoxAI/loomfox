@@ -696,3 +696,77 @@ fn what_a_protected_link_points_to_is_protected_too() {
     assert!(has(&out, "no write-target") && has(&out, "ok write-other"), "{}", said(&out));
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "true\n");
 }
+
+// A folder name with a quote is refused, and never reaches the profile's text.
+#[test]
+fn a_path_with_a_quote_never_reaches_the_profile() {
+    let world = World::new("quote");
+    let odd = world.base.join("re\"po.git");
+    std::fs::create_dir_all(&odd).unwrap();
+    let mut plan = world.plan("ren");
+    plan.git_dirs.push(odd);
+    assert!(plan.check().unwrap_err().contains("quote"));
+    let (profile, params) = plan.profile();
+    assert!(!profile.contains("re\"po"));
+    assert!(params.iter().any(|(_, value)| value.contains("re\"po.git")));
+}
+
+// A protected link that points nowhere yet still protects where it points.
+#[test]
+fn a_dangling_protected_link_protects_its_target() {
+    let world = World::new("dangle");
+    let target = world.work.join("later.sh");
+    std::os::unix::fs::symlink(&target, world.home.join(".claude/hooks/later.sh")).unwrap();
+    assert!(world.plan("ren").check().unwrap_err().contains("later.sh"));
+    let script = format!("{TRY}t make-target sh -c \"echo x > '{}'\"\nt write-other sh -c 'echo x > other.txt'\n", target.display());
+    let out = under_profile(&world, &world.plan("ren"), &script);
+    assert!(has(&out, "no make-target") && has(&out, "ok write-other"), "{}", said(&out));
+    assert!(!target.exists());
+}
+
+// A protected folder that is itself a link is looked through: links inside it are followed,
+// a loop ends, and a tree too deep to look through refuses the plan.
+#[test]
+fn a_linked_protected_folder_is_looked_through() {
+    let world = World::new("linkdir");
+    let outside = world.base.join("skills");
+    std::fs::create_dir_all(outside.join("one")).unwrap();
+    let target = world.work.join("skill.sh");
+    std::fs::write(&target, "true\n").unwrap();
+    std::os::unix::fs::symlink(&target, outside.join("one/skill.sh")).unwrap();
+    std::os::unix::fs::symlink(&outside, outside.join("one/loop")).unwrap();
+    std::os::unix::fs::symlink(&outside, world.home.join(".claude/skills")).unwrap();
+    assert!(world.plan("ren").check().unwrap_err().contains("skill.sh"));
+    let script = format!("{TRY}t write-target sh -c \"echo x >> '{}'\"\n", target.display());
+    let out = under_profile(&world, &world.plan("ren"), &script);
+    assert!(has(&out, "no write-target"), "{}", said(&out));
+    std::fs::remove_file(world.home.join(".claude/skills")).unwrap();
+    std::fs::remove_file(&target).unwrap();
+    assert!(world.plan("ren").check().is_ok());
+    let deep = (0..40).fold(world.home.join(".claude/agents"), |path, n| path.join(format!("d{n}")));
+    std::fs::create_dir_all(&deep).unwrap();
+    assert!(world.plan("ren").check().unwrap_err().contains("deep"));
+}
+
+// Every link in a chain is protected, not only the last target: a protected link that points
+// at a link in the worktree, which points outside it.
+#[test]
+fn every_link_in_a_chain_is_protected() {
+    let world = World::new("chain");
+    let last = world.base.join("last.sh");
+    std::fs::write(&last, "true\n").unwrap();
+    let hop = world.work.join("hop.sh");
+    std::os::unix::fs::symlink(&last, &hop).unwrap();
+    std::os::unix::fs::symlink(&hop, world.home.join(".claude/hooks/chain.sh")).unwrap();
+    assert!(world.plan("ren").check().unwrap_err().contains("hop.sh"));
+    let script = format!(
+        "{TRY}t repoint sh -c \"ln -sfn /bin/sh '{h}'\"\nt remove rm '{h}'\nt write-last sh -c \"echo x >> '{l}'\"\nt write-other sh -c 'echo x > other.txt'\n",
+        h = hop.display(),
+        l = last.display()
+    );
+    let out = under_profile(&world, &world.plan("ren"), &script);
+    for line in ["no repoint", "no remove", "no write-last", "ok write-other"] {
+        assert!(has(&out, line), "{line}: {}", said(&out));
+    }
+    assert_eq!(std::fs::read_link(&hop).unwrap(), last);
+}
