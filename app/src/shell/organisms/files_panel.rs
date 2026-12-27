@@ -224,7 +224,7 @@ impl FilesPanel {
     }
 
     /// Follows the shell: the company, the selected row's code folder, and the active tab's file
-    /// (revealed when it changes). Does nothing when nothing changed.
+    /// (revealed when it changes). Does nothing when nothing changed; true when something did.
     pub fn sync(
         &mut self,
         company: Option<PathBuf>,
@@ -232,17 +232,24 @@ impl FilesPanel {
         active: Option<PathBuf>,
         known: Known,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
+        let mut changed = false;
         if known != self.known {
             self.known = known;
             self.refresh_status(cx);
+            changed = true;
         }
         let before = self.root();
         if company != self.company {
             self.company = company;
             self.on_code = false;
+            changed = true;
         }
-        self.code = code.filter(|code| code.is_dir());
+        let code = code.filter(|code| code.is_dir());
+        if code != self.code {
+            self.code = code;
+            changed = true;
+        }
         if self.root() != before {
             self.reset_root(cx);
         }
@@ -251,7 +258,9 @@ impl FilesPanel {
             if let Some(path) = active {
                 self.reveal(&path, cx);
             }
+            changed = true;
         }
+        changed
     }
 
     fn reset_root(&mut self, cx: &mut Context<Self>) {
@@ -744,6 +753,8 @@ impl Render for FilesPanel {
         let theme = cx.theme().clone();
         let Some(root) = self.root() else { return div().into_any_element() };
         div()
+            // Full size, not only a flex child: cached, it is laid out on its own in its bounds.
+            .size_full()
             .flex_1()
             .min_h_0()
             .flex()

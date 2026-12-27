@@ -429,7 +429,7 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .children(self.terminal_header(id, tabs.active, tab, split, theme, cx))
-                .child(div().flex_1().min_h_0().min_w_0().flex().child(tab.view()))
+                .child(div().flex_1().min_h_0().min_w_0().flex().child(tab_body(tab)))
                 .into_any_element(),
             None => div()
                 .flex_1()
@@ -1155,6 +1155,16 @@ impl Shell {
             _ => return None,
         };
         Some((letter, Hsla::from(gpui::rgb(color))))
+    }
+}
+
+/// A tab's content. A terminal is cached: output in one pane, or anything else redrawing the
+/// window, doesn't draw the other terminals again. It is drawn again when it notifies, its
+/// screen notifies, its pane changes size, or the window is refreshed (focus, zoom, language).
+fn tab_body(tab: &OpenTab) -> AnyElement {
+    match &tab.tab {
+        Tab::Terminal(view) => view.clone().cached(gpui::StyleRefinement::default().size_full()).into_any_element(),
+        _ => tab.view().into_any_element(),
     }
 }
 

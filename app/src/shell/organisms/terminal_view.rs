@@ -195,8 +195,9 @@ pub struct TerminalView {
     shown: SessionStatus,
     /// The program rang the bell since [`Self::take_bell`] last looked.
     bell: bool,
-    /// Notified when only the screen changed. Only this view's own render reads it, so new
-    /// output in a hidden tab redraws nothing, though panels read this view for its status.
+    /// Notified when only the screen changed. Drawn (as nothing) inside this view, so new output
+    /// redraws this view even where it is cached (a Code tab), and output in a hidden tab redraws
+    /// nothing, though panels observe this view for its status.
     screen: Entity<Screen>,
     /// Its program went with the session host and comes back only when you open it
     /// ([`Resume`]): until then it is idle, with nothing running.
@@ -207,6 +208,12 @@ pub struct TerminalView {
 
 /// See [`TerminalView::screen`].
 struct Screen;
+
+impl Render for Screen {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().absolute().size_0()
+    }
+}
 
 /// What an OSC 7501 state means for a tab. `idle` after work reads as done for a front agent
 /// ([`FrontTracker`]).
@@ -486,6 +493,12 @@ impl TerminalView {
             }
         })
         .detach();
+    }
+
+    /// A tab showing `terminal`, which a test feeds by hand.
+    #[cfg(test)]
+    pub(in crate::shell) fn fed(terminal: Terminal, cx: &mut Context<Self>) -> Self {
+        Self::with_terminal(Ok(terminal), Launch::Shell, None, "sh".into(), "".into(), cx)
     }
 
     fn with_terminal(
@@ -1159,7 +1172,6 @@ impl Focusable for TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::render_stats::count("TerminalView");
-        self.screen.read(cx);
         let background = hsla(self.palette.background);
         let root = div()
             .id("terminal")
@@ -1333,6 +1345,8 @@ impl Render for TerminalView {
                 ))
             })
             .children(starting)
+            // In the tree as a view, so notifying it marks this view to be drawn again.
+            .child(self.screen.clone())
     }
 }
 

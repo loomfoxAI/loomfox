@@ -177,7 +177,7 @@ impl Shell {
             repos.extend(mains.iter().cloned());
             crate::shell::organisms::files_panel::Known { repos, managed: mains }
         });
-        self.files.update(cx, |files, cx| files.sync(company, code, active, known, cx));
+        let synced = self.files.update(cx, |files, cx| files.sync(company, code, active, known, cx));
         let old_git = self.selected_row().is_some_and(|row| self.hooks_off_on_old_git(row.project));
         div()
             .size_full()
@@ -194,7 +194,15 @@ impl Shell {
                         .child(format!("{}.", loomfox_core::git::OLD_GIT_STATUS)),
                 )
             })
-            .child(div().flex_1().min_h_0().flex().flex_col().child(self.files.clone()))
+            .child(div().flex_1().min_h_0().flex().flex_col().child(if synced {
+                // What it shows changed just now, mid-draw, where a notify comes too late for
+                // this frame: drawn afresh.
+                self.files.clone().into_any_element()
+            } else {
+                // Cached: terminal output and the rest of the window's redraws don't draw it
+                // again; its own changes notify it.
+                self.files.clone().cached(gpui::StyleRefinement::default().size_full()).into_any_element()
+            }))
             .into_any_element()
     }
 
