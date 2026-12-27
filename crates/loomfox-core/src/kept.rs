@@ -51,7 +51,7 @@ fn root() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("LOOMFOX_KEPT_DIR").filter(|dir| !dir.is_empty()) {
         return Some(PathBuf::from(dir));
     }
-    let state = std::env::var_os("LOOMFOX_STATE_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from).or_else(crate::platform::state_dir)?;
+    let state = crate::platform::trusted_state_dir()?;
     Some(state.join("kept"))
 }
 

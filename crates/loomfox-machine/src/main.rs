@@ -144,7 +144,27 @@ mod unix {
         own_dir(&config.data, "home", user, 0o700)?;
         own_dir(&loomfox, "state", user, 0o700)?;
         own_dir(&loomfox, "host", user, 0o700)?;
+        // As root: name the state folder where Loomfox's release builds take it from
+        // (`loomfox_core::platform::SYSTEM_STATE_FILE`), as only root can, so the host and every
+        // command in its sessions use this one, never one a process's environment names.
+        // Beside `/etc/loomfox`, which stays root's alone (the enrollment code).
+        // Without it, Loomfox falls back to the agent user's own home, so it is said, not fatal.
+        if user.is_some()
+            && let Err(error) = name_state_dir(config)
+        {
+            log(&format!("couldn't name the state folder in {}: {error}", loomfox_core::platform::SYSTEM_STATE_FILE));
+        }
         Ok(())
+    }
+
+    fn name_state_dir(config: &Config) -> std::io::Result<()> {
+        let file = std::path::Path::new(loomfox_core::platform::SYSTEM_STATE_FILE);
+        let dir = file.parent().unwrap_or(std::path::Path::new("/"));
+        let next = dir.join(".loomfox-state-dir.next");
+        let _ = std::fs::remove_file(&next);
+        std::fs::write(&next, format!("{}\n", config.state_dir().display()))?;
+        std::fs::set_permissions(&next, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
+        std::fs::rename(&next, file)
     }
 
     /// The `loomfox` program: `LOOMFOX_BIN`, else next to this one, else on PATH.

@@ -32,13 +32,10 @@ pub const AGENTS: [&str; 2] = ["claude", "codex"];
 /// it meets (its own `claude`, or Loomfox's launch through the login shell) adds none again.
 pub const HOOKED: &str = "LOOMFOX_HOOKED";
 
-/// The wrappers' folder: `shims` in `LOOMFOX_STATE_DIR`, else in the app's state folder.
+/// The wrappers' folder: `shims` in the app's state folder
+/// ([`loomfox_core::platform::trusted_state_dir`]).
 pub fn dir() -> Option<PathBuf> {
-    std::env::var_os("LOOMFOX_STATE_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .or_else(loomfox_core::platform::state_dir)
-        .map(|dir| dir.join("shims"))
+    loomfox_core::platform::trusted_state_dir().map(|dir| dir.join("shims"))
 }
 
 /// The helpers' subcommands: `shim AGENT [ARGS…]`, `which-real NAME`, `hook-settings AGENT`.

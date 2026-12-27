@@ -233,23 +233,32 @@ pub fn size_from(value: &Value) -> Option<GridSize> {
     })
 }
 
-/// Where the host keeps its socket: `LOOMFOX_HOST_DIR`, else
-/// `~/Library/Application Support/Loomfox` (`%LOCALAPPDATA%\\Loomfox` on Windows).
+/// Where the host keeps its socket: `LOOMFOX_HOST_DIR`, else the app's state folder
+/// ([`loomfox_core::platform::trusted_state_dir`]: `~/Library/Application Support/Loomfox`,
+/// `%LOCALAPPDATA%\\Loomfox` on Windows).
 pub fn dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("LOOMFOX_HOST_DIR").filter(|dir| !dir.is_empty()) {
         return Some(PathBuf::from(dir));
     }
-    loomfox_core::platform::state_dir()
+    loomfox_core::platform::trusted_state_dir()
 }
 
 /// Whether `loomfox session-host` may serve `dir`, and whether it vouches there (keeps what
 /// sessions write as their own, writes Loomfox's notes): never inside a Loomfox session, nor
-/// where who started it can't be told (the kernel's chain of its parents can't all be read); it
-/// vouches only for the app's own state folder (`LOOMFOX_STATE_DIR`, else the platform's), as
-/// the app starts it, so a host on a folder of a bot's choosing keeps nothing that counts. Debug
-/// builds (tests, which run hosts on folders of their own) always vouch. On Windows, where no
-/// parents are read, it always may (a known gap).
+/// where who started it can't be told (the kernel's chain of its parents can't all be read).
+///
+/// A release build vouches only when a Loomfox program started it on purpose ([`proven`]: the
+/// one-time ticket its starter issued, [`loomfox_core::host_start`], and a starter still running
+/// that runs this very program), and only for the app's own state folder
+/// ([`loomfox_core::platform::trusted_state_dir`]), so a host a bot starts, on a folder of its
+/// choosing or left running apart from every session, keeps nothing that counts. Debug builds
+/// (tests, which run hosts on folders of their own) always vouch, unless told to keep the
+/// release rules ([`release_rules`]). On Windows, where no parents
+/// are read, the folder alone decides (a known gap).
 pub fn may_serve(dir: &std::path::Path) -> Result<bool, &'static str> {
+    // First, while what started it still runs.
+    let release = release_rules();
+    let proven = !release || proven();
     if !cfg!(windows) {
         // Started apart from the program that started it, which may still be ending: its chain
         // reads once that program is gone.
@@ -267,10 +276,58 @@ pub fn may_serve(dir: &std::path::Path) -> Result<bool, &'static str> {
             None => return Err("refused: what started it can't be told"),
         }
     }
+    if !release {
+        return Ok(true);
+    }
+    let vouching = vouches(dir, loomfox_core::platform::trusted_state_dir().as_deref(), proven);
+    if !vouching {
+        // In `host.log`: why what it keeps counts for nothing.
+        eprintln!(
+            "loomfox session-host: keeps nothing that counts: {}",
+            if proven { "this is not the app's own state folder" } else { "no Loomfox program started it with a ticket of its own" }
+        );
+    }
+    Ok(vouching)
+}
+
+/// Whether a host starts and vouches by the rules of a release build ([`may_serve`],
+/// [`client::start_host`]): always in one; in a debug build only with `LOOMFOX_RELEASE_RULES`
+/// set, so tests can run them on folders of their own.
+pub fn release_rules() -> bool {
+    !cfg!(debug_assertions) || std::env::var_os("LOOMFOX_RELEASE_RULES").is_some_and(|on| !on.is_empty())
+}
+
+/// Whether a host serving `served` vouches there: only `proven` ([`may_serve`]), and only for
+/// the state folder `state`, both as their real paths.
+pub fn vouches(served: &std::path::Path, state: Option<&std::path::Path>, proven: bool) -> bool {
     let real = |path: &std::path::Path| std::fs::canonicalize(path).ok();
-    let state = std::env::var_os("LOOMFOX_STATE_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from);
-    let canonical = [state, loomfox_core::platform::state_dir()].into_iter().flatten().any(|state| real(&state).is_some_and(|state| Some(state) == real(dir)));
-    Ok(cfg!(debug_assertions) || canonical)
+    proven && state.and_then(real).is_some_and(|state| Some(state) == real(served))
+}
+
+/// Whether this host was started on purpose by a Loomfox program: it was handed a ticket that
+/// program issued ([`loomfox_core::host_start::redeem`]), on a standard input that is no
+/// terminal, and what started it still runs and runs this very file (never by its name). A host
+/// whose starter is gone (it was left to the system's first process) is not.
+#[cfg(unix)]
+fn proven() -> bool {
+    use std::io::Read;
+    let Some(state) = loomfox_core::platform::trusted_state_dir() else { return false };
+    if std::env::var_os(loomfox_core::host_start::VAR).is_none() || unsafe { libc::isatty(0) } == 1 {
+        return false;
+    }
+    let mut ticket = String::new();
+    if std::io::stdin().lock().take(loomfox_core::host_start::MAX_LEN).read_to_string(&mut ticket).is_err() {
+        return false;
+    }
+    // SAFETY: getppid has no preconditions.
+    let parent = unsafe { libc::getppid() } as u32;
+    let starter = parent > 1 && std::env::current_exe().is_ok_and(|exe| loomfox_core::platform::runs_file(parent, &exe));
+    loomfox_core::host_start::redeem(&state, &ticket) && starter
+}
+
+#[cfg(not(unix))]
+fn proven() -> bool {
+    true
 }
 
 /// The Loomfox folder whose runs a starting host settles: `LOOMFOX_ROOT`, else `~/loomfox`.
@@ -281,6 +338,23 @@ pub fn data_root() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host vouches only when it was started on purpose, and only for the state folder, as
+    /// their real paths.
+    #[test]
+    fn a_host_vouches_only_proven_and_only_on_the_state_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(vouches(&state, Some(&state), true));
+        assert!(vouches(&state.join("../state"), Some(&state), true));
+        assert!(!vouches(&state, Some(&state), false), "started by no Loomfox program, or its starter is gone");
+        assert!(!vouches(&other, Some(&state), true), "a folder of a bot's choosing");
+        assert!(!vouches(&state, None, true));
+        assert!(!vouches(&dir.path().join("missing"), Some(&dir.path().join("missing")), true));
+    }
 
     #[test]
     fn frames_round_trip() {

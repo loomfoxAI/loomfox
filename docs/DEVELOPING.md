@@ -1945,6 +1945,20 @@ notice (`dx self-update` would break the match).
 
 ## Stubbed and known gaps
 
+- **Who started the session host**: a release host vouches only with its starter's one-time
+  ticket and a living parent that runs the same file. Not closed: a bot that leaves its session
+  (`setsid`, its parent gone) and then runs the real command line while no host runs gets a
+  host that vouches, as that command line is a Loomfox program started outside every session;
+  a same-user process that can read another's memory or standard input (`ptrace` on Linux
+  without Yama) can take a ticket; Windows checks neither the ticket nor the parent, nor the
+  state folder beyond the environment (`%LOCALAPPDATA%`). Nothing checks the app's code
+  signature or team ID yet: program files are told apart by where they are on disk. The host
+  doesn't note the processes its sessions start (pid and start time) beyond their sessions.
+  A Cloud computer's host (`loomfox-machine`) is started with no ticket and on a host folder
+  apart from the state folder, so it doesn't vouch, as before; its state folder is the one the
+  supervisor names in `/etc/loomfox-state-dir`. Release builds are no longer kept apart by an
+  isolated `HOME` or `LOOMFOX_STATE_DIR`: test and screenshot runs that isolate that way use
+  debug builds.
 - **Who wrote what**: records Loomfox vouches for (your posts, its notes, folder grants) live in
   its state folder, which bots don't work in; bots run as the same user, so one that sets out to
   write that folder directly is not stopped. The folder-trust ledger (`folder-trust.json`, what
@@ -1994,14 +2008,36 @@ notice (`dx self-update` would break the match).
   parents, and the command line asks only the outermost session host among its own parents (else
   its session leader's), and only when the socket's peer pid is that very process and the file
   it runs, as the kernel resolved it (`platform::exe_of`: `proc_pidpath`, `/proc/<pid>/exe`),
-  is a Loomfox program's run as `session-host` (`platform::vouching_host_of`); a parent that
+  is one of Loomfox's own program files, run as `session-host` (`platform::vouching_host_of`,
+  `platform::loomfox_programs`: the command line's own file, the command line and app next to
+  it, the app of its bundle, `/Applications/Loomfox.app`; compared on disk, never by name, so
+  a copy a bot makes elsewhere is none of them), or is the host that noted itself in the state
+  folder as the one that vouches (`platform::note_vouching_host`: its pid and start time in
+  `vouching-host`, so a host whose file an update moved or replaced is still told); a parent that
   can't be read on the way fails closed. So neither a listener a bot starts at a folder it names
   nor a host it starts inside its session can name it. Whether a process is inside a host at all
   counts broadly (the file or the first argument may say so). `session-host` starts only where
   the kernel says no session host is above it, and refuses where that can't be told; outside
   debug builds it vouches (keeps what sessions write, writes Loomfox's notes) only on the app's
-  own state folder (`LOOMFOX_STATE_DIR`, else the platform's: `loomfox_host::may_serve`), and a
-  host that doesn't vouch keeps nothing. A bot's channel
+  own state folder and only when a Loomfox program started it on purpose
+  (`loomfox_host::may_serve`), and a host that doesn't vouch keeps nothing. That state folder
+  is `platform::trusted_state_dir`: in release builds the folder root names in
+  `/etc/loomfox-state-dir` while that file and its folder are root's alone (a Cloud computer's
+  supervisor writes it), else the one in your home as the system's password database gives it,
+  never `$HOME` or `LOOMFOX_STATE_DIR` (those count only in debug builds), resolved once to its
+  real path and used for every record, the trusted repositories, the wrappers, the phone bridge
+  and the host's own folder. On purpose means: the starter
+  (`client::start_host`, which the app, its helper and the command line use) issues a one-time
+  ticket (`host_start::issue`: its SHA-256 digest is a file under `host-start/` in the state
+  folder) and hands the ticket on the host's standard input (`LOOMFOX_HOST_TICKET`); the host
+  redeems it at once (`host_start::redeem`: the file is removed as it is checked, and one older
+  than a minute never counts) and checks that its parent still runs and runs this very file. A
+  host left to the system's first process, started by any other program, or handed no ticket
+  serves but never vouches, and says why in `host.log`. Debug builds issue no ticket (tests never
+  write one into a real state folder) and always vouch, unless `LOOMFOX_RELEASE_RULES` is set
+  (`loomfox_host::release_rules`), which tests use to run the release rules on a folder of their
+  own. In release builds the process that started the host is not the app by that alone
+  (`server::is_the_app`): only a process running one of the app's own files is. A bot's channel
   post counts as its own only when the host keeps it (`KEEP`, `keep.rs`): the post's `by` must be
   the session's own bot or run. An unverified post keeps what it claims in `claimed_by`, used
   only to end that run's "working". Not closed: a process that leaves its session (`setsid`

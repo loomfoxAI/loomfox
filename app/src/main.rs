@@ -112,6 +112,7 @@ fn main() {
         // The app starts it; the notes it writes (a run stopped at a trust prompt) are Loomfox's.
         if vouches {
             loomfox_core::channel::vouch_for_own_posts();
+            loomfox_core::platform::note_vouching_host();
             // Debug builds (tests, whose bots come and go) leave that to the test.
             if !cfg!(debug_assertions) && !cfg!(feature = "screenshot") {
                 loomfox_core::kept::migrate_hired(&loomfox_core::kept::roots_served(host::data_root()));

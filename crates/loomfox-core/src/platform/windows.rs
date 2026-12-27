@@ -30,6 +30,11 @@ pub fn state_dir() -> Option<PathBuf> {
     Some(local.join("Loomfox"))
 }
 
+/// [`state_dir`]: on Windows from the environment as well (a known gap).
+pub fn system_state_dir() -> Option<PathBuf> {
+    state_dir()
+}
+
 pub fn catch_stop() {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};

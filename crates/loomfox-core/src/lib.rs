@@ -65,6 +65,7 @@ pub mod pr;
 pub mod problem;
 pub mod project;
 pub mod provenance;
+pub mod host_start;
 pub mod record_lock;
 pub mod review;
 pub mod run_diff;
@@ -851,6 +852,7 @@ mod testenv {
         loomfox_testenv::assert_temporary([
             crate::platform::home().map(std::path::PathBuf::from),
             crate::platform::state_dir(),
+            crate::platform::trusted_state_dir(),
             crate::Loomfox::default_root(),
             crate::skills::home(),
             crate::git::state_file("launch-dirs.json"),

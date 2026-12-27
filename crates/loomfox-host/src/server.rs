@@ -561,13 +561,15 @@ fn starter() -> Option<u32> {
 }
 
 /// Whether the process `peer` is the app: this host's own process (a host the app runs in
-/// itself), the process that started this host while it is still its parent, or one that runs
-/// one of the app's own files (`apps`, [`app_files`]), by the file on disk, never its name.
+/// itself), or one that runs one of the app's own files (`apps`, [`app_files`]), by the file on
+/// disk, never its name. Debug builds (tests, whose hosts the test starts) count the process
+/// that started this host too, while it is still its parent; a release build doesn't, as the
+/// command line a bot runs outside its session may start the host.
 fn is_the_app(peer: u32, apps: &[std::path::PathBuf]) -> bool {
     if peer == std::process::id() {
         return true;
     }
-    if starter().is_some_and(|starter| starter == peer && loomfox_core::platform::lineage(std::process::id()).get(1) == Some(&peer)) {
+    if cfg!(debug_assertions) && starter().is_some_and(|starter| starter == peer && loomfox_core::platform::lineage(std::process::id()).get(1) == Some(&peer)) {
         return true;
     }
     apps.iter().any(|app| loomfox_core::platform::runs_file(peer, app))
