@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use loomfox_bridge::helper::unit::{Os, Ran, Runner, Unit};
-use loomfox_bridge::helper::{self, ANOTHER_HELPER, Options, Paths, awake};
+use loomfox_bridge::helper::forget::{self, HelperReset};
+use loomfox_bridge::helper::{self, ANOTHER_HELPER, Options, Paths, awake, control};
 use loomfox_bridge::listen::{self, Config, Listener};
 use loomfox_bridge::{NoEnv, store};
 use loomfox_link::{Keys, Link, PairCode};
@@ -598,6 +599,163 @@ fn a_helper_that_never_answers_is_turned_off_again() {
     assert!(helper::restart(&unit, &silent, &computer.paths, Duration::from_millis(300)).is_err());
     assert!(!helper::in_use(&computer.paths) && silent.stopped());
     assert!(helper::record(&computer.paths).is_some());
+}
+
+/// A helper that hangs: its socket takes every connection and never answers.
+struct Hung {
+    _tmp: tempfile::TempDir,
+    socket: PathBuf,
+    done: Arc<AtomicBool>,
+}
+
+impl Hung {
+    fn new() -> Self {
+        let tmp = short_tmp();
+        let socket = tmp.path().join("hung.sock");
+        let listener = loomfox_host::local_socket::listen(&socket, || Ok(())).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let stopping = done.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while !stopping.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => held.push(stream),
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+        Hung { _tmp: tmp, socket, done }
+    }
+
+    fn client(&self) -> control::Client {
+        control::Client::new(&self.socket).waiting(Duration::from_millis(300))
+    }
+}
+
+impl Drop for Hung {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Pairs a phone through the helper: its keys and its link.
+fn pair_through(client: &control::Client, name: &str) -> (Keys, Link, PairCode) {
+    let code = client.show_code().unwrap();
+    let pair = PairCode::parse(&code.uri).unwrap();
+    let keys = Keys::generate().unwrap();
+    let (link, _) = Link::pair(&pair, &keys, name).unwrap();
+    (keys, link, pair)
+}
+
+/// A helper that hangs, or is gone while the record still says it is in use, can't keep a phone
+/// signed out: the app's own store loses it first, the helper refuses it at once and cuts its
+/// link at its next look at the list.
+#[test]
+fn a_hung_or_missing_helper_still_signs_a_phone_out() {
+    let computer = computer();
+    let _running = run_helper(&computer);
+    let client = computer.paths.client();
+    helper::wait_ready(&computer.paths, Duration::from_secs(5)).unwrap();
+    helper::write_record(&computer.paths, &helper::Record { on: true, ..Default::default() }).unwrap();
+    // The app's store is its own, as in another process: nothing is shared in memory.
+    let app = store::Store::new(computer.paths.state.join("bridge"));
+    let (kept, _kept_link, _) = pair_through(&client, "Kept phone");
+    let (gone, mut gone_link, code) = pair_through(&client, "Lost phone");
+    let (missing, mut missing_link, _) = pair_through(&client, "Old phone");
+    eventually("all three connected", || client.status().unwrap().connected.len() == 3);
+
+    let hung = Hung::new();
+    let started = Instant::now();
+    let signed = forget::sign_out(&app, &hung.client(), &store::hex(&gone.public));
+    assert_eq!(signed.removed, Ok(true));
+    assert!(signed.helper.is_some(), "the hung helper never answered");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // No socket at all, with the record still saying in use.
+    let nowhere = control::Client::new(computer.paths.state.join("nowhere.sock"));
+    let signed = forget::sign_out(&app, &nowhere, &store::hex(&missing.public));
+    assert_eq!(signed.removed, Ok(true));
+    assert!(signed.helper.as_deref().is_some_and(|why| why.contains("isn't running")), "{signed:?}");
+    assert!(helper::in_use(&computer.paths), "the record still says in use");
+
+    let listed: Vec<String> = app.list().unwrap().into_iter().map(|phone| phone.key).collect();
+    assert_eq!(listed, [store::hex(&kept.public)]);
+    eventually("the helper cuts both links by itself", || client.status().unwrap().connected == vec![store::hex(&kept.public)]);
+    assert!(gone_link.call(loomfox_bridge::proto::Request::Companies {}).is_err());
+    assert!(missing_link.call(loomfox_bridge::proto::Request::Companies {}).is_err());
+    assert_eq!(Link::connect(&code.routes(), &code.mac_key, &gone, "Lost phone").err(), Some(loomfox_link::Failure::Refused), "and refused when it comes back");
+    helper::remove_record(&computer.paths).unwrap();
+}
+
+/// A store change that fails leaves the phone listed, and says it wasn't removed, even when
+/// the helper is gone too. A key that isn't paired claims nothing.
+#[cfg(unix)]
+#[test]
+fn a_sign_out_the_store_refuses_says_the_phone_stays() {
+    use std::os::unix::fs::PermissionsExt;
+    let computer = computer();
+    let key = Keys::generate().unwrap();
+    computer.store.add(&key.public, "Test phone").unwrap();
+    let bridge = computer.paths.state.join("bridge");
+    let nowhere = control::Client::new(computer.paths.state.join("nowhere.sock"));
+    // A folder you can read but not write: the line can't be taken out.
+    std::fs::set_permissions(&bridge, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let signed = forget::sign_out(&computer.store, &nowhere, &store::hex(&key.public));
+    std::fs::set_permissions(&bridge, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(signed.removed.is_err(), "{signed:?}");
+    assert_eq!(computer.store.list().unwrap().len(), 1, "still paired");
+    assert_eq!(forget::sign_out(&computer.store, &nowhere, &store::hex(&key.public)).removed, Ok(true));
+    assert_eq!(forget::sign_out(&computer.store, &nowhere, &store::hex(&key.public)).removed, Ok(false));
+}
+
+/// Remove all phones with a helper that hangs: the store is reset first, the helper's service is
+/// stopped so no listener keeps the old key, and the next key is new.
+#[test]
+fn a_hung_helper_is_stopped_by_remove_all_phones() {
+    let computer = computer();
+    let launchd = Launchd { options: Mutex::new(Some(options(&computer, Arc::default(), Awake::default()))), running: Mutex::new(None), ran: AtomicUsize::new(0), fail: false };
+    let unit = mac_unit(&computer);
+    helper::install(&unit, &launchd, &computer.paths, Duration::from_secs(5)).unwrap();
+    let client = computer.paths.client();
+    let (_keys, mut link, before) = pair_through(&client, "Test phone");
+    let app = store::Store::new(computer.paths.state.join("bridge"));
+
+    let hung = Hung::new();
+    let reset = forget::reset(&app, &hung.client(), || helper::set_on(&unit, &launchd, &computer.paths, false, Duration::from_secs(1)).map(drop));
+    assert!(matches!(reset.helper, HelperReset::Stopped(_)), "{reset:?}");
+    assert_eq!(reset.store, Ok(()));
+    assert!(app.list().unwrap().is_empty());
+    assert!(!helper::in_use(&computer.paths), "the record says off: the app listens itself");
+    eventually("the helper stopped", || client.status().is_err());
+    assert!(link.call(loomfox_bridge::proto::Request::Companies {}).is_err(), "its listener went with it");
+    assert_ne!(app.mac_key().unwrap().public, before.mac_key, "a new key");
+    helper::uninstall(&unit, &launchd, &computer.paths).unwrap();
+}
+
+/// No helper socket, and its service won't stop either: the store is reset all the same, and
+/// the answer says the helper may still hold the old key.
+#[test]
+fn remove_all_phones_says_when_the_helper_cant_be_stopped() {
+    let computer = computer();
+    let keys = Keys::generate().unwrap();
+    computer.store.add(&keys.public, "Test phone").unwrap();
+    let old = computer.store.mac_key().unwrap().public;
+    let nowhere = control::Client::new(computer.paths.state.join("nowhere.sock"));
+    let stopped = AtomicBool::new(false);
+    let reset = forget::reset(&computer.store, &nowhere, || {
+        stopped.store(true, Ordering::SeqCst);
+        Err("launchctl disable: Operation not permitted".into())
+    });
+    assert!(stopped.load(Ordering::SeqCst), "it tried to stop the service");
+    assert!(matches!(&reset.helper, HelperReset::Stuck { stopped, .. } if stopped.contains("not permitted")), "{reset:?}");
+    assert_eq!(reset.store, Ok(()));
+    assert!(computer.store.list().unwrap().is_empty());
+    assert_ne!(computer.store.mac_key().unwrap().public, old);
+    // A helper that answers is never stopped.
+    let _running = run_helper(&computer);
+    helper::wait_ready(&computer.paths, Duration::from_secs(5)).unwrap();
+    let reset = forget::reset(&computer.store, &computer.paths.client(), || panic!("stopped a helper that answered"));
+    assert_eq!(reset, forget::Reset { store: Ok(()), helper: HelperReset::Done });
 }
 
 #[test]

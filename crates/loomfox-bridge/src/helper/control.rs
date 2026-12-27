@@ -88,11 +88,19 @@ struct Answer {
 #[derive(Clone, Debug)]
 pub struct Client {
     socket: PathBuf,
+    /// How long it waits for an answer ([`ANSWER`] unless set).
+    wait: Duration,
 }
 
 impl Client {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
-        Self { socket: socket.into() }
+        Self { socket: socket.into(), wait: ANSWER }
+    }
+
+    /// The same client, waiting at most `wait` for each answer.
+    pub fn waiting(mut self, wait: Duration) -> Self {
+        self.wait = wait;
+        self
     }
 
     pub fn socket(&self) -> &Path {
@@ -130,8 +138,8 @@ impl Client {
 
     fn ask(&self, ask: &Ask) -> Result<(serde_json::Value, Stream), String> {
         let mut stream = local_socket::connect(&self.socket).map_err(|error| format!("The phone helper isn't running ({error})."))?;
-        stream.set_read_timeout(Some(ANSWER)).map_err(|error| error.to_string())?;
-        stream.set_write_timeout(Some(ANSWER)).map_err(|error| error.to_string())?;
+        stream.set_read_timeout(Some(self.wait)).map_err(|error| error.to_string())?;
+        stream.set_write_timeout(Some(self.wait)).map_err(|error| error.to_string())?;
         let mut line = serde_json::to_vec(ask).map_err(|error| error.to_string())?;
         line.push(b'\n');
         stream.write_all(&line).map_err(|error| format!("The phone helper went away ({error})."))?;

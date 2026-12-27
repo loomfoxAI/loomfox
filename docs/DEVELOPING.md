@@ -1922,6 +1922,10 @@ notice (`dx self-update` would break the match).
 
 ## Stubbed and known gaps
 
+- **Phone helper on Windows**: the check on where the app is installed refuses only temporary
+  folders (`%TEMP%`, `%TMP%`, `%SystemRoot%\Temp`, the system's temp folder). It doesn't read each
+  folder's access list yet, so a program in a folder others may write to can still be set up as
+  the helper's task.
 - **Who wrote what**: records Loomfox vouches for (your posts, its notes, folder grants) live in
   its state folder, which bots don't work in; bots run as the same user, so one that sets out to
   write that folder directly is not stopped. The folder-trust ledger (`folder-trust.json`, what
@@ -2632,8 +2636,25 @@ notice (`dx self-update` would break the match).
   launch a helper of another build is restarted, and one installed from another copy of the app
   is installed again; a restart that fails leaves it off and a reinstall that fails leaves it
   removed, and either way the app listens again and says why. Turning it on waits for it to
-  answer and turns it off again if it doesn't. A helper on but not answering shows Repair. On macOS the app refuses to
-  install from a disk image or a translocated copy. All of this is checked with stand-in commands
+  answer and turns it off again if it doesn't. A helper on but not answering shows Repair.
+  Sign out and Remove all phones fail closed while the helper is in use
+  (`loomfox_bridge::helper::forget`): the app changes the shared `authorized_phones` (and for
+  Remove all phones `mac_key`) itself first, then asks the helper to cut the phone's links. A
+  helper that hangs or is gone can't keep a phone: its listener reads the list at every
+  handshake and every request, and every 3 seconds it cuts the links of phones no longer listed.
+  A helper that doesn't answer Remove all phones is turned off (record first, then the service),
+  and the files are reset once more after it stops; Settings says so, and says plainly when the
+  service couldn't be stopped either. Install, Repair, turning it on and the reinstall after an
+  update refuse a program in a place others can change (`stable_location`, `check_location`):
+  the real path must not be in a temporary folder (`/tmp`, `/var/tmp`, `/private/tmp`,
+  `/private/var/tmp`, `/dev/shm`, the system's temp folder, `%TEMP%`), not on a disk image or
+  translocated on macOS, and on Unix every folder up to the program, and the program, must be
+  yours or root's with no group or other write. A root-owned sticky folder (`/Users/Shared`) is
+  allowed; on macOS a folder the `admin` group (gid 80) may write to is allowed too, since
+  `/Applications` is root:admin 0775 and admins can become root anyway. A refused change touches
+  nothing: the app keeps its listener and a running helper keeps running. Tests and debug builds
+  run from scratch folders under /private/tmp, so `LOOMFOX_HELPER_ANY_PLACE=1` skips the check
+  there; a release build never reads it. All of this is checked with stand-in commands
   and a stand-in helper (`LOOMFOX_SCREENSHOT_HELPER`), not yet with a real launchd job from the app.
   The list covers what is read from the folder
   (approvals, messages to you, bots at their budget's stop and clashing memory, the last two to

@@ -352,6 +352,25 @@ a build being worked on never replaces the installed app's.
   folder only you can open, and each peer's user checked. It asks how the helper stands, shows
   and cancels a code, signs a phone out and removes all phones. After Remove all phones the
   helper drops its listener, so the next code carries the new key.
+- **Removing fails closed.** Sign out and Remove all phones change `authorized_phones` (and
+  `mac_key`) from the app first, under `phones.lock` like any change, and only then ask the
+  helper to cut the phone's links. So a helper that hangs or is gone never keeps a phone you
+  removed: its listener reads the list at every handshake and every request, and every few
+  seconds it cuts the links of phones that are no longer listed. A helper that doesn't answer
+  Remove all phones is turned off, record first and then its service, so no listener keeps the
+  old key; the files are reset once more after it stops, in case a pairing it had under way
+  wrote a phone back. If the service can't be stopped either, Settings says so.
+- **Installed only from a place that stays yours.** The service starts the app's program at
+  every sign-in, so Install, Repair, turning it on and the reinstall after an update refuse a
+  program others could swap. Its real path must not be in a temporary folder (`/tmp`,
+  `/var/tmp`, `/private/tmp`, `/private/var/tmp`, `/dev/shm`, the system's temp folder,
+  `%TEMP%`), on a disk image or translocated (macOS). On macOS and Linux every folder up to it,
+  and the program itself, must belong to you or root, with no write for the group or others. A
+  root-owned folder with the sticky bit (`/Users/Shared`) is allowed, and on macOS so is one the
+  `admin` group may write to (`/Applications` is root:admin 0775, and admins can become root).
+  Windows checks only the temporary folders, not access lists (see DEVELOPING.md's known gaps).
+  A refused change leaves everything as it was. Debug builds and tests skip the check when
+  `LOOMFOX_HELPER_ANY_PLACE=1`; a release never reads it.
 - **Its record** is `phone-helper.json` in the state folder: a plain file of yours alone (0600).
   One others could have written reads as none, so the app listens itself.
 - **One at a time.** `phone-helper.lock` keeps a second helper for the same state folder from

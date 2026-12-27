@@ -10,12 +10,13 @@ use std::time::Instant;
 
 use gpui::{AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled, canvas, div, point, prelude::FluentBuilder, px, size};
 use loomfox_bridge::helper::control;
+use loomfox_bridge::helper::forget::{self, HelperReset};
 use loomfox_bridge::listen::{self, Listener};
 use loomfox_bridge::store::{self, Phone, State, Store};
 
 use crate::shell::Shell;
 use crate::shell::pages::onboarding::probed;
-use crate::shell::pages::phone_helper::{HelperUi, helper_client};
+use crate::shell::pages::phone_helper::{HelperUi, helper_client, stop_helper_now};
 use crate::shell::templates::companies::CARD_GAP;
 use crate::tokens::brand;
 use crate::tokens::icons::{CLOCK, SCAN_QR_CODE, SHIELD, SMARTPHONE, icon};
@@ -294,10 +295,12 @@ impl Shell {
     }
 
     /// Signs a phone out off the UI thread (it waits for an action the phone is taking, and
-    /// for the lock file), then rereads the list and stops the link if none is left.
+    /// for the lock file), then rereads the list and stops the link if none is left. While the
+    /// helper is in use the phone leaves the shared list first, then the helper is asked to cut
+    /// its links ([`forget::sign_out`]): a helper that hangs or is gone can't keep it.
     fn sign_out_phone(&mut self, key: String, cx: &mut Context<Self>) {
         let Some(store) = phone_store() else { return };
-        if self.phones.busy {
+        if self.phones.busy || self.phones.helper.busy.is_some() {
             return;
         }
         self.phones.error = None;
@@ -307,18 +310,28 @@ impl Shell {
             let (signed_out, listed) = cx
                 .background_executor()
                 .spawn(async move {
+                    // Err((still paired, why)).
                     let signed_out = match (&listener, helper_client()) {
-                        (_, Some(client)) => client.sign_out(&key),
-                        (Some(listener), None) => listener.sign_out(&key),
-                        (None, None) => store.remove(&key),
+                        (_, Some(client)) => {
+                            let signed = forget::sign_out(&store, &client, &key);
+                            match (signed.removed, signed.warning) {
+                                (Err(error), _) => Err((true, error)),
+                                (Ok(_), Some(warning)) => Err((false, warning)),
+                                (Ok(_), None) => Ok(()),
+                            }
+                        },
+                        (Some(listener), None) => listener.sign_out(&key).map(drop).map_err(|error| (false, error)),
+                        (None, None) => store.remove(&key).map(drop).map_err(|error| (false, error)),
                     };
                     (signed_out, store.list())
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.phones.busy = false;
-                if let Err(error) = signed_out {
-                    this.phones.error = Some(error);
+                match signed_out {
+                    Err((true, error)) => this.phones.error = Some(t!("phones.not_removed", error = error).into_owned()),
+                    Err((false, error)) => this.phones.error = Some(error),
+                    Ok(()) => {},
                 }
                 this.phones.listed = Some(listed);
                 this.phones.listed_at.set(Some(Instant::now()));
@@ -330,34 +343,50 @@ impl Shell {
     }
 
     /// Remove all phones: signs every phone out and deletes the key and the list, off the UI
-    /// thread; the next pairing makes a new secret, so a new Mac key.
+    /// thread; the next pairing makes a new secret, so a new Mac key. While the helper is in use
+    /// the shared files go first, then the helper drops its listener and key; one that doesn't
+    /// answer is turned off ([`forget::reset`]), and the page says so.
     fn reset_phones(&mut self, cx: &mut Context<Self>) {
         let Some(store) = phone_store() else { return };
-        if self.phones.busy {
+        if self.phones.busy || self.phones.helper.busy.is_some() {
             return;
         }
         self.phones.error = None;
         self.phones.code = None;
         self.phones.busy = true;
         let listener = self.phones.listener.take();
+        let root = self.root.clone();
         cx.spawn(async move |this, cx| {
-            let (reset, listed) = cx
+            let (reset, helper, listed) = cx
                 .background_executor()
                 .spawn(async move {
-                    let reset = match (&listener, helper_client()) {
-                        (_, Some(client)) => client.reset(),
-                        (Some(listener), None) => listener.reset(),
-                        (None, None) => store.reset(),
+                    let (reset, helper) = match (&listener, helper_client()) {
+                        (_, Some(client)) => {
+                            let done = forget::reset(&store, &client, || stop_helper_now(root));
+                            (done.store, Some(done.helper))
+                        },
+                        (Some(listener), None) => (listener.reset(), None),
+                        (None, None) => (store.reset(), None),
                     };
                     drop(listener);
-                    (reset, store.list())
+                    (reset, helper, store.list())
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.phones.busy = false;
-                if let Err(error) = reset {
-                    this.phones.error = Some(error);
-                }
+                let helper = match helper {
+                    Some(HelperReset::Stopped(_)) => {
+                        this.helper_turned_off(cx);
+                        Some(t!("phones.reset_helper_off").into_owned())
+                    },
+                    Some(HelperReset::Stuck { .. }) => Some(t!("phones.reset_helper_stuck").into_owned()),
+                    Some(HelperReset::Done) | None => None,
+                };
+                this.phones.error = match (reset, helper) {
+                    (Err(error), Some(helper)) => Some(format!("{error} {helper}")),
+                    (Err(error), None) => Some(error),
+                    (Ok(()), helper) => helper,
+                };
                 this.phones.listed = Some(listed);
                 this.phones.listed_at.set(Some(Instant::now()));
                 cx.notify();
