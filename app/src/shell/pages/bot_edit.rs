@@ -386,8 +386,9 @@ impl Shell {
             .gap_2()
             .child(probed(
                 "bot-leave-cancel",
-                Button::new("bot-leave-cancel", t!("common.cancel").to_string()).variant(ButtonVariant::Ghost).on_click(cx.listener(|this, _, _, cx| {
+                Button::new("bot-leave-cancel", t!("common.cancel").to_string()).variant(ButtonVariant::Ghost).on_click(cx.listener(|this, _, window, cx| {
                     this.co.bot.leave = None;
+                    this.refocus_bot_sheet(window, cx);
                     cx.notify();
                 })),
             ))
@@ -411,9 +412,10 @@ impl Shell {
         Dialog::new("bot-leave", open)
             .width(px(420.0))
             .title(t!("bot.leave_title", name = name).to_string())
-            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+            .on_open_change(cx.listener(|this, open: &bool, window, cx| {
                 if !*open {
                     this.co.bot.leave = None;
+                    this.refocus_bot_sheet(window, cx);
                     cx.notify();
                 }
             }))
@@ -968,7 +970,7 @@ impl Shell {
         let id = fox.id.clone();
         let remove_id = fox.id.clone();
         boxed(
-            div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("bot.pause_or_remove").to_string()),
+            div().text_sm().font_weight(FontWeight::SEMIBOLD).child(if self.in_bot_sheet() { t!("bot_card.pause_title") } else { t!("bot.pause_or_remove") }.to_string()),
             None,
             div()
                 .p_4()

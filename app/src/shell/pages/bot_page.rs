@@ -785,7 +785,9 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap_5()
-                .max_w(px(1240.0))
+                // In Code's sheet it takes the sheet's width; × sits over its top right.
+                .when(!sheet, |this| this.max_w(px(1240.0)))
+                .when(sheet, |this| this.pr(px(40.0)))
                 .child(self.bot_header(company, fox, &connectors, now, theme, cx))
                 .child(probed("worker-tabs", tabs))
                 .when_some(self.co.error.clone(), |this, error| this.child(error_line(error, theme)))
@@ -970,7 +972,6 @@ impl Shell {
                     .size(ButtonSize::Sm)
                     .on_click(cx.listener(move |this, _, _, cx| this.open_fire(&fire_id, None, cx))),
             )))
-            .when(sheet, |this| this.child(self.bot_sheet_close(theme, cx)))
             .when(!sheet, |this| this.child(probed(
                 "worker-message",
                 Button::new("worker-message", t!("bots.message").to_string()).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(

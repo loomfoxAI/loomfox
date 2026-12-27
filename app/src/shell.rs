@@ -930,6 +930,10 @@ impl Shell {
     }
 
     fn select_worktree(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        // Another row's header has its own pill: the card of this one goes.
+        if self.bot_card.card.as_ref().is_some_and(|(row, _)| Some(row) != path.as_ref()) {
+            self.bot_card.card = None;
+        }
         self.selected = path;
         if self.right_tab == organisms::right_panel::MCP_TAB {
             self.mcp_opened(cx);
@@ -2109,7 +2113,7 @@ impl Shell {
              add={} project_menu={:?} remove={} collapsed={} view={:?} panes={:?} focused={} tab_menu={:?} \
              pane_menu={:?} setup={} step={} kind={} skip_confirm={} rc_confirm={} replace_confirm={} setup_page={} \
              setup_done={:?} projects={} tab_sets={} settings_project={:?} ps_trusted={:?} ps_setup={:?} task_note={:?} fronts={:?} bar={:?} fire={:?} org_undo={:?} org_drag={:?} np_source={:?} np_trust={} \
-             globe={:?} globe_menu={} gs={:?} company_search={} company_find={} new_globe={:?} setup_detail={:?} user={:?} you_row={:?} group_edit={:?} welcome_company={:?} zero_counts={} nt={:?} tp={} tp_tab={:?} tp_panel={} nc={:?} wf={} mode={} unread={} needs={:?} {} co_page={:?} bots={:?}/{:?}/{:?} profile={} bot_tab={:?} bot_dirty={} bot_leave={:?} ch_thread={:?} portrait_open={} clipboard={:?} bot_card={:?} bot_sheet={:?}",
+             globe={:?} globe_menu={} gs={:?} company_search={} company_find={} new_globe={:?} setup_detail={:?} user={:?} you_row={:?} group_edit={:?} welcome_company={:?} zero_counts={} nt={:?} tp={} tp_tab={:?} tp_panel={} nc={:?} wf={} mode={} unread={} needs={:?} {} co_page={:?} bots={:?}/{:?}/{:?} profile={} bot_tab={:?} bot_dirty={} bot_leave={:?} ch_thread={:?} portrait_open={} clipboard={:?} bot_card={:?} bot_sheet={:?} bot_draft={:?}",
             self.menu.open,
             self.menu.submenu,
             self.agent_settings.open,
@@ -2248,6 +2252,7 @@ impl Shell {
             cx.read_from_clipboard().and_then(|item| item.text()),
             self.bot_card.card.as_ref().map(|(_, fox)| fox),
             self.bot_card.sheet.as_ref().map(|sheet| &sheet.fox),
+            self.co.bot.fox,
         )
     }
 

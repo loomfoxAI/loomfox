@@ -110,6 +110,7 @@ main.memories_other: "%{count} memories"
 main.bot_profile: "Bot profile"
 bot_card.no_skills: "No skills yet"
 bot_card.full_profile: "See full profile"
+bot_card.pause_title: "Pause"
 bot_card.more: "%{count} more"
 
 search.placeholder: "Search open tabs, files, agents…"

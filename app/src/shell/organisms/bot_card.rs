@@ -12,7 +12,7 @@ use crate::shell::Shell;
 use crate::shell::molecules::foxes::{fox_avatar, fox_badge};
 use crate::shell::pages::bot_edit::Leave;
 use crate::shell::pages::bot_page::BotTab;
-use crate::shell::pages::onboarding::probed;
+use crate::shell::pages::onboarding::{chalk_button, probed};
 use crate::tokens::brand;
 use crate::tokens::icons::{CHEVRON_RIGHT, icon};
 use crate::tokens::theme::Theme;
@@ -56,20 +56,33 @@ impl BotCardUi {
     }
 }
 
-/// What a soul.md says the bot is for: its first paragraph that says something, with headings
-/// and `<!-- hints -->` left out (a new bot's soul.md is only those).
-pub(in crate::shell) fn purpose(soul: &str) -> Option<String> {
-    let mut text = String::new();
-    let mut rest = soul;
+/// Text with its `<!-- hints -->` taken out.
+fn without_hints(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
     while let Some(start) = rest.find("<!--") {
-        text.push_str(&rest[..start]);
+        out.push_str(&rest[..start]);
         rest = match rest[start..].find("-->") {
             Some(end) => &rest[start + end + 3..],
             None => "",
         };
     }
-    text.push_str(rest);
-    crate::shell::organisms::chat_cards::soul_gist(&text).map(|gist| gist.split_whitespace().collect::<Vec<_>>().join(" "))
+    out.push_str(rest);
+    out
+}
+
+/// What the bot is for, in its own files: the intro of its SOUL.md (what comes before its first
+/// `##` section), else the first paragraph of its instructions (AGENTS.md). Headings and
+/// `<!-- hints -->` don't count, so a new bot's starter files say nothing. None: the card shows
+/// the role only.
+pub(in crate::shell) fn purpose(soul: &str, instructions: &str) -> Option<String> {
+    let soul = without_hints(soul);
+    let intro = soul.split("\n## ").next().unwrap_or_default();
+    let tidy = |text: String| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    crate::shell::organisms::chat_cards::soul_gist(intro)
+        .or_else(|| crate::shell::organisms::chat_cards::soul_gist(&without_hints(instructions)))
+        .map(tidy)
+        .filter(|text| !text.is_empty())
 }
 
 /// The bot's skills for the card: its own first, then the company's and the globe's, each by
@@ -120,7 +133,7 @@ impl Shell {
                 .id("wt-bot-profile-focus")
                 .track_focus(&trigger)
                 .rounded_full()
-                .focus(|style| style.shadow(crate::ui::popover::fade_shadow(vec![crate::ui::popover::box_shadow(brand::fox_orange(), 0.0, 0.0, 2.0)], 1.0)))
+                .focus(|style| style.shadow(vec![crate::ui::popover::box_shadow(brand::fox_orange(), 0.0, 0.0, 2.0)]))
                 .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
                     // Only the pill itself: Enter on See full profile is its own.
                     if !key_trigger.is_focused(window) || event.keystroke.modifiers.modified() {
@@ -168,7 +181,9 @@ impl Shell {
                 .children(skills.into_iter().take(CARD_SKILLS).map(chip))
                 .when(more > 0, |this| this.child(div().px_1().py_0p5().text_xs().text_color(theme.muted_foreground).child(t!("bot_card.more", count = more).to_string())))
         };
-        let carries = format!("{} · {}", crate::i18n::count(fox.skills.len(), "main.skills"), crate::i18n::count(fox.memories.len(), "main.memories"));
+        let memories = crate::i18n::count(fox.memories.len(), "main.memories");
+        // "No skills yet" says it already: no "0 skills" beside it.
+        let carries = if fox.skills.is_empty() { memories } else { format!("{} · {memories}", crate::i18n::count(fox.skills.len(), "main.skills")) };
         let id = fox.id.clone();
         div()
             .id("wt-bot-card")
@@ -193,7 +208,7 @@ impl Shell {
                             .children(role.map(|role| div().truncate().text_color(theme.muted_foreground).child(role))),
                     ),
             )
-            .children(self.bot_card.gist.clone().map(|gist| probed("wt-bot-card-purpose", div().w_full().min_w_0().whitespace_normal().line_height(px(20.0)).child(gist))))
+            .children(self.bot_card.gist.clone().map(|gist| probed("wt-bot-card-purpose", div().w_full().min_w_0().whitespace_normal().line_height(px(20.0)).line_clamp(6).child(gist))))
             .child(probed("wt-bot-card-skills", div().pt(px(14.0)).border_t_1().border_color(theme.border).w_full().child(skills_part)))
             .child(
                 div()
@@ -201,21 +216,33 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .child(div().flex_1().min_w_0().truncate().text_xs().text_color(theme.muted_foreground).font_features(crate::tokens::fonts::numeric()).child(carries))
-                    .child(probed(
-                        "wt-bot-card-full",
-                        Button::new("wt-bot-card-full", t!("bot_card.full_profile").to_string())
-                            .size(ButtonSize::Sm)
-                            .rounded_full()
-                            .focus_handle(self.bot_card.go.clone())
-                            .on_click(cx.listener(move |this, _, window, cx| this.open_bot_sheet(&id, window, cx))),
-                    )),
+                    .child(probed("wt-bot-card-full", {
+                        let key_id = id.clone();
+                        let go = self.bot_card.go.clone();
+                        // The board's white pill, as the bot page's Assign task; Enter or Space opens it too.
+                        chalk_button("wt-bot-card-full", t!("bot_card.full_profile").to_string(), cx.listener(move |this, _, window, cx| this.open_bot_sheet(&id, window, cx)))
+                            .h(px(30.0))
+                            .gap_1()
+                            .track_focus(&go)
+                            .focus(|style| style.shadow(vec![crate::ui::popover::box_shadow(brand::fox_orange(), 0.0, 0.0, 2.0)]))
+                            .child(icon(CHEVRON_RIGHT).size(px(14.0)))
+                            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") && !event.keystroke.modifiers.modified() {
+                                    this.open_bot_sheet(&key_id, window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                    })),
             )
             .into_any_element()
     }
 
     pub(in crate::shell) fn open_bot_card(&mut self, row: PathBuf, fox: String, window: &mut Window, cx: &mut Context<Self>) {
-        let soul = self.current_company().and_then(|company| company.profile(&fox)).map(|p| p.path.join("SOUL.md"));
-        self.bot_card.gist = soul.and_then(|path| loomfox_core::read_regular(&path)).and_then(|text| purpose(&text));
+        let dir = self.current_company().and_then(|company| company.profile(&fox)).map(|p| p.path.clone());
+        self.bot_card.gist = dir.and_then(|dir| {
+            let read = |name: &str| loomfox_core::read_regular(&dir.join(name)).unwrap_or_default();
+            purpose(&read("SOUL.md"), &read("AGENTS.md"))
+        });
         self.bot_card.card = Some((row, fox));
         // Keys go to the card at once, not to the terminal behind it.
         window.focus(&self.bot_card.go, cx);
@@ -271,7 +298,10 @@ impl Shell {
 
     /// Whether the bot page is drawn in Code's sheet now (it leaves out what opens Companies).
     pub(in crate::shell) fn in_bot_sheet(&self) -> bool {
-        self.mode == crate::shell::CODE_MODE && self.bot_card.sheet.as_ref().is_some_and(|sheet| sheet.fox == self.co.bot.fox)
+        let here = self.current_company().map(|company| &company.path);
+        self.mode == crate::shell::CODE_MODE
+            && !self.agent_settings.open
+            && self.bot_card.sheet.as_ref().is_some_and(|sheet| sheet.fox == self.co.bot.fox && Some(&sheet.company) == here)
     }
 
     /// The sheet with the full profile, over Code mode; None when it isn't open here.
@@ -295,7 +325,10 @@ impl Shell {
             .bg(theme.background)
             .shadow_lg()
             .overflow_hidden()
-            .child(page);
+            .relative()
+            .child(page)
+            // Pinned to the panel, so scrolling never takes it away.
+            .child(div().absolute().top(px(16.0)).right(px(16.0)).child(self.bot_sheet_close(theme, cx)));
         Some(
             div()
                 .child(
@@ -321,7 +354,14 @@ impl Shell {
         )
     }
 
-    /// The sheet's × at the bot page header's end.
+    /// After the unsaved-changes question is cancelled, keys go back to the sheet (Escape).
+    pub(in crate::shell) fn refocus_bot_sheet(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_bot_sheet() {
+            window.focus(&self.bot_card.close, cx);
+        }
+    }
+
+    /// The sheet's ×, pinned to its top right.
     pub(in crate::shell) fn bot_sheet_close(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         probed(
             "bot-sheet-close",
@@ -369,15 +409,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_new_bots_soul_has_no_purpose() {
-        assert_eq!(purpose(&loomfox_core::fox::soul_starter("Iris")), None);
+    fn a_new_bot_has_no_purpose() {
+        assert_eq!(purpose(&loomfox_core::fox::soul_starter("Iris"), ""), None);
+        assert_eq!(purpose(&loomfox_core::fox::soul_starter("Iris"), "\n"), None);
     }
 
     #[test]
-    fn purpose_is_the_first_paragraph_without_hints() {
+    fn purpose_is_the_souls_intro_without_hints() {
         let soul = "# Fern\n\n<!-- a hint\nover two lines -->\n\nFrontend bot. I build\nthe booking pages.\n\n## Voice\nShort.";
-        assert_eq!(purpose(soul).as_deref(), Some("Frontend bot. I build the booking pages."));
-        assert_eq!(purpose("# Fern\n\nKeeps <!-- not this --> forms usable.").as_deref(), Some("Keeps forms usable."));
+        assert_eq!(purpose(soul, "Other.").as_deref(), Some("Frontend bot. I build the booking pages."));
+        assert_eq!(purpose("# Fern\n\nKeeps <!-- not this --> forms usable.", "").as_deref(), Some("Keeps forms usable."));
+    }
+
+    #[test]
+    fn a_soul_with_only_sections_falls_back_to_the_instructions() {
+        let soul = "# Iris\n\n## Personality\nCalm and curious.\n";
+        assert_eq!(purpose(soul, "# Rules\n\nOwns the dating app's design system.\n\n- Check contrast.").as_deref(), Some("Owns the dating app's design system."));
+        assert_eq!(purpose(soul, ""), None);
     }
 
     #[test]

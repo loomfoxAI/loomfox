@@ -69,6 +69,7 @@ impl Shell {
         if self.bot_blocks(crate::shell::pages::bot_edit::Leave::Globe(account.to_string()), cx) {
             return false;
         }
+        self.reset_bot_card(cx);
         // A globe made just now isn't in the list read before it: read the list again.
         if !self.globes.iter().any(|globe| globe.account == account) {
             self.reload_globes();
