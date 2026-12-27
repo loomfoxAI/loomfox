@@ -129,9 +129,7 @@ alike, so a route a phone learned can never make another computer pass as yours.
   turn; an address already dialled in this pass is skipped (MagicDNS usually resolves to the
   tailnet address just tried). A LAN address gets 2 seconds to take the connection, others 4,
   and the handshake 5 seconds to answer. Those 5 seconds are one deadline for the WebSocket
-  upgrade and the Noise reply together: each read and write waits only for the time left, so a
-  listener that trickles its answer a byte at a time, or sends Pings in its place, can't hold
-  the phone longer. Before the handshake is done the phone also takes at most 32 KiB and 4
+  upgrade and the Noise reply together: each read and write waits only for the time left. Before the handshake is done the phone also takes at most 32 KiB and 4
   Pings or Pongs. Any of these ends the try as Lost, and the phone moves on to the next route.
   Once the handshake is done, the deadline is lifted. Each request then has 15 seconds for its
   answer to start, and 15 more after each piece of it that comes from the computer (that
@@ -353,9 +351,7 @@ a build being worked on never replaces the installed app's.
   Install counts as done only when the helper answers on its socket as the app's own build; when
   it doesn't, the service and the record are removed and the app listens itself, as before.
 - **Every start registers it again.** Install, Repair, turning it on, and the restart or
-  reinstall after an update never start what the service manager already holds (a loaded
-  launchd job that differs from its plist, a task edited in place, a systemd drop-in or a
-  pending `daemon-reload`): each registers the definition again from the app's checked program
+  reinstall after an update never start what the service manager already holds: each registers the definition again from the app's checked program
   first, with the commands in the table. In this order: a record that says on says off first;
   the definition is registered, stopped; only then does the record say on, naming the program;
   then the service starts it and the app waits for its answer. So a start cut short reads as not
@@ -363,11 +359,7 @@ a build being worked on never replaces the installed app's.
   that finds it off exits cleanly, and a clean exit isn't started again). A failed install
   removes the service and the record; a failed start or restart turns it off, record first.
   Until the next start, the service manager may still start what it holds by itself (at
-  sign-in, or after the helper stops). A known limit on Linux: only the unit's own drop-ins and
-  overrides in your config folder are deleted. Shared drop-ins (`~/.config/systemd/user/service.d`,
-  `si-.service.d` and the like) could still change `ExecStart`, but they stay because they change
-  other units; so do this unit's drop-ins in `~/.local/share/systemd/user`,
-  `$XDG_RUNTIME_DIR/systemd/user` and `user.control`, and in system folders.
+  sign-in, or after the helper stops).
 - **The app talks to it** over `phone-helper.sock` in the state folder, as host.sock is kept: a
   folder only you can open, and each peer's user checked. It asks how the helper stands, shows
   and cancels a code, signs a phone out and removes all phones. After Remove all phones the
@@ -407,7 +399,7 @@ a build being worked on never replaces the installed app's.
   path must be inside `%ProgramFiles%`, `%ProgramFiles(x86)%` or `%LOCALAPPDATA%\Programs`
   (each by its real path, compared step by step, ignoring case, after any `\\?\`); anything else
   is refused, Desktop and Downloads included, as is a path with `.` or `..`, a network path, or a
-  folder whose variable isn't set. Access lists aren't read there. The Windows download is a zip,
+  folder whose variable isn't set. The Windows download is a zip,
   so the helper needs it unzipped into one of those first. A refused change leaves everything as
   it was. A record naming another program than this app's, as written (the app moved), is
   installed again at launch rather than restarted. Debug builds and tests skip the place check when
@@ -582,10 +574,6 @@ Smaller limits, also left as they are:
 - **macOS extended access lists aren't checked.** A 0600 file can still be opened to someone
   else with `chmod +a`, which only you or an administrator can do. OpenSSH doesn't check them
   either.
-- **Remove all phones stops a pairing in progress only in the same Loomfox.** The count of
-  resets that a pairing checks before it writes is kept per process. If a second copy of the app
-  removes all phones while the first is in the middle of a pairing, that phone can still be
-  added. It shows in Paired phones, where you can sign it out.
 - **The parent folder isn't checked.** If another user can write to Loomfox's state folder, they
   can swap in an older `bridge/` of yours, with the phones it had then.
 - **A folder others could write to has a gap during Remove all phones.** The folder is made

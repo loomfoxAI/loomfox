@@ -328,7 +328,11 @@ fn any_place() -> bool {
 
 /// What the person is told when the app's place won't do.
 fn unstable_reason(os: Os) -> String {
-    if os == Os::Mac { t!("helper.move_first").into_owned() } else { t!("helper.unsafe_place").into_owned() }
+    match os {
+        Os::Mac => t!("helper.move_first").into_owned(),
+        Os::Windows => t!("helper.windows_place").into_owned(),
+        Os::Linux => t!("helper.unsafe_place").into_owned(),
+    }
 }
 
 /// The helper is installed only from a place the app stays and nobody else can change
@@ -1231,6 +1235,13 @@ mod tests {
     const WINDOWS: &[(&str, &str)] = &[("ProgramFiles", r"C:\Program Files"), ("ProgramFiles(x86)", r"C:\Program Files (x86)"), ("LOCALAPPDATA", r"C:\Users\ren\AppData\Local"), ("TEMP", r"C:\Users\ren\AppData\Local\Temp")];
 
     /// Plain strings, so the same paths are checked on every system.
+    #[test]
+    fn each_system_says_where_to_move_loomfox() {
+        assert!(unstable_reason(Os::Windows).contains("Program Files"));
+        assert!(unstable_reason(Os::Mac).contains("Applications"));
+        assert!(!unstable_reason(Os::Linux).contains("Program Files"));
+    }
+
     #[test]
     fn windows_installs_only_from_its_program_folders() {
         let check = |exe: &str, vars: &'static [(&'static str, &'static str)]| check_location(Os::Windows, Path::new(exe), &[], ME, &|_| None, &windows_env(vars));
