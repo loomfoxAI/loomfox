@@ -300,7 +300,7 @@ impl Shell {
     /// its links ([`forget::sign_out`]): a helper that hangs or is gone can't keep it.
     fn sign_out_phone(&mut self, key: String, cx: &mut Context<Self>) {
         let Some(store) = phone_store() else { return };
-        if self.phones.busy || self.phones.helper.busy.is_some() {
+        if self.phones.busy {
             return;
         }
         self.phones.error = None;
@@ -477,7 +477,10 @@ impl Shell {
                     if tampered {
                         return card.child(probed(
                             "phones-reset",
-                            Button::new("phones-reset", t!("phones.reset").to_string()).variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, _, cx| this.reset_phones(cx))),
+                            Button::new("phones-reset", t!("phones.reset").to_string())
+                                .variant(ButtonVariant::Outline)
+                                .disabled(self.phones.helper.busy.is_some())
+                                .on_click(cx.listener(|this, _, _, cx| this.reset_phones(cx))),
                         ));
                     }
                     card.child(probed(

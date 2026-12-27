@@ -169,7 +169,9 @@ pub(in crate::shell) fn update_for(status: &Status, record: Option<&Record>, exe
     if status.build != build { Update::Restart } else { Update::None }
 }
 
-/// One step of the program's path, as [`check_location`] needs it (Unix: `lstat`).
+/// One step of the program's path, as [`check_location`] needs it (Unix: `lstat`). Windows
+/// never makes one outside tests.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::shell) struct Stat {
     pub mode: u32,
@@ -233,7 +235,7 @@ pub(in crate::shell) fn check_location(os: Os, exe: &Path, temp: &[PathBuf], me:
         if at.mode & OTHER_WRITE != 0 && !(at.dir && at.mode & STICKY != 0 && at.uid == 0) {
             return others();
         }
-        if at.mode & GROUP_WRITE != 0 && at.mode & OTHER_WRITE == 0 && !(at.gid == 0 || (os == Os::Mac && at.gid == MAC_ADMIN_GID)) {
+        if at.mode & GROUP_WRITE != 0 && at.mode & OTHER_WRITE == 0 && !(os == Os::Mac && at.gid == MAC_ADMIN_GID) {
             return others();
         }
     }
@@ -419,6 +421,13 @@ fn install_now(root: Option<PathBuf>) -> Result<Status, String> {
     helper::install(&unit, &*runner()?, &paths, READY)
 }
 
+/// Whether turning the helper on must install it again: its service names another program than
+/// this app's (one installed from another copy, maybe from a place since refused), and only this
+/// app's program was checked.
+pub(in crate::shell) fn turn_on_installs(record: Option<&Record>, exe: &Path) -> bool {
+    record.is_none_or(|record| Path::new(&record.program) != exe)
+}
+
 fn set_on_now(root: Option<PathBuf>, on: bool) -> Result<(), String> {
     if cfg!(feature = "screenshot") {
         return fake::set_on(on);
@@ -426,6 +435,9 @@ fn set_on_now(root: Option<PathBuf>, on: bool) -> Result<(), String> {
     let paths = paths()?;
     // Turning it on starts the program the service names, so it must be one that stays.
     let unit = this_unit(root.as_deref(), &paths, on)?;
+    if on && turn_on_installs(helper::record(&paths).as_ref(), &unit.program) {
+        return helper::install(&unit, &*runner()?, &paths, READY).map(drop);
+    }
     helper::set_on(&unit, &*runner()?, &paths, on, READY).map(drop)
 }
 
@@ -1089,6 +1101,8 @@ mod tests {
         assert_eq!(check(Os::Linux, EXE, &with(linux_clean(), "/usr/lib", DIR | 0o757, ROOT, 0)), Err(Unstable::OthersCanChange("/usr/lib".into())));
         // The program itself.
         assert_eq!(check(Os::Linux, EXE, &with(linux_clean(), EXE, FILE | 0o777, ROOT, 0)), Err(Unstable::OthersCanChange(EXE.into())));
+        // Even root's own group may not write to it: only macOS's admin group is let through.
+        assert_eq!(check(Os::Linux, EXE, &with(linux_clean(), "/usr/lib/loomfox", DIR | 0o775, ROOT, 0)), Err(Unstable::OthersCanChange("/usr/lib/loomfox".into())));
         // Another user's folder.
         assert_eq!(check(Os::Linux, EXE, &with(linux_clean(), "/usr/lib/loomfox", DIR | 0o755, 1002, 1002)), Err(Unstable::OthersCanChange("/usr/lib/loomfox".into())));
         // A step that can't be looked at counts as unsafe.
@@ -1164,21 +1178,32 @@ mod tests {
         assert_eq!(check(Os::Mac, "/Users/ren/Applications/Loomfox.app/Contents/MacOS/loomfox-app", &home), Ok(()));
     }
 
-    /// Windows paths parse only on Windows.
-    #[cfg(windows)]
+    /// Forward slashes, so the paths split into the same steps on every system.
     #[test]
     fn windows_refuses_temporary_folders() {
-        let temp = [PathBuf::from(r"C:\Users\ren\AppData\Local\Temp")];
+        let temp = [PathBuf::from("C:/Users/ren/AppData/Local/Temp")];
         let none = |_: &Path| None;
-        assert_eq!(check_location(Os::Windows, Path::new(r"C:\Users\ren\AppData\Local\Temp\x\loomfox-app.exe"), &temp, ME, &none), Err(Unstable::Temporary));
+        assert_eq!(check_location(Os::Windows, Path::new("C:/Users/ren/AppData/Local/Temp/x/loomfox-app.exe"), &temp, ME, &none), Err(Unstable::Temporary));
         // Its access list isn't looked at yet (see DEVELOPING.md's known gaps).
-        assert_eq!(check_location(Os::Windows, Path::new(r"C:\Program Files\Loomfox\loomfox-app.exe"), &temp, ME, &none), Ok(()));
+        assert_eq!(check_location(Os::Windows, Path::new("C:/Program Files/Loomfox/loomfox-app.exe"), &temp, ME, &none), Ok(()));
+        // The fixed Unix folders mean nothing there.
+        assert_eq!(check_location(Os::Windows, Path::new("/tmp/loomfox-app.exe"), &[], ME, &none), Ok(()));
     }
 
     #[test]
     fn a_program_that_isnt_there_is_refused() {
         // Fails closed: its real path can't be found, so nothing is installed from it.
         assert!(stable_location(Os::THIS, Path::new("/nowhere/Loomfox.app/Contents/MacOS/loomfox-app")).is_err());
+    }
+
+    #[test]
+    fn turning_it_on_installs_again_when_the_service_names_another_program() {
+        let exe = Path::new(EXE);
+        assert!(!turn_on_installs(Some(&record(EXE)), exe));
+        // Installed from a copy in Downloads, now opened from Applications: the service would
+        // start the unchecked copy, so it is set up again for this one.
+        assert!(turn_on_installs(Some(&record("/Users/ren/Downloads/Loomfox.app/Contents/MacOS/loomfox-app")), exe));
+        assert!(turn_on_installs(None, exe));
     }
 
     #[test]

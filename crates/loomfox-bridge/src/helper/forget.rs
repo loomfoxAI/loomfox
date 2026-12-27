@@ -34,6 +34,8 @@ pub fn sign_out(store: &Store, client: &Client, key: &str) -> SignedOut {
         (Ok(removed), Err(_)) => (Ok(*removed), None),
         // remove() also fails after the line is gone (the folder's flush, the push token): only
         // a key still in the list counts as not removed.
+        // The helper removed it: its answer covers a failure here.
+        (Err(_), Ok(true)) => (Ok(true), None),
         (Err(error), _) => match still_listed() {
             Ok(false) => (Ok(true), Some(error.clone())),
             Ok(true) => (Err(error.clone()), None),

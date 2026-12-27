@@ -369,7 +369,9 @@ a build being worked on never replaces the installed app's.
   root-owned folder with the sticky bit (`/Users/Shared`) is allowed, and on macOS so is one the
   `admin` group may write to (`/Applications` is root:admin 0775, and admins can become root).
   Windows checks only the temporary folders, not access lists (see DEVELOPING.md's known gaps).
-  A refused change leaves everything as it was. Debug builds and tests skip the check when
+  A refused change leaves everything as it was. Turning the helper on when its service names
+  another copy of the app installs it again for this one, so only a checked program starts.
+  Debug builds and tests skip the check when
   `LOOMFOX_HELPER_ANY_PLACE=1`; a release never reads it.
 - **Its record** is `phone-helper.json` in the state folder: a plain file of yours alone (0600).
   One others could have written reads as none, so the app listens itself.

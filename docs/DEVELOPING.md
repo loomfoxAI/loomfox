@@ -2652,7 +2652,8 @@ notice (`dx self-update` would break the match).
   yours or root's with no group or other write. A root-owned sticky folder (`/Users/Shared`) is
   allowed; on macOS a folder the `admin` group (gid 80) may write to is allowed too, since
   `/Applications` is root:admin 0775 and admins can become root anyway. A refused change touches
-  nothing: the app keeps its listener and a running helper keeps running. Tests and debug builds
+  nothing: the app keeps its listener and a running helper keeps running. Turning it on when
+  its service names another copy of the app installs it again for this one. Tests and debug builds
   run from scratch folders under /private/tmp, so `LOOMFOX_HELPER_ANY_PLACE=1` skips the check
   there; a release build never reads it. All of this is checked with stand-in commands
   and a stand-in helper (`LOOMFOX_SCREENSHOT_HELPER`), not yet with a real launchd job from the app.
