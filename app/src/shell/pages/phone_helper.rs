@@ -10,9 +10,9 @@
 //!   state shown is the last one read: once at launch, then every few seconds while Computers &
 //!   phones or the phone step is open.
 //! - **An updated app.** A helper of another build is started again once per launch; one whose
-//!   service names another program is installed again so it runs this one. Turning it on and
-//!   the restart read back the program the service starts (`helper::starts_as_installed`), so
-//!   only this app's checked program is ever started.
+//!   record names another program is installed again so it runs this one. Turning it on, the
+//!   restart and the reinstall all register the service again from this app's checked program
+//!   before they start it, so the app never starts what the service manager had loaded.
 //! - **Screenshot builds** never touch the system's services or Tailscale: a made-up helper
 //!   (`LOOMFOX_SCREENSHOT_HELPER`) stands in.
 
@@ -64,9 +64,6 @@ pub(in crate::shell) enum Helper {
 pub(in crate::shell) struct Probe {
     pub helper: Helper,
     pub record: Option<Record>,
-    /// The program its service starts, read back from the service's file; None when it isn't
-    /// installed or the file can't be read.
-    pub service: Option<PathBuf>,
     /// This computer's home network addresses (not its tailnet ones).
     pub addresses: Vec<IpAddr>,
     /// Linux: whether the helper keeps running while you're signed out.
@@ -160,7 +157,8 @@ pub(in crate::shell) fn after_change(busy: Busy, ok: bool) -> Option<Helper> {
 }
 
 /// What to do about a running helper after the app changed: nothing, start it again (another
-/// build of the same program), or install it again (its service starts another program).
+/// build of the same program), or install it again (its record names another program: the app
+/// moved). Both register the service again from this app's program before starting it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::shell) enum Update {
     None,
@@ -168,9 +166,9 @@ pub(in crate::shell) enum Update {
     Reinstall,
 }
 
-/// `service` is the program the service's file names (None: it can't be read), `exe` this app's.
-pub(in crate::shell) fn update_for(status: &Status, record: Option<&Record>, service: Option<&Path>, exe: &Path, build: &str) -> Update {
-    if record.is_some() && !helper::starts_as_installed(service.ok_or(""), record, exe) {
+/// `exe` is this app's program, compared with the record's as written.
+pub(in crate::shell) fn update_for(status: &Status, record: Option<&Record>, exe: &Path, build: &str) -> Update {
+    if record.is_some_and(|record| Path::new(&record.program) != exe) {
         return Update::Reinstall;
     }
     if status.build != build { Update::Restart } else { Update::None }
@@ -439,7 +437,7 @@ fn probe_now() -> Probe {
     }
     let addresses = home_addresses(loomfox_bridge::listen::addresses());
     let Ok(paths) = paths() else {
-        return Probe { helper: Helper::NotInstalled, record: None, service: None, addresses, lingers: None };
+        return Probe { helper: Helper::NotInstalled, record: None, addresses, lingers: None };
     };
     let record = helper::record(&paths);
     let helper = match &record {
@@ -450,11 +448,10 @@ fn probe_now() -> Probe {
             Err(error) => Helper::NotRunning(error),
         },
     };
-    // Naming the service needs no checked place; only its file is read.
+    // Naming the service needs no checked place.
     let unit = record.as_ref().and_then(|_| this_unit(Some(Path::new("/")), &paths, false).ok());
-    let service = unit.as_ref().and_then(|unit| unit.installed_program().ok());
     let lingers = if Os::THIS == Os::Linux { unit.and_then(|unit| runner().ok().and_then(|runner| unit.lingers(&*runner))) } else { None };
-    Probe { helper, record, service, addresses, lingers }
+    Probe { helper, record, addresses, lingers }
 }
 
 /// The addresses a phone on the same network reaches: not the tailnet's.
@@ -477,8 +474,8 @@ fn set_on_now(root: Option<PathBuf>, on: bool) -> Result<(), String> {
         return fake::set_on(on);
     }
     let paths = paths()?;
-    // Turning it on starts the program the service names, so it must be this app's, in a place
-    // that stays: one that names another (in the file or the record) is installed again from it.
+    // Turning it on registers the service again from this app's program, so it must be in a
+    // place that stays.
     let unit = this_unit(root.as_deref(), &paths, on)?;
     helper::set_on(&unit, &*runner()?, &paths, on, READY).map(drop)
 }
@@ -508,8 +505,7 @@ fn uninstall_now(root: Option<PathBuf>) -> Result<(), String> {
 /// Brings the helper up to this app: starts it again, or installs it again.
 fn update_now(root: Option<PathBuf>, update: Update) -> Result<Status, String> {
     let paths = paths()?;
-    // A restart may install it again too (its service names another program), so both check
-    // this app's place.
+    // Both register the service again from this app's program, so both check its place.
     let unit = this_unit(root.as_deref(), &paths, update != Update::None)?;
     let runner = runner()?;
     match update {
@@ -579,7 +575,7 @@ impl Shell {
     }
 
     /// Once per launch: a helper of another build (the app was updated) is started again, and
-    /// one whose service starts another program is installed again. A restart that fails
+    /// one whose record names another program is installed again. A restart that fails
     /// leaves it off (the switch turns it on again); a reinstall that fails leaves it removed
     /// (Install helper sets it up again). Either way the app takes the phones back and says why.
     fn update_helper_once(&mut self, cx: &mut Context<Self>) {
@@ -590,7 +586,7 @@ impl Shell {
         let Some(status) = probe.running() else { return };
         self.phones.helper.checked_build = true;
         let Ok(exe) = this_exe() else { return };
-        let update = update_for(status, probe.record.as_ref(), probe.service.as_deref(), &exe, loomfox_host::BUILD);
+        let update = update_for(status, probe.record.as_ref(), &exe, loomfox_host::BUILD);
         if update == Update::None {
             return;
         }
@@ -1052,8 +1048,7 @@ mod fake {
             _ => Helper::NotInstalled,
         };
         let record = (helper != Helper::NotInstalled).then(|| Record { on: helper != Helper::Off, program: "/Applications/Loomfox.app/Contents/MacOS/loomfox-app".into(), installed: String::new() });
-        let service = record.as_ref().map(|record| PathBuf::from(&record.program));
-        Probe { helper, record, service, addresses: vec![IpAddr::from([192, 168, 1, 24])], lingers: None }
+        Probe { helper, record, addresses: vec![IpAddr::from([192, 168, 1, 24])], lingers: None }
     }
 
     pub fn install() -> Result<Status, String> {
@@ -1103,15 +1098,15 @@ mod tests {
     fn an_updated_app_restarts_or_reinstalls_its_helper() {
         let exe = Path::new(EXE);
         let moved = "/Users/ren/Downloads/Loomfox.app/Contents/MacOS/loomfox-app";
-        assert_eq!(update_for(&status("b1"), Some(&record(EXE)), Some(exe), exe, "b1"), Update::None);
+        assert_eq!(update_for(&status("b1"), Some(&record(EXE)), exe, "b1"), Update::None);
         // Another build of the same program: started again.
-        assert_eq!(update_for(&status("b0"), Some(&record(EXE)), Some(exe), exe, "b1"), Update::Restart);
-        // Its record or its service's file names another program (the app moved), or the file
-        // can't be read: installed again, even of this build.
-        assert_eq!(update_for(&status("b1"), Some(&record(moved)), Some(exe), exe, "b1"), Update::Reinstall);
-        assert_eq!(update_for(&status("b1"), Some(&record(EXE)), Some(Path::new(moved)), exe, "b1"), Update::Reinstall);
-        assert_eq!(update_for(&status("b0"), Some(&record(EXE)), None, exe, "b1"), Update::Reinstall);
-        assert_eq!(update_for(&status("b0"), None, None, exe, "b1"), Update::Restart);
+        assert_eq!(update_for(&status("b0"), Some(&record(EXE)), exe, "b1"), Update::Restart);
+        // Its record names another program (the app moved): installed again, even of this build.
+        assert_eq!(update_for(&status("b1"), Some(&record(moved)), exe, "b1"), Update::Reinstall);
+        assert_eq!(update_for(&status("b0"), Some(&record(moved)), exe, "b1"), Update::Reinstall);
+        // Compared as written, never resolved.
+        assert_eq!(update_for(&status("b1"), Some(&record("/Applications/Loomfox.app/Contents/MacOS/../MacOS/loomfox-app")), exe, "b1"), Update::Reinstall);
+        assert_eq!(update_for(&status("b0"), None, exe, "b1"), Update::Restart);
     }
 
     const ME: u32 = 501;
@@ -1325,7 +1320,7 @@ mod tests {
         assert_eq!(stands(Busy::TurningOff, false), None);
         // After any of these nothing holds the phones back from the app's own listener.
         for (busy, ok) in [(Busy::TurningOff, true), (Busy::Uninstalling, true), (Busy::Updating(Update::Reinstall), false)] {
-            let ui = HelperUi { probe: Some(Probe { helper: after_change(busy, ok).unwrap(), record: None, service: None, addresses: Vec::new(), lingers: None }), ..Default::default() };
+            let ui = HelperUi { probe: Some(Probe { helper: after_change(busy, ok).unwrap(), record: None, addresses: Vec::new(), lingers: None }), ..Default::default() };
             assert!(!ui.taking_over(), "{busy:?}");
         }
     }
@@ -1351,9 +1346,9 @@ mod tests {
         ui.busy = Some(Busy::Installing);
         assert!(ui.taking_over());
         ui.busy = None;
-        ui.probe = Some(Probe { helper: Helper::Running(Box::new(status("b"))), record: None, service: None, addresses: Vec::new(), lingers: None });
+        ui.probe = Some(Probe { helper: Helper::Running(Box::new(status("b"))), record: None, addresses: Vec::new(), lingers: None });
         assert!(ui.taking_over());
-        ui.probe = Some(Probe { helper: Helper::Off, record: None, service: None, addresses: Vec::new(), lingers: None });
+        ui.probe = Some(Probe { helper: Helper::Off, record: None, addresses: Vec::new(), lingers: None });
         assert!(!ui.taking_over());
     }
 }

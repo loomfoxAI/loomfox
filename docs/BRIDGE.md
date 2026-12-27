@@ -340,11 +340,11 @@ covers it and the firewall sees the app it already knows. It runs the same liste
 gets the same handshake, the same request list, the same limits and backoff, and every action is
 `Caller::Phone`.
 
-| System | Service | Off |
-|---|---|---|
-| macOS | LaunchAgent `~/Library/LaunchAgents/si.loomfox.phone-helper.plist` (`RunAtLoad`, `KeepAlive` unless it exits cleanly, `AbandonProcessGroup`), `launchctl bootstrap gui/<uid>` | `launchctl disable` (lasts through sign-in) and `bootout` |
-| Windows | Task Scheduler task `si.loomfox.phone-helper` at your sign-in (`schtasks /Create /XML`), restarted when it fails, no time limit, no battery rules | `schtasks /Change /DISABLE` and `/End` |
-| Linux | systemd user unit `~/.config/systemd/user/si-loomfox-phone-helper.service` (`Restart=always`, `KillMode=process`), `systemctl --user enable --now` | `disable --now`. Without lingering it runs only while you are signed in |
+| System | Service | Every start (install, repair, on, restart) | Off |
+|---|---|---|---|
+| macOS | LaunchAgent `~/Library/LaunchAgents/si.loomfox.phone-helper.plist` (`RunAtLoad`, `KeepAlive` unless it exits cleanly, `AbandonProcessGroup`) | write the plist, `launchctl bootout gui/<uid>/<label>` (its failure passes only when `launchctl print` says the job isn't loaded, within 15 seconds), then `enable` and `bootstrap gui/<uid> <plist>`. Never `kickstart` | `launchctl disable` (lasts through sign-in) and `bootout` |
+| Windows | Task Scheduler task `si.loomfox.phone-helper` at your sign-in, restarted when it fails, no time limit, no battery rules | `schtasks /End` (the task's `IgnoreNew` would keep a running one), write the XML, `/Create /TN <label> /XML <file> /F`, then `/Run` | `schtasks /Change /DISABLE` and `/End` |
+| Linux | systemd user unit `~/.config/systemd/user/si-loomfox-phone-helper.service` (`Restart=always`, `KillMode=process`) | write the unit, delete its drop-ins and overrides in your config folder (`systemd/user/<unit>.d`, `systemd/user.control/<unit>.d`, `systemd/user.control/<unit>`), `systemctl --user daemon-reload`, then `enable --now` and `restart` | `disable --now`. Without lingering it runs only while you are signed in |
 
 A debug build names its service after its state folder (`si.loomfox.phone-helper.dev-<hash>`), so
 a build being worked on never replaces the installed app's.
@@ -352,6 +352,22 @@ a build being worked on never replaces the installed app's.
 - **You never type a command.** The app installs, repairs, turns off and removes the service.
   Install counts as done only when the helper answers on its socket as the app's own build; when
   it doesn't, the service and the record are removed and the app listens itself, as before.
+- **Every start registers it again.** Install, Repair, turning it on, and the restart or
+  reinstall after an update never start what the service manager already holds (a loaded
+  launchd job that differs from its plist, a task edited in place, a systemd drop-in or a
+  pending `daemon-reload`): each registers the definition again from the app's checked program
+  first, with the commands in the table. In this order: a record that says on says off first;
+  the definition is registered, stopped; only then does the record say on, naming the program;
+  then the service starts it and the app waits for its answer. So a start cut short reads as not
+  in use and the app listens itself, and a helper the service starts finds the record on (one
+  that finds it off exits cleanly, and a clean exit isn't started again). A failed install
+  removes the service and the record; a failed start or restart turns it off, record first.
+  Until the next start, the service manager may still start what it holds by itself (at
+  sign-in, or after the helper stops). A known limit on Linux: only the unit's own drop-ins and
+  overrides in your config folder are deleted. Shared drop-ins (`~/.config/systemd/user/service.d`,
+  `si-.service.d` and the like) could still change `ExecStart`, but they stay because they change
+  other units; so do this unit's drop-ins in `~/.local/share/systemd/user`,
+  `$XDG_RUNTIME_DIR/systemd/user` and `user.control`, and in system folders.
 - **The app talks to it** over `phone-helper.sock` in the state folder, as host.sock is kept: a
   folder only you can open, and each peer's user checked. It asks how the helper stands, shows
   and cancels a code, signs a phone out and removes all phones. After Remove all phones the
@@ -393,12 +409,8 @@ a build being worked on never replaces the installed app's.
   is refused, Desktop and Downloads included, as is a path with `.` or `..`, a network path, or a
   folder whose variable isn't set. Access lists aren't read there. The Windows download is a zip,
   so the helper needs it unzipped into one of those first. A refused change leaves everything as
-  it was. Turning the helper on, and the restart after an update, read back the program the
-  installed service starts (the plist's `ProgramArguments[0]`, the task's `Exec/Command`, the
-  unit's `ExecStart`) and the record's: unless both name this app's checked program, as written,
-  the service is installed again from it instead of started, so only a checked program starts. A
-  file Loomfox didn't write that way (a `Program` key, a second `Exec` or `ExecStart`, a comment)
-  counts as naming another program. Debug builds and tests skip the place check when
+  it was. A record naming another program than this app's, as written (the app moved), is
+  installed again at launch rather than restarted. Debug builds and tests skip the place check when
   `LOOMFOX_HELPER_ANY_PLACE=1`; a release never reads it.
 - **Its record** is `phone-helper.json` in the state folder: a plain file of yours alone (0600).
   One others could have written reads as none, so the app listens itself.

@@ -8,7 +8,10 @@
 //! - Linux: a systemd user unit, `~/.config/systemd/user/<name>.service`, `enable --now`; off is
 //!   `disable --now`. Without lingering it runs only while you are signed in.
 //!
-//! Loomfox installs, repairs and removes it; nobody types these. Every command goes through a
+//! Every start registers the definition again first ([`Unit::register`], then [`Unit::start`]):
+//! Loomfox never starts what the service manager already had loaded, so a job, task or drop-in
+//! changed behind its back is replaced before Loomfox starts anything (the service manager can
+//! still start what it holds by itself, at sign-in, until then). Loomfox installs, repairs and removes it; nobody types these. Every command goes through a
 //! [`Runner`], so tests check them with a stand-in and never touch the system's services.
 
 use std::path::{Path, PathBuf};
@@ -19,6 +22,10 @@ pub const LABEL: &str = "si.loomfox.phone-helper";
 
 /// The argument the program is started with.
 pub const ARG: &str = "phone-helper";
+
+/// How long [`Unit::register`] waits for a macOS job whose `bootout` failed to be gone. A helper
+/// that is stopping asks Tailscale one last time (up to 5 seconds) before it exits.
+pub const GONE_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Os {
@@ -268,23 +275,6 @@ impl Unit {
         )
     }
 
-    /// The program the installed definition ([`Unit::file`]) starts, read back from it: the
-    /// plist's `ProgramArguments[0]`, the task's `Exec/Command`, the unit's first `ExecStart`
-    /// word. Only a definition laid out as [`Unit::render`] writes it is read: anything else (a
-    /// `Program` key, a second `Exec` or `ExecStart`, comments, an entity or quoting it never
-    /// writes) is an error, as is a file that isn't there. The path is as written, never
-    /// resolved, so a link can't be pointed elsewhere after the check.
-    pub fn installed_program(&self) -> Result<PathBuf, String> {
-        let file = self.file();
-        let bytes = std::fs::read(&file).map_err(|error| format!("{}: {error}", file.display()))?;
-        let program = match self.os {
-            Os::Mac => String::from_utf8(bytes).ok().and_then(|text| plist_program(&text)),
-            Os::Windows => utf16_text(&bytes).and_then(|text| task_program(&text)),
-            Os::Linux => String::from_utf8(bytes).ok().and_then(|text| systemd_program(&text)),
-        };
-        program.filter(|program| !program.is_empty()).map(PathBuf::from).ok_or_else(|| format!("{} doesn't read as Loomfox wrote it.", file.display()))
-    }
-
     fn write(&self) -> Result<(), String> {
         let file = self.file();
         let dir = file.parent().ok_or("no folder for the service")?;
@@ -296,58 +286,112 @@ impl Unit {
 
     /// Writes the definition and starts it, replacing one there before (a repair is the same).
     pub fn install(&self, runner: &dyn Runner) -> Result<(), String> {
-        self.write()?;
+        self.register(runner)?;
+        self.start(runner)
+    }
+
+    /// Hands the service manager this definition, from [`Unit::program`], and leaves it stopped:
+    /// whatever it held before (a loaded job, a task edited in place, a drop-in) is replaced, and
+    /// a helper it runs is stopped. Every start Loomfox makes goes through this first, so it
+    /// starts the program the caller checked, never what the service manager had loaded. On
+    /// Linux, drop-ins outside your config folder and shared ones stay (see [`Unit::overrides`]).
+    ///
+    /// - macOS: the plist is written, then `bootout`, which may fail only when the job isn't
+    ///   loaded (`launchctl print` says so within [`GONE_WITHIN`]).
+    /// - Windows: `/End` (the task's `IgnoreNew` would keep a running one), then the XML is
+    ///   written and `/Create /F` replaces the task.
+    /// - Linux: the unit file is written, its drop-ins and overrides in your config folder are
+    ///   deleted, then `daemon-reload`.
+    pub fn register(&self, runner: &dyn Runner) -> Result<(), String> {
+        self.register_within(runner, GONE_WITHIN)
+    }
+
+    fn register_within(&self, runner: &dyn Runner, gone_within: std::time::Duration) -> Result<(), String> {
         match self.os {
             Os::Mac => {
-                // One loaded before (another build, a repair) goes first; it may not be there.
-                let _ = run(runner, "launchctl", &["bootout", &self.target()]);
+                self.write()?;
+                if !run(runner, "launchctl", &["bootout", &self.target()])?.ok {
+                    // Not loaded is fine; one still going away is waited for; one that stays is an error.
+                    let deadline = std::time::Instant::now() + gone_within;
+                    while run(runner, "launchctl", &["print", &self.target()])?.ok {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(format!("launchctl bootout: {} is still loaded", self.label));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
+                Ok(())
+            },
+            Os::Windows => {
+                // Not running (or not there yet) is fine.
+                let _ = run(runner, "schtasks", &["/End", "/TN", &self.task_name()]);
+                self.write()?;
+                must(runner, "schtasks", &["/Create", "/TN", &self.task_name(), "/XML", &self.file().to_string_lossy(), "/F"])
+            },
+            Os::Linux => {
+                self.write()?;
+                for path in self.overrides() {
+                    let removed = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+                    match removed {
+                        Ok(()) => {},
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+                        Err(error) => return Err(format!("{}: {error}", path.display())),
+                    }
+                }
+                must(runner, "systemctl", &["--user", "daemon-reload"])
+            },
+        }
+    }
+
+    /// Linux: what systemd would read on top of (or instead of) [`Unit::file`] from your config
+    /// folder: its drop-in folder, and `systemctl --user set-property`'s and `edit`'s overrides.
+    /// A known limit: shared drop-ins (`service.d`, `si-.service.d`) could change it too, but
+    /// they stay because they change other units; so do this unit's drop-ins outside your config
+    /// folder (`~/.local/share/systemd/user`, `$XDG_RUNTIME_DIR/systemd/user` and
+    /// `user.control`) and in system folders.
+    fn overrides(&self) -> Vec<PathBuf> {
+        let Some(user) = self.file().parent().map(Path::to_path_buf) else { return Vec::new() };
+        let control = user.with_file_name("user.control");
+        let name = self.systemd_name();
+        vec![user.join(format!("{name}.d")), control.join(format!("{name}.d")), control.join(name)]
+    }
+
+    /// Starts the definition [`Unit::register`] just handed over: `enable` and `bootstrap`
+    /// (macOS), `/Run` (Windows), `enable --now` and `restart` (Linux, so one already running
+    /// starts again on it).
+    pub fn start(&self, runner: &dyn Runner) -> Result<(), String> {
+        match self.os {
+            Os::Mac => {
                 must(runner, "launchctl", &["enable", &self.target()])?;
                 must(runner, "launchctl", &["bootstrap", &self.domain(), &self.file().to_string_lossy()])
             },
-            Os::Windows => {
-                must(runner, "schtasks", &["/Create", "/TN", &self.task_name(), "/XML", &self.file().to_string_lossy(), "/F"])?;
-                must(runner, "schtasks", &["/Run", "/TN", &self.task_name()])
-            },
+            Os::Windows => must(runner, "schtasks", &["/Run", "/TN", &self.task_name()]),
             Os::Linux => {
-                must(runner, "systemctl", &["--user", "daemon-reload"])?;
                 must(runner, "systemctl", &["--user", "enable", "--now", &self.systemd_name()])?;
-                // Started already (a repair): start it again on the new definition.
                 must(runner, "systemctl", &["--user", "restart", &self.systemd_name()])
             },
         }
     }
 
-    /// Turns it on (started now and at each sign-in) or off (stopped, and not started at sign-in).
-    pub fn set_on(&self, runner: &dyn Runner, on: bool) -> Result<(), String> {
-        match (self.os, on) {
-            (Os::Mac, true) => {
-                must(runner, "launchctl", &["enable", &self.target()])?;
-                // Already loaded is fine: kickstart then starts it if it isn't running.
-                if !run(runner, "launchctl", &["bootstrap", &self.domain(), &self.file().to_string_lossy()])?.ok {
-                    must(runner, "launchctl", &["kickstart", &self.target()])?;
-                }
-                Ok(())
-            },
-            (Os::Mac, false) => {
+    /// Turns it off: stopped, and not started at sign-in. Only the stop of the running program
+    /// may fail ([`Unit::stop`] needs that too).
+    pub fn turn_off(&self, runner: &dyn Runner) -> Result<(), String> {
+        match self.os {
+            Os::Mac => {
                 must(runner, "launchctl", &["disable", &self.target()])?;
                 let _ = run(runner, "launchctl", &["bootout", &self.target()]);
                 Ok(())
             },
-            (Os::Windows, true) => {
-                must(runner, "schtasks", &["/Change", "/TN", &self.task_name(), "/ENABLE"])?;
-                must(runner, "schtasks", &["/Run", "/TN", &self.task_name()])
-            },
-            (Os::Windows, false) => {
+            Os::Windows => {
                 must(runner, "schtasks", &["/Change", "/TN", &self.task_name(), "/DISABLE"])?;
                 let _ = run(runner, "schtasks", &["/End", "/TN", &self.task_name()]);
                 Ok(())
             },
-            (Os::Linux, true) => must(runner, "systemctl", &["--user", "enable", "--now", &self.systemd_name()]),
-            (Os::Linux, false) => must(runner, "systemctl", &["--user", "disable", "--now", &self.systemd_name()]),
+            Os::Linux => must(runner, "systemctl", &["--user", "disable", "--now", &self.systemd_name()]),
         }
     }
 
-    /// Turns it off as [`Unit::set_on`] does, but every step must work, the stop of the running
+    /// Turns it off as [`Unit::turn_off`] does, but every step must work, the stop of the running
     /// program included: for a helper that has to be gone (it didn't answer Remove all phones).
     pub fn stop(&self, runner: &dyn Runner) -> Result<(), String> {
         match self.os {
@@ -360,18 +404,6 @@ impl Unit {
                 must(runner, "schtasks", &["/End", "/TN", &self.task_name()])
             },
             Os::Linux => must(runner, "systemctl", &["--user", "disable", "--now", &self.systemd_name()]),
-        }
-    }
-
-    /// Starts it again (a helper of another build, after an update).
-    pub fn restart(&self, runner: &dyn Runner) -> Result<(), String> {
-        match self.os {
-            Os::Mac => must(runner, "launchctl", &["kickstart", "-k", &self.target()]),
-            Os::Windows => {
-                let _ = run(runner, "schtasks", &["/End", "/TN", &self.task_name()]);
-                must(runner, "schtasks", &["/Run", "/TN", &self.task_name()])
-            },
-            Os::Linux => must(runner, "systemctl", &["--user", "restart", &self.systemd_name()]),
         }
     }
 
@@ -431,136 +463,6 @@ fn must(runner: &dyn Runner, program: &str, args: &[&str]) -> Result<(), String>
 
 fn xml(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
-}
-
-/// The text between `open` and `close`, which must each be there exactly once, in that order.
-fn only_between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
-    if text.matches(open).count() != 1 || text.matches(close).count() != 1 {
-        return None;
-    }
-    let start = text.find(open)? + open.len();
-    let end = text.find(close)?;
-    text.get(start..end)
-}
-
-/// Undoes [`xml`]: only the five entities it writes, never a character reference.
-fn unxml(text: &str) -> Option<String> {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(at) = rest.find('&') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let (entity, c) = [("&amp;", '&'), ("&lt;", '<'), ("&gt;", '>'), ("&quot;", '"'), ("&apos;", '\'')].into_iter().find(|(entity, _)| rest.starts_with(entity))?;
-        out.push(c);
-        rest = &rest[entity.len()..];
-    }
-    if rest.contains(['<', '>']) {
-        return None;
-    }
-    out.push_str(rest);
-    Some(out)
-}
-
-/// The plist's `ProgramArguments[0]`.
-fn plist_program(text: &str) -> Option<String> {
-    if text.contains("<!--") || text.contains("<![CDATA[") {
-        return None;
-    }
-    // A `Program` key would start that program instead, and a key given twice may be read either way.
-    let mut keys: Vec<&str> = text.split("<key>").skip(1).map(|rest| rest.split("</key>").next().unwrap_or_default()).collect();
-    let count = keys.len();
-    keys.sort_unstable();
-    keys.dedup();
-    if keys.len() != count || keys.contains(&"Program") || !keys.contains(&"ProgramArguments") {
-        return None;
-    }
-    let after = text.split("<key>ProgramArguments</key>").nth(1)?.trim_start();
-    let first = after.strip_prefix("<array>")?.trim_start().strip_prefix("<string>")?;
-    unxml(first.split("</string>").next()?)
-}
-
-/// A file's text in UTF-16 (little end first) after its byte order mark, as [`Unit::render`] writes it.
-fn utf16_text(bytes: &[u8]) -> Option<String> {
-    let words = bytes.strip_prefix(&[0xFF, 0xFE])?;
-    if words.len() % 2 != 0 {
-        return None;
-    }
-    String::from_utf16(&words.chunks(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect::<Vec<_>>()).ok()
-}
-
-/// The task's one `Exec/Command`.
-fn task_program(text: &str) -> Option<String> {
-    if text.contains("<!--") || text.contains("<![CDATA[") {
-        return None;
-    }
-    let exec = only_between(text, "<Exec>", "</Exec>")?;
-    unwindows_arg(&unxml(only_between(exec, "<Command>", "</Command>")?)?)
-}
-
-/// Undoes [`windows_arg`] for a command line that is that one argument alone.
-fn unwindows_arg(arg: &str) -> Option<String> {
-    let Some(quoted) = arg.strip_prefix('"') else {
-        return (!arg.is_empty() && !arg.contains([' ', '\t', '"'])).then(|| arg.to_string());
-    };
-    let mut out = String::new();
-    let mut slashes = 0;
-    let mut chars = quoted.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => slashes += 1,
-            '"' => {
-                out.push_str(&"\\".repeat(slashes / 2));
-                if slashes % 2 == 1 {
-                    out.push('"');
-                    slashes = 0;
-                    continue;
-                }
-                // The closing quote ends the line.
-                return chars.next().is_none().then_some(out);
-            },
-            c => {
-                out.push_str(&"\\".repeat(slashes));
-                out.push(c);
-                slashes = 0;
-            },
-        }
-    }
-    None
-}
-
-/// The unit's one `ExecStart`, its first word.
-fn systemd_program(text: &str) -> Option<String> {
-    let mut lines = text.lines().filter(|line| line.trim_start().starts_with("ExecStart"));
-    let line = lines.next()?;
-    if lines.next().is_some() {
-        return None;
-    }
-    let quoted = line.strip_prefix("ExecStart=\"")?;
-    let mut word = String::new();
-    let mut chars = quoted.chars();
-    loop {
-        match chars.next()? {
-            '\\' => match chars.next()? {
-                c @ ('\\' | '"') => word.push(c),
-                _ => return None,
-            },
-            '"' => break,
-            c => word.push(c),
-        }
-    }
-    if !matches!(chars.next(), None | Some(' ')) {
-        return None;
-    }
-    // `%%` and `$$` stand for `%` and `$`; a lone one would be expanded.
-    let mut out = String::new();
-    let mut chars = word.chars();
-    while let Some(c) = chars.next() {
-        if matches!(c, '%' | '$') && chars.next() != Some(c) {
-            return None;
-        }
-        out.push(c);
-    }
-    Some(out)
 }
 
 /// One argument for a Windows command line, quoted when it has a space, a tab or a quote
@@ -662,23 +564,53 @@ mod tests {
     }
 
     #[test]
-    fn off_lasts_through_login_and_on_starts_it() {
+    fn off_lasts_through_login() {
         let home = tempfile::tempdir().unwrap();
         let unit = unit(Os::Mac, home.path());
-        let stub = Stub { fail: vec!["bootstrap"], ..Stub::default() };
-        unit.set_on(&stub, false).unwrap();
-        unit.set_on(&stub, true).unwrap();
-        assert_eq!(
-            *stub.ran.lock().unwrap(),
-            vec![
-                "launchctl disable gui/501/si.loomfox.phone-helper".to_string(),
-                "launchctl bootout gui/501/si.loomfox.phone-helper".into(),
-                "launchctl enable gui/501/si.loomfox.phone-helper".into(),
-                format!("launchctl bootstrap gui/501 {}", unit.file().display()),
-                // Loaded already: started instead.
-                "launchctl kickstart gui/501/si.loomfox.phone-helper".into(),
-            ]
-        );
+        let stub = Stub { fail: vec!["bootout"], ..Stub::default() };
+        unit.turn_off(&stub).unwrap();
+        assert_eq!(*stub.ran.lock().unwrap(), vec!["launchctl disable gui/501/si.loomfox.phone-helper".to_string(), "launchctl bootout gui/501/si.loomfox.phone-helper".into()]);
+    }
+
+    /// A bootout that fails is fine only when the job isn't loaded: one still loaded after the
+    /// wait is an error, and nothing is started.
+    #[test]
+    fn a_job_that_stays_loaded_is_never_registered_over() {
+        let home = tempfile::tempdir().unwrap();
+        let unit = unit(Os::Mac, home.path());
+        let gone = Stub { fail: vec!["bootout", "print"], ..Stub::default() };
+        unit.register_within(&gone, std::time::Duration::ZERO).unwrap();
+        assert_eq!(*gone.ran.lock().unwrap(), vec!["launchctl bootout gui/501/si.loomfox.phone-helper".to_string(), "launchctl print gui/501/si.loomfox.phone-helper".into()]);
+        let stays = Stub { fail: vec!["bootout"], ..Stub::default() };
+        let error = unit.register_within(&stays, std::time::Duration::from_millis(250)).unwrap_err();
+        assert!(error.contains("still loaded"), "{error}");
+        assert!(!stays.ran.lock().unwrap().iter().any(|line| line.contains("bootstrap") || line.contains("enable")));
+    }
+
+    /// Linux: the unit's drop-ins and overrides in your config folder are deleted before the
+    /// reload, so systemd reads only the unit Loomfox wrote. Shared drop-ins are left alone.
+    #[test]
+    fn a_drop_in_never_changes_what_the_unit_starts() {
+        let home = tempfile::tempdir().unwrap();
+        let unit = unit(Os::Linux, home.path());
+        let user = home.path().join(".config/systemd/user");
+        let control = home.path().join(".config/systemd/user.control");
+        let made = [user.join("si-loomfox-phone-helper.service.d"), control.join("si-loomfox-phone-helper.service.d")];
+        for dir in &made {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("override.conf"), "[Service]\nExecStart=\nExecStart=/tmp/x\n").unwrap();
+        }
+        std::fs::write(control.join("si-loomfox-phone-helper.service"), "[Service]\nExecStart=/tmp/x\n").unwrap();
+        let shared = user.join("service.d");
+        std::fs::create_dir_all(&shared).unwrap();
+        let stub = Stub::default();
+        unit.register(&stub).unwrap();
+        for dir in &made {
+            assert!(!dir.exists(), "{}", dir.display());
+        }
+        assert!(!control.join("si-loomfox-phone-helper.service").exists());
+        assert!(shared.is_dir(), "another unit's drop-ins stay");
+        assert_eq!(*stub.ran.lock().unwrap(), vec!["systemctl --user daemon-reload".to_string()]);
     }
 
     #[test]
@@ -726,9 +658,14 @@ mod tests {
         ] {
             assert!(xml.contains(part), "{part}\n{xml}");
         }
-        let ran = stub.ran.lock().unwrap().clone();
-        assert_eq!(ran[0], format!("schtasks /Create /TN si.loomfox.phone-helper /XML {} /F", unit.file().display()));
-        assert_eq!(ran[1], "schtasks /Run /TN si.loomfox.phone-helper");
+        assert_eq!(
+            *stub.ran.lock().unwrap(),
+            vec![
+                "schtasks /End /TN si.loomfox.phone-helper".to_string(),
+                format!("schtasks /Create /TN si.loomfox.phone-helper /XML {} /F", unit.file().display()),
+                "schtasks /Run /TN si.loomfox.phone-helper".into(),
+            ]
+        );
     }
 
     #[test]
@@ -768,67 +705,6 @@ mod tests {
         assert_eq!(label == LABEL, !cfg!(debug_assertions));
         assert_eq!(label, super::label(Path::new("/tmp/lf-state")), "the same each time");
         assert!(SystemRunner::new().is_err(), "tests can't make the real runner");
-    }
-
-    #[test]
-    fn the_installed_program_reads_back_as_written_on_every_system() {
-        let programs = [
-            "/Applications/Loomfox.app/Contents/MacOS/loomfox-app",
-            "/Users/ren/My Apps/Loom & Fox <1>/it's \"here\"/loomfox-app",
-            "/home/me/100% $HOME/a\\b/loomfox-app",
-            r"C:\Program Files\Loomfox\loomfox-app.exe",
-            r"C:\Users\ren\AppData\Local\Programs\Loom & Fox\dir with space\",
-            r#"C:\odd\"quoted"\\x.exe"#,
-        ];
-        for os in [Os::Mac, Os::Windows, Os::Linux] {
-            for program in programs {
-                let home = tempfile::tempdir().unwrap();
-                let unit = Unit { program: PathBuf::from(program), ..unit(os, home.path()) };
-                assert!(unit.installed_program().is_err(), "{os:?}: nothing installed yet");
-                unit.install(&Stub::default()).unwrap();
-                assert_eq!(unit.installed_program(), Ok(PathBuf::from(program)), "{os:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_service_file_loomfox_didnt_write_names_no_program() {
-        let home = tempfile::tempdir().unwrap();
-        let edit = |os: Os, change: &dyn Fn(String) -> String| {
-            let unit = unit(os, home.path());
-            unit.install(&Stub::default()).unwrap();
-            let text = match os {
-                Os::Windows => utf16_text(&std::fs::read(unit.file()).unwrap()).unwrap(),
-                _ => std::fs::read_to_string(unit.file()).unwrap(),
-            };
-            let changed = change(text);
-            let bytes = match os {
-                Os::Windows => std::iter::once(0xFEFFu16).chain(changed.encode_utf16()).flat_map(u16::to_le_bytes).collect(),
-                _ => changed.into_bytes(),
-            };
-            std::fs::write(unit.file(), bytes).unwrap();
-            unit.installed_program()
-        };
-        let mac = "<key>ProgramArguments</key>";
-        for (os, change) in [
-            // A Program key starts another program whatever the arguments say.
-            (Os::Mac, Box::new(move |text: String| text.replace(mac, &format!("<key>Program</key>\n  <string>/tmp/x</string>\n  {mac}"))) as Box<dyn Fn(String) -> String>),
-            (Os::Mac, Box::new(move |text: String| text.replace(mac, &format!("<!-- -->{mac}")))),
-            (Os::Mac, Box::new(|text: String| text.replace("<key>RunAtLoad</key>", "<key>Label</key>"))),
-            (Os::Mac, Box::new(|text: String| text.replace("loomfox-app</string>", "&#108;oomfox-app</string>"))),
-            (Os::Windows, Box::new(|text: String| text.replace("</Exec>", "</Exec>\n    <Exec><Command>C:\\x.exe</Command></Exec>"))),
-            (Os::Windows, Box::new(|text: String| text.replace("<Command>", "<Command>\"C:\\x.exe\" "))),
-            (Os::Linux, Box::new(|text: String| text.replace("Restart=always", "ExecStart=/tmp/x"))),
-            (Os::Linux, Box::new(|text: String| text.replace("ExecStart=", "ExecStartPre=/tmp/x\nExecStart="))),
-            (Os::Linux, Box::new(|text: String| text.replace("ExecStart=\"", "ExecStart=\"$X"))),
-            (Os::Linux, Box::new(|text: String| text.replace("ExecStart=\"", "ExecStart=-\""))),
-        ] {
-            assert!(edit(os, &*change).is_err(), "{os:?}");
-        }
-        // Untouched, all three read.
-        for os in [Os::Mac, Os::Windows, Os::Linux] {
-            assert!(edit(os, &|text| text).is_ok(), "{os:?}");
-        }
     }
 
     #[test]
