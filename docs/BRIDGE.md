@@ -342,7 +342,7 @@ gets the same handshake, the same request list, the same limits and backoff, and
 
 | System | Service | Every start (install, repair, on, restart) | Off |
 |---|---|---|---|
-| macOS | LaunchAgent `~/Library/LaunchAgents/si.loomfox.phone-helper.plist` (`RunAtLoad`, `KeepAlive` unless it exits cleanly, `AbandonProcessGroup`) | write the plist, `launchctl bootout gui/<uid>/<label>` (its failure passes only when `launchctl print` says the job isn't loaded, within 5 seconds), then `enable` and `bootstrap gui/<uid> <plist>`. Never `kickstart` | `launchctl disable` (lasts through sign-in) and `bootout` |
+| macOS | LaunchAgent `~/Library/LaunchAgents/si.loomfox.phone-helper.plist` (`RunAtLoad`, `KeepAlive` unless it exits cleanly, `AbandonProcessGroup`) | write the plist, `launchctl bootout gui/<uid>/<label>` (its failure passes only when `launchctl print` says the job isn't loaded, within 15 seconds), then `enable` and `bootstrap gui/<uid> <plist>`. Never `kickstart` | `launchctl disable` (lasts through sign-in) and `bootout` |
 | Windows | Task Scheduler task `si.loomfox.phone-helper` at your sign-in, restarted when it fails, no time limit, no battery rules | `schtasks /End` (the task's `IgnoreNew` would keep a running one), write the XML, `/Create /TN <label> /XML <file> /F`, then `/Run` | `schtasks /Change /DISABLE` and `/End` |
 | Linux | systemd user unit `~/.config/systemd/user/si-loomfox-phone-helper.service` (`Restart=always`, `KillMode=process`) | write the unit, delete its drop-ins and overrides in your config folder (`systemd/user/<unit>.d`, `systemd/user.control/<unit>.d`, `systemd/user.control/<unit>`), `systemctl --user daemon-reload`, then `enable --now` and `restart` | `disable --now`. Without lingering it runs only while you are signed in |
 
@@ -361,9 +361,13 @@ a build being worked on never replaces the installed app's.
   then the service starts it and the app waits for its answer. So a start cut short reads as not
   in use and the app listens itself, and a helper the service starts finds the record on (one
   that finds it off exits cleanly, and a clean exit isn't started again). A failed install
-  removes the service and the record; a failed start or restart turns it off, record first. On
-  Linux, drop-ins shared with other units (`service.d`, `si-.service.d` and the like) and those
-  in system folders are left alone: nobody but you or root can write them.
+  removes the service and the record; a failed start or restart turns it off, record first.
+  Until the next start, the service manager may still start what it holds by itself (at
+  sign-in, or after the helper stops). A known limit on Linux: only the unit's own drop-ins and
+  overrides in your config folder are deleted. Shared drop-ins (`~/.config/systemd/user/service.d`,
+  `si-.service.d` and the like) could still change `ExecStart`, but they stay because they change
+  other units; so do this unit's drop-ins in `~/.local/share/systemd/user`,
+  `$XDG_RUNTIME_DIR/systemd/user` and `user.control`, and in system folders.
 - **The app talks to it** over `phone-helper.sock` in the state folder, as host.sock is kept: a
   folder only you can open, and each peer's user checked. It asks how the helper stands, shows
   and cancels a code, signs a phone out and removes all phones. After Remove all phones the

@@ -12,7 +12,7 @@
 //! - **An updated app.** A helper of another build is started again once per launch; one whose
 //!   record names another program is installed again so it runs this one. Turning it on, the
 //!   restart and the reinstall all register the service again from this app's checked program
-//!   before they start it, so what the service manager had loaded never runs.
+//!   before they start it, so the app never starts what the service manager had loaded.
 //! - **Screenshot builds** never touch the system's services or Tailscale: a made-up helper
 //!   (`LOOMFOX_SCREENSHOT_HELPER`) stands in.
 

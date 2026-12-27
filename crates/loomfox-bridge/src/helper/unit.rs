@@ -9,8 +9,9 @@
 //!   `disable --now`. Without lingering it runs only while you are signed in.
 //!
 //! Every start registers the definition again first ([`Unit::register`], then [`Unit::start`]):
-//! nothing starts what the service manager already had loaded, so a job, task or drop-in changed
-//! behind Loomfox's back never runs. Loomfox installs, repairs and removes it; nobody types these. Every command goes through a
+//! Loomfox never starts what the service manager already had loaded, so a job, task or drop-in
+//! changed behind its back is replaced before Loomfox starts anything (the service manager can
+//! still start what it holds by itself, at sign-in, until then). Loomfox installs, repairs and removes it; nobody types these. Every command goes through a
 //! [`Runner`], so tests check them with a stand-in and never touch the system's services.
 
 use std::path::{Path, PathBuf};
@@ -22,8 +23,9 @@ pub const LABEL: &str = "si.loomfox.phone-helper";
 /// The argument the program is started with.
 pub const ARG: &str = "phone-helper";
 
-/// How long [`Unit::register`] waits for a macOS job whose `bootout` failed to be gone.
-pub const GONE_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long [`Unit::register`] waits for a macOS job whose `bootout` failed to be gone. A helper
+/// that is stopping asks Tailscale one last time (up to 5 seconds) before it exits.
+pub const GONE_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Os {
@@ -290,8 +292,9 @@ impl Unit {
 
     /// Hands the service manager this definition, from [`Unit::program`], and leaves it stopped:
     /// whatever it held before (a loaded job, a task edited in place, a drop-in) is replaced, and
-    /// a helper it runs is stopped. Every start goes through this first, so only the program the
-    /// caller checked is ever started, never what the service manager had loaded.
+    /// a helper it runs is stopped. Every start Loomfox makes goes through this first, so it
+    /// starts the program the caller checked, never what the service manager had loaded. On
+    /// Linux, drop-ins outside your config folder and shared ones stay (see [`Unit::overrides`]).
     ///
     /// - macOS: the plist is written, then `bootout`, which may fail only when the job isn't
     ///   loaded (`launchctl print` says so within [`GONE_WITHIN`]).
@@ -342,7 +345,10 @@ impl Unit {
 
     /// Linux: what systemd would read on top of (or instead of) [`Unit::file`] from your config
     /// folder: its drop-in folder, and `systemctl --user set-property`'s and `edit`'s overrides.
-    /// System folders are never touched, nor shared drop-ins (`service.d`, `si-.service.d`).
+    /// A known limit: shared drop-ins (`service.d`, `si-.service.d`) could change it too, but
+    /// they stay because they change other units; so do this unit's drop-ins outside your config
+    /// folder (`~/.local/share/systemd/user`, `$XDG_RUNTIME_DIR/systemd/user` and
+    /// `user.control`) and in system folders.
     fn overrides(&self) -> Vec<PathBuf> {
         let Some(user) = self.file().parent().map(Path::to_path_buf) else { return Vec::new() };
         let control = user.with_file_name("user.control");

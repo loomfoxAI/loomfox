@@ -140,8 +140,8 @@ pub fn install(unit: &unit::Unit, runner: &dyn unit::Runner, paths: &Paths, wait
 }
 
 /// Every start: the service is registered again from `unit.program` (which the caller checked
-/// is in a place that stays yours) and only then started, so what the service manager had
-/// loaded never runs. In this order:
+/// is in a place that stays yours) and only then started, so Loomfox never starts what the
+/// service manager had loaded. In this order:
 ///
 /// 1. A record that says on says off first, and none is written yet: until the service manager
 ///    holds this definition, an interrupted start reads as not in use and the app listens itself.
