@@ -34,8 +34,14 @@ const HANDSHAKE: Duration = Duration::from_secs(5);
 const HANDSHAKE_BYTES: usize = 32 * 1024;
 const HANDSHAKE_CONTROL: usize = 4;
 
-/// How long to wait for the computer to answer.
+/// How long to wait for the computer to answer: for the first piece of an answer, and for each
+/// piece after it. Pings and Pongs don't count as an answer.
 const ANSWER: Duration = Duration::from_secs(15);
+
+/// Bytes an answer may take on the wire (the longest answer plus its framing), and the Pings
+/// and Pongs taken while waiting for each piece of it.
+const ANSWER_BYTES: usize = proto::MAX_REPLY + 64 * 1024;
+const ANSWER_CONTROL: usize = 8;
 
 /// How often a phone connected over Tailscale tries its computer's LAN addresses, to move to
 /// the Wi-Fi they share ([`Roam`]).
@@ -142,7 +148,19 @@ impl Timed {
         Ok(Some(left))
     }
 
-    /// Lifts the deadline and the budget: requests have their own timeouts.
+    /// Gives what follows `bytes` and `within`.
+    fn arm(&mut self, bytes: usize, within: Duration) {
+        self.budget = Some((bytes, Instant::now() + within));
+    }
+
+    /// Moves the deadline to `within` from now, keeping what is left of the budget.
+    fn extend(&mut self, within: Duration) {
+        if let Some((bytes, _)) = self.budget {
+            self.budget = Some((bytes, Instant::now() + within));
+        }
+    }
+
+    /// Lifts the deadline and the budget, for the time between requests.
     fn lift(&mut self) -> std::io::Result<()> {
         self.budget = None;
         self.stream.set_read_timeout(Some(ANSWER))?;
@@ -281,13 +299,26 @@ impl Link {
         let mut plain = Vec::with_capacity(json.len() + 1);
         plain.push(proto::LAST);
         plain.extend_from_slice(&json);
-        let n = self.noise.write_message(&plain, &mut self.buf).map_err(lost)?;
+        // One deadline for sending it and for each piece of the answer, and a cap on what comes
+        // meanwhile: Pings and Pongs aren't inside Noise, so anyone on the path can send them.
+        self.socket.get_mut().arm(ANSWER_BYTES, ANSWER);
+        let answered = self.exchange(id, &plain);
+        if self.socket.get_mut().lift().is_err() && answered.is_ok() {
+            return Err(CallError::Lost("the connection broke".into()));
+        }
+        answered
+    }
+
+    fn exchange(&mut self, id: u32, plain: &[u8]) -> Result<Value, CallError> {
+        let n = self.noise.write_message(plain, &mut self.buf).map_err(lost)?;
         self.socket.send(Message::binary(self.buf[..n].to_vec())).map_err(lost)?;
 
         let mut reply = Vec::new();
         loop {
             let message = read_binary(&mut self.socket).map_err(CallError::Lost)?;
             let n = self.noise.read_message(&message, &mut self.buf).map_err(lost)?;
+            // Only a piece from the computer itself (it decrypted) earns more time.
+            self.socket.get_mut().extend(ANSWER);
             let (&marker, piece) = self.buf[..n].split_first().ok_or_else(|| CallError::Lost("an empty message".into()))?;
             if reply.len() + piece.len() > proto::MAX_REPLY {
                 return Err(CallError::Lost("an answer too long for a phone".into()));
@@ -450,11 +481,18 @@ fn builder() -> Result<snow::Builder<'static>, String> {
     Ok(snow::Builder::new(proto::NOISE.parse().map_err(|_| "the Noise pattern")?))
 }
 
+/// The next binary message, past at most [`ANSWER_CONTROL`] Pings and Pongs.
 fn read_binary(socket: &mut Socket) -> Result<Vec<u8>, String> {
+    let mut control = 0;
     loop {
         match socket.read().map_err(|error| error.to_string())? {
             Message::Binary(bytes) => return Ok(bytes.to_vec()),
-            Message::Ping(_) | Message::Pong(_) => continue,
+            Message::Ping(_) | Message::Pong(_) => {
+                control += 1;
+                if control > ANSWER_CONTROL {
+                    return Err("too many pings while waiting for an answer".into());
+                }
+            },
             _ => return Err("the computer ended the connection".into()),
         }
     }
@@ -632,6 +670,53 @@ mod tests {
         assert!(took < HANDSHAKE, "{took:?}");
         let _ = done.send(());
         server.join().unwrap();
+    }
+
+    /// A computer with key `mac` that answers the handshake as the listener does, reads the
+    /// first request, then sends a Ping every `every` in place of its answer.
+    fn pinging_after_the_handshake(mac: Keys, every: Duration) -> (SocketAddr, mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        hostile(move |stream, done| {
+            let mut socket = tungstenite::accept(stream).unwrap();
+            let Ok(Message::Binary(first)) = socket.read() else { panic!("no handshake") };
+            let mut noise = builder().unwrap().local_private_key(&mac.private).unwrap().prologue(proto::PROLOGUE).unwrap().build_responder().unwrap();
+            let mut buf = vec![0u8; proto::MAX_NOISE];
+            noise.read_message(&first, &mut buf).unwrap();
+            let n = noise.write_message(&[], &mut buf).unwrap();
+            socket.send(Message::binary(buf[..n].to_vec())).unwrap();
+            let _ = socket.read();
+            while socket.send(Message::Ping(Vec::new().into())).is_ok() && done.recv_timeout(every).is_err() {}
+        })
+    }
+
+    /// Connects to a computer that pings instead of answering, asks something, and says how
+    /// that failed and how long it took.
+    fn timed_call(every: Duration) -> (Result<Value, CallError>, Duration) {
+        let mac = Keys::generate().unwrap();
+        let (at, done, server) = pinging_after_the_handshake(mac.clone(), every);
+        let mut link = Link::connect(&[Route::Addr(at)], &mac.public, &Keys::generate().unwrap(), "Test phone").unwrap();
+        let started = Instant::now();
+        let answered = link.call(Request::About {});
+        let took = started.elapsed();
+        let _ = done.send(());
+        drop(link);
+        server.join().unwrap();
+        (answered, took)
+    }
+
+    #[test]
+    fn endless_pings_in_place_of_an_answer_are_lost_at_once() {
+        let (answered, took) = timed_call(Duration::from_millis(10));
+        assert_eq!(answered, Err(CallError::Lost("too many pings while waiting for an answer".into())));
+        assert!(took < ANSWER, "{took:?}");
+    }
+
+    #[test]
+    fn slow_pings_in_place_of_an_answer_are_lost_at_the_deadline() {
+        // Fewer than the Pings allowed before the deadline, each well inside a single read's wait.
+        let every = ANSWER / (ANSWER_CONTROL as u32 - 2);
+        let (answered, took) = timed_call(every);
+        assert!(matches!(&answered, Err(CallError::Lost(why)) if !why.contains("pings")), "{answered:?}");
+        assert!(took >= ANSWER - Duration::from_millis(500) && took < ANSWER + MARGIN, "{took:?}");
     }
 
     #[test]

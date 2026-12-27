@@ -2581,7 +2581,9 @@ notice (`dx self-update` would break the match).
   that is checked against the real listener on 127.0.0.1 (`loomfox-bridge/tests/phone_client.rs`),
   with `localhost` standing in for a MagicDNS name, not yet on a real tailnet. A route's
   handshake has one 5-second deadline, with a cap on bytes and Pings, so a slow or hostile
-  listener can't hold the phone (`loomfox_link::client` tests, against loopback listeners).
+  listener can't hold the phone; a request's answer has 15 seconds per piece, with a cap on
+  Pings, and a name 2 seconds to resolve to at most 4 addresses (`loomfox_link::client` and
+  `route` tests, against loopback listeners).
   The helper's listener stays up only while a phone is paired, a code is shown or a phone is
   pairing (`Listener::pairing`); unproven connections never keep it, and tampered key files
   stop it at once (`loomfox-bridge/tests/helper.rs`). The helper refuses to run (exit 3) when

@@ -133,7 +133,11 @@ alike, so a route a phone learned can never make another computer pass as yours.
   listener that trickles its answer a byte at a time, or sends Pings in its place, can't hold
   the phone longer. Before the handshake is done the phone also takes at most 32 KiB and 4
   Pings or Pongs. Any of these ends the try as Lost, and the phone moves on to the next route.
-  Once the handshake is done, the deadline is lifted: each request then has 15 seconds.
+  Once the handshake is done, the deadline is lifted. Each request then has 15 seconds for its
+  answer to start, and 15 more after each piece of it that comes from the computer (that
+  decrypts); Pings and Pongs earn no time, and at most 8 are taken while waiting for a piece,
+  since they aren't inside Noise and anyone on the path can send them. Either ends the request
+  as Lost. A name gets 2 seconds to resolve, and only its first 4 addresses are dialled.
 - **Never a bare probe.** Each route gets a whole handshake. The listener makes an address wait
   after any connection that doesn't prove itself (see [The listener](#the-listener)), so bare
   TCP probes, or connections opened and dropped before their first request, would lock the
@@ -423,7 +427,7 @@ its own platform state folder; `LOOMFOX_STATE_DIR` counts only in debug builds a
 | Who | What they can do | Why it's limited |
 |---|---|---|
 | Someone on the same network | Connect, replay a captured message 1 | Without the Mac's key (only in the QR code) they can't form a message 1 the Mac accepts. A replay gets the Mac's message 2, but without the ephemeral key no request follows, so nothing is paired or answered. Failures back the address off. Connections left open unproven don't keep the helper's listener up. |
-| A device at an address the phone tries (a stale route) | Answer slowly, or with endless Pings, to hold the phone | The phone gives each route's handshake one 5-second deadline and a byte and Ping limit, then moves on. |
+| A device at an address the phone tries (a stale route), or on the path | Answer slowly, or send endless Pings, to hold the phone | The phone gives each route's handshake one 5-second deadline and a byte and Ping limit, then moves on. A request gets 15 seconds per piece of its answer, and Pings never extend it. A name gets 2 seconds to resolve. |
 | Someone who photographs the QR code | Pair a phone within 10 minutes, before yours | The code works once. Their phone appears in Paired phones, where you sign it out. Show codes only where nobody else can see them. |
 | A stolen, paired phone | The listed requests until signed out, deleting an archived channel among them | No terminal, files, settings, folder grants or Always allow. Sign it out in Settings › Phones and it is cut off at once. |
 | A program running as you, a bot's agent included | Anything you can do, including editing the key files or putting back old copies | Not stopped by the bridge, as SSH doesn't stop it; see the limit below. |
