@@ -967,8 +967,9 @@ impl TerminalView {
                 return;
             }
             // Scrolling up (positive delta) goes back into history.
-            terminal.scroll(lines as i32);
-            cx.notify();
+            if terminal.scroll(lines as i32) {
+                cx.notify();
+            }
         }
     }
 }
@@ -1512,6 +1513,36 @@ mod tests {
     use super::*;
     use crate::shell::atoms::glyphs::Glyph;
     use crate::shell::organisms::code_sidebar::session_face;
+
+    /// A wheel past the bottom of the scrollback (or a trackpad's momentum running on there)
+    /// moves nothing, so it doesn't redraw the window; one into the history does.
+    #[gpui::test]
+    fn a_wheel_past_the_end_of_the_scrollback_redraws_nothing(cx: &mut gpui::TestAppContext) {
+        use gpui::{ScrollDelta, ScrollEvent, point, px};
+        // A program in another process, fed here: no PTY thread to wake the test's executor.
+        struct Mute;
+        impl loomfox_term::Backend for Mute {
+            fn input(&self, _: Vec<u8>) {}
+            fn resize(&self, _: GridSize) {}
+            fn kill(&self) {}
+        }
+        cx.update(crate::tokens::theme::init);
+        let (terminal, mut feed) = Terminal::remote(std::sync::Arc::new(Mute), 1, "sh", GridSize::default());
+        let lines: String = (1..=200).map(|n| format!("{n}\r\n")).collect();
+        feed.output(lines.as_bytes());
+        let (view, cx) = cx.add_window_view(|_, cx| TerminalView::with_terminal(Ok(terminal), Launch::Shell, None, "sh".into(), "Menlo".into(), cx));
+        cx.run_until_parked();
+        let drawn = Rc::new(std::cell::Cell::new(0));
+        let counter = drawn.clone();
+        cx.update(|_, cx| cx.observe(&view, move |_, _| counter.set(counter.get() + 1)).detach());
+        let wheel = |lines: f32| ScrollEvent { position: point(px(100.0), px(100.0)), delta: ScrollDelta::Lines(point(0.0, lines)), ..Default::default() };
+        for _ in 0..10 {
+            cx.simulate_event(wheel(-3.0));
+        }
+        assert_eq!(drawn.get(), 0, "already at the bottom");
+        cx.simulate_event(wheel(3.0));
+        assert_eq!(drawn.get(), 1, "back into the history");
+    }
 
     /// A task merged with its session open: Loomfox ends the program as its folder goes, and the
     /// kill's code (129) and its last hook don't make a finished session read as failed.

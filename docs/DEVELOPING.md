@@ -1881,6 +1881,12 @@ view". To check pages, run the normal build with `LOOMFOX_OPEN_URL=<url>` (opens
 on start) and `LOOMFOX_LOG_PAGES=1` (prints where the web view was placed and each page's
 address and title).
 
+`LOOMFOX_RENDER_STATS=1` counts how often each view renders and prints the rates to stderr
+(`loomfox: renders/s over 1.0s Shell=12.0 TerminalView=3.0`), at most once a second and only
+while something draws. Nothing caches a view, so every frame renders the Shell: its count is the
+frame count. Use it to find input that redraws the window without changing anything on screen.
+Off, it costs one atomic load per render.
+
 ### Hot reload
 
 ```sh

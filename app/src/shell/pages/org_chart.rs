@@ -1169,16 +1169,20 @@ fn dots() -> AnyElement {
         |bounds, _, window, _| {
             let color = hex(0x2a2a2d);
             let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-            let mut y = DOT / 2.0;
-            while y < h {
-                let mut x = DOT / 2.0;
-                while x < w {
-                    let at = gpui::point(bounds.origin.x + px(x - 0.75), bounds.origin.y + px(y - 0.75));
-                    window.paint_quad(gpui::fill(gpui::Bounds::new(at, gpui::size(px(1.5), px(1.5))), color).corner_radii(px(0.75)));
-                    x += DOT;
+            // Thousands of dots, none overlapping: one layer takes one place in the drawing
+            // order for all of them, instead of each dot looking up its own every frame.
+            window.paint_layer(|window| {
+                let mut y = DOT / 2.0;
+                while y < h {
+                    let mut x = DOT / 2.0;
+                    while x < w {
+                        let at = gpui::point(bounds.origin.x + px(x - 0.75), bounds.origin.y + px(y - 0.75));
+                        window.paint_quad(gpui::fill(gpui::Bounds::new(at, gpui::size(px(1.5), px(1.5))), color).corner_radii(px(0.75)));
+                        x += DOT;
+                    }
+                    y += DOT;
                 }
-                y += DOT;
-            }
+            });
         },
     )
     .absolute()
