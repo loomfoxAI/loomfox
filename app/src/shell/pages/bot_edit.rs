@@ -90,6 +90,8 @@ pub(in crate::shell) enum Leave {
     /// The window's close button: Loomfox hides.
     Hide,
     Quit,
+    /// Code mode's full profile sheet, closed.
+    Sheet,
 }
 
 #[cfg(any(test, feature = "screenshot"))]
@@ -270,9 +272,10 @@ impl Shell {
     /// True when leaving for `leave` has to ask first: the bot page shows, with unsaved
     /// changes, and `leave` goes somewhere else. Opening the same bot on another tab never asks.
     pub(in crate::shell) fn bot_blocks(&mut self, leave: Leave, cx: &mut Context<Self>) -> bool {
-        let shown = self.mode == crate::shell::COMPANIES_MODE
+        let shown = (self.mode == crate::shell::COMPANIES_MODE
             && !self.agent_settings.open
-            && matches!(&self.co.page, Page::Worker(id) if *id == self.co.bot.fox);
+            && matches!(&self.co.page, Page::Worker(id) if *id == self.co.bot.fox))
+            || self.in_bot_sheet();
         if !shown || !self.bot_dirty(cx) {
             return false;
         }
@@ -300,6 +303,7 @@ impl Shell {
             },
             Leave::Hide => cx.hide(),
             Leave::Quit => cx.quit(),
+            Leave::Sheet => self.drop_bot_sheet(cx),
         }
     }
 
@@ -311,7 +315,7 @@ impl Shell {
 
     /// ⌘S on the bot page: saves when there is something to save.
     pub(in crate::shell) fn save_bot_key(&mut self, cx: &mut Context<Self>) -> bool {
-        let shown = self.mode == crate::shell::COMPANIES_MODE && !self.agent_settings.open && matches!(self.co.page, Page::Worker(_));
+        let shown = (self.mode == crate::shell::COMPANIES_MODE && !self.agent_settings.open && matches!(self.co.page, Page::Worker(_))) || self.in_bot_sheet();
         if !shown || !self.bot_dirty(cx) {
             return false;
         }
@@ -984,7 +988,7 @@ impl Shell {
                             }
                         })),
                 ))
-                .child(probed(
+                .when(!self.in_bot_sheet(), |this| this.child(probed(
                     "worker-remove",
                     Button::new("worker-remove", t!("bot.remove_name", name = name).to_string())
                         .variant(ButtonVariant::Destructive)
@@ -992,7 +996,7 @@ impl Shell {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_fire(&remove_id, None, cx);
                         })),
-                )),
+                ))),
             theme,
         )
     }

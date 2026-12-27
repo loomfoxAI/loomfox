@@ -107,9 +107,10 @@ main.skills_one: "1 skill"
 main.skills_other: "%{count} skills"
 main.memories_one: "1 memory"
 main.memories_other: "%{count} memories"
-main.bot_profile_of_carries: "%{name}'s bot profile: %{carries}"
-main.bot_profile_of: "%{name}'s bot profile"
 main.bot_profile: "Bot profile"
+bot_card.no_skills: "No skills yet"
+bot_card.full_profile: "See full profile"
+bot_card.more: "%{count} more"
 
 search.placeholder: "Search open tabs, files, agents…"
 

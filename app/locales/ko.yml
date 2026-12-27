@@ -112,9 +112,10 @@ main.skills_one: "스킬 1개"
 main.skills_other: "스킬 %{count}개"
 main.memories_one: "메모리 1개"
 main.memories_other: "메모리 %{count}개"
-main.bot_profile_of_carries: "%{name}의 봇 프로필: %{carries}"
-main.bot_profile_of: "%{name}의 봇 프로필"
 main.bot_profile: "봇 프로필"
+bot_card.no_skills: "아직 스킬이 없어요"
+bot_card.full_profile: "전체 프로필 보기"
+bot_card.more: "%{count}개 더"
 
 search.placeholder: "열린 탭, 파일, 에이전트 검색…"
 

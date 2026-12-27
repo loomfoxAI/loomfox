@@ -621,6 +621,9 @@ impl Shell {
         if self.agent_settings.open && mode != self.mode {
             self.close_settings(cx);
         }
+        if mode != self.mode {
+            self.reset_bot_card(cx);
+        }
         self.mode = mode;
         self.close_notices(cx);
         if mode == CODE_MODE {
