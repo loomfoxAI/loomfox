@@ -106,6 +106,8 @@ impl Shell {
                 .background_executor()
                 .spawn(async move {
                     store.tidy();
+                    // A Remove all phones a helper kept from finishing is finished now.
+                    let _ = forget::finish_reset(&store);
                     match store.list() {
                         Ok(phones) if !phones.is_empty() => Some(starting()),
                         _ => None,
@@ -382,7 +384,9 @@ impl Shell {
                         None => {
                             let reset = match &listener {
                                 Some(listener) => listener.reset(),
-                                None => store.reset(),
+                                // A helper turned off by an earlier Remove all phones may still
+                                // hold the listener: then pairing stays off.
+                                None => forget::reset_alone(&store),
                             };
                             drop(listener);
                             (reset, None)
@@ -404,6 +408,12 @@ impl Shell {
                     Some(HelperReset::Stuck { .. }) => Some(t!("phones.reset_helper_stuck").into_owned()),
                     Some(HelperReset::Done) | None => None,
                 };
+                // The bridge's two reasons Remove all phones didn't finish, in your language.
+                let reset = reset.map_err(|error| match error.as_str() {
+                    forget::STILL_LISTENING => t!("phones.reset_helper_stuck").into_owned(),
+                    forget::STILL_LISTED => t!("phones.reset_left_a_phone").into_owned(),
+                    _ => error,
+                });
                 this.phones.error = match (reset, helper) {
                     (Err(error), Some(helper)) => Some(format!("{error} {helper}")),
                     (Err(error), None) => Some(error),

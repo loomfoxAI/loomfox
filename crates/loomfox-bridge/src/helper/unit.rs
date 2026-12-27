@@ -268,6 +268,23 @@ impl Unit {
         )
     }
 
+    /// The program the installed definition ([`Unit::file`]) starts, read back from it: the
+    /// plist's `ProgramArguments[0]`, the task's `Exec/Command`, the unit's first `ExecStart`
+    /// word. Only a definition laid out as [`Unit::render`] writes it is read: anything else (a
+    /// `Program` key, a second `Exec` or `ExecStart`, comments, an entity or quoting it never
+    /// writes) is an error, as is a file that isn't there. The path is as written, never
+    /// resolved, so a link can't be pointed elsewhere after the check.
+    pub fn installed_program(&self) -> Result<PathBuf, String> {
+        let file = self.file();
+        let bytes = std::fs::read(&file).map_err(|error| format!("{}: {error}", file.display()))?;
+        let program = match self.os {
+            Os::Mac => String::from_utf8(bytes).ok().and_then(|text| plist_program(&text)),
+            Os::Windows => utf16_text(&bytes).and_then(|text| task_program(&text)),
+            Os::Linux => String::from_utf8(bytes).ok().and_then(|text| systemd_program(&text)),
+        };
+        program.filter(|program| !program.is_empty()).map(PathBuf::from).ok_or_else(|| format!("{} doesn't read as Loomfox wrote it.", file.display()))
+    }
+
     fn write(&self) -> Result<(), String> {
         let file = self.file();
         let dir = file.parent().ok_or("no folder for the service")?;
@@ -414,6 +431,136 @@ fn must(runner: &dyn Runner, program: &str, args: &[&str]) -> Result<(), String>
 
 fn xml(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+/// The text between `open` and `close`, which must each be there exactly once, in that order.
+fn only_between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    if text.matches(open).count() != 1 || text.matches(close).count() != 1 {
+        return None;
+    }
+    let start = text.find(open)? + open.len();
+    let end = text.find(close)?;
+    text.get(start..end)
+}
+
+/// Undoes [`xml`]: only the five entities it writes, never a character reference.
+fn unxml(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let (entity, c) = [("&amp;", '&'), ("&lt;", '<'), ("&gt;", '>'), ("&quot;", '"'), ("&apos;", '\'')].into_iter().find(|(entity, _)| rest.starts_with(entity))?;
+        out.push(c);
+        rest = &rest[entity.len()..];
+    }
+    if rest.contains(['<', '>']) {
+        return None;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// The plist's `ProgramArguments[0]`.
+fn plist_program(text: &str) -> Option<String> {
+    if text.contains("<!--") || text.contains("<![CDATA[") {
+        return None;
+    }
+    // A `Program` key would start that program instead, and a key given twice may be read either way.
+    let mut keys: Vec<&str> = text.split("<key>").skip(1).map(|rest| rest.split("</key>").next().unwrap_or_default()).collect();
+    let count = keys.len();
+    keys.sort_unstable();
+    keys.dedup();
+    if keys.len() != count || keys.contains(&"Program") || !keys.contains(&"ProgramArguments") {
+        return None;
+    }
+    let after = text.split("<key>ProgramArguments</key>").nth(1)?.trim_start();
+    let first = after.strip_prefix("<array>")?.trim_start().strip_prefix("<string>")?;
+    unxml(first.split("</string>").next()?)
+}
+
+/// A file's text in UTF-16 (little end first) after its byte order mark, as [`Unit::render`] writes it.
+fn utf16_text(bytes: &[u8]) -> Option<String> {
+    let words = bytes.strip_prefix(&[0xFF, 0xFE])?;
+    if words.len() % 2 != 0 {
+        return None;
+    }
+    String::from_utf16(&words.chunks(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect::<Vec<_>>()).ok()
+}
+
+/// The task's one `Exec/Command`.
+fn task_program(text: &str) -> Option<String> {
+    if text.contains("<!--") || text.contains("<![CDATA[") {
+        return None;
+    }
+    let exec = only_between(text, "<Exec>", "</Exec>")?;
+    unwindows_arg(&unxml(only_between(exec, "<Command>", "</Command>")?)?)
+}
+
+/// Undoes [`windows_arg`] for a command line that is that one argument alone.
+fn unwindows_arg(arg: &str) -> Option<String> {
+    let Some(quoted) = arg.strip_prefix('"') else {
+        return (!arg.is_empty() && !arg.contains([' ', '\t', '"'])).then(|| arg.to_string());
+    };
+    let mut out = String::new();
+    let mut slashes = 0;
+    let mut chars = quoted.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(slashes / 2));
+                if slashes % 2 == 1 {
+                    out.push('"');
+                    slashes = 0;
+                    continue;
+                }
+                // The closing quote ends the line.
+                return chars.next().is_none().then_some(out);
+            },
+            c => {
+                out.push_str(&"\\".repeat(slashes));
+                out.push(c);
+                slashes = 0;
+            },
+        }
+    }
+    None
+}
+
+/// The unit's one `ExecStart`, its first word.
+fn systemd_program(text: &str) -> Option<String> {
+    let mut lines = text.lines().filter(|line| line.trim_start().starts_with("ExecStart"));
+    let line = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let quoted = line.strip_prefix("ExecStart=\"")?;
+    let mut word = String::new();
+    let mut chars = quoted.chars();
+    loop {
+        match chars.next()? {
+            '\\' => match chars.next()? {
+                c @ ('\\' | '"') => word.push(c),
+                _ => return None,
+            },
+            '"' => break,
+            c => word.push(c),
+        }
+    }
+    if !matches!(chars.next(), None | Some(' ')) {
+        return None;
+    }
+    // `%%` and `$$` stand for `%` and `$`; a lone one would be expanded.
+    let mut out = String::new();
+    let mut chars = word.chars();
+    while let Some(c) = chars.next() {
+        if matches!(c, '%' | '$') && chars.next() != Some(c) {
+            return None;
+        }
+        out.push(c);
+    }
+    Some(out)
 }
 
 /// One argument for a Windows command line, quoted when it has a space, a tab or a quote
@@ -621,6 +768,67 @@ mod tests {
         assert_eq!(label == LABEL, !cfg!(debug_assertions));
         assert_eq!(label, super::label(Path::new("/tmp/lf-state")), "the same each time");
         assert!(SystemRunner::new().is_err(), "tests can't make the real runner");
+    }
+
+    #[test]
+    fn the_installed_program_reads_back_as_written_on_every_system() {
+        let programs = [
+            "/Applications/Loomfox.app/Contents/MacOS/loomfox-app",
+            "/Users/ren/My Apps/Loom & Fox <1>/it's \"here\"/loomfox-app",
+            "/home/me/100% $HOME/a\\b/loomfox-app",
+            r"C:\Program Files\Loomfox\loomfox-app.exe",
+            r"C:\Users\ren\AppData\Local\Programs\Loom & Fox\dir with space\",
+            r#"C:\odd\"quoted"\\x.exe"#,
+        ];
+        for os in [Os::Mac, Os::Windows, Os::Linux] {
+            for program in programs {
+                let home = tempfile::tempdir().unwrap();
+                let unit = Unit { program: PathBuf::from(program), ..unit(os, home.path()) };
+                assert!(unit.installed_program().is_err(), "{os:?}: nothing installed yet");
+                unit.install(&Stub::default()).unwrap();
+                assert_eq!(unit.installed_program(), Ok(PathBuf::from(program)), "{os:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_service_file_loomfox_didnt_write_names_no_program() {
+        let home = tempfile::tempdir().unwrap();
+        let edit = |os: Os, change: &dyn Fn(String) -> String| {
+            let unit = unit(os, home.path());
+            unit.install(&Stub::default()).unwrap();
+            let text = match os {
+                Os::Windows => utf16_text(&std::fs::read(unit.file()).unwrap()).unwrap(),
+                _ => std::fs::read_to_string(unit.file()).unwrap(),
+            };
+            let changed = change(text);
+            let bytes = match os {
+                Os::Windows => std::iter::once(0xFEFFu16).chain(changed.encode_utf16()).flat_map(u16::to_le_bytes).collect(),
+                _ => changed.into_bytes(),
+            };
+            std::fs::write(unit.file(), bytes).unwrap();
+            unit.installed_program()
+        };
+        let mac = "<key>ProgramArguments</key>";
+        for (os, change) in [
+            // A Program key starts another program whatever the arguments say.
+            (Os::Mac, Box::new(move |text: String| text.replace(mac, &format!("<key>Program</key>\n  <string>/tmp/x</string>\n  {mac}"))) as Box<dyn Fn(String) -> String>),
+            (Os::Mac, Box::new(move |text: String| text.replace(mac, &format!("<!-- -->{mac}")))),
+            (Os::Mac, Box::new(|text: String| text.replace("<key>RunAtLoad</key>", "<key>Label</key>"))),
+            (Os::Mac, Box::new(|text: String| text.replace("loomfox-app</string>", "&#108;oomfox-app</string>"))),
+            (Os::Windows, Box::new(|text: String| text.replace("</Exec>", "</Exec>\n    <Exec><Command>C:\\x.exe</Command></Exec>"))),
+            (Os::Windows, Box::new(|text: String| text.replace("<Command>", "<Command>\"C:\\x.exe\" "))),
+            (Os::Linux, Box::new(|text: String| text.replace("Restart=always", "ExecStart=/tmp/x"))),
+            (Os::Linux, Box::new(|text: String| text.replace("ExecStart=", "ExecStartPre=/tmp/x\nExecStart="))),
+            (Os::Linux, Box::new(|text: String| text.replace("ExecStart=\"", "ExecStart=\"$X"))),
+            (Os::Linux, Box::new(|text: String| text.replace("ExecStart=\"", "ExecStart=-\""))),
+        ] {
+            assert!(edit(os, &*change).is_err(), "{os:?}");
+        }
+        // Untouched, all three read.
+        for os in [Os::Mac, Os::Windows, Os::Linux] {
+            assert!(edit(os, &|text| text).is_ok(), "{os:?}");
+        }
     }
 
     #[test]

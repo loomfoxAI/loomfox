@@ -10,11 +10,14 @@
 //!   state shown is the last one read: once at launch, then every few seconds while Computers &
 //!   phones or the phone step is open.
 //! - **An updated app.** A helper of another build is started again once per launch; one whose
-//!   service names another program is installed again so it runs this one.
+//!   service names another program is installed again so it runs this one. Turning it on and
+//!   the restart read back the program the service starts (`helper::starts_as_installed`), so
+//!   only this app's checked program is ever started.
 //! - **Screenshot builds** never touch the system's services or Tailscale: a made-up helper
 //!   (`LOOMFOX_SCREENSHOT_HELPER`) stands in.
 
 use std::cell::Cell;
+use std::ffi::OsString;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -61,6 +64,9 @@ pub(in crate::shell) enum Helper {
 pub(in crate::shell) struct Probe {
     pub helper: Helper,
     pub record: Option<Record>,
+    /// The program its service starts, read back from the service's file; None when it isn't
+    /// installed or the file can't be read.
+    pub service: Option<PathBuf>,
     /// This computer's home network addresses (not its tailnet ones).
     pub addresses: Vec<IpAddr>,
     /// Linux: whether the helper keeps running while you're signed out.
@@ -162,8 +168,9 @@ pub(in crate::shell) enum Update {
     Reinstall,
 }
 
-pub(in crate::shell) fn update_for(status: &Status, record: Option<&Record>, exe: &Path, build: &str) -> Update {
-    if record.is_some_and(|record| Path::new(&record.program) != exe) {
+/// `service` is the program the service's file names (None: it can't be read), `exe` this app's.
+pub(in crate::shell) fn update_for(status: &Status, record: Option<&Record>, service: Option<&Path>, exe: &Path, build: &str) -> Update {
+    if record.is_some() && !helper::starts_as_installed(service.ok_or(""), record, exe) {
         return Update::Reinstall;
     }
     if status.build != build { Update::Restart } else { Update::None }
@@ -191,6 +198,9 @@ pub(in crate::shell) enum Unstable {
     OthersCanChange(PathBuf),
     /// This step couldn't be looked at, so it counts as unsafe.
     Unchecked(PathBuf),
+    /// Windows: not in a folder programs are installed in (`%ProgramFiles%`,
+    /// `%ProgramFiles(x86)%`, `%LOCALAPPDATA%\Programs`).
+    NotProgramFolder,
 }
 
 /// The temporary folders every Unix system has, as named (their real paths come from the caller).
@@ -204,27 +214,27 @@ const STICKY: u32 = 0o1000;
 
 /// The helper's service starts this program at every sign-in, so it must be one nobody else can
 /// swap. `exe` is its real path (no links), `temp` the real paths of the temporary folders, `me`
-/// your user id, and `stat` looks at one step of the path. Always strict; tests and debug runs
-/// skip it only at the app's call site ([`stable_location`]).
+/// your user id, `stat` looks at one step of the path, and `var` an environment variable (Windows'
+/// program folders, [`windows_program_folders`]). Always strict; tests and debug runs skip it only
+/// at the app's call site ([`stable_location`]).
 ///
-/// - Never from a temporary folder, on any system; on macOS never from a disk image or App
-///   Translocation.
-/// - Unix: every step, the program included, must be yours or root's, and nobody else may write
-///   to it. A world-writable folder with the sticky bit owned by root (`/Users/Shared`) is let
-///   through, since nobody can replace what you put in it; temporary folders are refused above
-///   all the same. On macOS a folder the `admin` group may write to is let through too.
-/// - Windows: only the temporary folders are refused. Who may write to each folder (its access
-///   list) isn't checked yet; see DEVELOPING.md's known gaps.
-pub(in crate::shell) fn check_location(os: Os, exe: &Path, temp: &[PathBuf], me: u32, stat: &dyn Fn(&Path) -> Option<Stat>) -> Result<(), Unstable> {
+/// - Unix: never from a temporary folder; on macOS never from a disk image or App Translocation.
+///   Every step, the program included, must be yours or root's, and nobody else may write to it.
+///   A world-writable folder with the sticky bit owned by root (`/Users/Shared`) is let through,
+///   since nobody can replace what you put in it; temporary folders are refused above all the
+///   same. On macOS a folder the `admin` group may write to is let through too.
+/// - Windows: only from inside a folder programs are installed in ([`in_program_folder`]); every
+///   other place is refused. Access lists aren't read: those folders' own keep others out.
+pub(in crate::shell) fn check_location(os: Os, exe: &Path, temp: &[PathBuf], me: u32, stat: &dyn Fn(&Path) -> Option<Stat>, var: &dyn Fn(&str) -> Option<OsString>) -> Result<(), Unstable> {
+    if os == Os::Windows {
+        return if in_program_folder(&exe.to_string_lossy(), &windows_program_folders(var)) { Ok(()) } else { Err(Unstable::NotProgramFolder) };
+    }
     if os == Os::Mac && (exe.starts_with("/Volumes") || exe.components().any(|part| part.as_os_str() == "AppTranslocation")) {
         return Err(Unstable::DiskImage);
     }
-    let fixed = UNIX_TEMP.iter().filter(|_| os != Os::Windows).map(PathBuf::from);
+    let fixed = UNIX_TEMP.iter().map(PathBuf::from);
     if temp.iter().cloned().chain(fixed).any(|dir| !dir.as_os_str().is_empty() && exe.starts_with(&dir)) {
         return Err(Unstable::Temporary);
-    }
-    if os == Os::Windows {
-        return Ok(());
     }
     for step in exe.ancestors().filter(|step| !step.as_os_str().is_empty()) {
         let Some(at) = stat(step) else { return Err(Unstable::Unchecked(step.to_path_buf())) };
@@ -242,19 +252,61 @@ pub(in crate::shell) fn check_location(os: Os, exe: &Path, temp: &[PathBuf], me:
     Ok(())
 }
 
-/// The real paths of this computer's temporary folders: the fixed Unix ones, the system's
-/// (`std::env::temp_dir`, and on Windows `%TEMP%`, `%TMP%` and `%SystemRoot%\Temp`).
+/// The real paths of this computer's temporary folders (Unix): the fixed ones and the system's
+/// (`std::env::temp_dir`).
 fn temp_dirs() -> Vec<PathBuf> {
     use loomfox_core::platform::RealPath;
-    let mut dirs: Vec<PathBuf> = UNIX_TEMP.iter().filter(|_| !cfg!(windows)).map(PathBuf::from).collect();
+    let mut dirs: Vec<PathBuf> = UNIX_TEMP.iter().map(PathBuf::from).collect();
     dirs.push(std::env::temp_dir());
-    if cfg!(windows) {
-        dirs.extend(["TEMP", "TMP"].iter().filter_map(std::env::var_os).map(PathBuf::from));
-        dirs.extend(std::env::var_os("SystemRoot").map(|root| PathBuf::from(root).join("Temp")));
-    }
     let real: Vec<PathBuf> = dirs.iter().filter_map(|dir| dir.real_path().ok()).collect();
     dirs.extend(real);
     dirs
+}
+
+/// The folders Windows installs programs in, as `var` names them: `%ProgramFiles%`,
+/// `%ProgramFiles(x86)%` and `%LOCALAPPDATA%\Programs`. One whose variable is missing or empty is
+/// left out.
+pub(in crate::shell) fn windows_program_folders(var: &dyn Fn(&str) -> Option<OsString>) -> Vec<String> {
+    let var = |name: &str| var(name).map(|value| value.to_string_lossy().into_owned()).filter(|value| !value.is_empty());
+    let mut folders: Vec<String> = ["ProgramFiles", "ProgramFiles(x86)"].iter().filter_map(|name| var(name)).collect();
+    folders.extend(var("LOCALAPPDATA").map(|local| format!("{}\\Programs", local.trim_end_matches(['\\', '/']))));
+    folders
+}
+
+/// A Windows path's steps, lower-cased, after any `\\?\` prefix: None unless it starts with a
+/// drive and has none of `.`, `..`, a stream (`:`), or a trailing dot or space, which a real path
+/// never has. A network path (UNC) is None too.
+fn windows_steps(path: &str) -> Option<Vec<String>> {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let mut steps = path.split(['\\', '/']);
+    let drive = steps.next()?;
+    if !(drive.len() == 2 && drive.as_bytes()[0].is_ascii_alphabetic() && drive.as_bytes()[1] == b':') {
+        return None;
+    }
+    let mut out = vec![drive.to_lowercase()];
+    for step in steps.filter(|step| !step.is_empty()) {
+        if step == "." || step == ".." || step.contains(':') || step.ends_with(['.', ' ']) {
+            return None;
+        }
+        out.push(step.to_lowercase());
+    }
+    Some(out)
+}
+
+/// Whether the Windows path `exe` is inside one of `folders` ([`windows_program_folders`]),
+/// compared step by step, ignoring case. A folder that is a bare drive or isn't a real path counts
+/// for nothing.
+pub(in crate::shell) fn in_program_folder(exe: &str, folders: &[String]) -> bool {
+    let Some(exe) = windows_steps(exe) else { return false };
+    folders.iter().filter_map(|folder| windows_steps(folder)).any(|folder| folder.len() >= 2 && exe.len() > folder.len() && exe.starts_with(&folder))
+}
+
+/// [`windows_program_folders`]' variables, each folder by its real path where it has one (8.3
+/// names and links resolved, as the program's own path is).
+fn real_program_var(name: &str) -> Option<OsString> {
+    use loomfox_core::platform::RealPath;
+    let value = std::env::var_os(name)?;
+    Some(PathBuf::from(&value).real_path().map(PathBuf::into_os_string).unwrap_or(value))
 }
 
 #[cfg(unix)]
@@ -264,7 +316,7 @@ fn real_stat(path: &Path) -> Option<Stat> {
     Some(Stat { mode: meta.mode(), uid: meta.uid(), gid: meta.gid(), dir: meta.is_dir() })
 }
 
-/// Never asked: Windows checks only the temporary folders.
+/// Never asked: Windows checks the program folders instead.
 #[cfg(not(unix))]
 fn real_stat(_: &Path) -> Option<Stat> {
     None
@@ -291,7 +343,7 @@ pub(in crate::shell) fn stable_location(os: Os, exe: &Path) -> Result<(), String
     }
     let exe = exe.real_path().map_err(|_| unstable_reason(os))?;
     let (me, _) = unit::this_user();
-    check_location(os, &exe, &temp_dirs(), me, &real_stat).map_err(|_| unstable_reason(os))
+    check_location(os, &exe, &temp_dirs(), me, &real_stat, &real_program_var).map_err(|_| unstable_reason(os))
 }
 
 /// [`stable_location`] for this app's own program. Runs off the UI thread.
@@ -387,7 +439,7 @@ fn probe_now() -> Probe {
     }
     let addresses = home_addresses(loomfox_bridge::listen::addresses());
     let Ok(paths) = paths() else {
-        return Probe { helper: Helper::NotInstalled, record: None, addresses, lingers: None };
+        return Probe { helper: Helper::NotInstalled, record: None, service: None, addresses, lingers: None };
     };
     let record = helper::record(&paths);
     let helper = match &record {
@@ -398,12 +450,11 @@ fn probe_now() -> Probe {
             Err(error) => Helper::NotRunning(error),
         },
     };
-    let lingers = if Os::THIS == Os::Linux && record.is_some() {
-        runner().ok().and_then(|runner| this_unit(Some(Path::new("/")), &paths, false).ok().and_then(|unit| unit.lingers(&*runner)))
-    } else {
-        None
-    };
-    Probe { helper, record, addresses, lingers }
+    // Naming the service needs no checked place; only its file is read.
+    let unit = record.as_ref().and_then(|_| this_unit(Some(Path::new("/")), &paths, false).ok());
+    let service = unit.as_ref().and_then(|unit| unit.installed_program().ok());
+    let lingers = if Os::THIS == Os::Linux { unit.and_then(|unit| runner().ok().and_then(|runner| unit.lingers(&*runner))) } else { None };
+    Probe { helper, record, service, addresses, lingers }
 }
 
 /// The addresses a phone on the same network reaches: not the tailnet's.
@@ -421,23 +472,14 @@ fn install_now(root: Option<PathBuf>) -> Result<Status, String> {
     helper::install(&unit, &*runner()?, &paths, READY)
 }
 
-/// Whether turning the helper on must install it again: its service names another program than
-/// this app's (one installed from another copy, maybe from a place since refused), and only this
-/// app's program was checked.
-pub(in crate::shell) fn turn_on_installs(record: Option<&Record>, exe: &Path) -> bool {
-    record.is_none_or(|record| Path::new(&record.program) != exe)
-}
-
 fn set_on_now(root: Option<PathBuf>, on: bool) -> Result<(), String> {
     if cfg!(feature = "screenshot") {
         return fake::set_on(on);
     }
     let paths = paths()?;
-    // Turning it on starts the program the service names, so it must be one that stays.
+    // Turning it on starts the program the service names, so it must be this app's, in a place
+    // that stays: one that names another (in the file or the record) is installed again from it.
     let unit = this_unit(root.as_deref(), &paths, on)?;
-    if on && turn_on_installs(helper::record(&paths).as_ref(), &unit.program) {
-        return helper::install(&unit, &*runner()?, &paths, READY).map(drop);
-    }
     helper::set_on(&unit, &*runner()?, &paths, on, READY).map(drop)
 }
 
@@ -466,7 +508,9 @@ fn uninstall_now(root: Option<PathBuf>) -> Result<(), String> {
 /// Brings the helper up to this app: starts it again, or installs it again.
 fn update_now(root: Option<PathBuf>, update: Update) -> Result<Status, String> {
     let paths = paths()?;
-    let unit = this_unit(root.as_deref(), &paths, update == Update::Reinstall)?;
+    // A restart may install it again too (its service names another program), so both check
+    // this app's place.
+    let unit = this_unit(root.as_deref(), &paths, update != Update::None)?;
     let runner = runner()?;
     match update {
         Update::None => paths.client().status(),
@@ -546,7 +590,7 @@ impl Shell {
         let Some(status) = probe.running() else { return };
         self.phones.helper.checked_build = true;
         let Ok(exe) = this_exe() else { return };
-        let update = update_for(status, probe.record.as_ref(), &exe, loomfox_host::BUILD);
+        let update = update_for(status, probe.record.as_ref(), probe.service.as_deref(), &exe, loomfox_host::BUILD);
         if update == Update::None {
             return;
         }
@@ -1008,7 +1052,8 @@ mod fake {
             _ => Helper::NotInstalled,
         };
         let record = (helper != Helper::NotInstalled).then(|| Record { on: helper != Helper::Off, program: "/Applications/Loomfox.app/Contents/MacOS/loomfox-app".into(), installed: String::new() });
-        Probe { helper, record, addresses: vec![IpAddr::from([192, 168, 1, 24])], lingers: None }
+        let service = record.as_ref().map(|record| PathBuf::from(&record.program));
+        Probe { helper, record, service, addresses: vec![IpAddr::from([192, 168, 1, 24])], lingers: None }
     }
 
     pub fn install() -> Result<Status, String> {
@@ -1057,12 +1102,16 @@ mod tests {
     #[test]
     fn an_updated_app_restarts_or_reinstalls_its_helper() {
         let exe = Path::new(EXE);
-        assert_eq!(update_for(&status("b1"), Some(&record(EXE)), exe, "b1"), Update::None);
+        let moved = "/Users/ren/Downloads/Loomfox.app/Contents/MacOS/loomfox-app";
+        assert_eq!(update_for(&status("b1"), Some(&record(EXE)), Some(exe), exe, "b1"), Update::None);
         // Another build of the same program: started again.
-        assert_eq!(update_for(&status("b0"), Some(&record(EXE)), exe, "b1"), Update::Restart);
-        // Its service starts another program (the app moved): installed again, even of this build.
-        assert_eq!(update_for(&status("b1"), Some(&record("/Users/ren/Downloads/Loomfox.app/Contents/MacOS/loomfox-app")), exe, "b1"), Update::Reinstall);
-        assert_eq!(update_for(&status("b0"), None, exe, "b1"), Update::Restart);
+        assert_eq!(update_for(&status("b0"), Some(&record(EXE)), Some(exe), exe, "b1"), Update::Restart);
+        // Its record or its service's file names another program (the app moved), or the file
+        // can't be read: installed again, even of this build.
+        assert_eq!(update_for(&status("b1"), Some(&record(moved)), Some(exe), exe, "b1"), Update::Reinstall);
+        assert_eq!(update_for(&status("b1"), Some(&record(EXE)), Some(Path::new(moved)), exe, "b1"), Update::Reinstall);
+        assert_eq!(update_for(&status("b0"), Some(&record(EXE)), None, exe, "b1"), Update::Reinstall);
+        assert_eq!(update_for(&status("b0"), None, None, exe, "b1"), Update::Restart);
     }
 
     const ME: u32 = 501;
@@ -1083,7 +1132,7 @@ mod tests {
     }
 
     fn check(os: Os, exe: &str, entries: &[(&str, u32, u32, u32)]) -> Result<(), Unstable> {
-        check_location(os, Path::new(exe), &[PathBuf::from("/private/var/folders/x/T")], ME, &fs(entries))
+        check_location(os, Path::new(exe), &[PathBuf::from("/private/var/folders/x/T")], ME, &fs(entries), &|_| None)
     }
 
     fn with(mut entries: Vec<(&'static str, u32, u32, u32)>, path: &'static str, mode: u32, uid: u32, gid: u32) -> Vec<(&'static str, u32, u32, u32)> {
@@ -1179,32 +1228,67 @@ mod tests {
         assert_eq!(check(Os::Mac, "/Users/ren/Applications/Loomfox.app/Contents/MacOS/loomfox-app", &home), Ok(()));
     }
 
-    /// Forward slashes, so the paths split into the same steps on every system.
+    /// A Windows environment holding only `vars`.
+    fn windows_env(vars: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {
+        move |name| vars.iter().find(|(each, _)| *each == name).map(|(_, value)| OsString::from(value))
+    }
+
+    const WINDOWS: &[(&str, &str)] = &[("ProgramFiles", r"C:\Program Files"), ("ProgramFiles(x86)", r"C:\Program Files (x86)"), ("LOCALAPPDATA", r"C:\Users\ren\AppData\Local"), ("TEMP", r"C:\Users\ren\AppData\Local\Temp")];
+
+    /// Plain strings, so the same paths are checked on every system.
     #[test]
-    fn windows_refuses_temporary_folders() {
-        let temp = [PathBuf::from("C:/Users/ren/AppData/Local/Temp")];
-        let none = |_: &Path| None;
-        assert_eq!(check_location(Os::Windows, Path::new("C:/Users/ren/AppData/Local/Temp/x/loomfox-app.exe"), &temp, ME, &none), Err(Unstable::Temporary));
-        // Its access list isn't looked at yet (see DEVELOPING.md's known gaps).
-        assert_eq!(check_location(Os::Windows, Path::new("C:/Program Files/Loomfox/loomfox-app.exe"), &temp, ME, &none), Ok(()));
-        // The fixed Unix folders mean nothing there.
-        assert_eq!(check_location(Os::Windows, Path::new("/tmp/loomfox-app.exe"), &[], ME, &none), Ok(()));
+    fn windows_installs_only_from_its_program_folders() {
+        let check = |exe: &str, vars: &'static [(&'static str, &'static str)]| check_location(Os::Windows, Path::new(exe), &[], ME, &|_| None, &windows_env(vars));
+        for exe in [
+            r"C:\Program Files\Loomfox\loomfox-app.exe",
+            r"C:\Program Files (x86)\Loomfox\loomfox-app.exe",
+            r"C:\Users\ren\AppData\Local\Programs\Loomfox\loomfox-app.exe",
+            // As a real path reads, and in any case.
+            r"\\?\C:\Program Files\Loomfox\loomfox-app.exe",
+            r"c:\PROGRAM FILES\Loomfox\loomfox-app.exe",
+            "C:/Users/ren/AppData/Local/Programs/Loomfox/loomfox-app.exe",
+        ] {
+            assert_eq!(check(exe, WINDOWS), Ok(()), "{exe}");
+        }
+        for exe in [
+            r"C:\Users\ren\Desktop\Loomfox\loomfox-app.exe",
+            r"C:\Users\ren\Downloads\Loomfox-0.1.7-windows-x64\loomfox-app.exe",
+            r"C:\Users\ren\AppData\Local\Temp\Loomfox\loomfox-app.exe",
+            r"C:\Windows\Temp\loomfox-app.exe",
+            // By whole steps, not by text.
+            r"C:\Program FilesX\Loomfox\loomfox-app.exe",
+            r"C:\Users\ren\AppData\Local\ProgramsX\loomfox-app.exe",
+            // Steps that climb out, or a name Windows would trim.
+            r"C:\Program Files\..\Users\ren\Downloads\loomfox-app.exe",
+            r"C:\Program Files\.\Loomfox\loomfox-app.exe",
+            r"C:\Program Files.\Loomfox\loomfox-app.exe",
+            r"C:\Program Files\Loomfox\loomfox-app.exe:hidden",
+            // The folder itself, another drive, a network path, a relative one.
+            r"C:\Program Files\loomfox-app.exe\..",
+            r"D:\Program Files\Loomfox\loomfox-app.exe",
+            r"\\server\share\Program Files\Loomfox\loomfox-app.exe",
+            r"\\?\UNC\server\share\Loomfox\loomfox-app.exe",
+            r"Program Files\Loomfox\loomfox-app.exe",
+            "/tmp/loomfox-app.exe",
+        ] {
+            assert_eq!(check(exe, WINDOWS), Err(Unstable::NotProgramFolder), "{exe}");
+        }
+        assert_eq!(check(r"C:\Program Files", WINDOWS), Err(Unstable::NotProgramFolder), "the folder itself");
+        // A variable that isn't there (or is empty) names no folder.
+        assert_eq!(check(r"C:\Program Files\Loomfox\loomfox-app.exe", &[("LOCALAPPDATA", r"C:\Users\ren\AppData\Local")]), Err(Unstable::NotProgramFolder));
+        assert_eq!(check(r"C:\Users\ren\AppData\Local\Programs\Loomfox\loomfox-app.exe", &[("ProgramFiles", r"C:\Program Files"), ("LOCALAPPDATA", "")]), Err(Unstable::NotProgramFolder));
+        // One set to a bare drive, a relative folder or one with `..` lets nothing through.
+        for root in [r"C:\", "C:", r"Program Files", r"C:\Program Files\.."] {
+            let folders = windows_program_folders(&|name| (name == "ProgramFiles").then(|| OsString::from(root)));
+            assert!(!in_program_folder(r"C:\Program Files\Loomfox\loomfox-app.exe", &folders), "{root}");
+        }
+        assert_eq!(windows_program_folders(&windows_env(WINDOWS)), [r"C:\Program Files", r"C:\Program Files (x86)", r"C:\Users\ren\AppData\Local\Programs"]);
     }
 
     #[test]
     fn a_program_that_isnt_there_is_refused() {
         // Fails closed: its real path can't be found, so nothing is installed from it.
         assert!(stable_location(Os::THIS, Path::new("/nowhere/Loomfox.app/Contents/MacOS/loomfox-app")).is_err());
-    }
-
-    #[test]
-    fn turning_it_on_installs_again_when_the_service_names_another_program() {
-        let exe = Path::new(EXE);
-        assert!(!turn_on_installs(Some(&record(EXE)), exe));
-        // Installed from a copy in Downloads, now opened from Applications: the service would
-        // start the unchecked copy, so it is set up again for this one.
-        assert!(turn_on_installs(Some(&record("/Users/ren/Downloads/Loomfox.app/Contents/MacOS/loomfox-app")), exe));
-        assert!(turn_on_installs(None, exe));
     }
 
     #[test]
@@ -1241,7 +1325,7 @@ mod tests {
         assert_eq!(stands(Busy::TurningOff, false), None);
         // After any of these nothing holds the phones back from the app's own listener.
         for (busy, ok) in [(Busy::TurningOff, true), (Busy::Uninstalling, true), (Busy::Updating(Update::Reinstall), false)] {
-            let ui = HelperUi { probe: Some(Probe { helper: after_change(busy, ok).unwrap(), record: None, addresses: Vec::new(), lingers: None }), ..Default::default() };
+            let ui = HelperUi { probe: Some(Probe { helper: after_change(busy, ok).unwrap(), record: None, service: None, addresses: Vec::new(), lingers: None }), ..Default::default() };
             assert!(!ui.taking_over(), "{busy:?}");
         }
     }
@@ -1267,9 +1351,9 @@ mod tests {
         ui.busy = Some(Busy::Installing);
         assert!(ui.taking_over());
         ui.busy = None;
-        ui.probe = Some(Probe { helper: Helper::Running(Box::new(status("b"))), record: None, addresses: Vec::new(), lingers: None });
+        ui.probe = Some(Probe { helper: Helper::Running(Box::new(status("b"))), record: None, service: None, addresses: Vec::new(), lingers: None });
         assert!(ui.taking_over());
-        ui.probe = Some(Probe { helper: Helper::Off, record: None, addresses: Vec::new(), lingers: None });
+        ui.probe = Some(Probe { helper: Helper::Off, record: None, service: None, addresses: Vec::new(), lingers: None });
         assert!(!ui.taking_over());
     }
 }

@@ -146,6 +146,10 @@ struct Shared {
     /// Who it said owns which tailnet device.
     gate: Gate,
     key: MacKey,
+    /// The store's reset generation when this listener started (before it read its key): a
+    /// pairing is written only while it is still the store's, so a listener that a reset by any
+    /// process left with an old key pairs nothing ([`Store::add_if`]).
+    generation: u64,
     /// This computer's name, as the pairing code tells the phone.
     name: String,
     phones: Arc<Store>,
@@ -201,6 +205,9 @@ impl Listener {
         let answer = config.tailnet.as_ref().map_or(Answer { tailnet: Tailnet::Missing, owners: None }, |ask| ask());
         let gate = Gate::new(config.tailnet.clone());
         gate.learn(answer.owners);
+        // Read before the key: a reset in between leaves this listener with a generation that has
+        // moved, so it pairs nothing, rather than an old key it would pair with.
+        let generation = config.store.generation()?;
         let key = config.store.mac_key()?;
         let phones = config.store.clone();
         let service = Service::new(config.root.clone(), env);
@@ -208,6 +215,7 @@ impl Listener {
             tailnet: Mutex::new(answer.tailnet),
             gate,
             key,
+            generation,
             name: pairing::computer_name(),
             phones,
             port: config.port,
@@ -765,7 +773,6 @@ fn serve(shared: &Shared, stream: TcpStream, peer: SocketAddr, id: u64, proven: 
         // The whole pairing under the pairing lock, which sign-out, reset and stopping take
         // too: none of them can land between the burn and the write.
         let _pairing = shared.pairing.lock().unwrap_or_else(|poison| poison.into_inner());
-        let generation = shared.phones.generation();
         // Stop check and burn under the offer's lock, held only briefly (the app reads the
         // offer every second): two phones with the same code can't both be paired. Counted as
         // pairing before the lock goes, until the record is written or refused.
@@ -781,9 +788,10 @@ fn serve(shared: &Shared, stream: TcpStream, peer: SocketAddr, id: u64, proven: 
             burned = Burned::raise(&shared.burned);
         }
         shared.pause("burned");
-        // Stop and resets are checked again under the store's lock, right before the write.
-        let still = || !shared.stop.load(Ordering::SeqCst) && shared.phones.generation() == generation;
-        let added = shared.phones.add_if(&phone, &hello.name, still);
+        // Stop and resets (by any process) are checked again under the store's lock, right
+        // before the write.
+        let still = || !shared.stop.load(Ordering::SeqCst);
+        let added = shared.phones.add_if(&phone, &hello.name, shared.generation, still);
         drop(burned);
         shared.pause("added");
         if added?.is_none() {
