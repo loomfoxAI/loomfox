@@ -111,6 +111,16 @@ pub(in crate::shell) const RIGHT_PANEL: f32 = 300.0;
 const FOOTER: f32 = 32.0;
 /// How often worktrees and their git status are read again.
 const REFRESH: Duration = Duration::from_secs(5);
+/// A timed refresh that found nothing new still redraws once the window has gone this long
+/// undrawn, for what reads the clock as it draws ("just now", "3m ago").
+const CLOCK_REDRAW: Duration = Duration::from_secs(30);
+
+/// Whether a refresh that landed redraws: always when something asked for it (a change seen,
+/// a session ending), else only when what it read differs from what is shown, or the clock
+/// labels have gone [`CLOCK_REDRAW`] without a redraw.
+fn refresh_redraws(asked: bool, changed: bool, undrawn: Duration) -> bool {
+    asked || changed || undrawn >= CLOCK_REDRAW
+}
 
 
 /// A worktree's session tabs, in panes. Every worktree keeps its own, and switching worktrees
@@ -238,6 +248,10 @@ pub struct Shell {
     /// A refresh was asked for while one was running: run another after it, since the running
     /// one may have read the folders before the change that asked.
     refresh_again: bool,
+    /// A refresh that must redraw when it lands was asked for (see [`refresh_redraws`]).
+    refresh_loud: bool,
+    /// When the window was last drawn.
+    drawn_at: std::time::Instant,
     /// Stale references were looked for once, on the first load.
     pruned_once: bool,
     /// Host sessions this app has shown (or closed, or settled), by host pid and session id (a
@@ -280,13 +294,13 @@ impl Shell {
         let git = data::statuses(&companies);
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
-                this.refresh(cx);
+                this.refresh_quiet(cx);
             }
         });
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(REFRESH).await;
-                if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
+                if this.update(cx, |this, cx| this.refresh_quiet(cx)).is_err() {
                     break;
                 }
             }
@@ -435,6 +449,8 @@ impl Shell {
             window: window.window_handle(),
             refreshing: false,
             refresh_again: false,
+            refresh_loud: false,
+            drawn_at: std::time::Instant::now(),
             pruned_once: false,
             seen_sessions: Default::default(),
             host_generation: 0,
@@ -627,8 +643,16 @@ impl Shell {
         shell
     }
 
-    /// Reads the worktrees and their git status again, off the UI thread.
+    /// Reads the worktrees and their git status again, off the UI thread, and redraws when it
+    /// lands.
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_loud = true;
+        self.refresh_quiet(cx);
+    }
+
+    /// [`Self::refresh`] for the timer and the window coming to the front: redraws only if what
+    /// it read differs from what is shown (or the clock labels are due).
+    fn refresh_quiet(&mut self, cx: &mut Context<Self>) {
         // Plan usage is asked at most every 5 minutes (refresh_plans keeps to that).
         self.refresh_plans(false, cx);
         // A run macOS held starts again once macOS lets Loomfox in.
@@ -666,16 +690,23 @@ impl Shell {
             let _ = cx.update_window(window, |_, window, cx| {
                 this.update(cx, |this, cx| {
                     this.refreshing = false;
+                    let mut changed = this.file_status != files;
                     this.file_status = files;
                     // A newer read (a change the app made just now, a globe switch) is shown
                     // already: these companies are older than it.
                     if this.loads.land(read.n) {
+                        changed |= this.globes != globes;
                         this.globes = globes;
-                        this.apply(read.companies, read.git, cx);
+                        changed |= this.apply(read.companies, read.git, cx);
+                    }
+                    if refresh_redraws(this.refresh_loud && !this.refresh_again, changed, this.drawn_at.elapsed()) {
+                        cx.notify();
                     }
                     this.run_after_loads(window, cx);
                     if std::mem::take(&mut this.refresh_again) {
-                        this.refresh(cx);
+                        this.refresh_quiet(cx);
+                    } else {
+                        this.refresh_loud = false;
                     }
                 })
             });
@@ -742,6 +773,7 @@ impl Shell {
             return false;
         }
         self.apply(read.companies, read.git, cx);
+        cx.notify();
         // A move from the command line on Needs you that changed waits the settle delay again.
         if self.mode == COMPANIES_MODE && self.co.page == templates::companies::Page::Inbox {
             self.ny_settle_terminal(cx);
@@ -769,6 +801,7 @@ impl Shell {
         let applied = self.loads.applied();
         let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.after_load).into_iter().partition(|wait| wait.n <= applied);
         self.after_load = waiting;
+        let mut ran = false;
         for wait in ready {
             // Asked for in another globe, or for a company no longer shown: dropped.
             if wait.globe != data::active_account() {
@@ -778,22 +811,27 @@ impl Shell {
                 continue;
             }
             (wait.then)(self, window, cx);
+            ran = true;
         }
-        cx.notify();
+        if ran {
+            cx.notify();
+        }
     }
 
-    /// Takes newly read companies, keeping the selected company and worktree where they still exist.
-    fn apply(&mut self, companies: Vec<CompanyView>, git: HashMap<PathBuf, GitStatus>, cx: &mut Context<Self>) {
+    /// Takes newly read companies, keeping the selected company and worktree where they still
+    /// exist. Whether they or their git status differ from what was shown; the caller redraws.
+    fn apply(&mut self, companies: Vec<CompanyView>, git: HashMap<PathBuf, GitStatus>, cx: &mut Context<Self>) -> bool {
         // A load that began before a globe switch brings the other globe's companies: dropped.
         let active = data::active_account();
         if let Some(first) = companies.first()
             && active.is_some()
             && first.globe.file_name().map(|name| name.to_string_lossy().to_string()) != active
         {
-            return;
+            return false;
         }
         let company_path = self.current_company().map(|company| company.path.clone());
         let before = std::mem::replace(&mut self.companies, companies);
+        let changed = before != self.companies || self.git != git;
         // A face saved over the same file is read again everywhere it shows (the header, the
         // sidebar, posts, the org chart...): images are cached by path.
         for path in data::changed_portraits(&before, &self.companies) {
@@ -830,7 +868,7 @@ impl Shell {
         self.load_channel(cx);
         self.load_page_data(cx);
         self.sync_notices(cx);
-        cx.notify();
+        changed
     }
 
     /// When a project folder went away (removed, trashed, moved by hand): forgets what points at
@@ -2253,6 +2291,7 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::render_stats::hit("Shell");
+        self.drawn_at = std::time::Instant::now();
         let theme = cx.theme().clone();
         atoms::arrive::next_render();
         // The chat drawn below says again which Stops it shows (what Esc stops).
@@ -2630,6 +2669,24 @@ impl Shell {
             self.projects.state.window = Some(saved);
             self.projects.state.save();
         }
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+
+    #[test]
+    fn a_timed_refresh_that_read_nothing_new_does_not_redraw() {
+        assert!(!refresh_redraws(false, false, Duration::ZERO));
+        assert!(!refresh_redraws(false, false, CLOCK_REDRAW - Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn a_refresh_redraws_for_a_change_an_ask_or_the_clock() {
+        assert!(refresh_redraws(false, true, Duration::ZERO), "what it read differs");
+        assert!(refresh_redraws(true, false, Duration::ZERO), "a change seen or a session ending asked");
+        assert!(refresh_redraws(false, false, CLOCK_REDRAW), "\"3m ago\" moves on");
     }
 }
 

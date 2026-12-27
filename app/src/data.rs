@@ -18,7 +18,7 @@ pub fn root() -> Option<PathBuf> {
     std::env::var_os("LOOMFOX_ROOT").map(PathBuf::from).or_else(Loomfox::default_root)
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct CompanyView {
     pub name: String,
     pub initials: String,
@@ -87,7 +87,7 @@ pub struct RunFace {
 }
 
 /// A company at a glance: this month's spend, what waits on you, what runs now.
-#[derive(Clone, Default)]
+#[derive(Clone, PartialEq, Default)]
 pub struct HomeView {
     /// `yyyy-mm`.
     pub month: String,
@@ -525,7 +525,7 @@ pub fn changed_portraits(before: &[CompanyView], after: &[CompanyView]) -> Vec<P
     changed
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, PartialEq, Default)]
 pub struct FoxView {
     /// The folder name, used everywhere a fox is referred to; never changes.
     pub id: String,
@@ -561,7 +561,7 @@ pub struct FoxView {
     pub agent: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct ProjectView {
     /// The folder name: what session records and the CLI use.
     pub id: String,
@@ -592,7 +592,7 @@ pub struct ProjectView {
 }
 
 /// A row of a code project in the sidebar: "You" (the repo checkout) or a task.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct WorktreeRow {
     /// Index into the company's `projects`.
     pub project: usize,
@@ -1853,6 +1853,39 @@ mod tests {
         // The next fox called Bram gets its own id; "bram stoker" is taken, ignoring case.
         assert_eq!(view.new_fox_id("Bram"), "bram");
         assert!(fox::create_fox(&company, &new("", "bram stoker", fox::GOD)).is_err());
+    }
+
+    /// The timed refresh redraws only when a read differs from what is shown, so reading the
+    /// same folder twice must give equal views (nothing read from the clock), and a change in it
+    /// unequal ones.
+    #[test]
+    fn the_same_folder_reads_as_equal_views() {
+        use loomfox_core::task::{self, NewTask};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loomfox");
+        let company = root.join("globes/demo/companies/kitsune_studio");
+        let project = company.join("projects/booking");
+        let repo = project.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(company.join("company.toml"), "name = \"Kitsune Studio\"\n").unwrap();
+        std::fs::write(project.join("project.toml"), "name = \"booking\"\n").unwrap();
+        git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["-c", "user.name=Ren", "-c", "user.email=ren@example.com", "commit", "-qm", "init"]);
+        fox::create_fox(&company, &NewFox { name: "Mira".into(), reports_to: fox::GOD.into(), ..NewFox::default() }).unwrap();
+        let open = loomfox_core::Project::open(project.clone());
+        task::create(&open, &NewTask { title: "Add SMS reminders".into(), ..NewTask::default() }).unwrap();
+
+        let first = super::load(Some(root.clone()));
+        assert!(!first[0].rows.is_empty());
+        assert!(first == super::load(Some(root.clone())), "nothing changed: the same views");
+        assert!(super::statuses(&first) == super::statuses(&first), "and the same git status");
+
+        task::create(&open, &NewTask { title: "Write docs".into(), ..NewTask::default() }).unwrap();
+        assert!(first != super::load(Some(root.clone())), "a new task: views differ");
+        std::fs::write(company.join("company.toml"), "name = \"Kitsune Studios\"\n").unwrap();
+        assert!(first != super::load(Some(root)), "a renamed company: views differ");
     }
 
     /// A folder project (no repo) has no You row; its tasks are Companies mode's rows

@@ -123,6 +123,7 @@ impl Shell {
             self.select_company(0, window, cx);
         }
         self.run_after_loads(window, cx);
+        cx.notify();
     }
 
     /// Switches to globe `ix` and opens Needs you, on its first company with an approval waiting.
