@@ -227,6 +227,7 @@ fn hint(key: &'static str, does: &'static str) -> AnyElement {
 
 impl Render for SubtaskAdd {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::render_stats::count("SubtaskAdd");
         let theme = cx.theme().clone();
         let you_face = you_avatar(18.0, &theme);
         let (who_face, who_name) = match self.bot() {

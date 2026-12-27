@@ -441,11 +441,16 @@ impl Terminal {
         self.size
     }
 
-    /// Scrolls the view by `lines`: positive goes back into history.
-    pub fn scroll(&self, lines: i32) {
-        if lines != 0 {
-            self.term.lock().scroll_display(Scroll::Delta(lines));
+    /// Scrolls the view by `lines`: positive goes back into history. False when it didn't move
+    /// (already at the top or the bottom), so there is nothing to redraw.
+    pub fn scroll(&self, lines: i32) -> bool {
+        if lines == 0 {
+            return false;
         }
+        let mut term = self.term.lock();
+        let before = term.grid().display_offset();
+        term.scroll_display(Scroll::Delta(lines));
+        term.grid().display_offset() != before
     }
 
     /// Whether the program switched arrows to application mode (DECCKM), for [`key_to_bytes`].
@@ -787,6 +792,20 @@ mod tests {
         let snapshot = terminal.snapshot();
         let red = snapshot.rows.iter().flatten().any(|cell| cell.c == 'f' && cell.fg == TermColor::Indexed(1));
         assert!(red, "expected a red 'f' in:\n{}", snapshot.text());
+    }
+
+    /// A wheel past either end of the scrollback moves nothing, and says so, so the view isn't
+    /// redrawn for it.
+    #[cfg(unix)]
+    #[test]
+    fn scroll_says_whether_the_view_moved() {
+        let mut terminal = Terminal::spawn(sh("seq 1 200; sleep 0.3"), GridSize::default()).unwrap();
+        assert!(wait_for(&mut terminal, |t| t.snapshot().text().contains("200")));
+        assert!(!terminal.scroll(-3), "already at the bottom");
+        assert!(terminal.scroll(3), "back into history");
+        assert!(!terminal.scroll(0));
+        assert!(terminal.scroll(10_000), "to the top");
+        assert!(!terminal.scroll(5), "already at the top");
     }
 
     #[cfg(unix)]

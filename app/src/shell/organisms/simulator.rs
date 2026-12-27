@@ -1630,6 +1630,7 @@ fn pill_button(id: &'static str, label: &'static str, theme: &crate::tokens::the
 
 impl Render for SimulatorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::render_stats::count("SimulatorView");
         for old in self.stale.drain(..) {
             cx.drop_image(old, Some(window));
         }

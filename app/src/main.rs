@@ -25,6 +25,7 @@ mod panes;
 mod plan_usage;
 mod platform;
 mod probe;
+mod render_stats;
 // The menu bar fox's menu: macOS draws it; tests and the screenshot harness read it.
 #[cfg(any(target_os = "macos", test, feature = "screenshot"))]
 mod fox_menu;

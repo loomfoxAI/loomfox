@@ -2252,6 +2252,7 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::render_stats::count("Shell");
         let theme = cx.theme().clone();
         atoms::arrive::next_render();
         // The chat drawn below says again which Stops it shows (what Esc stops).

@@ -148,13 +148,21 @@ impl PanelEdge {
         .detach();
     }
 
-    fn pointer_moved(&mut self, event: &MouseMoveEvent, top: f32, cx: &mut Context<Self>) {
-        self.y = f32::from(event.position.y) - top;
+    fn pointer_moved(&mut self, event: &MouseMoveEvent, top: f32, window: &Window, cx: &mut Context<Self>) {
+        let y = f32::from(event.position.y) - top;
+        let moved = y != self.y;
+        self.y = y;
+        let had_tip = self.tip;
         if self.hovered && self.drag.is_none() {
             self.tip = false;
             self.wait_for_tip(cx);
         }
-        cx.notify();
+        // The grip follows the pointer only while it shows; before the edge lights, or moving
+        // across the edge, nothing on screen changes.
+        let shown = self.lit || self.drag.is_some() || self.focus.is_focused(window);
+        if had_tip || (moved && shown) {
+            cx.notify();
+        }
     }
 
     fn drag_to(&mut self, x: f32, left: f32, y: f32, cx: &mut Context<Self>) {
@@ -207,6 +215,7 @@ impl PanelEdge {
 
 impl Render for PanelEdge {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::render_stats::count("PanelEdge");
         let dragging = self.drag.is_some();
         let focused = self.focus.is_focused(window);
         let shown = self.lit || dragging || focused;
@@ -257,7 +266,7 @@ impl Render for PanelEdge {
             .track_focus(&self.focus)
             .cursor_col_resize()
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.set_hovered(*hovered, cx)))
-            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| this.pointer_moved(event, top_at.get(), cx)))
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, window, cx| this.pointer_moved(event, top_at.get(), window, cx)))
             .on_drag(DraggedPanelEdge, |_, _, _, cx| cx.new(|_| NoGhost))
             .on_drag_move(cx.listener(move |this, event: &gpui::DragMoveEvent<DraggedPanelEdge>, _, cx| {
                 let y = f32::from(event.event.position.y - event.bounds.origin.y);
@@ -409,6 +418,32 @@ mod tests {
         cx.simulate_mouse_move(point(px(x - 200.0), px(400.0)), None, Modifiers::none());
         cx.run_until_parked();
         assert!(edge.read_with(cx, |edge, _| !edge.hovered && !edge.lit && !edge.tip));
+    }
+
+    /// The pointer moving on the edge redraws it only when the grip, which follows the pointer,
+    /// shows: not before the edge lights, and not for a move across the edge.
+    #[gpui::test]
+    fn moving_on_the_edge_redraws_only_what_follows_the_pointer(cx: &mut TestAppContext) {
+        let (view, cx) = page(cx);
+        let edge = view.read_with(cx, |page, _| page.edge.clone());
+        let x = edge_x(&view, cx);
+        cx.simulate_mouse_move(point(px(x), px(400.0)), None, Modifiers::none());
+        cx.run_until_parked();
+        let drawn = Rc::new(Cell::new(0));
+        let counter = drawn.clone();
+        cx.update(|_, cx| cx.observe(&edge, move |_, _| counter.set(counter.get() + 1)).detach());
+        for y in [410.0, 420.0, 430.0] {
+            cx.simulate_mouse_move(point(px(x), px(y)), None, Modifiers::none());
+        }
+        assert_eq!(drawn.get(), 0, "not lit yet: nothing shows the pointer's height");
+        cx.executor().advance_clock(EDGE_LIGHT_AFTER);
+        cx.run_until_parked();
+        let lit = drawn.get();
+        assert_eq!(lit, 1, "lighting redraws once");
+        cx.simulate_mouse_move(point(px(x + 2.0), px(430.0)), None, Modifiers::none());
+        assert_eq!(drawn.get(), lit, "across the edge, the grip stays put");
+        cx.simulate_mouse_move(point(px(x), px(440.0)), None, Modifiers::none());
+        assert_eq!(drawn.get(), lit + 1, "the grip follows the pointer");
     }
 
     #[gpui::test]
