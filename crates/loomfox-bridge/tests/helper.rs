@@ -564,10 +564,21 @@ impl Runner for Starts {
     }
 }
 
+/// Runs nothing: writes a service's definition without starting it.
+struct Quiet;
+
+impl Runner for Quiet {
+    fn run(&self, _program: &str, _args: &[String]) -> Result<Ran, String> {
+        Ok(Ran { ok: true, out: String::new() })
+    }
+}
+
 #[test]
 fn turning_it_on_says_on_before_the_service_starts_it() {
     let computer = computer();
     let unit = mac_unit(&computer);
+    // Installed for this program, so turning it on starts it as it is.
+    unit.install(&Quiet).unwrap();
     helper::write_record(&computer.paths, &helper::Record { on: false, program: unit.program.to_string_lossy().into_owned(), installed: String::new() }).unwrap();
     // The helper exits cleanly when the record says off, and a clean exit isn't started again.
     let starts = Starts::new(&computer.paths, false);
@@ -575,7 +586,7 @@ fn turning_it_on_says_on_before_the_service_starts_it() {
     assert!(!starts.on_at_start.lock().unwrap().is_empty());
     assert!(starts.on_at_start.lock().unwrap().iter().all(|on| *on), "started while the record said off");
     // A service that won't start leaves it off, so the app listens itself.
-    helper::write_record(&computer.paths, &helper::Record { on: false, ..Default::default() }).unwrap();
+    helper::write_record(&computer.paths, &helper::Record { on: false, program: unit.program.to_string_lossy().into_owned(), installed: String::new() }).unwrap();
     let failing = Starts::new(&computer.paths, true);
     assert!(helper::set_on(&unit, &failing, &computer.paths, true, Duration::from_millis(200)).is_err());
     assert!(!helper::in_use(&computer.paths));
@@ -586,6 +597,7 @@ fn a_helper_that_never_answers_is_turned_off_again() {
     let computer = computer();
     let unit = mac_unit(&computer);
     let record = helper::Record { on: false, program: unit.program.to_string_lossy().into_owned(), installed: String::new() };
+    unit.install(&Quiet).unwrap();
     helper::write_record(&computer.paths, &record).unwrap();
     // The service starts, but nothing ever answers on the socket.
     let silent = Starts::new(&computer.paths, false);
