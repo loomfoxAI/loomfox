@@ -65,6 +65,8 @@ pub fn agent_writable(home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     .map(|name| claude.join(name))
     .collect();
     folders.extend(["sessions", "archived_sessions", "log", "cache", "tmp", "shell_snapshots"].iter().map(|name| codex.join(name)));
+    // The lock each running Claude Code version holds, so an update elsewhere keeps it.
+    folders.push(home.join(".local/state/claude/locks"));
     let mut files: Vec<PathBuf> =
         ["history.jsonl", "stats-cache.json", ".session-stats.json", "mcp-needs-auth-cache.json", ".last-update-result.json", ".last-cleanup"].iter().map(|name| claude.join(name)).collect();
     files.extend(["auth.json", "history.jsonl", "version.json", "models_cache.json"].iter().map(|name| codex.join(name)));
