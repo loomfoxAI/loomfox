@@ -569,25 +569,8 @@ it keeps to these rules:
   pinned the old key. Putting back the old `mac_key` as well undoes the rotation; that is the
   accepted limit above. This is the answer to a suspected break-in, like changing a host key.
 
-Smaller limits, also left as they are:
+Other notes:
 
-- **macOS extended access lists aren't checked.** A 0600 file can still be opened to someone
-  else with `chmod +a`, which only you or an administrator can do. OpenSSH doesn't check them
-  either.
-- **The parent folder isn't checked.** If another user can write to Loomfox's state folder, they
-  can swap in an older `bridge/` of yours, with the phones it had then.
-- **A folder others could write to has a gap during Remove all phones.** The folder is made
-  private just before `reset_pending` is put back. Another user who puts your old files back and
-  deletes the mark at that moment is only caught by the second round of deletes. If Loomfox stops
-  right there, the old files are trusted. The same goes if the mark and those deletes both fail,
-  and a pairing that read the old files in the meantime can write them back until it is done.
-  Remove all phones then fails, and says that old phones may still be let in. That user can also
-  delete `phones.lock`, so a second Loomfox gets a lock of its own. Remove all phones checks for
-  that once the folder is private, and waits for the other to finish before the second round of
-  deletes. If it can't get the lock in time it fails, and pairing stays off.
-- **A `bridge/` you can't even open (0400) becomes trusted before it is emptied.** Pairing is off
-  there until Remove all phones gives you back access. If that then fails or stops partway, the
-  phones paired before may be let in.
 - **Some leftovers make Remove all phones fail every time.** Examples are a folder where one of
   the bridge's files should be, a `phones.lock` that is a link or that another user holds locked,
   or a `bridge/` whose permissions you can't change back. Pairing stays off if `reset_pending`
