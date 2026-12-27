@@ -148,6 +148,13 @@ impl Shell {
         cx.notify();
     }
 
+    /// Saves a new zoom and draws every view again at it, cached ones (Code's terminals, Files)
+    /// too: a zoom changes text sizes without always changing their bounds.
+    pub(in crate::shell) fn zoom_to(&mut self, change: impl FnOnce(&mut crate::ui_state::AppView), window: &mut Window, cx: &mut Context<Self>) {
+        self.save_view(change, cx);
+        window.refresh();
+    }
+
     /// File › Open Recent's list: the project of the row just selected goes first.
     pub(in crate::shell) fn note_recent(&mut self) {
         let Some(path) = self.selected.clone() else { return };
@@ -534,16 +541,16 @@ impl Shell {
         )
         .when(zoom < ZOOM_MAX, |root| {
             root.on_action(
-                cx.listener(|this, _: &ZoomIn, _, cx| this.save_view(|view| view.zoom = view.zoom_step(1), cx)),
+                cx.listener(|this, _: &ZoomIn, window, cx| this.zoom_to(|view| view.zoom = view.zoom_step(1), window, cx)),
             )
         })
         .when(zoom > ZOOM_MIN, |root| {
             root.on_action(
-                cx.listener(|this, _: &ZoomOut, _, cx| this.save_view(|view| view.zoom = view.zoom_step(-1), cx)),
+                cx.listener(|this, _: &ZoomOut, window, cx| this.zoom_to(|view| view.zoom = view.zoom_step(-1), window, cx)),
             )
         })
         .when((zoom - 1.0).abs() > 0.01, |root| {
-            root.on_action(cx.listener(|this, _: &ActualSize, _, cx| this.save_view(|view| view.zoom = 1.0, cx)))
+            root.on_action(cx.listener(|this, _: &ActualSize, window, cx| this.zoom_to(|view| view.zoom = 1.0, window, cx)))
         })
         .on_action(cx.listener(|_, _: &ToggleFullScreen, window, _| window.toggle_fullscreen()))
         .when(can_pause, |root| {

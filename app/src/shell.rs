@@ -2722,3 +2722,6 @@ mod launch_tests {
         assert!(new.contains("shell.mode = launch_mode("));
     }
 }
+
+#[cfg(test)]
+mod cached_views;

@@ -195,8 +195,9 @@ pub struct TerminalView {
     shown: SessionStatus,
     /// The program rang the bell since [`Self::take_bell`] last looked.
     bell: bool,
-    /// Notified when only the screen changed. Only this view's own render reads it, so new
-    /// output in a hidden tab redraws nothing, though panels read this view for its status.
+    /// Notified when only the screen changed. Drawn (as nothing) inside this view, so new output
+    /// redraws this view even where it is cached (a Code tab), and output in a hidden tab redraws
+    /// nothing, though panels observe this view for its status.
     screen: Entity<Screen>,
     /// Its program went with the session host and comes back only when you open it
     /// ([`Resume`]): until then it is idle, with nothing running.
@@ -207,6 +208,12 @@ pub struct TerminalView {
 
 /// See [`TerminalView::screen`].
 struct Screen;
+
+impl Render for Screen {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().absolute().size_0()
+    }
+}
 
 /// What an OSC 7501 state means for a tab. `idle` after work reads as done for a front agent
 /// ([`FrontTracker`]).
@@ -486,6 +493,12 @@ impl TerminalView {
             }
         })
         .detach();
+    }
+
+    /// A tab showing `terminal`, which a test feeds by hand.
+    #[cfg(test)]
+    pub(in crate::shell) fn fed(terminal: Terminal, cx: &mut Context<Self>) -> Self {
+        Self::with_terminal(Ok(terminal), Launch::Shell, None, "sh".into(), "".into(), cx)
     }
 
     fn with_terminal(
@@ -914,6 +927,11 @@ impl TerminalView {
         let Some(terminal) = &self.terminal else {
             return;
         };
+        // Typing scrolls the view back down to the end, which a program that doesn't echo
+        // never redraws.
+        if terminal.scrolled_back() {
+            cx.notify();
+        }
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
         if modifiers.platform {
@@ -1154,7 +1172,6 @@ impl Focusable for TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::render_stats::count("TerminalView");
-        self.screen.read(cx);
         let background = hsla(self.palette.background);
         let root = div()
             .id("terminal")
@@ -1328,6 +1345,8 @@ impl Render for TerminalView {
                 ))
             })
             .children(starting)
+            // In the tree as a view, so notifying it marks this view to be drawn again.
+            .child(self.screen.clone())
     }
 }
 
@@ -1354,6 +1373,7 @@ fn prepaint(
     let usable = size(bounds.size.width - px(PADDING_X * 2.0), bounds.size.height - px(PADDING_Y * 2.0));
     let cols = (f32::from(usable.width) / f32::from(cell_width)).floor().max(1.0) as u16;
     let rows = (f32::from(usable.height) / LINE_HEIGHT).floor().max(1.0) as u16;
+    let mut link_moved = false;
     let snapshot = view.update(cx, |view, _| {
         let terminal = view.terminal.as_mut()?;
         terminal.resize(GridSize {
@@ -1366,7 +1386,9 @@ fn prepaint(
         // The hovered link is looked up again on the new screen, so it follows the output.
         if view.link.is_some() {
             let cell = view.pointer.and_then(|position| view.cell_in_grid(position));
-            view.link = cell.and_then(|(col, row)| snapshot.link_at(row, col));
+            let link = cell.and_then(|(col, row)| snapshot.link_at(row, col));
+            link_moved = link != view.link;
+            view.link = link;
         }
         if let Some(link) = &view.link {
             for (row, cells) in snapshot.rows.iter_mut().enumerate() {
@@ -1377,6 +1399,12 @@ fn prepaint(
         }
         Some(snapshot)
     });
+    // The pointer shape comes from the link render saw: drawn again once this frame is done, as
+    // a notify while drawing schedules nothing (and nothing else may draw a cached tab).
+    if link_moved {
+        let view = view.clone();
+        cx.defer(move |cx| view.update(cx, |_, cx| cx.notify()));
+    }
     Frame { snapshot, font, cell_width }
 }
 
@@ -1542,6 +1570,69 @@ mod tests {
         assert_eq!(drawn.get(), 0, "already at the bottom");
         cx.simulate_event(wheel(3.0));
         assert_eq!(drawn.get(), 1, "back into the history");
+    }
+
+    /// Typing brings a view scrolled back down to the end: it is drawn again there, even for a
+    /// program that doesn't echo (a cached tab is drawn again only when notified).
+    #[gpui::test]
+    fn typing_while_scrolled_back_redraws_at_the_end(cx: &mut gpui::TestAppContext) {
+        use gpui::{ScrollDelta, ScrollEvent, point, px};
+        struct Mute;
+        impl loomfox_term::Backend for Mute {
+            fn input(&self, _: Vec<u8>) {}
+            fn resize(&self, _: GridSize) {}
+            fn kill(&self) {}
+        }
+        cx.update(crate::tokens::theme::init);
+        let (terminal, mut feed) = Terminal::remote(std::sync::Arc::new(Mute), 1, "sh", GridSize::default());
+        let lines: String = (1..=200).map(|n| format!("{n}\r\n")).collect();
+        feed.output(lines.as_bytes());
+        let (view, cx) = cx.add_window_view(|_, cx| TerminalView::with_terminal(Ok(terminal), Launch::Shell, None, "sh".into(), "Menlo".into(), cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let focus = view.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        });
+        cx.simulate_event(ScrollEvent { position: point(px(100.0), px(100.0)), delta: ScrollDelta::Lines(point(0.0, 3.0)), ..Default::default() });
+        let drawn = Rc::new(std::cell::Cell::new(0));
+        let counter = drawn.clone();
+        cx.update(|_, cx| cx.observe(&view, move |_, _| counter.set(counter.get() + 1)).detach());
+        cx.simulate_keystrokes("a");
+        assert_eq!(drawn.get(), 1, "drawn at the end");
+        assert!(!view.read_with(cx, |view, _| view.terminal.as_ref().unwrap().scrolled_back()));
+        cx.simulate_keystrokes("b");
+        assert_eq!(drawn.get(), 1, "at the end already: the echo redraws it");
+    }
+
+    /// Output scrolls a Command-hovered link out from under a still pointer: the view is drawn
+    /// again for its pointer shape, though only the screen was notified for the output.
+    #[gpui::test]
+    fn a_link_scrolled_away_under_the_pointer_redraws_the_view(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, point, px};
+        struct Mute;
+        impl loomfox_term::Backend for Mute {
+            fn input(&self, _: Vec<u8>) {}
+            fn resize(&self, _: GridSize) {}
+            fn kill(&self) {}
+        }
+        cx.update(crate::tokens::theme::init);
+        let (terminal, mut feed) = Terminal::remote(std::sync::Arc::new(Mute), 1, "sh", GridSize::default());
+        feed.output(b"https://example.com/docs\r\n");
+        let (view, cx) = cx.add_window_view(|_, cx| TerminalView::with_terminal(Ok(terminal), Launch::Shell, None, "sh".into(), "Menlo".into(), cx));
+        cx.run_until_parked();
+        cx.simulate_mouse_move(point(px(PADDING_X + 4.0), px(PADDING_Y + LINE_HEIGHT / 2.0)), None, Modifiers::command());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.link.is_some()), "the link under the pointer");
+        let drawn = Rc::new(std::cell::Cell::new(0));
+        let counter = drawn.clone();
+        cx.update(|_, cx| cx.observe(&view, move |_, _| counter.set(counter.get() + 1)).detach());
+        let lines: String = (1..=80).map(|n| format!("{n}\r\n")).collect();
+        feed.output(lines.as_bytes());
+        cx.run_until_parked();
+        cx.executor().advance_clock(std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.link.is_none()), "scrolled away");
+        assert_eq!(drawn.get(), 1, "drawn again with the text pointer");
     }
 
     /// A task merged with its session open: Loomfox ends the program as its folder goes, and the

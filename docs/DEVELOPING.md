@@ -1883,9 +1883,17 @@ address and title).
 
 `LOOMFOX_RENDER_STATS=1` counts how often each view renders and prints the rates to stderr
 (`loomfox: renders/s over 1.0s Shell=12.0 TerminalView=3.0`), at most once a second and only
-while something draws. Nothing caches a view, so every frame renders the Shell: its count is the
+while something draws. The Shell is never cached, so every frame renders it: its count is the
 frame count. Use it to find input that redraws the window without changing anything on screen.
 Off, it costs one atomic load per render.
+
+Code mode's terminal tabs and the Files panel are cached views (`AnyView::cached`): a frame reuses
+what they drew last unless they were notified, their bounds changed or the window was refreshed.
+So a terminal printing in one pane doesn't render the other panes or Files again. Anything that
+changes what a cached view shows must reach it as a notify on that view (or on a view it renders
+as a child); a model it only reads, a value pushed in without `cx.notify()`, or a rem size change
+that keeps its bounds leaves it stale. A cached view is also laid out on its own in its bounds, so
+its root needs a full size. `app/src/shell/cached_views.rs` and the terminal view's tests cover these.
 
 ### Hot reload
 
