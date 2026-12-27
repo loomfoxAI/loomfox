@@ -520,16 +520,22 @@ fn ask_on(dir: &Path, ask: u8, body: &Value, reply: u8, placed: bool) -> io::Res
     Err(io::Error::other("the session host went away"))
 }
 
-/// Whether the program at the other end of `stream` is one this process was started under: one
-/// of its parents, or of its session leader's, as the kernel keeps them.
+/// Whether the program at the other end of `stream` is the session host this process was
+/// started under: the outermost among its parents (or its session leader's), a verified
+/// Loomfox program, as the kernel keeps them ([`loomfox_core::platform::vouching_host_of`]). A
+/// host a bot starts inside its session, or a listener at a folder it names, never is. On
+/// Windows, where no parents are read, any of them is one of its parents as before.
 fn started_under(stream: &transport::Stream) -> bool {
     let Some(peer) = transport::peer_pid(stream).filter(|pid| *pid > 1) else { return false };
     let me = std::process::id();
-    let mut chain = loomfox_core::platform::lineage(me);
-    if let Some(leader) = loomfox_core::platform::session_of(me).filter(|leader| *leader > 1) {
-        chain.extend(loomfox_core::platform::lineage(leader));
+    if cfg!(windows) {
+        let mut chain = loomfox_core::platform::lineage(me);
+        if let Some(leader) = loomfox_core::platform::session_of(me).filter(|leader| *leader > 1) {
+            chain.extend(loomfox_core::platform::lineage(leader));
+        }
+        return chain.contains(&peer);
     }
-    chain.contains(&peer)
+    loomfox_core::platform::vouching_host_of(me) == Some(peer)
 }
 
 /// Starts this executable as the session host for `dir` ([`start_host`]).

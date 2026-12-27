@@ -708,7 +708,7 @@ pub fn vouch_for_own_posts() {
 static VOUCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether this process vouches for what it writes as you or Loomfox ([`vouch_for_own_posts`]).
-pub(crate) fn vouching() -> bool {
+pub fn vouching() -> bool {
     VOUCHING.load(std::sync::atomic::Ordering::SeqCst)
 }
 

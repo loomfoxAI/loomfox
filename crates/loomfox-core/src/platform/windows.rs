@@ -195,6 +195,10 @@ pub fn session_of(_pid: u32) -> Option<u32> {
 }
 
 /// Not read on Windows: [`super::under_a_session_host`] can't tell there.
+pub fn exe_of(_pid: u32) -> Option<PathBuf> {
+    None
+}
+
 pub fn args_of(_pid: u32) -> Option<Vec<String>> {
     None
 }

@@ -1965,8 +1965,17 @@ notice (`dx self-update` would break the match).
   closed), nothing can keep it, so it is unverified. A bot that leaves its session (`setsid`
   after its parent ends) can post as you from Terminal, but it can't decide anything: every
   decision waits for your yes in the app. A process whose parent ended is still placed by its session leader's
-  parents, and the command line asks only a host that is among its own parents or its session
-  leader's (the socket's peer pid), so a listener a bot starts can't name it. A bot's channel
+  parents, and the command line asks only the outermost session host among its own parents (else
+  its session leader's), and only when the socket's peer pid is that very process and the file
+  it runs, as the kernel resolved it (`platform::exe_of`: `proc_pidpath`, `/proc/<pid>/exe`),
+  is a Loomfox program's run as `session-host` (`platform::vouching_host_of`); a parent that
+  can't be read on the way fails closed. So neither a listener a bot starts at a folder it names
+  nor a host it starts inside its session can name it. Whether a process is inside a host at all
+  counts broadly (the file or the first argument may say so). `session-host` starts only where
+  the kernel says no session host is above it, and refuses where that can't be told; outside
+  debug builds it vouches (keeps what sessions write, writes Loomfox's notes) only on the app's
+  own state folder (`LOOMFOX_STATE_DIR`, else the platform's: `loomfox_host::may_serve`), and a
+  host that doesn't vouch keeps nothing. A bot's channel
   post counts as its own only when the host keeps it (`KEEP`, `keep.rs`): the post's `by` must be
   the session's own bot or run. An unverified post keeps what it claims in `claimed_by`, used
   only to end that run's "working". Not closed: a process that leaves its session (`setsid`
@@ -1974,7 +1983,9 @@ notice (`dx self-update` would break the match).
   nothing without your yes in the app; a
   client speaking raw socket frames can start a session (`SPAWN`) as any bot with a program and
   arguments of its own (the host doesn't build the spawn itself yet); a session host started on Windows inside a session isn't refused (it can't tell), and
-  vouches. An agent whose sandbox blocks local sockets (macOS Seatbelt with network denied) can't
+  vouches; a host's program is told by its file's name, not its code signature, so a program a
+  bot builds and names `loomfox`, run as the outermost host after it leaves its session, would
+  be believed (it is outside every session then, as above). An agent whose sandbox blocks local sockets (macOS Seatbelt with network denied) can't
   ask the host, so it is an unknown caller: Loomfox sets no Codex sandbox flags, and the same
   sandbox keeps it from writing the company folder anyway. `agent send`, `agent keys` and `agent kill` from
   a bot's session touch only sessions of its own bot or ones its session started; a session of

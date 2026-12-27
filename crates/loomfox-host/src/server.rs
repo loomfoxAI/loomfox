@@ -443,6 +443,8 @@ fn serve(stream: Stream, state: Shared, peer: Option<u32>) {
             },
             kind::KEEP => {
                 let answer = match placed(&state, peer) {
+                    // A host on a folder other than the app's keeps nothing ([`crate::may_serve`]).
+                    _ if !loomfox_core::channel::vouching() => json!({ "ok": false, "why": "This session host keeps nothing: it serves another folder than the app's." }),
                     Some((_, meta)) => match crate::keep::keep(&meta, &frame.value()) {
                         Ok(()) => json!({ "ok": true }),
                         Err(why) => json!({ "ok": false, "why": why }),

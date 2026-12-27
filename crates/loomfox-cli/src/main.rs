@@ -130,21 +130,26 @@ fn main() -> ExitCode {
             };
         },
         Some("session-host") => {
-            // Never one host inside another's session: a bot could start one there, on a folder
-            // of its own, to vouch for what it writes.
-            if loomfox_core::platform::under_a_session_host() == Some(true) {
-                eprintln!("loomfox session-host: refused inside a Loomfox session");
-                return ExitCode::FAILURE;
-            }
             let Some(dir) = loomfox_host::dir() else {
                 eprintln!("loomfox session-host: no HOME");
                 return ExitCode::FAILURE;
+            };
+            // Never one host inside another's session: a bot could start one there, on a folder
+            // of its own, to vouch for what it writes.
+            let vouches = match loomfox_host::may_serve(&dir) {
+                Ok(vouches) => vouches,
+                Err(why) => {
+                    eprintln!("loomfox session-host: {why}");
+                    return ExitCode::FAILURE;
+                },
             };
             // SIGTERM, SIGINT and SIGHUP stop it tidily: its sessions end, then it exits 0.
             loomfox_core::platform::catch_stop();
             // The same host as the app's (which starts it the same way): it keeps what sessions
             // write as their own bots, and the notes it writes are Loomfox's.
-            loomfox_core::channel::vouch_for_own_posts();
+            if vouches {
+                loomfox_core::channel::vouch_for_own_posts();
+            }
             return match loomfox_host::server::run_in(&dir, loomfox_host::data_root()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
