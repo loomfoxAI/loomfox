@@ -770,3 +770,42 @@ fn every_link_in_a_chain_is_protected() {
     }
     assert_eq!(std::fs::read_link(&hop).unwrap(), last);
 }
+
+// A link partway along a protected link's target (a linked folder in the worktree) is
+// protected too: it can't be pointed elsewhere or removed.
+#[test]
+fn a_link_partway_along_a_target_is_protected() {
+    let world = World::new("midlink");
+    let outside = world.base.join("hooks-real");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("h.sh"), "true\n").unwrap();
+    let middle = world.work.join("lnk");
+    std::os::unix::fs::symlink(&outside, &middle).unwrap();
+    std::os::unix::fs::symlink(middle.join("h.sh"), world.home.join(".claude/hooks/mid.sh")).unwrap();
+    assert!(world.plan("ren").check().unwrap_err().contains("lnk"));
+    let script = format!(
+        "{TRY}t repoint sh -c \"ln -sfn /bin '{m}'\"\nt remove rm '{m}'\nt move mv '{m}' '{m}2'\nt write-end sh -c \"echo x >> '{m}/h.sh'\"\nt write-other sh -c 'echo x > other.txt'\n",
+        m = middle.display()
+    );
+    let out = under_profile(&world, &world.plan("ren"), &script);
+    for line in ["no repoint", "no remove", "no move", "no write-end", "ok write-other"] {
+        assert!(has(&out, line), "{line}: {}", said(&out));
+    }
+    assert_eq!(std::fs::read_link(&middle).unwrap(), outside);
+}
+
+// An agent's lock and temp files are open next to the file they belong to, not deeper.
+#[test]
+fn agent_lock_files_open_only_next_to_their_file() {
+    let world = World::new("locks");
+    std::fs::create_dir_all(world.home.join(".claude/sub")).unwrap();
+    let script = format!(
+        "{TRY}t next-to sh -c 'echo x > \"$HOME/.claude/history.jsonl.lock\"'\nt deeper sh -c 'echo x > \"$HOME/.claude/sub/history.jsonl.lock\"'\nt in-root sh -c \"echo x > '{}/history.jsonl.lock'\"\n",
+        world.root.display()
+    );
+    assert!(has(&world.plain(&format!("{TRY}t deeper sh -c 'echo x > \"$HOME/.claude/sub/history.jsonl.lock\" && rm \"$HOME/.claude/sub/history.jsonl.lock\"'\n")), "ok deeper"));
+    let out = world.fenced("ren", &script);
+    for line in ["ok next-to", "no deeper", "no in-root"] {
+        assert!(has(&out, line), "{line}: {}", said(&out));
+    }
+}

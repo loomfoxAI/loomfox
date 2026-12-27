@@ -132,23 +132,48 @@ fn in_real_folder(path: &Path) -> PathBuf {
     }
 }
 
-/// Follow `path` one link at a time, noting each link and where the chain ends; the end
-/// noted as it would resolve even when nothing is there yet. Returns the end.
+/// Follow `path` one part at a time, as the kernel does: every link met on the way, in
+/// the middle of the path or at its end, is noted (as itself, in its real folder) and its
+/// target spliced in. Returns where the path ends, noted too, even when nothing is there yet.
 fn follow(path: &Path, out: &mut Vec<PathBuf>) -> Result<PathBuf, String> {
-    let mut at = in_real_folder(path);
-    for _ in 0..LINK_HOPS {
-        let is_link = std::fs::symlink_metadata(&at).is_ok_and(|meta| meta.file_type().is_symlink());
-        if !is_link {
-            let end = real(&at);
-            out.push(end.clone());
-            return Ok(end);
+    use std::ffi::OsString;
+    let parts = |path: &Path| -> Vec<OsString> {
+        path.components()
+            .filter_map(|part| match part {
+                Component::Normal(name) => Some(name.to_os_string()),
+                Component::ParentDir => Some(OsString::from("..")),
+                _ => None,
+            })
+            .rev()
+            .collect()
+    };
+    let start = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(path) };
+    let mut todo = parts(&start);
+    let mut at = PathBuf::from("/");
+    let mut hops = 0;
+    while let Some(part) = todo.pop() {
+        if part == ".." {
+            at.pop();
+            continue;
         }
-        let target = std::fs::read_link(&at).map_err(|error| format!("{} can't be followed: {error}", at.display()))?;
-        out.push(at.clone());
-        let next = if target.is_absolute() { target } else { at.parent().unwrap_or(Path::new("/")).join(target) };
-        at = in_real_folder(&next);
+        let next = at.join(&part);
+        if !std::fs::symlink_metadata(&next).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            at = next;
+            continue;
+        }
+        hops += 1;
+        if hops > LINK_HOPS {
+            return Err(format!("{} links more than {LINK_HOPS} times", path.display()));
+        }
+        let target = std::fs::read_link(&next).map_err(|error| format!("{} can't be followed: {error}", next.display()))?;
+        out.push(next);
+        if target.is_absolute() {
+            at = PathBuf::from("/");
+        }
+        todo.extend(parts(&target));
     }
-    Err(format!("{} links more than {LINK_HOPS} times", path.display()))
+    out.push(at.clone());
+    Ok(at)
 }
 
 fn walk(dir: &Path, depth: usize, seen: &mut std::collections::HashSet<PathBuf>, budget: &mut usize, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -287,13 +312,19 @@ impl Plan {
         let mut agent: Vec<String> = folders.iter().map(|path| format!("(subpath {})", param(path))).collect();
         for path in &files {
             agent.push(format!("(literal {})", param(path)));
-            if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-                // The name is one of ours (agent_writable), never a user path.
-                let name = regex_escape(&name.to_string_lossy());
-                agent.push(format!("(require-all (subpath {}) (regex #\"/{name}\\.(tmp|lock|bak|backup)[^/]*$\"))", param(parent)));
+            // Its lock and temp files, next to it only. check() refuses quotes, backslashes and
+            // control characters; a path with one gets no pattern even without check().
+            let text = path.to_string_lossy();
+            if !text.chars().any(|ch| ch == '"' || ch == '\\' || ch.is_control()) {
+                agent.push(format!("(regex #\"^{}\\.(tmp|lock|bak|backup)[^/]*$\")", regex_escape(&text)));
             }
         }
         lines.push(rule("allow file-write*", agent.iter().cloned()));
+
+        // Loomfox's own folders stay closed to writing whatever the agents' entries above
+        // open, but for the session's own folders in them.
+        lines.push(rule("deny file-write*", closed.iter().map(|path| format!("(subpath {})", param(path)))));
+        lines.push(rule("allow file-write*", roots.iter().map(|path| format!("(subpath {})", param(path)))));
 
         // Agent settings and startup files: closed again after every opening above, as named
         // and as resolved, and none of the folders above them moved away.
