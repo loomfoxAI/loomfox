@@ -969,6 +969,10 @@ Integration tests run `/bin/sh` and check:
   - when the window comes to the front,
   - when a tab's process exits,
   - after a bot gets a folder.
+
+  The first two redraw only if what was read (companies, git status, file letters, globes)
+  differs from what is shown, or the window has gone 30 seconds undrawn, so "3m ago" moves on.
+  The others always redraw.
 - **New fox** opens a dialog with these fields:
   - name (checked as in loomfox-core), role, reports to (you or a fox), and model (optional);
   - skills: a checklist of the company's and globe's skills, each marked with its level. The
@@ -1870,6 +1874,10 @@ detection. Agent tabs also put it at the front of their PATH, so stub agents sta
 real ones.
 
 Point `LOOMFOX_ROOT` at a scratch folder for these checks: opening tabs writes session files.
+
+`LOOMFOX_RENDER_STATS=1` prints, once a second to stderr, how many times each view rendered in
+that second (`render-stats t=12s Shell=1 TextInput=1`). An idle window should print empty lines.
+A text field blinks its caret only while it has focus and the window is active.
 
 The screenshot build has no real window, so a Browser tab there shows "Couldn't embed a web
 view". To check pages, run the normal build with `LOOMFOX_OPEN_URL=<url>` (opens a Browser tab
