@@ -1941,10 +1941,6 @@ notice (`dx self-update` would break the match).
 
 ## Stubbed and known gaps
 
-- **Phone helper on Windows**: the check on where the app is installed refuses only temporary
-  folders (`%TEMP%`, `%TMP%`, `%SystemRoot%\Temp`, the system's temp folder). It doesn't read each
-  folder's access list yet, so a program in a folder others may write to can still be set up as
-  the helper's task.
 - **Who wrote what**: records Loomfox vouches for (your posts, its notes, folder grants) live in
   its state folder, which bots don't work in; bots run as the same user, so one that sets out to
   write that folder directly is not stopped. The folder-trust ledger (`folder-trust.json`, what

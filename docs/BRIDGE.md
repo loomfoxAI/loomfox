@@ -365,20 +365,40 @@ a build being worked on never replaces the installed app's.
   doesn't answer Remove all phones, or answers with an error, is turned off, record first and
   then its service, where every step must work (`launchctl bootout`, `schtasks /End`). It counts
   as stopped only once nothing holds `phone-listener.lock`, within 5 seconds; only then are the
-  files reset once more, in case a pairing it had under way wrote a phone back. Otherwise
-  Settings says it may still be running.
+  files reset once more, holding that lock, in case a pairing it had under way wrote a phone
+  back. Otherwise Settings says it may still be running, and the files are reset once more all
+  the same. Either way a phone still listed afterwards makes Remove all phones an error.
+- **Pairing stays off until the helper is gone.** Remove all phones leaves `reset_pending` in
+  place until a reset is done while nothing holds `phone-listener.lock` (or the helper did its
+  own reset when asked). While it is there nothing pairs, and a helper that runs stops its
+  listener. A helper that couldn't be stopped leaves it there: the next start of the app or of
+  the helper, and the helper every few seconds while it has no listener, reset again and look at
+  the list once the lock is free, until that works. A second Remove all phones while the lock
+  is still held resets the files but leaves the mark, and says the helper may still be running.
+- **A pairing from before a reset is never kept.** `reset_generation` counts the resets of any
+  process. A listener notes it when it starts, before it reads its key, and a phone is written
+  only while the file still says the same, read under `phones.lock` right before the write. A
+  listener that another process's reset left with the old key and its code pairs nothing, and
+  writes no new key either.
 - **Installed only from a place that stays yours.** The service starts the app's program at
   every sign-in, so Install, Repair, turning it on and the restart or reinstall after an update refuse a
-  program others could swap. Its real path must not be in a temporary folder (`/tmp`,
-  `/var/tmp`, `/private/tmp`, `/private/var/tmp`, `/dev/shm`, the system's temp folder,
-  `%TEMP%`), on a disk image or translocated (macOS). On macOS and Linux every folder up to it,
-  and the program itself, must belong to you or root, with no write for the group or others. A
-  root-owned folder with the sticky bit (`/Users/Shared`) is allowed, and on macOS so is one the
-  `admin` group may write to (`/Applications` is root:admin 0775, and admins can become root).
-  Windows checks only the temporary folders, not access lists (see DEVELOPING.md's known gaps).
-  A refused change leaves everything as it was. Turning the helper on when its service names
-  another copy of the app installs it again for this one, so only a checked program starts.
-  Debug builds and tests skip the check when
+  program others could swap. On macOS and Linux its real path must not be in a temporary folder
+  (`/tmp`, `/var/tmp`, `/private/tmp`, `/private/var/tmp`, `/dev/shm`, the system's temp
+  folder), on a disk image or translocated (macOS), and every folder up to it, and the program
+  itself, must belong to you or root, with no write for the group or others. A root-owned folder
+  with the sticky bit (`/Users/Shared`) is allowed, and on macOS so is one the `admin` group may
+  write to (`/Applications` is root:admin 0775, and admins can become root). On Windows its real
+  path must be inside `%ProgramFiles%`, `%ProgramFiles(x86)%` or `%LOCALAPPDATA%\Programs`
+  (each by its real path, compared step by step, ignoring case, after any `\\?\`); anything else
+  is refused, Desktop and Downloads included, as is a path with `.` or `..`, a network path, or a
+  folder whose variable isn't set. Access lists aren't read there. The Windows download is a zip,
+  so the helper needs it unzipped into one of those first. A refused change leaves everything as
+  it was. Turning the helper on, and the restart after an update, read back the program the
+  installed service starts (the plist's `ProgramArguments[0]`, the task's `Exec/Command`, the
+  unit's `ExecStart`) and the record's: unless both name this app's checked program, as written,
+  the service is installed again from it instead of started, so only a checked program starts. A
+  file Loomfox didn't write that way (a `Program` key, a second `Exec` or `ExecStart`, a comment)
+  counts as naming another program. Debug builds and tests skip the place check when
   `LOOMFOX_HELPER_ANY_PLACE=1`; a release never reads it.
 - **Its record** is `phone-helper.json` in the state folder: a plain file of yours alone (0600).
   One others could have written reads as none, so the app listens itself.
@@ -468,7 +488,8 @@ Loomfox's private state folder:
 | `mac_key` | `~/.ssh/id_ed25519` | this computer's Noise private key (Curve25519), hex |
 | `authorized_phones` | `~/.ssh/authorized_keys` | one line per paired phone: its public key, when it was paired, its name |
 | `phones.lock` | | held while the two files change, so two changes never lose one another. A lock counts only while the file at this path is the one locked |
-| `reset_pending` | | there while Remove all phones is under way. If that fails, it stays, and while it is there pairing is off |
+| `reset_pending` | | there while Remove all phones is under way. If that fails, or the phone helper may still be running, it stays, and while it is there pairing is off |
+| `reset_generation` | | how many times Remove all phones got as far as deleting the files, by any process (none means 0). Written whole (a flushed scratch file renamed into place); a pairing is kept only while it says what it said when its listener started |
 | `seen.json` | | when each phone last connected, and over what. Only shown, never trusted, so a routine connection doesn't rewrite the list |
 
 The phone pins the Mac's public key from the QR code, the way `known_hosts` pins a server.

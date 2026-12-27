@@ -5,6 +5,12 @@
 //! and its keeper cuts links of phones no longer listed (never writing the store). A helper that
 //! doesn't answer Remove all phones, or fails it, is stopped, and counts as stopped only once it
 //! has let go of the phone listener's lock, so no listener keeps the old key.
+//!
+//! Until then the store's `reset_pending` mark stays, so nothing pairs: it goes only with a reset
+//! done while nobody holds the phone listener's lock (or by the helper's own reset, when it
+//! answers). One left behind (the helper couldn't be stopped) is finished at the next start of
+//! the app or the helper ([`finish_reset`]). A pairing the old helper had under way is refused
+//! all the same: the store's reset generation moved ([`Store::add_if`]).
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -77,14 +83,19 @@ pub struct Reset {
 /// How long Remove all phones waits for a stopped helper to let go of the listener.
 pub const GONE_WITHIN: Duration = Duration::from_secs(5);
 
-/// Remove all phones: `store` is reset first, then the helper is asked to drop its listener and
-/// key. When it doesn't (no answer, or an error), `stop` stops its service, and only once nothing
-/// holds `phone-listener.lock` (within `wait`) is the store reset once more and the helper counted
-/// as stopped: a pairing the helper had under way can't see this process's reset, and may have
-/// written a phone back before it stopped. A stop that "worked" while the lock is still held is
-/// [`HelperReset::Stuck`].
+/// Said when a reset can't finish because something still holds the phone listener.
+pub const STILL_LISTENING: &str = "The phone helper may still be running, so pairing stays off until it stops.";
+
+/// Remove all phones: `store` is reset first, keeping its mark (pairing stays off), then the
+/// helper is asked to drop its listener and key. When it doesn't (no answer, or an error), `stop`
+/// stops its service, and only once nothing holds `phone-listener.lock` (within `wait`) is the
+/// store reset once more, the mark taken away, and the helper counted as stopped. A stop that
+/// "worked" while the lock is still held is [`HelperReset::Stuck`]: the store is reset once more
+/// all the same, its mark stays, and [`finish_reset`] finishes it at the next start. Either way a
+/// phone still listed afterwards makes the store's result an error.
 pub fn reset(store: &Store, client: &Client, stop: impl FnOnce() -> Result<(), String>, wait: Duration) -> Reset {
-    let first = store.reset();
+    // Its result is superseded by what comes next: the helper's own reset, or another here.
+    let _ = store.reset_keeping_mark();
     let helper = match client.reset_or_why() {
         Ok(()) => HelperReset::Done,
         Err(asked) => match stop().and_then(|()| listener_gone(store, wait)) {
@@ -92,20 +103,64 @@ pub fn reset(store: &Store, client: &Client, stop: impl FnOnce() -> Result<(), S
             Err(stopped) => HelperReset::Stuck { asked, stopped },
         },
     };
-    let store = match helper {
-        // It answered only once its own reset of the same files was done.
+    let done = match helper {
+        // It answered only once its own reset of the same files was done (which took the mark).
         HelperReset::Done => Ok(()),
-        // After the helper is gone: a phone it wrote back meanwhile goes too.
-        HelperReset::Stopped(_) => store.reset(),
-        HelperReset::Stuck { .. } => first,
+        // After the helper is gone: a phone it wrote back meanwhile goes too, and so does the mark.
+        HelperReset::Stopped(_) => reset_alone(store),
+        // It may still pair: a phone it wrote back goes, and pairing stays off.
+        HelperReset::Stuck { .. } => store.reset_keeping_mark(),
     };
-    Reset { store, helper }
+    Reset { store: done.and_then(|()| none_listed(store)), helper }
+}
+
+/// Remove all phones with no helper to ask: a full reset while this process holds the phone
+/// listener's lock, so no listener (an old helper's) can pair meanwhile. When something else holds
+/// it, the store is reset keeping its mark and the answer is [`STILL_LISTENING`]. A phone still
+/// listed afterwards is an error too.
+pub fn reset_alone(store: &Store) -> Result<(), String> {
+    let done = match listener_lock(store) {
+        None => store.reset(),
+        Some(lock) => match local_socket::try_lock(&lock) {
+            Ok(Some(held)) => {
+                let done = store.reset();
+                drop(held);
+                done
+            },
+            Ok(None) => store.reset_keeping_mark().and(Err(STILL_LISTENING.into())),
+            Err(error) => store.reset_keeping_mark().and(Err(format!("{}: {error}", lock.display()))),
+        },
+    };
+    done.and_then(|()| none_listed(store))
+}
+
+/// At each start of the app or the helper, and while the helper waits: finishes a Remove all
+/// phones left unfinished (its mark is there) with [`reset_alone`]. None when there is nothing to
+/// finish, or `bridge/` is one others can open, which is left to Remove all phones.
+pub fn finish_reset(store: &Store) -> Option<Result<(), String>> {
+    if !store.reset_pending() || !store.private() {
+        return None;
+    }
+    Some(reset_alone(store))
+}
+
+/// An error when any phone is still listed, the mark or not.
+fn none_listed(store: &Store) -> Result<(), String> {
+    match store.listed_anyway()?.len() {
+        0 => Ok(()),
+        _ => Err("A phone is still paired after Remove all phones. Try again.".into()),
+    }
+}
+
+/// The phone listener's lock file beside `store`'s folder (a store in memory has none).
+fn listener_lock(store: &Store) -> Option<std::path::PathBuf> {
+    store.dir().and_then(Path::parent).map(|state| state.join(listen::LOCK_FILE))
 }
 
 /// Waits up to `wait` until nothing holds the phone listener's lock in `store`'s state folder
 /// (a store in memory has none). The lock is let go at once.
 fn listener_gone(store: &Store, wait: Duration) -> Result<(), String> {
-    let Some(lock) = store.dir().and_then(Path::parent).map(|state| state.join(listen::LOCK_FILE)) else { return Ok(()) };
+    let Some(lock) = listener_lock(store) else { return Ok(()) };
     let deadline = Instant::now() + wait;
     loop {
         match local_socket::try_lock(&lock) {

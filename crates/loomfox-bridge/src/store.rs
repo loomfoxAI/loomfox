@@ -38,6 +38,9 @@ const PHONES_FILE: &str = "authorized_phones";
 /// There while Remove all phones is under way, and left there if it fails: pairing stays off
 /// until one succeeds.
 const RESET_FILE: &str = "reset_pending";
+/// How many times Remove all phones got as far as deleting the files, so a pairing begun before
+/// one (in any process) can tell ([`Store::add_if`]). None there reads as 0.
+const GENERATION_FILE: &str = "reset_generation";
 const LOCK_FILE: &str = "phones.lock";
 /// Bigger key or phone files are refused.
 const FILE_MAX: u64 = 256 * 1024;
@@ -106,8 +109,9 @@ pub trait Vault: Send + Sync {
     fn write(&self, data: &[u8]) -> Result<(), String>;
     /// Removes the record, tampered or not: every phone is signed out and the Mac gets a new key.
     /// `lock` is the lock it runs under, if there is one. `marked` is whether the last try at the
-    /// mark that turns pairing off left one there.
-    fn reset(&self, lock: Option<&mut Lock>, marked: &Cell<bool>) -> Result<(), String>;
+    /// mark that turns pairing off left one there. `unmark`: the mark goes once the reset is
+    /// done (false keeps pairing off until a later reset).
+    fn reset(&self, lock: Option<&mut Lock>, marked: &Cell<bool>, unmark: bool) -> Result<(), String>;
 }
 
 /// A record held in memory: tests and screenshot runs.
@@ -138,7 +142,7 @@ impl Vault for MemoryVault {
         Ok(())
     }
 
-    fn reset(&self, _: Option<&mut Lock>, _: &Cell<bool>) -> Result<(), String> {
+    fn reset(&self, _: Option<&mut Lock>, _: &Cell<bool>, _: bool) -> Result<(), String> {
         *self.kept.lock().unwrap_or_else(|poison| poison.into_inner()) = Read::Missing;
         Ok(())
     }
@@ -292,7 +296,7 @@ impl Vault for Files {
 
     /// Runs under the lock, with the reset marked ([`mark_reset`]). The folder is made private
     /// only once the old files are gone: stopped anywhere, it reads as [`Read::Tampered`].
-    fn reset(&self, lock: Option<&mut Lock>, left: &Cell<bool>) -> Result<(), String> {
+    fn reset(&self, lock: Option<&mut Lock>, left: &Cell<bool>, unmark: bool) -> Result<(), String> {
         // Marked again now the lock is held: another Loomfox's reset may have finished and taken
         // the mark away meanwhile. One that can't be written (a full disk) doesn't stop the
         // deletes, which are what matters.
@@ -319,10 +323,18 @@ impl Vault for Files {
         if let Some(lock) = lock {
             lock.keep()?;
         }
+        // Counted before the deletes: a pairing of another process that began before this
+        // reset is refused from here on. One that can't be counted still deletes, but leaves
+        // the mark, so pairing stays off.
+        let counted = count_reset(&self.dir);
         self.clear()?;
         // The deletes reach the disk before the mark goes. A failed flush is reported, but
         // doesn't keep pairing off: the files are gone.
         let synced = step(Step::Flush).and_then(|()| loomfox_host::private_files::sync_dir(&self.dir).map_err(|error| format!("{}: {error}", self.dir.display())));
+        counted?;
+        if !unmark {
+            return synced;
+        }
         step(Step::Unmark)?;
         remove(&self.dir.join(RESET_FILE))?;
         synced
@@ -347,7 +359,7 @@ pub struct Store {
     changing: Mutex<()>,
     /// seen.json's stand-in for a store with no folder.
     seen_here: Mutex<HashMap<String, Seen>>,
-    /// Counts resets, so a pairing begun before one can tell (see [`Store::add_if`]).
+    /// A store in memory: counts its resets, as [`GENERATION_FILE`] does on disk.
     generation: std::sync::atomic::AtomicU64,
 }
 
@@ -507,15 +519,22 @@ impl Store {
 
     /// Pairs the phone with `key`: added, or its name updated if it was paired already.
     pub fn add(&self, key: &[u8; 32], name: &str) -> Result<Phone, String> {
-        self.add_if(key, name, || true)?.ok_or_else(|| "not paired".into())
+        self.add_checked(key, name, None, || true)?.ok_or_else(|| "not paired".into())
     }
 
-    /// Pairs the phone only if `still()` holds, asked under the lock right before it is
-    /// written: nothing is written and then taken back. None when it didn't.
-    pub fn add_if(&self, key: &[u8; 32], name: &str, still: impl FnOnce() -> bool) -> Result<Option<Phone>, String> {
+    /// Pairs the phone only if no reset happened since [`Store::generation`] said `generation`
+    /// (in this process or any other) and `still()` holds, both asked under the lock right before
+    /// it is written: nothing is written and then taken back, not even a new key. None when it
+    /// didn't.
+    pub fn add_if(&self, key: &[u8; 32], name: &str, generation: u64, still: impl FnOnce() -> bool) -> Result<Option<Phone>, String> {
+        self.add_checked(key, name, Some(generation), still)
+    }
+
+    fn add_checked(&self, key: &[u8; 32], name: &str, generation: Option<u64>, still: impl FnOnce() -> bool) -> Result<Option<Phone>, String> {
         let phone = Phone { key: hex(key), name: clean_name(name), paired: loomfox_core::time::now(), seen: String::new(), via: String::new() };
         self.change(|kept, _| {
-            if !still() {
+            // A generation that can't be read counts as moved.
+            if generation.is_some_and(|generation| self.generation().ok() != Some(generation)) || !still() {
                 return (None, false);
             }
             kept.phones.retain(|each| each.key != phone.key);
@@ -524,9 +543,32 @@ impl Store {
         })
     }
 
-    /// How many times the record was reset (in this process).
-    pub fn generation(&self) -> u64 {
-        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    /// How many times the record was reset, by any process: [`GENERATION_FILE`], 0 when there
+    /// is none (or no folder yet). A file that isn't yours alone or can't be read is an error,
+    /// so nothing pairs until Remove all phones writes a new one.
+    pub fn generation(&self) -> Result<u64, String> {
+        let Some(dir) = &self.dir else { return Ok(self.generation.load(std::sync::atomic::Ordering::SeqCst)) };
+        read_generation(dir)
+    }
+
+    /// Whether a Remove all phones is unfinished ([`RESET_FILE`] is there): pairing is off until
+    /// one finishes. Never for a store in memory.
+    pub fn reset_pending(&self) -> bool {
+        self.dir.as_ref().is_some_and(|dir| !missing(&dir.join(RESET_FILE)))
+    }
+
+    /// Whether `bridge/` is a folder of yours alone (a store in memory always is). One others can
+    /// open is left to Remove all phones, never reset by itself.
+    pub fn private(&self) -> bool {
+        self.dir.as_ref().is_none_or(|dir| loomfox_host::private_files::only_this_user(dir).unwrap_or(false))
+    }
+
+    /// The phones still listed, read even while a reset is unfinished (when [`Store::list`]
+    /// refuses): a missing list is none.
+    pub fn listed_anyway(&self) -> Result<Vec<String>, String> {
+        let Some(dir) = &self.dir else { return self.list().map(|phones| phones.into_iter().map(|phone| phone.key).collect()) };
+        let lines = Files { dir: dir.clone() }.lines(PHONES_FILE).map_err(|()| format!("{} can't be read.", dir.join(PHONES_FILE).display()))?;
+        Ok(lines.unwrap_or_default().into_iter().map(|line| line.split(' ').next().unwrap_or_default().to_string()).collect())
     }
 
     /// Signs out the phone with key `key` (hex). True when it was paired.
@@ -624,13 +666,23 @@ impl Store {
     /// key. The next pairing makes a new key, so every phone must pair again. Its steps, and
     /// those of [`Store::add`], are modelled in `store_model.rs`, which must change with them.
     pub fn reset(&self) -> Result<(), String> {
+        self.reset_marked(true)
+    }
+
+    /// [`Store::reset`], but the mark stays, so pairing stays off until a later reset finishes:
+    /// for Remove all phones while a phone helper that may still pair is running.
+    pub fn reset_keeping_mark(&self) -> Result<(), String> {
+        self.reset_marked(false)
+    }
+
+    fn reset_marked(&self, unmark: bool) -> Result<(), String> {
         // Marked before waiting for the lock, so pairing is off from here on, and stays off if
         // anything below fails. The one change that takes back a folder others can open.
         let marked = Cell::new(false);
         let done = self.locked_in(|dir| mark_reset(dir, &marked), |lock| {
             // Counted first: a pairing that checks after this sees it, even if the delete fails.
             self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let done = self.vault.reset(lock, &marked);
+            let done = self.vault.reset(lock, &marked, unmark);
             // Push tokens are in seen.json: one left behind is said (alerts() skips it anyway).
             let forgotten = match self.seen_file() {
                 Some(file) => remove(&file).map_err(|error| format!("The phones are removed, but not their alert tokens: {error}")),
@@ -717,6 +769,30 @@ fn remove(file: &Path) -> Result<(), String> {
     }
 }
 
+/// [`GENERATION_FILE`] in `dir`: 0 when there is none.
+fn read_generation(dir: &Path) -> Result<u64, String> {
+    let file = dir.join(GENERATION_FILE);
+    match read_private(&file, 64)? {
+        None => Ok(0),
+        Some(text) => text.trim().parse().map_err(|_| format!("{} is damaged.", file.display())),
+    }
+}
+
+/// Counts a reset in `dir`, all at once (a scratch file flushed, then renamed into place; the
+/// caller flushes the folder). One that can't be read is replaced by a number no listener could
+/// have read from it.
+fn count_reset(dir: &Path) -> Result<(), String> {
+    let next = match read_generation(dir) {
+        Ok(now) => now.wrapping_add(1),
+        Err(_) => {
+            let mut bytes = [0u8; 8];
+            getrandom::fill(&mut bytes).map_err(|error| error.to_string())?;
+            u64::from_le_bytes(bytes) | 1
+        },
+    };
+    write_private(&dir.join(GENERATION_FILE), &format!("{next}\n"))
+}
+
 /// Deletes the scratch files [`write_private`] left in `dir` when Loomfox stopped partway. The
 /// caller holds the lock, so none is still being written.
 fn sweep(dir: &Path) -> Result<(), String> {
@@ -725,7 +801,7 @@ fn sweep(dir: &Path) -> Result<(), String> {
         let entry = entry.map_err(|error| format!("{}: {error}", dir.display()))?;
         let name = entry.file_name();
         let ours = name.to_str().is_some_and(|name| {
-            name.ends_with(".tmp") && [KEY_FILE, PHONES_FILE, "seen.json"].iter().any(|file| name.strip_prefix('.').and_then(|name| name.strip_prefix(file)).is_some_and(|rest| rest.starts_with('.')))
+            name.ends_with(".tmp") && [KEY_FILE, PHONES_FILE, GENERATION_FILE, "seen.json"].iter().any(|file| name.strip_prefix('.').and_then(|name| name.strip_prefix(file)).is_some_and(|rest| rest.starts_with('.')))
         });
         if ours {
             done = done.and(remove(&entry.path()));
@@ -1438,5 +1514,73 @@ mod tests {
             store.add(&[7u8; 32], "iPhone").unwrap();
             assert_eq!(store.list().unwrap().len(), 1);
         }
+    }
+
+    #[test]
+    fn a_pairing_from_before_another_processs_reset_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bridge");
+        let listening = Store::new(dir.clone());
+        // No file yet, as in an install from before generations: 0.
+        assert_eq!(listening.generation(), Ok(0));
+        listening.mac_key().unwrap();
+        let began = listening.generation().unwrap();
+        // Another process resets the same files with a store of its own.
+        let other = Store::new(dir.clone());
+        other.reset().unwrap();
+        assert_eq!(other.generation(), Ok(began + 1));
+        assert_eq!(listening.generation(), Ok(began + 1), "read from the disk, not counted here");
+        assert_eq!(listening.add_if(&[8u8; 32], "Late", began, || true), Ok(None));
+        assert!(listening.list().unwrap().is_empty());
+        assert!(!dir.join(KEY_FILE).exists(), "a refused pairing writes nothing, not even a new key");
+        // A pairing that began after the reset is kept, by either store.
+        let now = listening.generation().unwrap();
+        assert!(listening.add_if(&[9u8; 32], "Now", now, || true).unwrap().is_some());
+        assert_eq!(other.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_reset_generation_is_a_private_file_written_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bridge");
+        let store = Store::new(dir.clone());
+        store.add(&[7u8; 32], "iPhone").unwrap();
+        store.reset().unwrap();
+        store.reset().unwrap();
+        let file = dir.join(GENERATION_FILE);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "2\n");
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions()) & 0o777, 0o600);
+        // No scratch file is left beside it, and a crash's leftover one is swept.
+        let names = || std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+        assert!(!names().iter().any(|name| name.ends_with(".tmp")), "{:?}", names());
+        write_private(&dir.join(format!(".{GENERATION_FILE}.1.1.tmp")), "9\n").unwrap();
+        store.tidy();
+        assert!(!names().iter().any(|name| name.ends_with(".tmp")), "{:?}", names());
+        // A damaged one: nothing pairs, and Remove all phones writes a new one.
+        std::fs::write(&file, "garbage\n").unwrap();
+        assert!(store.generation().is_err());
+        assert_eq!(store.add_if(&[8u8; 32], "Late", 2, || true), Ok(None));
+        store.reset().unwrap();
+        let now = store.generation().unwrap();
+        assert!(store.add_if(&[8u8; 32], "Now", now, || true).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_reset_keeping_its_mark_leaves_pairing_off_until_a_full_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bridge");
+        let store = Store::new(dir.clone());
+        store.add(&[7u8; 32], "iPhone").unwrap();
+        store.reset_keeping_mark().unwrap();
+        assert!(store.reset_pending());
+        assert!(store.listed_anyway().unwrap().is_empty());
+        assert_eq!(store.list().unwrap_err(), TAMPERED);
+        assert!(store.add(&[8u8; 32], "Late").is_err());
+        assert_eq!(store.generation(), Ok(1), "counted all the same");
+        store.reset().unwrap();
+        assert!(!store.reset_pending());
+        store.add(&[8u8; 32], "Now").unwrap();
+        assert_eq!(store.list().unwrap().len(), 1);
     }
 }

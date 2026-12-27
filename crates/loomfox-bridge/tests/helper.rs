@@ -756,8 +756,9 @@ fn a_hung_helper_is_stopped_by_remove_all_phones() {
     helper::uninstall(&unit, &launchd, &computer.paths).unwrap();
 }
 
-/// No helper socket, and its service won't stop either: the store is reset all the same, and
-/// the answer says the helper may still hold the old key.
+/// No helper socket, and its service won't stop either: the store is reset all the same, the
+/// answer says the helper may still hold the old key, and pairing stays off until a helper start
+/// finishes the reset.
 #[test]
 fn remove_all_phones_says_when_the_helper_cant_be_stopped() {
     let computer = computer();
@@ -778,34 +779,79 @@ fn remove_all_phones_says_when_the_helper_cant_be_stopped() {
     assert!(stopped.load(Ordering::SeqCst), "it tried to stop the service");
     assert!(matches!(&reset.helper, HelperReset::Stuck { stopped, .. } if stopped.contains("not permitted")), "{reset:?}");
     assert_eq!(reset.store, Ok(()));
-    assert!(computer.store.list().unwrap().is_empty());
-    assert_ne!(computer.store.mac_key().unwrap().public, old);
-    // A helper that answers is never stopped.
+    assert!(computer.store.listed_anyway().unwrap().is_empty());
+    assert!(computer.store.reset_pending(), "pairing stays off");
+    assert_eq!(computer.store.list().unwrap_err(), store::TAMPERED);
+    // The helper's next start finishes it: nothing holds the listener now.
     let _running = run_helper(&computer);
     helper::wait_ready(&computer.paths, Duration::from_secs(5)).unwrap();
+    assert!(!computer.store.reset_pending());
+    assert_ne!(computer.store.mac_key().unwrap().public, old);
+    // A helper that answers is never stopped.
     let reset = forget::reset(&computer.store, &computer.paths.client(), || panic!("stopped a helper that answered"), Duration::from_millis(300));
     assert_eq!(reset, forget::Reset { store: Ok(()), helper: HelperReset::Done });
 }
 
 /// A stop that says it worked while a listener still holds the lock (the helper's process
-/// lives on) is not counted as stopped, and the store isn't reset a second time over it.
+/// lives on) is not counted as stopped. The store is reset a second time all the same, no phone
+/// is left, and pairing stays off: the old listener's code pairs nothing, and nothing else pairs
+/// until a reset is done with the lock free.
 #[test]
 fn a_stop_that_leaves_the_listener_running_is_stuck() {
     let computer = computer();
     let keys = Keys::generate().unwrap();
     computer.store.add(&keys.public, "Test phone").unwrap();
-    // The hung helper's listener, still holding phone-listener.lock.
+    // The hung helper's listener, still holding phone-listener.lock, with a code shown.
     let still = app_listener(&computer).unwrap();
+    let (uri, _) = still.show_code().unwrap();
     let hung = Hung::new();
     let started = Instant::now();
     let reset = forget::reset(&computer.store, &hung.client(), || Ok(()), Duration::from_millis(400));
     assert!(matches!(&reset.helper, HelperReset::Stuck { asked: control::Unanswered::NoAnswer(_), stopped } if stopped.contains("still holds")), "{reset:?}");
+    assert_eq!(reset.store, Ok(()), "no phone is left");
     assert!(started.elapsed() >= Duration::from_millis(400), "it waited for the lock");
-    assert!(computer.store.list().unwrap().is_empty(), "the first reset still happened");
-    // Once it lets go, a stop counts.
+    assert!(computer.store.listed_anyway().unwrap().is_empty());
+    assert!(computer.store.reset_pending());
+    // Pairing is refused: through the old listener's code, and anywhere else.
+    assert!(Link::pair(&PairCode::parse(&uri).unwrap(), &Keys::generate().unwrap(), "Late phone").is_err());
+    assert!(computer.store.listed_anyway().unwrap().is_empty(), "the old listener paired nothing");
+    assert!(computer.store.add(&Keys::generate().unwrap().public, "Other phone").is_err());
+    // Not finished while it holds the lock; the second Remove all phones (the helper is off now,
+    // so the app resets alone) doesn't take the mark away either.
+    assert_eq!(forget::finish_reset(&computer.store), Some(Err(forget::STILL_LISTENING.into())));
+    assert_eq!(forget::reset_alone(&computer.store), Err(forget::STILL_LISTENING.into()));
+    assert!(computer.store.reset_pending());
+    // Once it lets go, the next start finishes it, and pairing works again.
     drop(still);
+    assert_eq!(forget::finish_reset(&computer.store), Some(Ok(())));
+    assert!(!computer.store.reset_pending());
+    assert_eq!(forget::finish_reset(&computer.store), None, "nothing left to finish");
+    let listener = app_listener(&computer).unwrap();
+    let (uri, _) = listener.show_code().unwrap();
+    let phone = Keys::generate().unwrap();
+    let _link = Link::pair(&PairCode::parse(&uri).unwrap(), &phone, "New phone").unwrap();
+    assert_eq!(computer.store.list().unwrap().iter().map(|phone| phone.key.clone()).collect::<Vec<_>>(), vec![store::hex(&phone.public)]);
+    drop(listener);
+    // And a stop counts once nothing holds the lock.
     let reset = forget::reset(&computer.store, &hung.client(), || Ok(()), Duration::from_secs(2));
     assert!(matches!(reset.helper, HelperReset::Stopped(control::Unanswered::NoAnswer(_))), "{reset:?}");
+    assert_eq!(reset.store, Ok(()));
+    assert!(!computer.store.reset_pending());
+}
+
+/// A listener started before another process's Remove all phones still has the old key and its
+/// code: the reset generation moved on disk, so the phone it pairs is never kept.
+#[test]
+fn a_listener_from_before_another_processs_reset_pairs_nothing() {
+    let computer = computer();
+    let old = app_listener(&computer).unwrap();
+    let (uri, _) = old.show_code().unwrap();
+    // Another process: a store of its own on the same files.
+    store::Store::new(computer.store.dir().unwrap().to_path_buf()).reset().unwrap();
+    assert!(!computer.store.reset_pending());
+    assert!(Link::pair(&PairCode::parse(&uri).unwrap(), &Keys::generate().unwrap(), "Late phone").is_err());
+    assert!(computer.store.list().unwrap().is_empty());
+    assert!(!computer.store.dir().unwrap().join("mac_key").exists(), "not even a new key is written");
 }
 
 /// A helper that answers Remove all phones with an error is stopped too, and the answer says

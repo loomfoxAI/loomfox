@@ -106,6 +106,8 @@ impl Shell {
                 .background_executor()
                 .spawn(async move {
                     store.tidy();
+                    // A Remove all phones a helper kept from finishing is finished now.
+                    let _ = forget::finish_reset(&store);
                     match store.list() {
                         Ok(phones) if !phones.is_empty() => Some(starting()),
                         _ => None,
@@ -382,7 +384,9 @@ impl Shell {
                         None => {
                             let reset = match &listener {
                                 Some(listener) => listener.reset(),
-                                None => store.reset(),
+                                // A helper turned off by an earlier Remove all phones may still
+                                // hold the listener: then pairing stays off.
+                                None => forget::reset_alone(&store),
                             };
                             drop(listener);
                             (reset, None)
