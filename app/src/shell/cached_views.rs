@@ -1,8 +1,9 @@
-//! Code mode's cached views: a terminal tab and the Files panel are drawn again only when they
-//! change, not on every frame another part of the window asks for (a terminal printing in
-//! another pane, say), and never left showing something stale.
+//! Code mode's cached views: terminal, file, Markdown and diff tabs and the Files panel are
+//! drawn again only when they change, not on every frame another part of the window asks for (a
+//! terminal printing in another pane, say), and never left showing something stale.
 
 use super::*;
+use crate::shell::organisms::diff_view::{DiffView, Mode as DiffMode};
 use crate::shell::organisms::terminal_view::TerminalView;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use loomfox_term::{Feed, GridSize, Terminal};
@@ -130,4 +131,187 @@ fn cached_files_fills_its_place(cx: &mut TestAppContext) {
     let slot = cx.debug_bounds("files-slot").expect("the place for Files");
     let files = cx.debug_bounds("files-panel").expect("Files");
     assert_eq!(files.size, slot.size);
+}
+
+/// Code mode with a printing terminal tab, and a file, a Markdown and a diff tab each in a pane
+/// of its own beside it (the terminal's pane focused): the terminal's feed and the row's folder.
+fn open_views(cx: &mut TestAppContext) -> (tempfile::TempDir, Entity<Shell>, &mut VisualTestContext, PathBuf, Feed) {
+    crate::render_stats::enable();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("loomfox");
+    let company = root.join("globes/demo/companies/opn");
+    std::fs::create_dir_all(&company).unwrap();
+    std::fs::write(root.join("globes/demo/globe.toml"), "name = \"demo\"\n").unwrap();
+    std::fs::write(company.join("company.toml"), "name = \"Opensource\"\nprefix = \"OPN\"\n").unwrap();
+    let new = loomfox_core::project::NewProject {
+        name: "forge".into(),
+        kind: loomfox_core::project::ProjectKind::Code,
+        source: loomfox_core::project::Source::Init,
+        lead: None,
+        trust_hooks: false,
+    };
+    loomfox_core::project::create_project(&company, &new, &mut |_| {}).unwrap();
+    cx.update(crate::tokens::theme::init);
+    let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+    let (terminal, feed) = Terminal::remote(std::sync::Arc::new(Mute), 1, "sh", GridSize::default());
+    let folder = shell.update_in(cx, |shell, window, cx| {
+        shell.set_mode(CODE_MODE, window, cx);
+        let folder = shell.rows().first().expect("the project's row").path.clone();
+        shell.select_worktree(Some(folder.clone()), window, cx);
+        folder
+    });
+    let text: String = (0..200).map(|n| format!("let line_{n} = {n};\n")).collect();
+    std::fs::write(folder.join("main.rs"), &text).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&folder)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["add", "main.rs"]);
+    git(&["commit", "-qm", "main"]);
+    std::fs::write(folder.join("main.rs"), text.replace("line_5 =", "changed_5 =")).unwrap();
+    std::fs::write(folder.join("notes.md"), "# Notes\n\nSee [the list](todo.md) and [the web](https://example.com).\n").unwrap();
+    shell.update_in(cx, |shell, window, cx| {
+        let view = cx.new(|cx| TerminalView::fed(terminal, cx));
+        shell.add_terminal_tab(&folder, view, None, cx);
+        shell.open_file(folder.join("main.rs"), window, cx);
+        shell.open_file(folder.join("notes.md"), window, cx);
+        let files = loomfox_core::review::read(&folder, "HEAD").unwrap();
+        assert!(!files.is_empty());
+        let mono = shell.mono.clone();
+        let diff = cx.new(|cx| DiffView::for_worktree(DiffMode::Tab, folder.clone(), "HEAD".into(), files, true, None, mono, cx));
+        shell.open_view_tab(Tab::Diff(diff), window, cx);
+        // Each view tab into a pane of its own; the terminal stays in the first.
+        let set = shell.tab_sets.get_mut(&folder).unwrap();
+        for edge in [crate::panes::Edge::Right, crate::panes::Edge::Bottom, crate::panes::Edge::Bottom] {
+            assert!(set.move_tab(0, 1, 0, edge, None));
+        }
+        set.focused = 0;
+        cx.notify();
+    });
+    settle(&shell, cx);
+    (dir, shell, cx, folder, feed)
+}
+
+/// Lets everything opened land, then draws the Shell twice: a tab drawn afresh in one frame is
+/// cached again from the next.
+fn settle(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    for _ in 0..2 {
+        shell.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+    }
+}
+
+/// Whether a tab is of one kind.
+type TabKind = fn(&Tab) -> bool;
+
+/// The pane each kind of view tab is in.
+fn pane_of(shell: &Entity<Shell>, folder: &Path, kind: TabKind, cx: &mut VisualTestContext) -> crate::panes::PaneId {
+    shell.read_with(cx, |shell, _| {
+        let set = &shell.tab_sets[folder];
+        *set.panes.iter().find(|(_, pane)| pane.active_tab().is_some_and(|tab| kind(&tab.tab))).expect("a pane showing it").0
+    })
+}
+
+#[gpui::test]
+fn file_markdown_and_diff_tabs_draw_nothing_while_a_terminal_prints(cx: &mut TestAppContext) {
+    let (_dir, _shell, cx, _folder, mut printing) = open_views(cx);
+    let views = ["FileViewer", "MarkdownView", "DiffView"];
+    let before: Vec<u64> = views.iter().map(|view| drawn(view)).collect();
+    assert!(before.iter().all(|count| *count > 0), "all three show");
+    let terminals = drawn("TerminalView");
+    for n in 0..5 {
+        print(&mut printing, &format!("line {n}"), cx);
+    }
+    assert_eq!(drawn("TerminalView") - terminals, 5);
+    for (view, before) in views.iter().zip(before) {
+        assert_eq!(drawn(view), before, "{view} didn't change");
+    }
+}
+
+/// Cached, each view tab is laid out on its own in its bounds: it still fills them.
+#[gpui::test]
+fn cached_view_tabs_fill_their_place(cx: &mut TestAppContext) {
+    let (_dir, shell, cx, folder, _printing) = open_views(cx);
+    let kinds: [(&str, TabKind); 3] = [
+        ("file-viewer", |tab| matches!(tab, Tab::Viewer(_))),
+        ("markdown-view", |tab| matches!(tab, Tab::Markdown(_))),
+        ("diff-view", |tab| matches!(tab, Tab::Diff(_))),
+    ];
+    for (selector, kind) in kinds {
+        let pane = pane_of(&shell, &folder, kind, cx);
+        let slot = cx.debug_bounds(Box::leak(format!("tab-body-{pane}").into_boxed_str())).expect("the tab's place");
+        let view = cx.debug_bounds(selector).expect("the tab");
+        assert_eq!(view.size, slot.size, "{selector}");
+    }
+}
+
+/// A file tab's git letter comes from the Shell, which hands it over while it draws: the tab is
+/// drawn afresh in that same frame, and cached again once nothing changed.
+#[gpui::test]
+fn a_file_tabs_git_letter_shows_in_the_same_frame(cx: &mut TestAppContext) {
+    let (_dir, shell, cx, folder, _printing) = open_views(cx);
+    let files = drawn("FileViewer");
+    shell.update(cx, |shell, cx| {
+        let path = folder.join("main.rs");
+        let letter = if shell.file_status.get(&path) == Some(&'D') { 'A' } else { 'D' };
+        shell.file_status.insert(path, letter);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(drawn("FileViewer") - files, 1, "drawn with its new letter");
+    settle(&shell, cx);
+    let files = drawn("FileViewer");
+    shell.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(drawn("FileViewer"), files, "nothing changed");
+}
+
+/// A relative link is live only while its file is there, which nothing notifies: the tab is
+/// drawn again when the Shell's refresh finds the link changed, and not when it didn't.
+#[gpui::test]
+fn a_markdown_link_follows_its_file_coming_and_going(cx: &mut TestAppContext) {
+    let (_dir, shell, cx, folder, _printing) = open_views(cx);
+    shell.update(cx, |shell, cx| shell.refresh(cx));
+    settle(&shell, cx);
+    let markdown = drawn("MarkdownView");
+    std::fs::write(folder.join("todo.md"), "- one\n").unwrap();
+    shell.update(cx, |shell, cx| shell.refresh(cx));
+    cx.run_until_parked();
+    assert_eq!(drawn("MarkdownView") - markdown, 1, "the link opens the new file");
+    settle(&shell, cx);
+    let markdown = drawn("MarkdownView");
+    shell.update(cx, |shell, cx| shell.refresh(cx));
+    cx.run_until_parked();
+    assert_eq!(drawn("MarkdownView"), markdown, "no link changed");
+}
+
+/// The image is placed from its surface's size, known only once drawn: when its pane changes
+/// size, the cached tab is drawn again with the new size once that frame is done.
+#[gpui::test]
+fn a_resized_image_is_placed_again(cx: &mut TestAppContext) {
+    let (_dir, shell, cx, folder, _printing, _idle) = open(cx);
+    let png = folder.join("logo.png");
+    image::RgbImage::from_pixel(64, 48, image::Rgb([255, 136, 0])).save(&png).unwrap();
+    shell.update_in(cx, |shell, window, cx| shell.open_file(png, window, cx));
+    settle(&shell, cx);
+    let centred = |cx: &mut VisualTestContext| {
+        let surface = cx.debug_bounds("viewer-surface").expect("the surface");
+        let image = cx.debug_bounds("viewer-image").expect("the image");
+        let gap = image.center() - surface.center();
+        f32::from(gap.x).abs() < 1.0 && f32::from(gap.y).abs() < 1.0
+    };
+    assert!(centred(cx), "fitted in the middle");
+    shell.update(cx, |shell, cx| {
+        shell.tab_sets.get_mut(&folder).unwrap().set_ratio(&[], 0.3);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(centred(cx), "fitted in the middle of its new place");
 }
