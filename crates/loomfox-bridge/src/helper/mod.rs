@@ -130,8 +130,8 @@ pub fn in_use(paths: &Paths) -> bool {
 /// answer as this build. Only that answer counts as success, never a command's exit code. On
 /// failure nothing is left: the record and the service are removed, so the app listens itself.
 pub fn install(unit: &unit::Unit, runner: &dyn unit::Runner, paths: &Paths, wait: Duration) -> Result<Status, String> {
-    let record = Record { on: true, program: unit.program.to_string_lossy().into_owned(), installed: loomfox_core::time::rfc3339(std::time::SystemTime::now()) };
-    let done = write_record(paths, &record).and_then(|()| unit.install(runner)).and_then(|()| wait_ready(paths, wait));
+    let installed = loomfox_core::time::rfc3339(std::time::SystemTime::now());
+    let done = register_and_start(unit, runner, paths, installed, wait);
     if done.is_err() {
         let _ = unit.uninstall(runner);
         let _ = remove_record(paths);
@@ -139,50 +139,56 @@ pub fn install(unit: &unit::Unit, runner: &dyn unit::Runner, paths: &Paths, wait
     done
 }
 
-/// Whether an installed helper may be started as it is: its definition (read back from the file,
-/// [`unit::Unit::installed_program`]) and its record both name `program`, the program the caller
-/// checked is in a place that stays yours. Anything else (another copy, one that can't be read,
-/// no record) is installed again from `program` instead, so only a checked program ever starts.
-pub fn starts_as_installed(installed: Result<&Path, &str>, record: Option<&Record>, program: &Path) -> bool {
-    installed.is_ok_and(|installed| installed == program) && record.is_some_and(|record| Path::new(&record.program) == program)
+/// Every start: the service is registered again from `unit.program` (which the caller checked
+/// is in a place that stays yours) and only then started, so what the service manager had
+/// loaded never runs. In this order:
+///
+/// 1. A record that says on says off first, and none is written yet: until the service manager
+///    holds this definition, an interrupted start reads as not in use and the app listens itself.
+/// 2. [`unit::Unit::register`]: the definition written and handed over, stopped.
+/// 3. The record says on, naming the program: a helper started now finds it, and doesn't exit
+///    (one that finds it off exits cleanly, and a clean exit isn't started again).
+/// 4. [`unit::Unit::start`], then the wait for its answer.
+fn register_and_start(unit: &unit::Unit, runner: &dyn unit::Runner, paths: &Paths, installed: String, wait: Duration) -> Result<Status, String> {
+    if let Some(mut record) = record(paths).filter(|record| record.on) {
+        record.on = false;
+        write_record(paths, &record)?;
+    }
+    unit.register(runner)?;
+    write_record(paths, &Record { on: true, program: unit.program.to_string_lossy().into_owned(), installed })?;
+    unit.start(runner)?;
+    wait_ready(paths, wait)
 }
 
-/// Turns an installed helper on (waiting for it to answer) or off. `unit.program` must be one the
-/// caller checked: on installs the helper again from it when the service or the record names
-/// another program ([`starts_as_installed`]).
+/// Turns an installed helper on (waiting for it to answer) or off. On registers it again from
+/// `unit.program`, which must be one the caller checked ([`register_and_start`]); with no record
+/// it is installed. A failed start turns it off again: the app listens itself.
 pub fn set_on(unit: &unit::Unit, runner: &dyn unit::Runner, paths: &Paths, on: bool, wait: Duration) -> Result<Option<Status>, String> {
-    if on && !starts_as_installed(unit.installed_program().as_deref().map_err(String::as_str), record(paths).as_ref(), &unit.program) {
-        return install(unit, runner, paths, wait).map(Some);
-    }
-    let mut record = record(paths).ok_or("The phone helper isn't installed.")?;
+    let Some(mut record) = record(paths) else {
+        return if on { install(unit, runner, paths, wait).map(Some) } else { Err("The phone helper isn't installed.".into()) };
+    };
     if !on {
         // The record first: the app listens itself from now on, whatever the service does.
         record.on = false;
         write_record(paths, &record)?;
-        unit.set_on(runner, false)?;
+        unit.turn_off(runner)?;
         return Ok(None);
     }
-    // The record first: a helper the service starts while it still says off exits cleanly, and
-    // a clean exit isn't started again.
-    record.on = true;
-    write_record(paths, &record)?;
-    let done = unit.set_on(runner, true).and_then(|()| wait_ready(paths, wait));
+    let done = register_and_start(unit, runner, paths, record.installed, wait);
     if done.is_err() {
         turn_off_after_failure(unit, runner, paths);
     }
     done.map(Some)
 }
 
-/// Starts the helper again (another build of the same program) and waits up to `wait` for it
-/// to answer as this build. On failure it is turned off, so the app listens itself; its
-/// service and record stay, for Repair or the switch. `unit.program` must be one the caller
-/// checked: when the service or the record names another program, it is installed again from
-/// that one instead ([`starts_as_installed`]), and a failure removes it, as [`install`]'s does.
+/// Starts the helper again (after an update, or when the app moved) and waits up to `wait` for
+/// it to answer as this build. Like turning it on, it registers the service again from
+/// `unit.program`, which must be one the caller checked. On failure it is turned off, so the app
+/// listens itself; its service and record stay, for Repair or the switch. With no record it is
+/// installed, and a failure removes it, as [`install`]'s does.
 pub fn restart(unit: &unit::Unit, runner: &dyn unit::Runner, paths: &Paths, wait: Duration) -> Result<Status, String> {
-    if !starts_as_installed(unit.installed_program().as_deref().map_err(String::as_str), record(paths).as_ref(), &unit.program) {
-        return install(unit, runner, paths, wait);
-    }
-    let done = unit.restart(runner).and_then(|()| wait_ready(paths, wait));
+    let Some(record) = record(paths) else { return install(unit, runner, paths, wait) };
+    let done = register_and_start(unit, runner, paths, record.installed, wait);
     if done.is_err() {
         turn_off_after_failure(unit, runner, paths);
     }
@@ -196,7 +202,7 @@ fn turn_off_after_failure(unit: &unit::Unit, runner: &dyn unit::Runner, paths: &
         record.on = false;
         let _ = write_record(paths, &record);
     }
-    let _ = unit.set_on(runner, false);
+    let _ = unit.turn_off(runner);
 }
 
 /// Stops the helper and removes its service and record.
@@ -667,22 +673,95 @@ mod tests {
         move |name| vars.iter().find(|(each, _)| each == name).map(|(_, value)| value.clone())
     }
 
-    /// Records every command (all succeed) and the service's file as it was when each ran.
-    struct Capture {
+    /// A service manager as a stand-in, for one service, behaving as each system does: what it
+    /// has loaded (the definition as it last read it) and what runs. It notes every command,
+    /// whether the record was in use then, and each definition it started. A command containing
+    /// `fail` fails and changes nothing.
+    struct Manager {
+        os: unit::Os,
         file: PathBuf,
-        ran: Mutex<Vec<(String, Option<Vec<u8>>)>>,
+        drop_in: PathBuf,
+        paths: Paths,
+        loaded: Mutex<Option<Vec<u8>>>,
+        running: Mutex<Option<Vec<u8>>>,
+        started: Mutex<Vec<Vec<u8>>>,
+        ran: Mutex<Vec<(String, bool)>>,
+        fail: Option<&'static str>,
     }
 
-    impl unit::Runner for Capture {
-        fn run(&self, program: &str, args: &[String]) -> Result<unit::Ran, String> {
-            self.ran.lock().unwrap().push((format!("{program} {}", args.join(" ")), std::fs::read(&self.file).ok()));
-            Ok(unit::Ran { ok: true, out: String::new() })
+    impl Manager {
+        /// One that has `stale` loaded and running, and its file (and on Linux a drop-in) naming it.
+        fn stale(unit: &unit::Unit, stale: &unit::Unit, paths: &Paths, fail: Option<&'static str>) -> Self {
+            let drop_in = unit.file().with_extension("service.d");
+            std::fs::create_dir_all(unit.file().parent().unwrap()).unwrap();
+            std::fs::write(unit.file(), stale.render()).unwrap();
+            let mut loaded = stale.render();
+            if unit.os == unit::Os::Linux {
+                // A drop-in pointing elsewhere, as systemd would merge it.
+                std::fs::create_dir_all(&drop_in).unwrap();
+                std::fs::write(drop_in.join("override.conf"), format!("[Service]\nExecStart=\nExecStart={}\n", stale.program.display())).unwrap();
+                loaded.extend(std::fs::read(drop_in.join("override.conf")).unwrap());
+            }
+            Manager { os: unit.os, file: unit.file(), drop_in, paths: paths.clone(), loaded: Mutex::new(Some(loaded.clone())), running: Mutex::new(Some(loaded)), started: Mutex::default(), ran: Mutex::default(), fail }
+        }
+
+        fn lines(&self) -> Vec<String> {
+            self.ran.lock().unwrap().iter().map(|(line, _)| line.clone()).collect()
+        }
+
+        fn start(&self) {
+            let loaded = self.loaded.lock().unwrap().clone();
+            if let Some(loaded) = &loaded {
+                self.started.lock().unwrap().push(loaded.clone());
+            }
+            *self.running.lock().unwrap() = loaded;
         }
     }
 
-    impl Capture {
-        fn lines(&self) -> Vec<String> {
-            self.ran.lock().unwrap().iter().map(|(line, _)| line.clone()).collect()
+    impl unit::Runner for Manager {
+        fn run(&self, program: &str, args: &[String]) -> Result<unit::Ran, String> {
+            let line = format!("{program} {}", args.join(" "));
+            self.ran.lock().unwrap().push((line.clone(), in_use(&self.paths)));
+            let no = |out: &str| Ok(unit::Ran { ok: false, out: out.into() });
+            if self.fail.is_some_and(|fail| line.contains(fail)) {
+                return no("failed");
+            }
+            let loaded = self.loaded.lock().unwrap().is_some();
+            let running = self.running.lock().unwrap().is_some();
+            match (self.os, args.first().map(String::as_str).unwrap_or_default()) {
+                (unit::Os::Mac, "bootout") if !loaded => return no("Boot-out failed: 3: No such process"),
+                (unit::Os::Mac, "bootout") => {
+                    *self.loaded.lock().unwrap() = None;
+                    *self.running.lock().unwrap() = None;
+                },
+                (unit::Os::Mac, "print") if !loaded => return no("Could not find service"),
+                (unit::Os::Mac, "bootstrap") if loaded => return no("Bootstrap failed: 5: Input/output error"),
+                (unit::Os::Mac, "bootstrap") => {
+                    *self.loaded.lock().unwrap() = std::fs::read(&self.file).ok();
+                    self.start();
+                },
+                (unit::Os::Mac, "kickstart") => self.start(),
+                (unit::Os::Windows, "/Create") => *self.loaded.lock().unwrap() = std::fs::read(&self.file).ok(),
+                (unit::Os::Windows, "/End") => *self.running.lock().unwrap() = None,
+                // IgnoreNew: one already running is left as it is.
+                (unit::Os::Windows, "/Run") if !running => self.start(),
+                (unit::Os::Linux, "--user") => match args.get(1).map(String::as_str).unwrap_or_default() {
+                    "daemon-reload" => {
+                        let mut definition = std::fs::read(&self.file).unwrap_or_default();
+                        if let Ok(over) = std::fs::read(self.drop_in.join("override.conf")) {
+                            definition.extend(over);
+                        }
+                        *self.loaded.lock().unwrap() = Some(definition);
+                    },
+                    // `enable --now` leaves one running as it is.
+                    "enable" if !running => self.start(),
+                    "restart" => self.start(),
+                    "disable" => *self.running.lock().unwrap() = None,
+                    _ => {},
+                },
+                _ => {},
+            }
+            Ok(unit::Ran { ok: true, out: String::new() })
         }
     }
 
@@ -709,87 +788,94 @@ mod tests {
         }
     }
 
-    /// The commands [`unit::Unit::install`] runs for `unit`, and the one that starts it.
-    fn install_commands(unit: &unit::Unit) -> (Vec<String>, usize) {
+    /// The commands that register `unit` again over a loaded one, then start it.
+    fn reregister_commands(unit: &unit::Unit) -> (Vec<String>, Vec<String>) {
         let file = unit.file().display().to_string();
         match unit.os {
-            unit::Os::Mac => (vec!["launchctl bootout gui/501/si.loomfox.phone-helper".into(), "launchctl enable gui/501/si.loomfox.phone-helper".into(), format!("launchctl bootstrap gui/501 {file}")], 2),
-            unit::Os::Windows => (vec![format!("schtasks /Create /TN si.loomfox.phone-helper /XML {file} /F"), "schtasks /Run /TN si.loomfox.phone-helper".into()], 0),
+            unit::Os::Mac => (vec!["launchctl bootout gui/501/si.loomfox.phone-helper".into()], vec!["launchctl enable gui/501/si.loomfox.phone-helper".into(), format!("launchctl bootstrap gui/501 {file}")]),
+            unit::Os::Windows => (vec!["schtasks /End /TN si.loomfox.phone-helper".into(), format!("schtasks /Create /TN si.loomfox.phone-helper /XML {file} /F")], vec!["schtasks /Run /TN si.loomfox.phone-helper".into()]),
             unit::Os::Linux => (
-                vec![
-                    "systemctl --user daemon-reload".into(),
-                    "systemctl --user enable --now si-loomfox-phone-helper.service".into(),
-                    "systemctl --user restart si-loomfox-phone-helper.service".into(),
-                ],
-                0,
+                vec!["systemctl --user daemon-reload".into()],
+                vec!["systemctl --user enable --now si-loomfox-phone-helper.service".into(), "systemctl --user restart si-loomfox-phone-helper.service".into()],
             ),
         }
     }
 
-    /// A service (and a record) naming a program in a temporary folder is never started: turning
-    /// it on and the restart after an update write it again from the checked program and start
-    /// that, on every system. Either one stale is enough; both fine, it is started as it is.
+    /// A service manager that has another program loaded and running (a launchd job that
+    /// differs from its plist, a task edited in place, a systemd drop-in), and a file naming it
+    /// too: turning the helper on and the restart after an update register the checked program
+    /// again and start that, on every system. Nothing loaded before is ever started, kickstart is
+    /// never used, and the record says on only once the definition is registered.
     #[test]
-    fn a_service_naming_another_program_is_installed_again_not_started() {
+    fn a_loaded_service_naming_another_program_is_registered_again_never_started() {
         for os in [unit::Os::Mac, unit::Os::Windows, unit::Os::Linux] {
             for restart in [false, true] {
-                for (file_stale, record_stale) in [(true, true), (true, false), (false, true), (false, false)] {
-                    let tmp = tempfile::tempdir().unwrap();
-                    let (old, checked) = programs(os, tmp.path());
-                    let paths = Paths::new(&tmp.path().join("state"));
-                    let quiet = Capture { file: PathBuf::new(), ran: Mutex::default() };
-                    service(os, tmp.path(), if file_stale { &old } else { &checked }).install(&quiet).unwrap();
-                    let program = if record_stale { &old } else { &checked };
-                    write_record(&paths, &Record { on: true, program: program.to_string_lossy().into_owned(), installed: String::new() }).unwrap();
-
-                    let unit = service(os, tmp.path(), &checked);
-                    let stub = Capture { file: unit.file(), ran: Mutex::default() };
-                    // No helper answers here, so each fails once it has started one.
-                    let done = if restart { super::restart(&unit, &stub, &paths, Duration::ZERO).map(drop) } else { set_on(&unit, &stub, &paths, true, Duration::ZERO).map(drop) };
-                    assert!(done.is_err(), "{os:?}");
-                    let ran = stub.lines();
-                    let case = format!("{os:?}, restart {restart}, file stale {file_stale}, record stale {record_stale}: {ran:#?}");
-                    if !file_stale && !record_stale {
-                        // Started as it is: no definition written.
-                        let first = match (os, restart) {
-                            (unit::Os::Mac, false) => "launchctl enable gui/501/si.loomfox.phone-helper",
-                            (unit::Os::Mac, true) => "launchctl kickstart -k gui/501/si.loomfox.phone-helper",
-                            (unit::Os::Windows, false) => "schtasks /Change /TN si.loomfox.phone-helper /ENABLE",
-                            (unit::Os::Windows, true) => "schtasks /End /TN si.loomfox.phone-helper",
-                            (unit::Os::Linux, false) => "systemctl --user enable --now si-loomfox-phone-helper.service",
-                            (unit::Os::Linux, true) => "systemctl --user restart si-loomfox-phone-helper.service",
-                        };
-                        assert_eq!(ran[0], first, "{case}");
-                        assert!(record(&paths).is_some(), "{case}: a failed start keeps the service, for Repair");
-                        continue;
-                    }
-                    let (install, starts) = install_commands(&unit);
-                    assert_eq!(ran[..install.len()], install[..], "{case}");
-                    // What the start found: the definition written again from the checked program.
-                    let written = stub.ran.lock().unwrap()[starts].1.clone().expect("the definition was there");
-                    std::fs::create_dir_all(unit.file().parent().unwrap()).unwrap();
-                    std::fs::write(unit.file(), &written).unwrap();
-                    assert_eq!(unit.installed_program(), Ok(checked.clone()), "{case}");
-                    let text = String::from_utf8_lossy(&written).replace('\0', "");
-                    assert!(!text.contains("old copy"), "{case}");
-                    assert!(record(&paths).is_none(), "{case}: a failed install leaves nothing");
-                }
+                let tmp = tempfile::tempdir().unwrap();
+                let (old, checked) = programs(os, tmp.path());
+                let paths = Paths::new(&tmp.path().join("state"));
+                let unit = service(os, tmp.path(), &checked);
+                let manager = Manager::stale(&unit, &service(os, tmp.path(), &old), &paths, None);
+                // Turning on finds it off; a restart finds it on, naming the old program.
+                write_record(&paths, &Record { on: restart, program: old.to_string_lossy().into_owned(), installed: "2026-01-01T00:00:00Z".into() }).unwrap();
+                // No helper answers here, so each fails once it has started one.
+                let done = if restart { super::restart(&unit, &manager, &paths, Duration::ZERO).map(drop) } else { set_on(&unit, &manager, &paths, true, Duration::ZERO).map(drop) };
+                assert!(done.is_err(), "{os:?}");
+                let ran = manager.ran.lock().unwrap().clone();
+                let case = format!("{os:?}, restart {restart}: {ran:#?}");
+                let (register, start) = reregister_commands(&unit);
+                assert_eq!(manager.lines()[..register.len() + start.len()], [register.clone(), start.clone()].concat()[..], "{case}");
+                assert!(!manager.lines().iter().any(|line| line.contains("kickstart")), "{case}");
+                assert!(ran[..register.len()].iter().all(|(_, on)| !on), "{case}: in use while registering");
+                assert!(ran[register.len()..register.len() + start.len()].iter().all(|(_, on)| *on), "{case}: started while the record said off");
+                // What ran: only the checked program's definition, as written.
+                let started = manager.started.lock().unwrap().clone();
+                assert_eq!(started, vec![unit.render()], "{case}");
+                assert!(!unit.file().with_extension("service.d").exists(), "{case}: the drop-in is gone");
+                // The failed start turned it off; the service and the record stay, naming this program.
+                let record = record(&paths).expect("still installed");
+                assert!(!record.on, "{case}");
+                assert_eq!(record.program, checked.to_string_lossy(), "{case}");
+                assert_eq!(record.installed, "2026-01-01T00:00:00Z", "{case}");
+                assert_eq!(std::fs::read(unit.file()).unwrap(), unit.render(), "{case}");
             }
         }
     }
 
+    /// A registration that doesn't finish (the service manager refuses the definition, or
+    /// refuses to start it) leaves the record not in use, whatever it said before, so the app
+    /// listens itself; an install leaves nothing at all.
     #[test]
-    fn a_helper_starts_as_installed_only_when_its_service_and_record_name_the_checked_program() {
-        let checked = Path::new("/Applications/Loomfox.app/Contents/MacOS/loomfox-app");
-        let other = Path::new("/private/tmp/x/loomfox-app");
-        let names = |program: &Path| Record { on: true, program: program.to_string_lossy().into_owned(), installed: String::new() };
-        assert!(starts_as_installed(Ok(checked), Some(&names(checked)), checked));
-        assert!(!starts_as_installed(Ok(other), Some(&names(checked)), checked));
-        assert!(!starts_as_installed(Ok(checked), Some(&names(other)), checked));
-        assert!(!starts_as_installed(Err("unreadable"), Some(&names(checked)), checked));
-        assert!(!starts_as_installed(Ok(checked), None, checked));
-        // Compared as written, never resolved: a link to it is another program.
-        assert!(!starts_as_installed(Ok(Path::new("/Applications/Loomfox.app/Contents/MacOS/../MacOS/loomfox-app")), Some(&names(checked)), checked));
+    fn an_interrupted_registration_leaves_the_record_not_in_use() {
+        let fails = [(unit::Os::Mac, "bootstrap"), (unit::Os::Windows, "/Create"), (unit::Os::Windows, "/Run"), (unit::Os::Linux, "daemon-reload"), (unit::Os::Linux, "restart")];
+        for (os, fail) in fails {
+            for how in ["install", "on", "restart"] {
+                let tmp = tempfile::tempdir().unwrap();
+                let (old, checked) = programs(os, tmp.path());
+                let paths = Paths::new(&tmp.path().join("state"));
+                let unit = service(os, tmp.path(), &checked);
+                let manager = Manager::stale(&unit, &service(os, tmp.path(), &old), &paths, Some(fail));
+                write_record(&paths, &Record { on: how != "on", program: old.to_string_lossy().into_owned(), installed: String::new() }).unwrap();
+                let done = match how {
+                    "install" => install(&unit, &manager, &paths, Duration::ZERO).map(drop),
+                    "on" => set_on(&unit, &manager, &paths, true, Duration::ZERO).map(drop),
+                    _ => super::restart(&unit, &manager, &paths, Duration::ZERO).map(drop),
+                };
+                let case = format!("{os:?} failing at {fail}, {how}: {:#?}", manager.lines());
+                assert!(done.unwrap_err().contains("failed"), "{case}");
+                assert!(!in_use(&paths), "{case}");
+                assert!(manager.started.lock().unwrap().iter().all(|started| *started == unit.render()), "{case}: only the checked program ever starts");
+                // Up to the refused command, the record never said on unless the definition was registered.
+                let ran = manager.ran.lock().unwrap().clone();
+                let refused = ran.iter().position(|(line, _)| line.contains(fail)).unwrap();
+                let (register, _) = reregister_commands(&unit);
+                if refused < register.len() {
+                    assert!(ran[..=refused].iter().all(|(_, on)| !on), "{case}");
+                }
+                if how == "install" {
+                    assert!(record(&paths).is_none() && !unit.file().exists(), "{case}: a failed install leaves nothing");
+                }
+            }
+        }
     }
 
     #[test]

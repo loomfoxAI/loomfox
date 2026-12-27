@@ -546,15 +546,20 @@ impl Starts {
         Starts { paths: paths.clone(), on_at_start: Mutex::default(), fail, ran: Mutex::default() }
     }
 
+    /// Turned off after its last start: every start boots out the job before it, so only a
+    /// `disable` and a `bootout` after the last `bootstrap` count.
     fn stopped(&self) -> bool {
-        self.ran.lock().unwrap().iter().any(|command| command == "bootout")
+        let ran = self.ran.lock().unwrap();
+        let after = ran.iter().rposition(|command| command == "bootstrap").map_or(0, |at| at + 1);
+        ran[after..].iter().any(|command| command == "disable") && ran[after..].iter().any(|command| command == "bootout")
     }
 }
 
 impl Runner for Starts {
     fn run(&self, _program: &str, args: &[String]) -> Result<Ran, String> {
+        assert_ne!(args[0], "kickstart", "a start registers the job again, never starts the loaded one");
         self.ran.lock().unwrap().push(args[0].clone());
-        if matches!(args[0].as_str(), "bootstrap" | "kickstart") {
+        if args[0] == "bootstrap" {
             self.on_at_start.lock().unwrap().push(helper::in_use(&self.paths));
             if self.fail {
                 return Ok(Ran { ok: false, out: "Bootstrap failed: 5: Input/output error".into() });
@@ -577,7 +582,6 @@ impl Runner for Quiet {
 fn turning_it_on_says_on_before_the_service_starts_it() {
     let computer = computer();
     let unit = mac_unit(&computer);
-    // Installed for this program, so turning it on starts it as it is.
     unit.install(&Quiet).unwrap();
     helper::write_record(&computer.paths, &helper::Record { on: false, program: unit.program.to_string_lossy().into_owned(), installed: String::new() }).unwrap();
     // The helper exits cleanly when the record says off, and a clean exit isn't started again.
