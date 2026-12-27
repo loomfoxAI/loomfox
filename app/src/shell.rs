@@ -2291,9 +2291,9 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::render_stats::count("Shell");
-        self.drawn_at = std::time::Instant::now();
         let theme = cx.theme().clone();
         atoms::arrive::next_render();
+        self.drawn_at = std::time::Instant::now();
         // The chat drawn below says again which Stops it shows (what Esc stops).
         self.co.esc_stops.get_mut().clear();
         self.co.esc_dm.set(false);
