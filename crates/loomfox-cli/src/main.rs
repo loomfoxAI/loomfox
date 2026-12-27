@@ -149,6 +149,12 @@ fn main() -> ExitCode {
             // write as their own bots, and the notes it writes are Loomfox's.
             if vouches {
                 loomfox_core::channel::vouch_for_own_posts();
+                // Debug builds (tests, whose bots come and go) leave that to the test.
+                if !cfg!(debug_assertions)
+                    && let Some(root) = loomfox_host::data_root()
+                {
+                    loomfox_core::kept::migrate_hired(&root);
+                }
             }
             return match loomfox_host::server::run_in(&dir, loomfox_host::data_root()) {
                 Ok(()) => ExitCode::SUCCESS,

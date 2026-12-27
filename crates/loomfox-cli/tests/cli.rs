@@ -5485,3 +5485,44 @@ fn the_bridge_lists_what_waits_and_never_runs_for_an_agent() {
     assert!(!listen.status.success());
     assert!(!state.join("bridge").exists());
 }
+
+/// Once records of hired bots began, a bot folder made outside the app (a bot's own, or one
+/// put in a hired bot's place) waits as a hire whatever its `fox.toml` says: it can't be given a
+/// task, while the bots hired when records began still can.
+#[test]
+fn a_bot_folder_made_outside_the_app_waits_as_a_hire() {
+    let env = Env::new();
+    env.booking();
+    // Records of its own, so no other test's bots are touched.
+    let kept = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let mut command = env.process(args);
+        command.env("LOOMFOX_KEPT_DIR", kept.path());
+        command.output().unwrap()
+    };
+    // Ren was hired when records began; Mira's folder is made afterwards, as hired.
+    let company = env.company();
+    let key = |dir: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        let real = std::fs::canonicalize(dir).unwrap();
+        let meta = std::fs::metadata(&real).unwrap();
+        let text = format!("{}\n{}:{}:{:?}", real.display(), meta.dev(), meta.ino(), meta.created().ok());
+        let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+        format!("{hash:016x}")
+    };
+    let records = kept.path().join("hired").join(key(&company));
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::write(records.join(key(&company.join("foxes/ren"))), "ren").unwrap();
+    std::fs::write(kept.path().join("hired/began"), "2026-12-27T00:00:00Z").unwrap();
+    let mira = company.join("foxes/mira");
+    std::fs::create_dir_all(&mira).unwrap();
+    std::fs::write(mira.join("fox.toml"), "name = \"Mira\"\nreports_to = \"GOD\"\n").unwrap();
+    let given = run(&["task", "create", "--project", "booking", "--title", "Cut", "--fox", "mira"]);
+    assert!(!given.status.success(), "{}", String::from_utf8_lossy(&given.stdout));
+    assert!(String::from_utf8_lossy(&given.stderr).contains("waiting for your approval"), "{}", String::from_utf8_lossy(&given.stderr));
+    let ren = run(&["task", "create", "--project", "booking", "--title", "Cut", "--fox", "ren"]);
+    assert!(ren.status.success(), "{}", String::from_utf8_lossy(&ren.stderr));
+    // Kit, hired before but with no record of its folder now, waits too.
+    let kit = run(&["task", "create", "--project", "booking", "--title", "Cut", "--fox", "kit"]);
+    assert!(!kit.status.success());
+}

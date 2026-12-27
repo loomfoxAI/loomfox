@@ -1191,9 +1191,11 @@ fn carry_out(company: &Path, item: &Approval, trash: Option<&Path>) -> Result<()
     match (item.kind, item.status, &item.hire, &item.connector) {
         (Kind::Hire, Status::Approved, Some(hire), _) => {
             // Each is one write, so it failed whole.
-            if crate::fox::is_pending(company, &hire.fox).map_err(Stop::Nothing)? || crate::kept::hiring(company).contains(&hire.fox) {
+            crate::fox::fox_dir(company, &hire.fox).map_err(Stop::Nothing)?;
+            if crate::fox::waits_as_hire(company, &hire.fox) {
                 crate::fox::set_pending(company, &hire.fox, false).map_err(Stop::Nothing)?;
                 crate::kept::clear_hiring(company, &hire.fox);
+                crate::kept::note_hired(company, &hire.fox);
                 let event = crate::activity::Event::new(crate::activity::verb::HIRED).fox(Some(&hire.fox));
                 crate::activity::append(company, &event.detail(hire.name.clone()));
             }
@@ -1203,7 +1205,7 @@ fn carry_out(company: &Path, item: &Approval, trash: Option<&Path>) -> Result<()
             let gone = !item.tries.is_empty() && crate::fox::is_pending(company, &hire.fox).is_err();
             if let Some(trash) = trash.filter(|_| !gone) {
                 // A hire that dropped its own `pending` line goes too.
-                if crate::kept::hiring(company).contains(&hire.fox) {
+                if crate::fox::waits_as_hire(company, &hire.fox) {
                     let _ = crate::fox::set_pending(company, &hire.fox, true);
                 }
                 crate::fox::trash_pending(company, &hire.fox, trash).map_err(Stop::Nothing)?;
@@ -1908,6 +1910,40 @@ pub fn hire_for(company: &Path, fox: &str) -> Option<Approval> {
             && !approval.status.decided()
             && approval.hire.as_ref().is_some_and(|hire| hire.fox == fox)
     })
+}
+
+/// Files a hire for you to decide for each bot of `company` that waits as a hire
+/// ([`crate::fox::Hires::waits`]) with no hire of its waiting for you: one whose folder
+/// appeared without your hire, or was put in a hired bot's place. Who made it can't be told.
+/// Only a process that vouches files them (the app, as it reads the company).
+pub fn ask_unasked_hires(company: &Path) {
+    if !crate::channel::vouching() {
+        return;
+    }
+    let hires = crate::fox::Hires::of(company);
+    let asked: std::collections::HashSet<String> =
+        list(company).into_iter().filter(|item| item.kind == Kind::Hire && !item.status.decided()).filter_map(|item| item.hire.map(|hire| hire.fox)).collect();
+    for (id, dir) in crate::subdirs(&company.join("foxes")) {
+        if asked.contains(&id) || !hires.waits(&id) {
+            continue;
+        }
+        let toml = dir.join("fox.toml");
+        let name = crate::read_toml_str(&toml, "name").map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).unwrap_or_else(|| id.clone());
+        let role = crate::read_toml_str(&toml, "role").unwrap_or_default();
+        let _ = create(
+            company,
+            &NewApproval {
+                kind: Kind::Hire,
+                title: format!("Hire {name}"),
+                summary: "This bot's folder appeared without a hire from you. It waits until you decide.".into(),
+                on_approval: format!("{name} joins the team and can be woken."),
+                risks: "Who made this bot's folder can't be told.".into(),
+                requested_by: crate::channel::UNVERIFIED.into(),
+                hire: Some(Hire { fox: id.clone(), name, role, ..Default::default() }),
+                ..Default::default()
+            },
+        );
+    }
 }
 
 /// Changes the proposed fox of an open hire approval (Edit before hiring).

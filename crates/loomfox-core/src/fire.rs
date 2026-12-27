@@ -323,8 +323,12 @@ pub fn fire(company: &Company, id: &str, plan: &Plan, trash: &Path, claude_json:
 
     let taken: Vec<String> = crate::list_dir(trash).into_iter().map(|entry| entry.name).collect();
     let target = trash.join(crate::fox::unique_id(&format!("fox-{id}"), &taken));
+    // Its record of a hire goes with it: only you bring it back ([`undo`]), whatever a bot
+    // moves into its place.
+    crate::kept::forget_hired(&company.path, id);
     if target.exists() || std::fs::rename(&dir, &target).is_err() {
         // Its folder couldn't move: it stays, and gets back what was handed on.
+        crate::kept::note_hired(&company.path, id);
         hand_back(company, &fired);
         return Err(format!("Could not move {} to the Trash, so {} wasn't fired.", dir.display(), fired.name));
     }
@@ -488,8 +492,10 @@ pub fn undo(company: &Company, fired: &Fired, trash: &Path) -> Result<BroughtBac
         return Err(format!("{}'s folder access couldn't be cleared, so they stay in the Trash.", fired.name));
     }
     std::fs::rename(&fired.moved_to, &home).map_err(|error| format!("Could not bring {} back: {error}", fired.name))?;
-    // Its folder comes back as the one it was on disk: nothing Loomfox kept for it counts again.
+    // Its folder comes back as the one it was on disk: nothing Loomfox kept for it counts again,
+    // but you brought it back, so it is hired.
     crate::folder_trust::forget_bot(&company.path, &fired.id);
+    crate::kept::note_hired(&company.path, &fired.id);
     let foxes = company.foxes();
     // Its own manager may have left since: then it reports to you.
     if let Some(fox) = foxes.iter().find(|fox| fox.id == fired.id)

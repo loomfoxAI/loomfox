@@ -112,6 +112,12 @@ fn main() {
         // The app starts it; the notes it writes (a run stopped at a trust prompt) are Loomfox's.
         if vouches {
             loomfox_core::channel::vouch_for_own_posts();
+            // Debug builds (tests, whose bots come and go) leave that to the test.
+            if !cfg!(debug_assertions)
+                && let Some(root) = host::data_root()
+            {
+                loomfox_core::kept::migrate_hired(&root);
+            }
         }
         if let Err(error) = host::server::run_in(&dir, host::data_root()) {
             eprintln!("loomfox session-host: {error}");
@@ -129,6 +135,11 @@ fn main() {
     // Only the window's process: `hook` and the shims answer on stdout.
     // The notes it writes as Loomfox are kept as its own; agents' commands never vouch for theirs.
     loomfox_core::channel::vouch_for_own_posts();
+    // Once: the bots hired now are kept as hired; from then on a bot folder with no record
+    // waits as a hire.
+    if let Some(root) = loomfox_host::data_root() {
+        loomfox_core::kept::migrate_hired(&root);
+    }
     #[cfg(feature = "hot-reload")]
     hot_reload_log::init();
     let app = gpui_platform::application();

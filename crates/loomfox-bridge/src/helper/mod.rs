@@ -629,6 +629,10 @@ pub fn run(args: &[String]) -> i32 {
     // It writes your phone's posts as you, as the window's listener does: only now, past every
     // refusal, does it vouch for them.
     loomfox_core::channel::vouch_for_own_posts();
+    // Debug builds (tests, whose bots come and go) leave records of hired bots to the test.
+    if !cfg!(debug_assertions) {
+        loomfox_core::kept::migrate_hired(&root);
+    }
     loomfox_core::platform::catch_stop();
     let finder = tailscale::Finder::system();
     let host = loomfox_host::actions::HostEnv::new();

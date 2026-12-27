@@ -473,6 +473,36 @@ pub fn is_pending(company: &Path, id: &str) -> Result<bool, String> {
     Ok(crate::read_toml_str(&fox_dir(company, id)?.join("fox.toml"), "status").as_deref() == Some("pending"))
 }
 
+/// What says whether a bot of a company waits as a hire ([`Self::waits`]), read once for all of
+/// its bots.
+pub(crate) struct Hires {
+    company: PathBuf,
+    hiring: std::collections::HashSet<String>,
+    hired: Option<std::collections::HashSet<String>>,
+}
+
+impl Hires {
+    pub(crate) fn of(company: &Path) -> Self {
+        Self { company: company.to_path_buf(), hiring: crate::kept::hiring(company), hired: crate::kept::hired(company) }
+    }
+
+    /// Whether bot `id` waits for your decision on its hire: its `fox.toml` says so, Loomfox
+    /// filed its hire ([`crate::kept::mark_hiring`]), or (once records of hired bots began) its
+    /// folder as it is on disk has no record of a hire ([`crate::kept::note_hired`]). A bot's
+    /// own word never makes it hired.
+    pub(crate) fn waits(&self, id: &str) -> bool {
+        let dir = self.company.join("foxes").join(id);
+        crate::read_toml_str(&dir.join("fox.toml"), "status").as_deref() == Some("pending")
+            || self.hiring.contains(id)
+            || self.hired.as_ref().is_some_and(|hired| !crate::fs::folder_key(&dir).is_some_and(|key| hired.contains(&key)))
+    }
+}
+
+/// [`Hires::waits`] for one bot.
+pub fn waits_as_hire(company: &Path, id: &str) -> bool {
+    Hires::of(company).waits(id)
+}
+
 /// Moves the folder of a fox still waiting for approval to `trash` (a declined hire). Refuses a
 /// fox that is not pending, so a decline can't remove a working fox.
 pub fn trash_pending(company: &Path, id: &str, trash: &Path) -> Result<(), String> {
@@ -782,6 +812,7 @@ pub fn create_fox(company: &Path, fox: &NewFox) -> Result<PathBuf, String> {
         && let Some(id) = dir.file_name().and_then(|name| name.to_str())
     {
         crate::kept::clear_hiring(company, id);
+        crate::kept::note_hired(company, id);
     }
     Ok(dir)
 }

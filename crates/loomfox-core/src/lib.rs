@@ -194,7 +194,8 @@ impl Company {
         let kept = folder_trust::kept(&self.path);
         // Nor does a hire end by its own word: one whose hire Loomfox filed waits until you
         // decide it, whatever its `status` line or the approval's file says.
-        let hiring = kept::hiring(&self.path);
+        // Nor does a bot join by making its own folder ([`fox::Hires::waits`]).
+        let hires = fox::Hires::of(&self.path);
         subdirs(&self.path.join("foxes"))
             .into_iter()
             .map(|(id, path)| {
@@ -221,7 +222,7 @@ impl Company {
                     reports_to: text("reports_to").unwrap_or_default(),
                     model: text("model").unwrap_or_default(),
                     agent: text("agent").unwrap_or_default(),
-                    pending: text("status").as_deref() == Some("pending") || hiring.contains(&id),
+                    pending: hires.waits(&id),
                     paused_reason: text("paused_reason").filter(|reason| !reason.is_empty()),
                     kept_paused: table.get("kept_paused").and_then(|v| v.as_bool()).unwrap_or(false),
                     trust_folders: table.get("trust_folders").and_then(|v| v.as_bool()).unwrap_or(false) && folder_trust::kept_bot(&kept, &self.path, &id),

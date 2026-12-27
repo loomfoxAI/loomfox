@@ -381,9 +381,10 @@ pub fn file_kickoff(company: &Path, ceo: &str, kickoff: &Kickoff, channel: Optio
     }
     let mut filed = 0;
     // (id, name) of each worker a task may name.
+    let hires = crate::fox::Hires::of(company);
     let mut workers: Vec<(String, String)> = crate::subdirs(&company.join("foxes"))
         .into_iter()
-        .filter(|(_, dir)| crate::read_toml_str(&dir.join("fox.toml"), "status").as_deref() != Some("pending"))
+        .filter(|(id, _)| !hires.waits(id))
         .map(|(id, dir)| {
             let name = crate::read_toml_str(&dir.join("fox.toml"), "name").unwrap_or_else(|| id.clone());
             (id, name)
