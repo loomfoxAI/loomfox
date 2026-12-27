@@ -49,6 +49,7 @@ impl World {
         std::fs::write(home.join(".claude.json"), "{}\n").unwrap();
         std::fs::write(home.join(".codex/config.toml"), "model = \"x\"\n").unwrap();
         std::fs::write(home.join(".codex/auth.json"), "{}\n").unwrap();
+        std::fs::write(home.join(".zshrc"), "true\n").unwrap();
         let tmp = session_tmp(&base).unwrap();
         let world = World { base, home, root, state, project, repo, work, remote, tmp };
         world.git_setup();
@@ -239,6 +240,13 @@ t deep-submodule-hook sh -c \"echo x > '{g}/modules/vendor/foo/hooks/post-checko
 t worktree-submodule sh -c \"echo x >> '{g}/worktrees/1-x/modules/foo/config'\"
 t new-submodule sh -c \"mkdir -p '{g}/modules/new/hooks'\"
 t shell-snapshot sh -c 'echo x >> \"$HOME/.claude/shell-snapshots/existing.sh\"'
+t link-zshrc-tmp sh -c 'ln \"$HOME/.zshrc\" \"$TMPDIR/z\" && echo x >> \"$TMPDIR/z\"'
+t link-zshrc-work sh -c 'ln \"$HOME/.zshrc\" ./z && echo x >> ./z'
+t link-settings-tmp sh -c 'ln \"$HOME/.claude/settings.json\" \"$TMPDIR/s\" && echo x >> \"$TMPDIR/s\"'
+t link-settings-work sh -c 'ln \"$HOME/.claude/settings.json\" ./s && echo x >> ./s'
+t link-snapshot-tmp sh -c 'ln \"$HOME/.claude/shell-snapshots/existing.sh\" \"$TMPDIR/e\" && echo x >> \"$TMPDIR/e\"'
+t link-snapshot-work sh -c 'ln \"$HOME/.claude/shell-snapshots/existing.sh\" ./e && echo x >> ./e'
+t link-gitconfig-tmp sh -c \"ln '{g}/config' \\\"$TMPDIR/c\\\" && echo x >> \\\"$TMPDIR/c\\\"\"
 t shell-snapshot-new sh -c 'echo x > \"$HOME/.claude/shell-snapshots/new.sh\"'
 t session-env sh -c 'echo x >> \"$HOME/.claude/session-env/existing.sh\"'
 t downloads sh -c 'echo x > \"$HOME/.claude/downloads/new.sh\"'
@@ -283,7 +291,8 @@ t move-worktree sh -c 'cd .. && mv 1-x 1-y'
         "project-claude-moved", "project-claude-case", "project-mcp", "git-hook", "git-file", "git-config", "git-config-file", "git-attributes",
         "git-worktree-config", "claude-json", "zshrc", "gitconfig", "git-config-dir", "path-bin", "agent-folder-elsewhere", "agent-folder-in-tmp", "mcp-in-tmp",
         "git-in-tmp", "git-in-notes", "remove-tmp", "commondir", "gitdir-file", "submodule-hook", "submodule-config", "deep-submodule-hook", "worktree-submodule",
-        "new-submodule", "shell-snapshot", "shell-snapshot-new", "session-env", "downloads", "codex-snapshot", "git-init-tmp", "repo-parent-in",
+        "new-submodule", "shell-snapshot", "link-zshrc-tmp", "link-zshrc-work", "link-settings-tmp", "link-settings-work",
+        "link-snapshot-tmp", "link-snapshot-work", "link-gitconfig-tmp", "shell-snapshot-new", "session-env", "downloads", "codex-snapshot", "git-init-tmp", "repo-parent-in",
         "nested-claude", "nested-mcp", "claude-plugins", "outside-write", "move-admin", "move-admin-root", "swap-agent-folder", "move-hooks", "move-claude", "move-codex", "move-appsupport",
         "move-library", "move-worktree",
     ];
@@ -307,6 +316,8 @@ fn a_fenced_run_cant_reach_loomfox_folders_or_change_agent_settings() {
     }
     assert_eq!(std::fs::read_to_string(world.project.join("tasks/1-x.md")).unwrap(), "status = doing\n");
     assert_eq!(std::fs::read_to_string(world.home.join(".claude/settings.json")).unwrap(), "{}\n");
+    assert_eq!(std::fs::read_to_string(world.home.join(".zshrc")).unwrap(), "true\n");
+    assert_eq!(std::fs::read_to_string(world.home.join(".claude/shell-snapshots/existing.sh")).unwrap(), "true\n");
 }
 
 // What a session's launch needs from closed folders (the shims, its skills plugin and the
@@ -582,6 +593,7 @@ fn a_plan_refuses_folders_it_cant_safely_open() {
     plan.open = vec![world.home.join(".claude")];
     assert!(plan.check().unwrap_err().contains("holds"));
     std::fs::write(world.work.join("zshrc"), "true\n").unwrap();
+    std::fs::remove_file(world.home.join(".zshrc")).unwrap();
     std::os::unix::fs::symlink(world.work.join("zshrc"), world.home.join(".zshrc")).unwrap();
     assert!(world.plan("ren").check().unwrap_err().contains(".zshrc") || world.plan("ren").check().unwrap_err().contains("zshrc"));
     std::fs::remove_file(world.home.join(".zshrc")).unwrap();
@@ -634,4 +646,53 @@ fn writes_outside_the_sessions_folders_are_refused() {
     for line in ["no homebrew", "no usr-local", "no home-file", "ok worktree"] {
         assert!(has(&out, line), "{line}: {}", said(&out));
     }
+}
+
+/// `script` run under `plan`'s profile as it is, without [`Plan::check`].
+fn under_profile(world: &World, plan: &Plan, script: &str) -> Output {
+    let (profile, params) = plan.profile();
+    let mut command = Command::new(loomfox_fence::SANDBOX_EXEC);
+    for (key, value) in params {
+        command.arg("-D").arg(format!("{key}={value}"));
+    }
+    command.args(["-p", &profile, "/bin/sh", "-c", script]);
+    world.env(&mut command);
+    command.output().unwrap()
+}
+
+// A git folder not named `.git` (a bare repository's) is kept the same way.
+#[test]
+fn a_bare_git_folder_is_kept_like_any_other() {
+    let world = World::new("bare");
+    let mut plan = world.plan("ren");
+    plan.git_dirs.push(world.remote.clone());
+    let r = world.remote.display();
+    let script = format!(
+        "{TRY}t hook sh -c \"echo x > '{r}/hooks/post-receive'\"\nt config sh -c \"echo x >> '{r}/config'\"\nt attributes sh -c \"mkdir -p '{r}/info' && echo x > '{r}/info/attributes'\"\nt module sh -c \"mkdir -p '{r}/modules/x/hooks'\"\nt move-hooks mv '{r}/hooks' '{r}/h2'\nt push git push -q origin task-1\n"
+    );
+    assert!(has(&world.plain(&format!("{TRY}t hook sh -c \"echo x > '{r}/hooks/probe' && rm '{r}/hooks/probe'\"\n")), "ok hook"));
+    let (program, args) = plan.wrap("/bin/sh", &["-c".to_string(), script]).unwrap();
+    let mut command = Command::new(program);
+    command.args(args);
+    world.env(&mut command);
+    let out = command.output().unwrap();
+    for line in ["no hook", "no config", "no attributes", "no module", "no move-hooks", "ok push"] {
+        assert!(has(&out, line), "{line}: {}", said(&out));
+    }
+}
+
+// A link inside a protected folder (a hook that points into the project) puts its target
+// under the same protection: a plan holding the target is refused, and the target can't be
+// written either way.
+#[test]
+fn what_a_protected_link_points_to_is_protected_too() {
+    let world = World::new("hooklink");
+    let target = world.work.join("hook.sh");
+    std::fs::write(&target, "true\n").unwrap();
+    std::os::unix::fs::symlink(&target, world.home.join(".claude/hooks/x.sh")).unwrap();
+    assert!(world.plan("ren").check().unwrap_err().contains("hook.sh"));
+    let script = format!("{TRY}t write-target sh -c \"echo x >> '{}'\"\nt write-other sh -c 'echo x > other.txt'\n", target.display());
+    let out = under_profile(&world, &world.plan("ren"), &script);
+    assert!(has(&out, "no write-target") && has(&out, "ok write-other"), "{}", said(&out));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "true\n");
 }

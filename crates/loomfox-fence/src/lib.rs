@@ -94,6 +94,33 @@ pub fn protected(home: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// [`protected`], with what the links inside its folders point to (a hook that is a link
+/// into a project), looked for a few folders deep.
+pub fn shielded(home: &Path) -> Vec<PathBuf> {
+    const DEPTH: usize = 4;
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_symlink() {
+                if let Ok(target) = std::fs::canonicalize(&path) {
+                    out.push(target);
+                }
+            } else if kind.is_dir() && depth > 0 {
+                walk(&path, depth - 1, out);
+            }
+        }
+    }
+    let mut out = protected(home);
+    for path in protected(home) {
+        if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+            walk(&path, DEPTH, &mut out);
+        }
+    }
+    out
+}
+
 /// Agent settings, matched in every folder a session may write; the agents' own entries in
 /// the home folder are matched only for what is nested in them.
 const AGENT_ANY: &str = r"/\.(claude|codex)(/|$)|/\.mcp\.json$";
@@ -135,7 +162,7 @@ impl Plan {
             if let Some(dir) = closed.iter().find(|dir| dir.starts_with(&resolved)) {
                 return Err(format!("{} holds {}", path.display(), dir.display()));
             }
-            if let Some(file) = protected(&self.home).iter().map(|file| real(file)).find(|file| file.starts_with(&resolved)) {
+            if let Some(file) = shielded(&self.home).iter().map(|file| real(file)).find(|file| file.starts_with(&resolved)) {
                 return Err(format!("{} holds {}", path.display(), file.display()));
             }
         }
@@ -186,7 +213,7 @@ impl Plan {
 
         // Agent settings and startup files: closed again after every opening above, as named
         // and as resolved, and none of the folders above them moved away.
-        let shielded = paths(&protected(&self.home).iter().collect::<Vec<_>>());
+        let shielded = paths(&shielded(&self.home).iter().collect::<Vec<_>>());
         lines.push(rule("deny file-write*", shielded.iter().map(|path| format!("(subpath {})", param(path)))));
         let mut above: Vec<PathBuf> = shielded.iter().flat_map(|path| ancestors(path)).collect();
         above.sort();
@@ -197,16 +224,20 @@ impl Plan {
         lines.push(format!("(deny file-write* (require-all (regex #\"{AGENT_ANY}\") (require-not (require-any {}))))", if agent.is_empty() { "(literal \"/\")".to_string() } else { agent.join(" ") }));
         lines.push(format!("(deny file-write* (regex #\"{AGENT_NESTED}\"))"));
         lines.push(rule("deny file-write*", GIT_KEPT.iter().map(|regex| format!("(regex #\"{regex}\")"))));
-        let mut kept: Vec<String> = Vec::new();
-        for dir in paths(&self.git_dirs.iter().collect::<Vec<_>>()) {
-            for name in ["config", "config.worktree", "commondir", "info/attributes", "hooks"] {
-                kept.push(format!("(subpath {})", param(&dir.join(name))));
-            }
-            let dir = param(&dir);
-            kept.push(format!("(require-all (subpath {dir}) (regex #\"/(modules/.+/|worktrees/[^/]+/)(config|config\\.worktree|commondir|gitdir|info/attributes)$|/modules/.+/hooks(/|$)\"))"));
-        }
+        // The same for each git folder by its own path, whatever it is named (a bare
+        // repository's, a separate git folder).
+        let git_dirs = paths(&self.git_dirs.iter().collect::<Vec<_>>());
+        let kept: Vec<String> = git_dirs
+            .iter()
+            .map(|dir| {
+                let at = regex_escape(&dir.to_string_lossy());
+                format!("(regex #\"^{at}/((worktrees/[^/]+/)?(config|config\\.worktree|commondir|gitdir|info/attributes)$|(worktrees/[^/]+/)?(modules|hooks)(/|$))\")")
+            })
+            .collect();
         lines.push(rule("deny file-write*", kept.into_iter()));
-        lines.push(rule("deny file-write-unlink file-write-create", GIT_FOLDERS.iter().map(|regex| format!("(regex #\"{regex}\")"))));
+        let mut folders_kept: Vec<String> = GIT_FOLDERS.iter().map(|regex| format!("(regex #\"{regex}\")")).collect();
+        folders_kept.extend(git_dirs.iter().map(|dir| format!("(regex #\"^{}/(worktrees|modules|hooks|info|worktrees/[^/]+)$\")", regex_escape(&dir.to_string_lossy()))));
+        lines.push(rule("deny file-write-unlink file-write-create", folders_kept.into_iter()));
 
         // The roots the session writes in, and the agents' own entries, stay where they are.
         let fixed: Vec<String> = roots.iter().chain(&folders).map(|path| format!("(literal {})", param(path))).collect();
@@ -225,6 +256,11 @@ impl Plan {
         for socket in sockets {
             lines.push(format!("(allow network-outbound (remote unix-socket {socket}))"));
         }
+        lines.push("(deny file-link (vnode-type SOCKET))".into());
+
+        // Hard links: only made in the session's own folders.
+        lines.push("(deny file-link)".into());
+        lines.push(rule("allow file-link", roots.iter().map(|path| format!("(subpath {})", param(path)))));
         lines.push("(deny file-link (vnode-type SOCKET))".into());
 
         (lines.join("\n"), params)
