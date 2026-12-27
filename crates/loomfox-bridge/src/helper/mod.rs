@@ -275,15 +275,36 @@ impl<E: Env + Clone + Send + Sync + 'static> Keeper<E> {
         Ok(listener)
     }
 
-    /// Stops the listener, unless a code is shown or a connection is open: a phone pairing has
-    /// used the code before its record is written, and must not be cut off in between.
+    /// Stops the listener unless a code is shown, a phone is being paired, or a phone is paired
+    /// now. A phone pairing has used the code before its record is written, and must not be cut
+    /// off in between. Connections that haven't proved themselves never keep it: anyone on the
+    /// network can open one.
     fn stop_if_idle(&self) {
         let _changing = self.changing.lock().unwrap_or_else(|poison| poison.into_inner());
-        let idle = self.current().is_some_and(|listener| !listener.code_shown() && listener.connections() == 0);
-        if idle {
-            let listener = self.listener.lock().unwrap_or_else(|poison| poison.into_inner()).take();
-            drop(listener);
+        let Some(listener) = self.current() else { return };
+        // In this order: a code goes when it is burned, and the pairing count is raised before
+        // that is seen; it drops once the record is written, which the list then shows.
+        let busy = listener.code_shown() || listener.pairing();
+        drop(listener);
+        if busy || matches!(self.store.list(), Ok(phones) if !phones.is_empty()) {
+            return;
         }
+        self.stop_locked();
+    }
+
+    /// Stops the listener at once when the key files read as tampered with, whatever is open
+    /// or shown: nothing can be paired or let in then. Read again here, under the lock Remove
+    /// all phones takes, so a reset that has just finished isn't undone.
+    fn stop_if_tampered(&self) {
+        let _changing = self.changing.lock().unwrap_or_else(|poison| poison.into_inner());
+        if matches!(self.store.list(), Err(error) if error == store::TAMPERED) {
+            self.stop_locked();
+        }
+    }
+
+    fn stop_locked(&self) {
+        let listener = self.listener.lock().unwrap_or_else(|poison| poison.into_inner()).take();
+        drop(listener);
     }
 
     /// Starts the listener while a phone is paired or a code is shown, stops it otherwise.
@@ -300,8 +321,11 @@ impl<E: Env + Clone + Send + Sync + 'static> Keeper<E> {
                 self.stop_if_idle();
             },
             Err(error) => {
+                let tampered = error == store::TAMPERED;
                 *self.error.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(error);
-                if !code {
+                if tampered {
+                    self.stop_if_tampered();
+                } else if !code {
                     self.stop_if_idle();
                 }
             },
@@ -353,11 +377,16 @@ impl<E: Env + Clone + Send + Sync + 'static> Keeper<E> {
                             listener.cancel_code();
                             return;
                         }
+                        // Not held while it waits, so stopping the listener stops it now.
+                        let held = Arc::downgrade(&listener);
+                        drop(listener);
                         // Until the app lets go of it (or quits): nothing more is read from it.
                         let _ = stream.set_read_timeout(None);
                         let mut rest = [0u8; 64];
                         while matches!((&*stream).read(&mut rest), Ok(n) if n > 0) {}
-                        if self.code.load(Ordering::SeqCst) == mine {
+                        if self.code.load(Ordering::SeqCst) == mine
+                            && let Some(listener) = held.upgrade()
+                        {
                             listener.cancel_code();
                         }
                         return;
@@ -495,14 +524,26 @@ pub fn bots_working(env: &loomfox_host::actions::HostEnv) -> bool {
     env.live().iter().filter_map(|file| loomfox_core::usage::read_session(file, "")).any(|session| !session.exited && session.status.as_deref() == Some("working"))
 }
 
+/// What a bot's agent session puts in the environment of everything it starts. The service
+/// starts the helper with arguments only, so none of these comes from launchd, Task Scheduler
+/// or systemd.
+pub const SESSION_VARS: [&str; 3] = ["LOOMFOX_SESSION", "LOOMFOX_HOST_DIR", "LOOMFOX_FOX"];
+
+/// Whether an environment (`var` looks a name up) is one a session handed down: any of
+/// [`SESSION_VARS`] set and not empty.
+pub fn from_a_session(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    SESSION_VARS.iter().any(|name| var(name).is_some_and(|value| !value.is_empty()))
+}
+
 /// `loomfox-app phone-helper [--root DIR] [--host-dir DIR]`: what the service starts. Returns the
 /// exit code. It refuses to run inside a bot's agent session, and does nothing unless Loomfox
-/// installed it and it is on. Debug builds also take `--state-dir` and `--home`, so a test
-/// install runs in a home of its own.
+/// installed it and it is on; only then does it vouch for the posts it writes as you
+/// ([`loomfox_core::channel::vouch_for_own_posts`]). Debug builds also take `--state-dir` and
+/// `--home`, so a test install runs in a home of its own.
 pub fn run(args: &[String]) -> i32 {
     // Its environment can only say so; its parents, as the kernel keeps them, say so whatever
-    // the environment does.
-    if std::env::var_os("LOOMFOX_SESSION").is_some_and(|session| !session.is_empty()) || loomfox_core::platform::under_a_session_host() == Some(true) {
+    // the environment does. Read before its own arguments set any of it.
+    if from_a_session(|name| std::env::var_os(name)) || loomfox_core::platform::under_a_session_host() == Some(true) {
         eprintln!("loomfox phone-helper: only Loomfox starts the phone helper, never a bot's agent.");
         return 3;
     }
@@ -542,6 +583,9 @@ pub fn run(args: &[String]) -> i32 {
         return 1;
     };
     let Some(dir) = store::dir() else { return 1 };
+    // It writes your phone's posts as you, as the window's listener does: only now, past every
+    // refusal, does it vouch for them.
+    loomfox_core::channel::vouch_for_own_posts();
     loomfox_core::platform::catch_stop();
     let finder = tailscale::Finder::system();
     let host = loomfox_host::actions::HostEnv::new();
@@ -565,5 +609,29 @@ pub fn run(args: &[String]) -> i32 {
             eprintln!("loomfox phone-helper: {error}");
             1
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    use super::*;
+
+    /// An environment holding only `vars`.
+    fn env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let vars: Vec<(String, OsString)> = vars.iter().map(|(name, value)| ((*name).to_string(), OsString::from(value))).collect();
+        move |name| vars.iter().find(|(each, _)| each == name).map(|(_, value)| value.clone())
+    }
+
+    #[test]
+    fn a_helper_started_from_a_session_refuses() {
+        assert!(!from_a_session(env(&[])), "the service starts it with arguments only");
+        assert!(!from_a_session(env(&[("LOOMFOX_ROOT", "/Users/ren/loomfox"), ("LOOMFOX_STATE_DIR", "/Users/ren/state"), ("HOME", "/Users/ren")])));
+        for name in SESSION_VARS {
+            assert!(from_a_session(env(&[(name, "x")])), "{name}");
+            assert!(!from_a_session(env(&[(name, "")])), "an empty {name} says nothing");
+        }
+        assert!(from_a_session(env(&[("LOOMFOX_HOST_DIR", "/Users/ren/elsewhere"), ("LOOMFOX_FOX", "mira")])));
     }
 }

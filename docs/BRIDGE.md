@@ -128,7 +128,12 @@ alike, so a route a phone learned can never make another computer pass as yours.
   names. A name is resolved when it is tried, and each address it resolves to is dialled in
   turn; an address already dialled in this pass is skipped (MagicDNS usually resolves to the
   tailnet address just tried). A LAN address gets 2 seconds to take the connection, others 4,
-  and the handshake 5 seconds to answer.
+  and the handshake 5 seconds to answer. Those 5 seconds are one deadline for the WebSocket
+  upgrade and the Noise reply together: each read and write waits only for the time left, so a
+  listener that trickles its answer a byte at a time, or sends Pings in its place, can't hold
+  the phone longer. Before the handshake is done the phone also takes at most 32 KiB and 4
+  Pings or Pongs. Any of these ends the try as Lost, and the phone moves on to the next route.
+  Once the handshake is done, the deadline is lifted: each request then has 15 seconds.
 - **Never a bare probe.** Each route gets a whole handshake. The listener makes an address wait
   after any connection that doesn't prove itself (see [The listener](#the-listener)), so bare
   TCP probes, or connections opened and dropped before their first request, would lock the
@@ -283,6 +288,10 @@ Unread counts are the phone's own: it keeps when you last read each channel and 
   when you show a code. It stops when the last phone is signed out and no code is shown, and when
   the app quits (the helper: when it is turned off or removed). Phone pairing is offered on
   macOS, Windows and Linux.
+- **What keeps the helper's listener up.** A paired phone, a code shown, or a phone in the middle
+  of pairing (it has used the code, and its record isn't written yet). Open connections that
+  haven't proved themselves don't count: anyone on the network can open one. When the key files
+  read as tampered with, the helper stops its listener at once, whatever is open or shown.
 - **One listener per state folder.** It holds `phone-listener.lock` in Loomfox's state folder
   for as long as it runs, so the app and the helper never both listen: whoever starts first
   listens, and the other is told "Another Loomfox is already listening for your phones."
@@ -343,8 +352,10 @@ a build being worked on never replaces the installed app's.
   One others could have written reads as none, so the app listens itself.
 - **One at a time.** `phone-helper.lock` keeps a second helper for the same state folder from
   starting; it exits cleanly and isn't started again.
-- **It refuses to run** inside a bot's agent session (`LOOMFOX_SESSION`), and does nothing unless
-  the record says it is installed and on.
+- **It refuses to run** inside a bot's agent session: when `LOOMFOX_SESSION`, `LOOMFOX_HOST_DIR`
+  or `LOOMFOX_FOX` is set in the environment it inherits (the service starts it with arguments
+  only), or when a session host is among its parents. It does nothing unless the record says it
+  is installed and on, and only then vouches for the posts it writes as you.
 - **Sleep.** While a bot is working (a session the host runs whose hooks last said `working`) it
   keeps the computer from idle sleep: an IOPMAssertion (`PreventUserIdleSystemSleep`, like
   `caffeinate -i`) on macOS, `SetThreadExecutionState` on Windows, `systemd-inhibit --what=idle`
@@ -411,7 +422,8 @@ its own platform state folder; `LOOMFOX_STATE_DIR` counts only in debug builds a
 
 | Who | What they can do | Why it's limited |
 |---|---|---|
-| Someone on the same network | Connect, replay a captured message 1 | Without the Mac's key (only in the QR code) they can't form a message 1 the Mac accepts. A replay gets the Mac's message 2, but without the ephemeral key no request follows, so nothing is paired or answered. Failures back the address off. |
+| Someone on the same network | Connect, replay a captured message 1 | Without the Mac's key (only in the QR code) they can't form a message 1 the Mac accepts. A replay gets the Mac's message 2, but without the ephemeral key no request follows, so nothing is paired or answered. Failures back the address off. Connections left open unproven don't keep the helper's listener up. |
+| A device at an address the phone tries (a stale route) | Answer slowly, or with endless Pings, to hold the phone | The phone gives each route's handshake one 5-second deadline and a byte and Ping limit, then moves on. |
 | Someone who photographs the QR code | Pair a phone within 10 minutes, before yours | The code works once. Their phone appears in Paired phones, where you sign it out. Show codes only where nobody else can see them. |
 | A stolen, paired phone | The listed requests until signed out, deleting an archived channel among them | No terminal, files, settings, folder grants or Always allow. Sign it out in Settings › Phones and it is cut off at once. |
 | A program running as you, a bot's agent included | Anything you can do, including editing the key files or putting back old copies | Not stopped by the bridge, as SSH doesn't stop it; see the limit below. |
@@ -426,7 +438,9 @@ it keeps to these rules:
 - `host.sock`, which carries raw terminal input, is never reachable from the network, directly
   or through the bridge. No phone request carries bytes into a terminal.
 - No command starts a listener or makes a pairing code. The app listens, or the phone helper
-  it installed, which refuses to start inside a bot's agent session.
+  it installed, which refuses to start inside a bot's agent session (any of `LOOMFOX_SESSION`,
+  `LOOMFOX_HOST_DIR` or `LOOMFOX_FOX` set, or a session host among its parents), and vouches for
+  nothing when it refuses.
 - **The helper's socket is yours, as host.sock is.** A program running as you can ask it for a
   code, as it can already add a phone to `authorized_phones`: the same limit, no wider.
 - The key files are yours alone, and pairing turns off when they aren't.

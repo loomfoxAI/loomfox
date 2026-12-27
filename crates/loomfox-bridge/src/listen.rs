@@ -149,6 +149,9 @@ struct Shared {
     /// Held through a pairing (stop check, burn, write), and by sign-out, reset and stopping,
     /// so none of those lands in the middle of one. Never taken by the UI thread's reads.
     pairing: Mutex<()>,
+    /// Pairings that have burned their code and not yet finished writing the phone's record
+    /// (raised under the offer's lock, so a code gone and this count never both read as idle).
+    burned: AtomicUsize,
     pause: Option<Pause>,
     answer: Box<dyn Fn(proto::Request) -> Result<serde_json::Value, String> + Send + Sync>,
 }
@@ -197,6 +200,7 @@ impl Listener {
             backoff: Mutex::new(HashMap::new()),
             acting: Mutex::new(()),
             pairing: Mutex::new(()),
+            burned: AtomicUsize::new(0),
             pause: config.pause,
             answer: Box::new(move |request| proto::answer(&service, request)),
         });
@@ -310,9 +314,11 @@ impl Listener {
         reset
     }
 
-    /// Connections open now, proven or not (one in its handshake or pairing among them).
-    pub fn connections(&self) -> usize {
-        self.shared.connections.load(Ordering::SeqCst)
+    /// Whether a phone is being paired now: it has used the code shown, and its record is not
+    /// written yet. Stopping then would cut off a phone about to be paired. A connection that
+    /// hasn't proved itself never counts.
+    pub fn pairing(&self) -> bool {
+        self.shared.burned.load(Ordering::SeqCst) > 0
     }
 
     /// The keys (hex) of the phones connected now.
@@ -534,6 +540,22 @@ fn follow(shared: &Arc<Shared>) {
     shared.accepting.lock().unwrap_or_else(|poison| poison.into_inner()).retain(|thread| !thread.is_finished());
 }
 
+/// One pairing between its burn and its write: counted while it lives.
+struct Burned<'a>(&'a AtomicUsize);
+
+impl<'a> Burned<'a> {
+    fn raise(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Burned<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// A TCP stream that, until lifted, refuses to read more than a budget or past a deadline.
 struct Capped {
     stream: TcpStream,
@@ -635,7 +657,9 @@ fn serve(shared: &Shared, stream: TcpStream, peer: SocketAddr, id: u64, proven: 
         let _pairing = shared.pairing.lock().unwrap_or_else(|poison| poison.into_inner());
         let generation = shared.phones.generation();
         // Stop check and burn under the offer's lock, held only briefly (the app reads the
-        // offer every second): two phones with the same code can't both be paired.
+        // offer every second): two phones with the same code can't both be paired. Counted as
+        // pairing before the lock goes, until the record is written or refused.
+        let burned;
         {
             let mut offer = shared.offer.lock().unwrap_or_else(|poison| poison.into_inner());
             if shared.stop.load(Ordering::SeqCst) {
@@ -644,11 +668,15 @@ fn serve(shared: &Shared, stream: TcpStream, peer: SocketAddr, id: u64, proven: 
             if !pairing::burn(&mut offer, &token, Instant::now()) {
                 return Err("the code was used or cancelled meanwhile".into());
             }
+            burned = Burned::raise(&shared.burned);
         }
         shared.pause("burned");
         // Stop and resets are checked again under the store's lock, right before the write.
         let still = || !shared.stop.load(Ordering::SeqCst) && shared.phones.generation() == generation;
-        if shared.phones.add_if(&phone, &hello.name, still)?.is_none() {
+        let added = shared.phones.add_if(&phone, &hello.name, still);
+        drop(burned);
+        shared.pause("added");
+        if added?.is_none() {
             return Err("stopped or reset meanwhile".into());
         }
     }

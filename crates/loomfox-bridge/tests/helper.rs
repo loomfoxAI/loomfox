@@ -190,6 +190,140 @@ fn a_code_dies_with_the_apps_connection() {
     assert!(computer.store.list().unwrap().is_empty());
 }
 
+/// The address the helper's listener is bound to now.
+fn bound(client: &helper::control::Client) -> std::net::SocketAddr {
+    client.status().unwrap().bound[0].parse().unwrap()
+}
+
+/// Waits up to two seconds for `test` to hold: well inside the five seconds the listener gives
+/// a silent connection before it ends it, so only a stop, not that timeout, passes.
+fn soon(what: &str, test: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !test() {
+        assert!(Instant::now() < deadline, "not within 2 seconds: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Connections that never prove themselves: a bare TCP one and one past the WebSocket upgrade,
+/// both held open and silent.
+fn unproven(at: std::net::SocketAddr) -> (std::net::TcpStream, tungstenite::WebSocket<std::net::TcpStream>) {
+    let bare = std::net::TcpStream::connect(at).unwrap();
+    let upgraded = std::net::TcpStream::connect(at).unwrap();
+    let (socket, _) = tungstenite::client(format!("ws://{at}/"), upgraded).unwrap();
+    (bare, socket)
+}
+
+/// Whether the listener has let go of `bare`, `socket` and its port.
+fn all_closed(at: std::net::SocketAddr, bare: &std::net::TcpStream, socket: &tungstenite::WebSocket<std::net::TcpStream>) -> bool {
+    use std::io::Read;
+    let ended = |stream: &std::net::TcpStream| {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+        let mut byte = [0u8; 1];
+        matches!((&*stream).read(&mut byte), Ok(0)) || matches!((&*stream).read(&mut byte), Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset)
+    };
+    ended(bare) && ended(socket.get_ref()) && std::net::TcpStream::connect_timeout(&at, Duration::from_millis(200)).is_err()
+}
+
+#[test]
+fn connections_that_never_prove_themselves_do_not_keep_the_port_open() {
+    let computer = computer();
+    let _running = run_helper(&computer);
+    let client = computer.paths.client();
+    helper::wait_ready(&computer.paths, Duration::from_secs(5)).unwrap();
+    let code = client.show_code().unwrap();
+    let at = bound(&client);
+    let (bare, socket) = unproven(at);
+    // No phone paired, and now no code: nothing to keep the port open for.
+    drop(code);
+    soon("the port closes with unproven connections open", || !client.status().unwrap().listening);
+    soon("the connections end and the port refuses", || all_closed(at, &bare, &socket));
+    assert!(computer.store.list().unwrap().is_empty());
+}
+
+#[test]
+fn tampered_key_files_stop_the_listener_whatever_is_open() {
+    let computer = computer();
+    let _running = run_helper(&computer);
+    let client = computer.paths.client();
+    helper::wait_ready(&computer.paths, Duration::from_secs(5)).unwrap();
+    let code = client.show_code().unwrap();
+    let keys = Keys::generate().unwrap();
+    let (mut link, _) = Link::pair(&PairCode::parse(&code.uri).unwrap(), &keys, "Test phone").unwrap();
+    // A paired phone's link, a code shown and held, and connections that never prove themselves.
+    let _held = client.show_code().unwrap();
+    let at = bound(&client);
+    let (bare, socket) = unproven(at);
+    assert!(client.status().unwrap().listening);
+
+    std::fs::write(computer.store.dir().unwrap().join("mac_key"), "not a key\n").unwrap();
+    soon("the listener stops", || !client.status().unwrap().listening);
+    assert_eq!(client.status().unwrap().error.as_deref(), Some(store::TAMPERED));
+    soon("every connection ends and the port refuses", || all_closed(at, &bare, &socket));
+    assert!(link.call(loomfox_bridge::proto::Request::Companies {}).is_err(), "the phone is cut off");
+}
+
+/// A listener of the app's whose pairings stop at `burned` and `added` (after the burn, and
+/// after the record is written or refused) until the test lets them go.
+struct Paused {
+    listener: Arc<Listener>,
+    at: std::sync::mpsc::Receiver<String>,
+    go: std::sync::mpsc::Sender<()>,
+}
+
+fn paused(computer: &Computer) -> Paused {
+    let (tell, at) = std::sync::mpsc::channel::<String>();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (tell, wait) = (Mutex::new(tell), Mutex::new(wait));
+    let pause: listen::Pause = Arc::new(move |at: &str| {
+        if at == "burned" || at == "added" {
+            let _ = tell.lock().unwrap().send(at.to_string());
+            let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(10));
+        }
+    });
+    let config = Config { root: computer.root.clone(), store: computer.store.clone(), addrs: vec![IpAddr::from([127, 0, 0, 1])], port: 0, follow_network: false, tailnet: None, pause: Some(pause) };
+    Paused { listener: Arc::new(Listener::start(config, NoEnv).unwrap()), at, go }
+}
+
+impl Paused {
+    fn next(&self) -> String {
+        self.at.recv_timeout(Duration::from_secs(10)).unwrap()
+    }
+}
+
+#[test]
+fn a_pairing_counts_from_its_burn_until_its_record_is_written_or_refused() {
+    let computer = computer();
+    let paused = paused(&computer);
+    assert!(!paused.listener.pairing());
+
+    // Written.
+    let pair = PairCode::parse(&paused.listener.show_code().unwrap().0).unwrap();
+    let phone = std::thread::spawn(move || Link::pair(&pair, &Keys::generate().unwrap(), "Test phone").map(|_| ()));
+    assert_eq!(paused.next(), "burned");
+    assert!(paused.listener.pairing(), "the code is used and the record not written yet");
+    assert!(!paused.listener.code_shown());
+    paused.go.send(()).unwrap();
+    assert_eq!(paused.next(), "added");
+    assert!(!paused.listener.pairing());
+    assert_eq!(computer.store.list().unwrap().len(), 1);
+    paused.go.send(()).unwrap();
+    assert!(phone.join().unwrap().is_ok());
+
+    // Refused: the key files go bad between the burn and the write.
+    let pair = PairCode::parse(&paused.listener.show_code().unwrap().0).unwrap();
+    let phone = std::thread::spawn(move || Link::pair(&pair, &Keys::generate().unwrap(), "Late phone").map(|_| ()));
+    assert_eq!(paused.next(), "burned");
+    assert!(paused.listener.pairing());
+    std::fs::write(computer.store.dir().unwrap().join("mac_key"), "not a key\n").unwrap();
+    paused.go.send(()).unwrap();
+    assert_eq!(paused.next(), "added");
+    assert!(!paused.listener.pairing(), "a refused write counts no more");
+    paused.go.send(()).unwrap();
+    assert!(phone.join().unwrap().is_err());
+    assert_eq!(computer.store.list().unwrap_err(), store::TAMPERED);
+}
+
 #[test]
 fn one_listener_when_the_app_listens_first() {
     let computer = computer();

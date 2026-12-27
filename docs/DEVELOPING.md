@@ -2579,7 +2579,14 @@ notice (`dx self-update` would break the match).
   The phones keep every route (addresses and MagicDNS names), try each with a whole handshake,
   and move a link over Tailscale to the Wi-Fi when a LAN address works (BRIDGE.md, Routes);
   that is checked against the real listener on 127.0.0.1 (`loomfox-bridge/tests/phone_client.rs`),
-  with `localhost` standing in for a MagicDNS name, not yet on a real tailnet.
+  with `localhost` standing in for a MagicDNS name, not yet on a real tailnet. A route's
+  handshake has one 5-second deadline, with a cap on bytes and Pings, so a slow or hostile
+  listener can't hold the phone (`loomfox_link::client` tests, against loopback listeners).
+  The helper's listener stays up only while a phone is paired, a code is shown or a phone is
+  pairing (`Listener::pairing`); unproven connections never keep it, and tampered key files
+  stop it at once (`loomfox-bridge/tests/helper.rs`). The helper refuses to run (exit 3) when
+  `LOOMFOX_SESSION`, `LOOMFOX_HOST_DIR` or `LOOMFOX_FOX` is set, and vouches for its posts only
+  after that check (`helper::run`).
   When the helper is in use (its record in the state folder says installed and on), the app
   starts no listener of its own: Show code, Cancel, Remove all phones, sign out and the connected
   list all go through the helper's control socket, and its status is asked off the UI thread at
