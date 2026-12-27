@@ -3,9 +3,12 @@
 //! changes its settings; it only reads. The idea and the fields follow T3 Code's
 //! `packages/tailscale` (MIT, see THIRD_PARTY_NOTICES.md).
 //!
-//! What it says is untrusted: it decides only whether a code names this computer's tailnet
-//! routes ([`crate::listen::routes`]), never which address is listened on or who is let in.
+//! What it says is untrusted. It decides whether a code names this computer's tailnet routes
+//! ([`crate::listen::routes`]), never which address is listened on. It can only narrow who is let
+//! in: a connection on a tailnet address is refused unless the answer names the device there as
+//! yours ([`Owners`]), and any doubt refuses it. The handshake still decides who is let in.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -94,12 +97,43 @@ fn is_program(path: &Path) -> bool {
     }
 }
 
+/// Which tailnet devices are yours: those of this computer's Tailscale user that carry no tags,
+/// from the same `tailscale status --json`. Its `Self` and `Peer` entries name each device's
+/// `UserID`, `Tags`, `TailscaleIPs`, and for a device shared with you `AltSharerUserID` or
+/// `ShareeNode` (Tailscale's `ipnstate.PeerStatus`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Owners {
+    /// Each tailnet address the answer names, and whether the device there is yours. An address
+    /// two devices claim is nobody's.
+    by_ip: HashMap<IpAddr, bool>,
+}
+
+impl Owners {
+    /// Whether the device at `ip` is yours: None when the answer doesn't name it.
+    pub fn yours(&self, ip: IpAddr) -> Option<bool> {
+        self.by_ip.get(&ip.to_canonical()).copied()
+    }
+}
+
+/// One answer read both ways.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    pub tailnet: Tailnet,
+    /// None unless Tailscale is running and said who owns what.
+    pub owners: Option<Owners>,
+}
+
 /// How Tailscale stands now: runs `tailscale status --json` and reads it, within `timeout`.
 pub fn status(finder: &Finder, timeout: Duration) -> Tailnet {
-    let Some(program) = finder.find() else { return Tailnet::Missing };
+    ask(finder, timeout).tailnet
+}
+
+/// [`status`], with who owns which tailnet device, from the one answer.
+pub fn ask(finder: &Finder, timeout: Duration) -> Answer {
+    let Some(program) = finder.find() else { return Answer { tailnet: Tailnet::Missing, owners: None } };
     match run(&program, timeout) {
-        Ok(answer) => parse(&answer),
-        Err(why) => Tailnet::Unknown { why },
+        Ok(answer) => read(&answer),
+        Err(why) => Answer { tailnet: Tailnet::Unknown { why }, owners: None },
     }
 }
 
@@ -151,9 +185,20 @@ fn run(program: &Path, timeout: Duration) -> Result<Vec<u8>, String> {
 /// Reads `tailscale status --json`. Anything unexpected reads as [`Tailnet::Unknown`]; addresses
 /// outside Tailscale's ranges and names that aren't host names are left out.
 pub fn parse(answer: &[u8]) -> Tailnet {
+    read(answer).tailnet
+}
+
+/// Reads `tailscale status --json` both ways ([`parse`], [`owners`]).
+pub fn read(answer: &[u8]) -> Answer {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(answer) else {
-        return Tailnet::Unknown { why: "tailscale's answer isn't JSON".into() };
+        return Answer { tailnet: Tailnet::Unknown { why: "tailscale's answer isn't JSON".into() }, owners: None };
     };
+    let tailnet = parse_value(&value);
+    let owners = tailnet.running().then(|| owners(&value));
+    Answer { tailnet, owners }
+}
+
+fn parse_value(value: &serde_json::Value) -> Tailnet {
     let Some(backend) = value.get("BackendState").and_then(serde_json::Value::as_str) else {
         return Tailnet::Unknown { why: "tailscale didn't say how it stands".into() };
     };
@@ -170,6 +215,56 @@ pub fn parse(answer: &[u8]) -> Tailnet {
     ips.dedup();
     let name = me.and_then(|me| me.get("DNSName")).and_then(serde_json::Value::as_str).and_then(dns_name);
     Tailnet::Running { ips, name }
+}
+
+/// Who owns each tailnet device in a running answer. A device is yours when it has the same
+/// nonzero `UserID` as this computer, no tags, and wasn't shared in. This computer counts only
+/// while it carries no tags itself; a tagged computer belongs to no person, so nothing is.
+/// Anything odd (a field of the wrong kind, an address two devices claim) counts as not yours.
+pub fn owners(value: &serde_json::Value) -> Owners {
+    let user = |node: &serde_json::Value| node.get("UserID").and_then(serde_json::Value::as_u64).filter(|id| *id != 0);
+    // `Tags` is left out when there are none; anything but a missing, null or empty list is tags.
+    let tagged = |node: &serde_json::Value| match node.get("Tags") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Array(tags)) => !tags.is_empty(),
+        Some(_) => true,
+    };
+    let shared = |node: &serde_json::Value| {
+        let sharer = match node.get("AltSharerUserID") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(id) => id.as_u64() != Some(0),
+        };
+        let sharee = match node.get("ShareeNode") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(flag) => flag.as_bool() != Some(false),
+        };
+        sharer || sharee
+    };
+    let me = value.get("Self");
+    let mine = me.filter(|me| !tagged(me)).and_then(user);
+    let mut owners = Owners::default();
+    let mut add = |node: &serde_json::Value, yours: bool| {
+        let mut ips: Vec<IpAddr> = node
+            .get("TailscaleIPs")
+            .and_then(serde_json::Value::as_array)
+            .map(|ips| ips.iter().filter_map(serde_json::Value::as_str).filter_map(|ip| ip.parse::<IpAddr>().ok()).map(|ip| ip.to_canonical()).filter(|ip| in_tailnet(*ip)).collect())
+            .unwrap_or_default();
+        ips.sort();
+        ips.dedup();
+        for ip in ips {
+            owners.by_ip.entry(ip).and_modify(|claimed| *claimed = false).or_insert(yours);
+        }
+    };
+    if let Some(me) = me {
+        add(me, mine.is_some());
+    }
+    if let Some(peers) = value.get("Peer").and_then(serde_json::Value::as_object) {
+        for peer in peers.values() {
+            let yours = mine.is_some() && user(peer) == mine && !tagged(peer) && !shared(peer);
+            add(peer, yours);
+        }
+    }
+    owners
 }
 
 /// Tailscale's address ranges: 100.64.0.0/10 and fd7a:115c:a1e0::/48.
@@ -191,6 +286,77 @@ pub fn dns_name(name: &str) -> Option<String> {
     let labels: Vec<&str> = name.split('.').collect();
     let good = |label: &&str| !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-') && label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     (name.len() <= 253 && labels.len() >= 2 && labels.iter().all(good)).then_some(name)
+}
+
+/// Where you edit your tailnet policy.
+pub const POLICY_EDITOR: &str = "https://login.tailscale.com/admin/acls";
+
+/// This computer's names in [`policy`]: its first IPv4 and first IPv6 tailnet address.
+fn policy_hosts(ips: &[IpAddr]) -> Vec<(&'static str, IpAddr)> {
+    let v4 = ips.iter().copied().find(|ip| ip.is_ipv4() && in_tailnet(*ip));
+    let v6 = ips.iter().copied().find(|ip| ip.is_ipv6() && in_tailnet(*ip));
+    [("loomfox-computer", v4), ("loomfox-computer-v6", v6)].into_iter().filter_map(|(name, ip)| ip.map(|ip| (name, ip))).collect()
+}
+
+fn policy_targets(hosts: &[(&str, IpAddr)], port: u16) -> String {
+    hosts.iter().map(|(name, _)| format!("\"{name}:{port}\"")).collect::<Vec<_>>().join(", ")
+}
+
+/// The one rule a tailnet policy needs for your phones to reach Loomfox here: your own devices
+/// to this computer's `port`. Its addresses are named in the policy's `hosts`.
+fn phone_rule(hosts: &[(&str, IpAddr)], port: u16) -> String {
+    format!("{{\"action\": \"accept\", \"src\": [\"autogroup:member\"], \"dst\": [{}]}}", policy_targets(hosts, port))
+}
+
+/// [`phone_rule`] with this computer's addresses written in, for a policy of your own that
+/// blocks your phone: the rule to add. None without a tailnet address to name.
+pub fn phone_rule_for(ips: &[IpAddr], port: u16) -> Option<String> {
+    let hosts = policy_hosts(ips);
+    if hosts.is_empty() {
+        return None;
+    }
+    let dst = hosts.iter().map(|(_, ip)| if ip.is_ipv6() { format!("\"[{ip}]:{port}\"") } else { format!("\"{ip}:{port}\"") }).collect::<Vec<_>>().join(", ");
+    Some(format!("{{\"action\": \"accept\", \"src\": [\"autogroup:member\"], \"dst\": [{dst}]}}"))
+}
+
+/// A tailnet policy (HuJSON) in Tailscale's three steps: no allow-all rule (Tailscale has no
+/// deny rules, so whatever isn't allowed is blocked); one-way rules only, your own devices to
+/// this computer at `ips` on `port` and to your servers; and servers tagged `tag:server`, which
+/// can be reached and start nothing toward your devices. Its tests check that a server can't
+/// reach this computer. None without a tailnet address to name.
+pub fn policy(ips: &[IpAddr], port: u16) -> Option<String> {
+    let hosts = policy_hosts(ips);
+    if hosts.is_empty() {
+        return None;
+    }
+    let to_port = |port: u16| policy_targets(&hosts, port);
+    let host_lines: String = hosts.iter().map(|(name, ip)| format!("    \"{name}\": \"{ip}\",\n")).collect();
+    Some(format!(
+        "// 1. No allow-all rule: Tailscale has no deny rules, so whatever isn't allowed is blocked.\n\
+         // 2. One-way rules only: your devices reach this computer on Loomfox's port, and your servers.\n\
+         // 3. Servers and cloud machines carry tag:server: they can be reached, and reach none of your devices.\n\
+         {{\n\
+         \x20 \"hosts\": {{\n\
+         {host_lines}\
+         \x20 }},\n\
+         \x20 \"tagOwners\": {{\n\
+         \x20   \"tag:server\": [\"autogroup:admin\"],\n\
+         \x20 }},\n\
+         \x20 \"acls\": [\n\
+         \x20   // Your phones and other devices reach Loomfox on this computer.\n\
+         \x20   {phone},\n\
+         \x20   // Your devices reach your servers. Servers start nothing toward your devices.\n\
+         \x20   {{\"action\": \"accept\", \"src\": [\"autogroup:member\"], \"dst\": [\"tag:server:*\"]}},\n\
+         \x20 ],\n\
+         \x20 \"tests\": [\n\
+         \x20   // A server can't reach this computer, on Loomfox's port or any other.\n\
+         \x20   {{\"src\": \"tag:server\", \"deny\": [{loomfox}, {ssh}]}},\n\
+         \x20 ],\n\
+         }}\n",
+        phone = phone_rule(&hosts, port),
+        loomfox = to_port(port),
+        ssh = to_port(22),
+    ))
 }
 
 #[cfg(test)]
@@ -235,6 +401,111 @@ mod tests {
         }
     }
 
+    /// A tailnet as `tailscale status --json` tells it (fields as in Tailscale's
+    /// `ipnstate.Status`): this computer, your phone, your laptop, a tagged server, someone
+    /// else's phone, a device shared in, one shared out, and one with tags of the wrong kind.
+    const TAILNET: &str = r#"{
+        "BackendState": "Running",
+        "Self": {"DNSName": "studio.tail1234.ts.net.", "UserID": 7001, "TailscaleIPs": ["100.101.102.103", "fd7a:115c:a1e0::1"]},
+        "Peer": {
+            "nodekey:a": {"DNSName": "pixel.tail1234.ts.net.", "UserID": 7001, "TailscaleIPs": ["100.64.0.2", "fd7a:115c:a1e0::2"]},
+            "nodekey:b": {"DNSName": "laptop.tail1234.ts.net.", "UserID": 7001, "Tags": [], "TailscaleIPs": ["100.64.0.3"]},
+            "nodekey:c": {"DNSName": "web.tail1234.ts.net.", "UserID": 9999, "Tags": ["tag:server"], "TailscaleIPs": ["100.64.0.4"]},
+            "nodekey:d": {"DNSName": "web2.tail1234.ts.net.", "UserID": 7001, "Tags": ["tag:server"], "TailscaleIPs": ["100.64.0.5"]},
+            "nodekey:e": {"DNSName": "ana.tail1234.ts.net.", "UserID": 7002, "TailscaleIPs": ["100.64.0.6"]},
+            "nodekey:f": {"DNSName": "nas.other.ts.net.", "UserID": 7001, "AltSharerUserID": 8000, "TailscaleIPs": ["100.64.0.7"]},
+            "nodekey:g": {"DNSName": "guest.tail1234.ts.net.", "UserID": 7001, "ShareeNode": true, "TailscaleIPs": ["100.64.0.8"]},
+            "nodekey:h": {"DNSName": "odd.tail1234.ts.net.", "UserID": 7001, "Tags": "tag:server", "TailscaleIPs": ["100.64.0.9"]},
+            "nodekey:i": {"DNSName": "twin.tail1234.ts.net.", "UserID": 7001, "TailscaleIPs": ["100.64.0.2"]}
+        }
+    }"#;
+
+    fn owners_of(answer: &str) -> Option<Owners> {
+        read(answer.as_bytes()).owners
+    }
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn only_your_own_untagged_devices_are_yours() {
+        let owners = owners_of(TAILNET).unwrap();
+        assert_eq!(owners.yours(ip("100.64.0.3")), Some(true), "your laptop, with an empty tag list");
+        assert_eq!(owners.yours(ip("fd7a:115c:a1e0::2")), Some(true), "your phone's IPv6 address");
+        assert_eq!(owners.yours(ip("::ffff:100.64.0.3")), Some(true), "an IPv4 address mapped into IPv6");
+        assert_eq!(owners.yours(ip("100.101.102.103")), Some(true), "this computer");
+        for (what, at) in [
+            ("a tagged server", "100.64.0.4"),
+            ("a server tagged by you", "100.64.0.5"),
+            ("another person's phone", "100.64.0.6"),
+            ("a device shared in", "100.64.0.7"),
+            ("a device of someone you shared with", "100.64.0.8"),
+            ("tags of the wrong kind", "100.64.0.9"),
+            ("an address two devices claim", "100.64.0.2"),
+        ] {
+            assert_eq!(owners.yours(ip(at)), Some(false), "{what}");
+        }
+        assert_eq!(owners.yours(ip("100.64.0.99")), None, "a device it doesn't name");
+        assert_eq!(owners.yours(ip("192.168.1.4")), None, "not a tailnet address");
+    }
+
+    #[test]
+    fn a_tagged_computer_or_an_odd_answer_owns_nothing() {
+        let tagged = TAILNET.replacen(r#""UserID": 7001, "TailscaleIPs": ["100.101"#, r#""UserID": 7001, "Tags": ["tag:home"], "TailscaleIPs": ["100.101"#, 1);
+        assert_ne!(tagged, TAILNET);
+        let owners = owners_of(&tagged).unwrap();
+        assert_eq!(owners.yours(ip("100.64.0.3")), Some(false));
+        assert_eq!(owners.yours(ip("100.101.102.103")), Some(false));
+        for odd in [r#""UserID": 0,"#, r#""UserID": "7001","#, r#""UserID": -7001,"#] {
+            let odd = TAILNET.replacen(r#""UserID": 7001,"#, odd, 1);
+            assert_eq!(owners_of(&odd).unwrap().yours(ip("100.64.0.3")), Some(false), "{odd}");
+        }
+        // Peers of the wrong kind: nobody is named, so nobody is let in.
+        let owners = owners_of(r#"{"BackendState":"Running","Self":{"UserID":7001,"TailscaleIPs":["100.101.102.103"]},"Peer":[{"UserID":7001,"TailscaleIPs":["100.64.0.3"]}]}"#).unwrap();
+        assert_eq!(owners.yours(ip("100.64.0.3")), None);
+    }
+
+    #[test]
+    fn owners_only_while_running() {
+        for answer in [r#"{"BackendState":"Stopped","Self":{"UserID":7001,"TailscaleIPs":["100.101.102.103"]}}"#, r#"{"BackendState":"NeedsLogin"}"#, "not json", "{}"] {
+            assert_eq!(owners_of(answer), None, "{answer}");
+        }
+        assert!(read(TAILNET.as_bytes()).tailnet.running());
+    }
+
+    /// The policy with its comments and trailing commas taken out (HuJSON to JSON).
+    fn standard(hujson: &str) -> serde_json::Value {
+        let lines: Vec<&str> = hujson.lines().map(|line| line.split("//").next().unwrap_or("")).collect();
+        let json = lines.join("\n").replace(",\n  }", "\n  }").replace(",\n  ]", "\n  ]").replace(",\n}", "\n}");
+        serde_json::from_str(&json).unwrap_or_else(|error| panic!("{error}: {json}"))
+    }
+
+    #[test]
+    fn the_policy_names_this_computer_and_denies_servers() {
+        let ips = [ip("fd7a:115c:a1e0::1"), ip("192.168.1.4"), ip("100.101.102.103"), ip("100.64.0.9")];
+        let text = policy(&ips, 7468).unwrap();
+        let value = standard(&text);
+        assert_eq!(value["hosts"], serde_json::json!({"loomfox-computer": "100.101.102.103", "loomfox-computer-v6": "fd7a:115c:a1e0::1"}));
+        assert_eq!(value["tagOwners"]["tag:server"], serde_json::json!(["autogroup:admin"]));
+        let acls = value["acls"].as_array().unwrap();
+        assert_eq!(acls[0], serde_json::json!({"action": "accept", "src": ["autogroup:member"], "dst": ["loomfox-computer:7468", "loomfox-computer-v6:7468"]}));
+        // No rule starts at a server, or reaches past Loomfox's port on this computer.
+        assert!(acls.iter().all(|acl| acl["src"] == serde_json::json!(["autogroup:member"])), "{acls:?}");
+        assert!(!text.contains("\"*\"") && !text.contains("*:*") && !text.contains("autogroup:self"));
+        assert_eq!(value["tests"], serde_json::json!([{"src": "tag:server", "deny": ["loomfox-computer:7468", "loomfox-computer-v6:7468", "loomfox-computer:22", "loomfox-computer-v6:22"]}]));
+        // Only an IPv4 address: no IPv6 host.
+        let v4 = standard(&policy(&[ip("100.101.102.103")], 7468).unwrap());
+        assert_eq!(v4["acls"][0]["dst"], serde_json::json!(["loomfox-computer:7468"]));
+        // The one rule for a policy that blocks your phone, addresses written in.
+        let rule: serde_json::Value = serde_json::from_str(&phone_rule_for(&ips, 7468).unwrap()).unwrap();
+        assert_eq!(rule, serde_json::json!({"action": "accept", "src": ["autogroup:member"], "dst": ["100.101.102.103:7468", "[fd7a:115c:a1e0::1]:7468"]}));
+        // Nothing on the tailnet to name: no policy.
+        assert_eq!(phone_rule_for(&[ip("192.168.1.4")], 7468), None);
+        assert_eq!(policy(&[ip("192.168.1.4")], 7468), None);
+        assert_eq!(policy(&[], 7468), None);
+    }
+
     /// A stand-in `tailscale` (a shell script) on a PATH of its own, with no known places.
     #[cfg(unix)]
     fn stub(script: &str) -> (tempfile::TempDir, Finder) {
@@ -252,6 +523,8 @@ mod tests {
     fn a_stub_tailscale_is_run_and_read() {
         let (_dir, finder) = stub(&format!("[ \"$1 $2\" = 'status --json' ] || exit 9\ncat <<'EOF'\n{RUNNING}\nEOF"));
         assert!(status(&finder, TIMEOUT).running());
+        let (_dir, finder) = stub(&format!("[ \"$1 $2\" = 'status --json' ] || exit 9\ncat <<'EOF'\n{TAILNET}\nEOF"));
+        assert_eq!(ask(&finder, TIMEOUT).owners.and_then(|owners| owners.yours("100.64.0.3".parse().unwrap())), Some(true));
         let (_dir, finder) = stub("echo 'garbage {'");
         assert!(matches!(status(&finder, TIMEOUT), Tailnet::Unknown { .. }));
         let (_dir, finder) = stub("echo 'tskey-auth-secret' >&2; exit 1");

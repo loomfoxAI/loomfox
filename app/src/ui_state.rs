@@ -83,6 +83,10 @@ pub struct UiState {
     /// Settings › Globes.
     #[serde(default, skip_serializing_if = "GlobePrefs::is_default")]
     pub globes: GlobePrefs,
+    /// The one-time notice about securing the tailnet was put away (Settings › Computers &
+    /// phones).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tailnet_notice_seen: bool,
 }
 
 /// Settings › Globes: when each globe was last opened here, and which one a launch opens. Kept

@@ -8,11 +8,12 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui::{AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled, canvas, div, point, prelude::FluentBuilder, px, size};
+use gpui::{AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, canvas, div, point, prelude::FluentBuilder, px, size};
 use loomfox_bridge::helper::control::{self, Unanswered};
 use loomfox_bridge::helper::forget::{self, HelperReset};
 use loomfox_bridge::listen::{self, Listener};
 use loomfox_bridge::store::{self, Phone, State, Store};
+use loomfox_bridge::tailscale::{self, Tailnet};
 
 use crate::shell::Shell;
 use crate::shell::pages::onboarding::probed;
@@ -22,6 +23,7 @@ use crate::tokens::brand;
 use crate::tokens::icons::{CLOCK, SCAN_QR_CODE, SHIELD, SMARTPHONE, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
+use crate::ui::dialog::{Modal, ModalTransition};
 
 /// A code on screen: the QR's modules and when it runs out.
 pub(in crate::shell) struct Code {
@@ -52,6 +54,8 @@ pub(in crate::shell) struct PhonesUi {
     /// The phone helper, as last read.
     pub(in crate::shell) helper: HelperUi,
     codes: u64,
+    /// Secure your tailnet's policy is open.
+    tailnet_policy: bool,
 }
 
 /// What the app's own listener says when it doesn't start because the helper is in use.
@@ -154,7 +158,7 @@ impl Shell {
             // A code names this computer's tailnet routes only while Tailscale says it runs.
             let tailnet: Option<listen::AskTailnet> = (!cfg!(feature = "screenshot")).then(|| {
                 let finder = loomfox_bridge::tailscale::Finder::system();
-                Arc::new(move || loomfox_bridge::tailscale::status(&finder, loomfox_bridge::tailscale::TIMEOUT)) as listen::AskTailnet
+                Arc::new(move || loomfox_bridge::tailscale::ask(&finder, loomfox_bridge::tailscale::TIMEOUT)) as listen::AskTailnet
             });
             let deadline = Instant::now() + wait;
             loop {
@@ -572,6 +576,10 @@ impl Shell {
             .child(div().pt(px(2.0)).child(icon(SHIELD).text_color(theme.muted_foreground)))
             .child(div().flex_1().min_w_0().child(t!("phones.how").to_string()));
         let error = self.phones.error.clone().map(|error| div().text_sm().text_color(theme.destructive).child(error));
+        // Shown once, the first time a phone uses the Tailscale route; then Secure your tailnet
+        // stays below the note.
+        let notice = (self.tailnet_route_used() && !self.projects.state.tailnet_notice_seen).then(|| self.tailnet_row(true, theme, cx));
+        let secure = notice.is_none().then(|| self.tailnet_row(false, theme, cx));
 
         // The phones paired with this Mac.
         let phones: Result<Vec<Phone>, String> = self.phones.listed.clone().unwrap_or_else(|| Ok(Vec::new()));
@@ -659,10 +667,13 @@ impl Shell {
             .max_w(px(900.0))
             .children(computers)
             .children(phones_heading)
+            .children(notice)
             .child(self.helper_card(theme, cx))
             .child(pair)
             .children(error)
             .child(note)
+            .children(secure)
+            .children(self.phones.tailnet_policy.then(|| self.tailnet_policy_dialog(theme, cx)))
             .child(
                 div()
                     .flex()
@@ -672,6 +683,156 @@ impl Shell {
                     .child(div().text_sm().text_color(theme.muted_foreground).child(t!("phones.paired_line").to_string())),
             )
             .child(div().flex().flex_col().rounded_lg().border_1().border_color(theme.border).bg(brand::panel_raised()).overflow_hidden().children(rows))
+            .into_any_element()
+    }
+}
+
+impl Shell {
+    /// What Tailscale said last: the helper's, else the app's own listener's.
+    fn tailnet_now(&self) -> Option<Tailnet> {
+        match self.phones.helper.probe.as_ref().and_then(|probe| probe.running()) {
+            Some(status) => status.tailnet.clone(),
+            None => self.phones.listener.as_ref().map(|listener| listener.tailnet()),
+        }
+    }
+
+    /// Whether a phone uses the Tailscale route: one last came over it, or Tailscale runs while
+    /// a phone is paired.
+    fn tailnet_route_used(&self) -> bool {
+        let Some(Ok(phones)) = &self.phones.listed else { return false };
+        !phones.is_empty() && (phones.iter().any(|phone| phone.via == "Tailscale") || self.tailnet_now().is_some_and(|tailnet| tailnet.running()))
+    }
+
+    fn put_tailnet_notice_away(&mut self) {
+        if !self.projects.state.tailnet_notice_seen {
+            self.projects.state.tailnet_notice_seen = true;
+            self.projects.state.save();
+        }
+    }
+
+    /// Secure your tailnet: what the default tailnet policy lets in, and Show policy. As the
+    /// one-time notice it says the phone uses Tailscale, with Got it.
+    fn tailnet_row(&self, notice: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let title = if notice { t!("phones.tailnet_notice_title") } else { t!("phones.tailnet_title") };
+        let show = probed(
+            "phones-tailnet-show",
+            Button::new("phones-tailnet-show", t!("phones.tailnet_show").to_string()).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(cx.listener(move |this, _, _, cx| {
+                if notice {
+                    this.put_tailnet_notice_away();
+                }
+                this.phones.tailnet_policy = true;
+                cx.notify();
+            })),
+        );
+        let got_it = notice.then(|| {
+            probed(
+                "phones-tailnet-got-it",
+                Button::new("phones-tailnet-got-it", t!("phones.tailnet_got_it").to_string()).variant(ButtonVariant::Ghost).size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| {
+                    this.put_tailnet_notice_away();
+                    cx.notify();
+                })),
+            )
+        });
+        div()
+            .flex()
+            .gap(px(10.0))
+            .px(px(14.0))
+            .py(px(12.0))
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .when(notice, |row| row.bg(brand::panel_raised()))
+            .text_sm()
+            .child(div().pt(px(2.0)).child(icon(SHIELD).text_color(theme.muted_foreground)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().font_weight(FontWeight::MEDIUM).child(title.to_string()))
+                    .child(div().text_color(theme.muted_foreground).child(t!("phones.tailnet_line").to_string())),
+            )
+            .child(div().flex_none().flex().items_start().gap_2().children(got_it).child(show))
+            .into_any_element()
+    }
+
+    /// The policy to copy, in Tailscale's three steps, with this computer's tailnet addresses.
+    fn tailnet_policy_dialog(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let ips = match self.tailnet_now() {
+            Some(Tailnet::Running { ips, .. }) => ips,
+            _ => Vec::new(),
+        };
+        let port = loomfox_bridge::proto::PORT;
+        let policy = tailscale::policy(&ips, port);
+        let rule = tailscale::phone_rule_for(&ips, port);
+        let text = |key: &str| div().text_sm().text_color(theme.muted_foreground).child(t!(key, port = port).to_string());
+        let body = match (policy, rule) {
+            (Some(policy), Some(rule)) => div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(text("phones.tailnet_steps"))
+                .child(self.code_block("phones-tailnet-policy", Some("HuJSON"), &policy, theme, cx))
+                .child(text("phones.tailnet_backup"))
+                .child(text("phones.tailnet_blocked"))
+                .child(self.code_block("phones-tailnet-rule", Some("HuJSON"), &rule, theme, cx))
+                .into_any_element(),
+            _ => text("phones.tailnet_no_address").into_any_element(),
+        };
+        let panel = div()
+            .w(px(680.0))
+            .max_h(px(640.0))
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .p(px(24.0))
+            .rounded(px(14.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(brand::panel_raised())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(t!("phones.tailnet_title").to_string()))
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(t!("phones.tailnet_policy_line", port = port).to_string())),
+            )
+            .child(div().id("phones-tailnet-scroll").flex_1().min_h_0().overflow_y_scroll().child(body))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(probed(
+                        "phones-tailnet-admin",
+                        Button::new("phones-tailnet-admin", t!("phones.tailnet_open").to_string()).variant(ButtonVariant::Outline).on_click(cx.listener(|_, _, _, cx| {
+                            // Checks never open the browser.
+                            if !cfg!(feature = "screenshot") {
+                                cx.open_url(tailscale::POLICY_EDITOR);
+                            }
+                        })),
+                    ))
+                    .child(probed(
+                        "phones-tailnet-done",
+                        Button::new("phones-tailnet-done", t!("phones.tailnet_done").to_string()).on_click(cx.listener(|this, _, _, cx| {
+                            this.phones.tailnet_policy = false;
+                            cx.notify();
+                        })),
+                    )),
+            );
+        Modal::new("phones-tailnet-policy-dialog", true)
+            .scrim_color(gpui::black().opacity(0.55))
+            .transition(ModalTransition::DIALOG_NEW_YORK)
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                if !*open {
+                    this.phones.tailnet_policy = false;
+                    cx.notify();
+                }
+            }))
+            .panel(panel)
             .into_any_element()
     }
 }

@@ -149,7 +149,8 @@ alike, so a route a phone learned can never make another computer pass as yours.
   pinned key has answered and no other route is tried.
 - **What it reports when none works.** The most telling failure of all the routes: Refused (a
   route went through the WebSocket upgrade, then ended the connection unanswered), then Busy
-  (ended before the upgrade, as the listener does while an address waits), then Lost, then
+  (ended before the upgrade, as the listener does while an address waits, or on a tailnet
+  address for a device that isn't yours; see [Tailscale](#tailscale)), then Lost, then
   Unreachable. Refused outranks Busy because a refusal on one route makes the same computer turn
   the phone's address away on the next. A route that answers as some other web server (an HTTP
   answer that isn't the upgrade) counts as Unreachable: it isn't Loomfox.
@@ -303,7 +304,10 @@ Unread counts are the phone's own: it keeps when you last read each channel and 
   addresses: `fd7a:115c:a1e0::/48`, and 100.64/10 only on Tailscale's own interface (`utun*`,
   `tailscale*`), since that range is also used by carriers' shared NAT. It never binds a public
   address, loopback or `0.0.0.0` (refused outright). Addresses come from this computer's
-  interfaces, never from what Tailscale's answer says.
+  interfaces, never from what Tailscale's answer says. It listens on the one bridge port
+  (7468) and nothing else, and only while a phone is paired or a code is shown; the tailnet
+  addresses exist only while Tailscale is up. On a tailnet address it lets in only your own
+  devices (see [Tailscale](#tailscale)).
   Every 5 seconds the listener looks at the Mac's addresses again: it binds new ones (Wi-Fi
   joined after launch, a new address, Tailscale coming up) and drops ones that are gone. A
   code always names the addresses bound when it was shown.
@@ -389,10 +393,64 @@ a build being worked on never replaces the installed app's.
   `caffeinate -i`) on macOS, `SetThreadExecutionState` on Windows, `systemd-inhibit --what=idle`
   on Linux where it is there. It lets go when no bot is working. The screen still sleeps.
 - **Tailscale.** It runs the `tailscale` command you installed (`status --json`, within 5
-  seconds) every half minute and changes nothing. Loomfox never bundles Tailscale and never uses
-  `tailscale serve`: Noise is already end to end.
+  seconds) every half minute and changes nothing (while its listener runs, the listener asks
+  instead). Loomfox never bundles Tailscale and never uses `tailscale serve`: Noise is already
+  end to end. See [Tailscale](#tailscale).
 - **Several computers.** Each computer has its own helper, and a phone pairs with each one. There
   is no link between computers.
+
+## Tailscale
+
+Tailscale's default policy lets every device on a tailnet reach every port of every other
+device. A cloud server someone breaks into, on the same tailnet, could then reach your computer.
+Loomfox's setup asks you to install Tailscale so your phone reaches this computer away from home,
+so the bridge does two things about it. It only ever reads Tailscale (`tailscale status --json`
+and nothing else): it never changes your tailnet policy, never holds an admin API key, and never
+works around what your policy says.
+
+- **Its own lock.** A connection that arrives on a tailnet address (or comes from one:
+  100.64/10, `fd7a:115c:a1e0::/48`, IPv4-mapped forms included) gets as far as the WebSocket
+  upgrade only when Tailscale's answer names the device it comes from as yours: the same
+  nonzero `UserID` as this computer's `Self`, no `Tags` (missing, null or an empty list), not
+  shared in (`AltSharerUserID` zero or missing) and not a sharee's (`ShareeNode` false or
+  missing), and an address no other device claims. These are the fields of Tailscale's
+  `ipnstate.PeerStatus`, the `Self` and `Peer` entries of `status --json`. Anything else, a
+  tagged server, another person's device, one shared with you, is closed before the upgrade and
+  costs its address a wait, as a failed handshake does. If this computer carries tags itself, no
+  device is yours and no phone gets in over Tailscale; the LAN works as before.
+- **Fails closed on the tailnet only.** When Tailscale is missing, stopped, signed out, doesn't
+  answer within its time limit, or answers in a way Loomfox doesn't read, every tailnet
+  connection is refused. LAN connections never ask Tailscale and behave as before.
+- **What it costs.** The answer comes from the half-minute poll and is trusted for 40 seconds.
+  A device it doesn't name (a phone that just joined the tailnet) makes one connection ask again,
+  waiting at most 3 seconds, and only one ask runs at a time, at most every 5 seconds, so a storm
+  of connections starts no storm of processes. The answer is untrusted: it can only narrow who
+  reaches the handshake, never widen it; the pinned keys still decide who is let in.
+- **Settings › Computers & phones** shows "Secure your tailnet" all the time, and once, the first
+  time a phone uses Tailscale, a notice that says the same. Loomfox can't tell locally whether
+  your policy is still allow-all: the only places Tailscale shows this computer's packet filter
+  are debug LocalAPI calls (`debug-packet-filter-rules`, `tailscale debug netmap`) that need write
+  access to tailscaled (on Linux only root, the `--operator` user or an admin), are left out of
+  builds without the debug feature, and whose shape "may change without notice". So it says
+  "Unless you've changed your tailnet policy, every device on your tailnet can reach this computer
+  on every port", and Show policy gives a policy to copy with this computer's addresses, in
+  Tailscale's three steps:
+  1. Remove the default allow-all rule. Tailscale has no deny rules, so whatever isn't allowed is
+     blocked.
+  2. Allow one way only: your own devices (`autogroup:member`) to this computer on the bridge
+     port, and nothing back from servers.
+  3. Give public-facing and cloud machines their own tag (`tag:server`), so they can be reached
+     and never start connections to personal devices.
+
+  Its `tests` check that `tag:server` is denied on the bridge port and on 22. It says to back up
+  the policy, keep a way back in before removing allow-all (from `acls` or `grants`), check with
+  Preview rules, and links the policy editor.
+- **Your policy wins.** If your tailnet policy blocks the phone, Loomfox never works around it:
+  no `tailscale serve` or Funnel, no relay, no asking you to open access again. The phone keeps
+  to the routes it can reach (home Wi-Fi), and Settings names the one rule to add: your own
+  devices to this computer's addresses on the bridge port.
+- **Least exposure.** The computer never starts a connection over the tailnet; it only accepts
+  them, on one port, while a phone is paired or a code is shown. Phones dial.
 
 ## What's kept on the Mac
 
@@ -450,6 +508,7 @@ its own platform state folder; `LOOMFOX_STATE_DIR` counts only in debug builds a
 
 | Who | What they can do | Why it's limited |
 |---|---|---|
+| Another device on your tailnet, e.g. a hacked server | Reach this computer on every port under Tailscale's default allow-all policy, the bridge port among them | On the bridge port it is closed before the upgrade unless Tailscale names it as one of your own untagged devices, and its address waits. Other ports are your tailnet policy's job: Settings › Computers & phones gives a policy in Tailscale's three steps that lets only your devices reach this computer, on the bridge port only. Loomfox never changes the policy or works around it. |
 | Someone on the same network | Connect, replay a captured message 1 | Without the Mac's key (only in the QR code) they can't form a message 1 the Mac accepts. A replay gets the Mac's message 2, but without the ephemeral key no request follows, so nothing is paired or answered. Failures back the address off. Connections left open unproven don't keep the helper's listener up. |
 | A device at an address the phone tries (a stale route), or on the path | Answer slowly, or send endless Pings, to hold the phone | The phone gives each route's handshake one 5-second deadline and a byte and Ping limit, then moves on. A request gets 15 seconds per piece of its answer, and Pings never extend it. A name gets 2 seconds to resolve. |
 | Someone who photographs the QR code | Pair a phone within 10 minutes, before yours | The code works once. Their phone appears in Paired phones, where you sign it out. Show codes only where nobody else can see them. |

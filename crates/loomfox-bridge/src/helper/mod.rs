@@ -214,7 +214,8 @@ pub struct Options {
     pub addrs: Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync>,
     pub port: u16,
     pub follow_network: bool,
-    /// Asks Tailscale how it stands ([`tailscale::status`]); None: never asked.
+    /// Asks Tailscale how it stands ([`tailscale::ask`]); None: never asked. The listener asks
+    /// it too, while it runs, to know who on the tailnet is yours.
     pub tailnet: Option<listen::AskTailnet>,
     /// Whether a bot is working now.
     pub working: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -230,11 +231,13 @@ struct Keeper<E> {
     addrs: Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync>,
     port: u16,
     follow_network: bool,
+    ask_tailnet: Option<listen::AskTailnet>,
     env: E,
     listener: Mutex<Option<Arc<Listener>>>,
     /// Starts, stops and resets, one at a time.
     changing: Mutex<()>,
     error: Mutex<Option<String>>,
+    /// What Tailscale said last while no listener ran (one that runs asks it itself).
     tailnet: Mutex<Option<Tailnet>>,
     /// Counts codes shown: a code is cancelled when its app connection closes, unless another
     /// was shown (or it was cancelled) since.
@@ -265,13 +268,10 @@ impl<E: Env + Clone + Send + Sync + 'static> Keeper<E> {
         if let Some(listener) = self.current() {
             return Ok(listener);
         }
-        let config = listen::Config { root: self.root.clone(), store: self.store.clone(), addrs: (self.addrs)(), port: self.port, follow_network: self.follow_network, tailnet: None, pause: None };
+        let config = listen::Config { root: self.root.clone(), store: self.store.clone(), addrs: (self.addrs)(), port: self.port, follow_network: self.follow_network, tailnet: self.ask_tailnet.clone(), pause: None };
         let started = Listener::start(config, self.env.clone());
         *self.error.lock().unwrap_or_else(|poison| poison.into_inner()) = started.as_ref().err().cloned();
         let listener = Arc::new(started?);
-        if let Some(tailnet) = self.tailnet.lock().unwrap_or_else(|poison| poison.into_inner()).clone() {
-            listener.set_tailnet(tailnet);
-        }
         *self.listener.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(listener.clone());
         Ok(listener)
     }
@@ -339,10 +339,15 @@ impl<E: Env + Clone + Send + Sync + 'static> Keeper<E> {
     }
 
     fn set_tailnet(&self, tailnet: Tailnet) {
-        if let Some(listener) = self.current() {
-            listener.set_tailnet(tailnet.clone());
-        }
         *self.tailnet.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(tailnet);
+    }
+
+    /// What Tailscale said last: the listener's, while one runs.
+    fn tailnet(&self) -> Option<Tailnet> {
+        match self.current() {
+            Some(listener) => Some(listener.tailnet()),
+            None => self.tailnet.lock().unwrap_or_else(|poison| poison.into_inner()).clone(),
+        }
     }
 
     fn status(&self) -> Status {
@@ -363,7 +368,7 @@ impl<E: Env + Clone + Send + Sync + 'static> Keeper<E> {
             routes,
             connected,
             code,
-            tailnet: self.tailnet.lock().unwrap_or_else(|poison| poison.into_inner()).clone(),
+            tailnet: self.tailnet(),
             error: self.error.lock().unwrap_or_else(|poison| poison.into_inner()).clone(),
             awake: self.awake.load(Ordering::SeqCst),
         }
@@ -447,6 +452,7 @@ pub fn serve<E: Env + Clone + Send + Sync + 'static>(options: Options, env: E, s
         addrs,
         port,
         follow_network,
+        ask_tailnet: tailnet.clone(),
         env,
         listener: Mutex::new(None),
         changing: Mutex::new(()),
@@ -491,8 +497,12 @@ pub fn serve<E: Env + Clone + Send + Sync + 'static>(options: Options, env: E, s
         std::thread::spawn(move || {
             let mut asked: Option<Instant> = None;
             while !done.load(Ordering::SeqCst) {
-                if asked.is_none_or(|at| at.elapsed() >= TAILNET_EVERY) {
-                    keeper.set_tailnet(ask());
+                // While a listener runs it asks itself (asking here too would run two at once),
+                // and once it stops this asks at once.
+                if keeper.current().is_some() {
+                    asked = None;
+                } else if asked.is_none_or(|at| at.elapsed() >= TAILNET_EVERY) {
+                    keeper.set_tailnet(ask().tailnet);
                     asked = Some(Instant::now());
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -603,7 +613,7 @@ pub fn run(args: &[String]) -> i32 {
         addrs: Arc::new(listen::addresses),
         port: crate::proto::PORT,
         follow_network: true,
-        tailnet: Some(Arc::new(move || tailscale::status(&finder, tailscale::TIMEOUT))),
+        tailnet: Some(Arc::new(move || tailscale::ask(&finder, tailscale::TIMEOUT))),
         working: Arc::new(move || bots_working(&working_env)),
         awake: Box::new(awake::System::default()),
         tick: Duration::from_millis(500),
