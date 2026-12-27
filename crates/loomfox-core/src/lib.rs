@@ -52,6 +52,7 @@ pub mod folder_trust;
 pub mod fs;
 pub mod globe_new;
 pub mod hire;
+pub mod kept;
 pub mod import;
 pub mod land;
 pub mod git;

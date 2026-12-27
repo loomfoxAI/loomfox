@@ -1963,6 +1963,40 @@ notice (`dx self-update` would break the match).
   decisions in a process standing in for the app (`Env::as_app`), so the suite fails when run
   from inside a Loomfox tab. Those tests run on Unix only.
 
+- **Who wrote mail, task chat, activity and approvals**: each counts as written by who it names
+  only with a record Loomfox kept when it wrote it (`kept.rs`: `kept/<kind>/` in the state
+  folder, one file per mail id or approval, one log per folder for activity and task chat, each
+  holding the item's digest). The app and the session host write records themselves; the command
+  line asks the session host (`KEEP` with kind `mail`, `chat`, `activity` or `request`), which
+  keeps an item only as its caller's session's own bot or run (a run number another run file
+  has too is refused). Unverified mail from you reads as `Unverified note` (`from` becomes
+  `loomfox:unverified`, and a reply to it is refused), from a bot as "Name (unverified)" with its
+  handle kept so an answer goes back; an unregistered session's mail is always named as one. A
+  chat line becomes `loomfox:unverified`; an activity line is no one's (`by` empty). The checks
+  for something said once (an alert, a task that needs you) count kept lines and lines older
+  than the first record (`kept::began`), so an update doesn't say them again and a bot's line
+  can't hold one back. An approval's asker becomes `loomfox:unverified` (told nothing of your
+  decision; an access request's card names the bot it lets in, `access.fox`). A decision counts only with a record of yours matching it and all it says yes to
+  (`decision_digest`: what it asks and its body, a grant's task and whether a one-time grant
+  was used, not bookkeeping; the app runs the browser and simulator gates, so it keeps `used`). One Loomfox kept the asking of
+  but not that answer (a bot wrote it, or changed the request after you answered) waits for you
+  again; one with no record at all (filed before this, or a file a bot made) reads as its file
+  says but `verified` is false: `Approval::allows` is false, so it grants no browser step,
+  simulator use or workflow step, and `take_up` won't carry it out. A decline needs no record,
+  nor Loomfox closing a git request. Every edit (`edit_locked`) starts from the resolved values,
+  so it never turns a bot's answer or asker into a kept one, and an answer put back forgets its
+  record. Old mail, chat and activity read as unverified; old approvals keep their status and
+  allow nothing. What the command line writes outside every session is unverified too (it can't
+  tell you from a bot). Not closed: a bot that writes the state folder itself (the same user)
+  can add records; it can replay a kept message
+  by moving it back to `new/` or appending a kept chat line again; it can make itself the asker
+  of an approval only through a Loomfox edit that names it; a backdated activity line counts as
+  said in the month records began; a decision changed by a command-line edit afterwards waits
+  for you again; a pending hire's `pending` line in `fox.toml` isn't checked against your
+  decision; `activity::status_moves` reads every line; a company or project folder moved or made
+  again loses its records. Debug builds take `LOOMFOX_KEPT_DIR`, so a test and the commands it
+  runs read the same records.
+
 - **See why and Plugins prompts**: the See why folder line and its refusals (`Scope::Listed`,
   untrusted folder, changed since asked), Install's two source lines and Add its servers to
   Codex's list and refusal are covered by tests only, not yet clicked in the app. A parent

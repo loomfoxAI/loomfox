@@ -165,7 +165,8 @@ pub fn find(company: &Company, query: &str) -> Vec<Hit> {
         if id == GOD {
             "you".into()
         } else {
-            names.get(id).cloned().unwrap_or_else(|| id.to_string())
+            // Never the id itself: a line Loomfox kept no record of, or an id no bot has, says so.
+            crate::approval::requester_words(id).or_else(|| names.get(id).cloned()).unwrap_or_else(|| crate::fox::UNKNOWN_NAME.to_string())
         }
     };
     let mut hits = Vec::new();
@@ -224,7 +225,7 @@ pub fn find(company: &Company, query: &str) -> Vec<Hit> {
                     body: excerpt(&message.text),
                     at: message.ts.clone(),
                     status: Some(task.status),
-                    fox: (message.by != GOD).then(|| message.by.clone()),
+                    fox: (message.by != GOD && message.by != crate::channel::UNVERIFIED).then(|| message.by.clone()),
                     branch: None,
                     target: Target::Task { project: project.id.clone(), key: task.key.clone() },
                     rank: 3,
@@ -344,7 +345,8 @@ mod tests {
                 (Kind::Bot, "Timo"),
                 // Written straight into the file, never kept by a session host: unverified.
                 (Kind::Message, "#launch · ren (unverified)"),
-                (Kind::Message, "KTS-2 · you"),
+                // Your line written straight into the chat file, never kept: unverified.
+                (Kind::Message, "KTS-2 · Unverified note"),
                 (Kind::File, "tasks/2-stripe.report.md"),
             ]
         );

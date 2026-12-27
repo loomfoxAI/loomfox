@@ -229,6 +229,9 @@ pub(crate) fn answer(company: &Path, approval: &Approval, status: Status, note: 
 pub(crate) fn take_up(company: &Path, approval: &Approval, unsure: bool, trash: Option<&Path>) -> Result<Approval, String> {
     let _lock = lock(&dir(company))?;
     let current = get(company, &approval.n.to_string())?;
+    if !current.verified {
+        return Err(format!("Loomfox has no record of your answer to approval {}, so it doesn't carry it out.", current.n));
+    }
     match current.carried() {
         Carried::Done => return Err(format!("There is nothing to try again on approval {}.", current.n)),
         Carried::Doing => return Err(being_carried_out(current.n)),

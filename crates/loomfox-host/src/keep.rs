@@ -11,24 +11,114 @@ use loomfox_core::{Company, dispatch, fox, provenance};
 use serde_json::Value;
 
 /// Keeps `body`'s record for the session `meta` describes: a post (`{"kind": "post",
-/// "channel": dir, "post": {...}}`), the only kind so far.
+/// "channel": dir, "post": {...}}`), mail (`{"kind": "mail", "company": dir, "mail": {...}}`),
+/// a task chat message (`"chat"`), an activity line (`"activity"`) or an approval request
+/// (`"request"`). Each is kept only as written by that session's own bot or run, in its company.
 pub(crate) fn keep(meta: &Value, body: &Value) -> Result<(), String> {
-    if body["kind"] != "post" {
-        return Err("Only posts are kept.".into());
-    }
     let session = meta["session"].as_str().filter(|file| !file.is_empty()).ok_or("That session has no record.")?;
     let session = Path::new(session);
     let company = provenance::session_company(session).and_then(|dir| Company::open(&dir)).ok_or("That session isn't in a company.")?;
+    match body["kind"].as_str() {
+        Some("post") => keep_post(meta, body, &company, session),
+        Some("mail") => keep_mail(meta, body, &company, session),
+        Some("chat") => keep_chat(meta, body, &company, session),
+        Some("activity") => keep_activity(meta, body, &company, session),
+        Some("request") => keep_request(meta, body, &company, session),
+        _ => Err("Only posts, mail, task chat, activity and approval requests are kept.".into()),
+    }
+}
+
+/// Whether `dir` is `company`'s own folder.
+fn is_company(company: &Company, dir: Option<&str>) -> bool {
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    dir.map(Path::new).and_then(real).is_some_and(|dir| Some(dir) == real(&company.path))
+}
+
+/// Mail from the session: sent from its own run (`dispatch:7`), named as that run is.
+fn keep_mail(meta: &Value, body: &Value, company: &Company, session: &Path) -> Result<(), String> {
+    if !is_company(company, body["company"].as_str()) {
+        return Err("That mail isn't the session's company's.".into());
+    }
+    let mail: loomfox_core::mail::Mail = serde_json::from_value(body["mail"].clone()).map_err(|error| format!("Not a message: {error}"))?;
+    own_author(meta, company, session)?;
+    let run = dispatch::for_session(company, session).ok_or("That session has no run to send from.")?;
+    if run.worker.as_deref() != meta["fox"].as_str().filter(|id| !id.is_empty()) {
+        return Err("That session's run is another bot's.".into());
+    }
+    // Its number is the run file's own word: one another run has too is someone else's.
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if dispatch::list(company).iter().any(|other| other.n == run.n && real(&other.session_file) != real(session)) {
+        return Err("That session's run number is another run's.".into());
+    }
+    let sender = loomfox_core::orchestrate::Sender::Run(Box::new(run.clone()));
+    if mail.from != run.handle() || mail.from_name != sender.name(company) {
+        return Err(format!("Mail from this session is kept only as {}'s.", run.handle()));
+    }
+    loomfox_core::kept::keep_vouched(loomfox_core::kept::Kind::Mail, &company.path, &mail.id, &loomfox_core::mail::kept_digest(&mail));
+    Ok(())
+}
+
+/// A task chat message from the session, on a task of a project in its company, by its own bot
+/// or run.
+fn keep_chat(meta: &Value, body: &Value, company: &Company, session: &Path) -> Result<(), String> {
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    let dir = body["project"].as_str().map(Path::new).and_then(real).ok_or("No project.")?;
+    let project = company.projects().into_iter().find(|project| real(&project.path) == Some(dir.clone())).ok_or("That project isn't the session's company's.")?;
+    let stem = body["task"].as_str().ok_or("No task.")?;
+    let tasks = project.path.join("tasks");
+    if stem.contains(['/', '\\']) || !tasks.join(format!("{stem}.md")).is_file() {
+        return Err("No such task.".into());
+    }
+    let message: loomfox_core::task::Message = serde_json::from_value(body["message"].clone()).map_err(|error| format!("Not a message: {error}"))?;
+    let own = own_author(meta, company, session)?;
+    if message.by != own {
+        return Err(format!("Task chat from this session is kept only as {own}'s."));
+    }
+    let id = loomfox_core::task::chat_id(stem, &message);
+    loomfox_core::kept::keep_vouched(loomfox_core::kept::Kind::Chat, &tasks, &id, &loomfox_core::kept::digest(&message));
+    Ok(())
+}
+
+/// An activity line from the session, in its company, by its own bot or run.
+fn keep_activity(meta: &Value, body: &Value, company: &Company, session: &Path) -> Result<(), String> {
+    if !is_company(company, body["company"].as_str()) {
+        return Err("That activity isn't the session's company's.".into());
+    }
+    let event: loomfox_core::activity::Event = serde_json::from_value(body["event"].clone()).map_err(|error| format!("Not an activity line: {error}"))?;
+    let own = own_author(meta, company, session)?;
+    if event.by != own {
+        return Err(format!("Activity from this session is kept only as {own}'s."));
+    }
+    let (id, digest) = loomfox_core::activity::kept_id(&event);
+    loomfox_core::kept::keep_vouched(loomfox_core::kept::Kind::Activity, &company.path, &id, &digest);
+    Ok(())
+}
+
+/// Who asked for an approval the session filed: its own bot or run, on a file that says so.
+fn keep_request(meta: &Value, body: &Value, company: &Company, session: &Path) -> Result<(), String> {
+    if !is_company(company, body["company"].as_str()) {
+        return Err("That approval isn't the session's company's.".into());
+    }
+    let stem = body["stem"].as_str().ok_or("No approval.")?;
+    let own = own_author(meta, company, session)?;
+    if body["requested_by"].as_str() != Some(own.as_str()) {
+        return Err(format!("An approval from this session is kept only as {own}'s."));
+    }
+    let kind: loomfox_core::approval::Kind = serde_json::from_value(body["approval_kind"].clone()).map_err(|error| format!("Not an approval kind: {error}"))?;
+    loomfox_core::approval::keep_request(&company.path, stem, &own, kind)
+}
+
+fn keep_post(meta: &Value, body: &Value, company: &Company, session: &Path) -> Result<(), String> {
     let post: Post = serde_json::from_value(body["post"].clone()).map_err(|error| format!("Not a post: {error}"))?;
     let dir = body["channel"].as_str().map(PathBuf::from).ok_or("No channel.")?;
-    let channel = channel_at(&company, &dir).ok_or("That channel isn't the session's company's.")?;
-    let own = own_author(meta, &company, session)?;
+    let channel = channel_at(company, &dir).ok_or("That channel isn't the session's company's.")?;
+    let own = own_author(meta, company, session)?;
     if post.by != own {
         return Err(format!("A post from this session is kept only as {own}'s."));
     }
     // A post that names a run names this session's own.
     if let Some(said) = post.run
-        && dispatch::for_session(&company, session).is_none_or(|run| run.n != said)
+        && dispatch::for_session(company, session).is_none_or(|run| run.n != said)
     {
         return Err("A post from this session names only its own run.".into());
     }

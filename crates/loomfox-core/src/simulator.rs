@@ -476,7 +476,7 @@ fn clean_detail(text: &str) -> String {
 
 pub fn grants(item: &Approval, request: &Request) -> bool {
     let Some(ask) = item.simulator.as_ref() else { return false };
-    if item.kind != Kind::Simulator || item.status != Status::Approved || ask.fox != request.fox || item.task != request.task {
+    if item.kind != Kind::Simulator || !item.allows() || ask.fox != request.fox || item.task != request.task {
         return false;
     }
     let scope = ask.scope.unwrap_or(if reasks(&ask.action) { Scope::Once } else { Scope::Task });

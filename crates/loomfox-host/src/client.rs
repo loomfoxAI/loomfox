@@ -470,6 +470,16 @@ pub fn keep_post(dir: &Path, channel: &Path, post: &Value) -> Result<(), String>
     if answer["ok"].as_bool() == Some(true) { Ok(()) } else { Err(answer["why"].as_str().unwrap_or("The session host kept nothing.").to_string()) }
 }
 
+/// Asks the host in `dir` to keep `item` (mail, a task chat message, an activity line, an
+/// approval request: `kind`) as this process's session's own, as [`keep_post`] does a post.
+pub fn keep_item(dir: &Path, kind: &str, item: &Value) -> Result<(), String> {
+    let mut body = item.clone();
+    let object = body.as_object_mut().ok_or("Nothing to keep.")?;
+    object.insert("kind".into(), kind.into());
+    let answer = ask_once(dir, kind::KEEP, &body, kind::KEPT).map_err(|error| error.to_string())?;
+    if answer["ok"].as_bool() == Some(true) { Ok(()) } else { Err(answer["why"].as_str().unwrap_or("The session host kept nothing.").to_string()) }
+}
+
 /// One question on a connection of its own: `HELLO`, then `ask`, then the first `reply`. Fails
 /// for a host whose `WELCOME` doesn't say `identity` (it would never answer).
 fn ask_once(dir: &Path, ask: u8, body: &Value, reply: u8) -> io::Result<Value> {

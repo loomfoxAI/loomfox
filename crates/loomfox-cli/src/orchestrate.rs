@@ -207,6 +207,7 @@ fn mail_json(mail: &mail::Mail) -> Value {
         "id": mail.id,
         "from": mail.from,
         "from_name": mail.from_name,
+        "verified": mail.verified,
         "type": mail.kind.as_str(),
         "subject": mail.subject,
         "body": mail.body,

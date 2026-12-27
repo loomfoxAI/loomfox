@@ -423,7 +423,8 @@ impl Shell {
     #[allow(clippy::too_many_arguments)]
     fn turn_head(&self, company: &CompanyView, fox: &str, agent: Option<&str>, when: u64, key: &str, now: u64, cx: &mut Context<Self>) -> AnyElement {
         let profile = company.profile(fox);
-        let name = profile.map(|fox| fox.name.clone()).unwrap_or_else(|| fox.to_string());
+        // Never the id itself: one no bot has, or a line Loomfox kept no record of, says so.
+        let name = profile.map(|fox| fox.name.clone()).unwrap_or_else(|| loomfox_core::fox::shown_name(&company.path, fox));
         let face = self.bot_link(format!("{key}-face"), fox, LinkLook::Face, fox_avatar(&name, profile.and_then(|fox| fox.portrait.as_ref()), 24.0), cx);
         let name = self.bot_link(format!("{key}-name"), fox, LinkLook::Name, name, cx);
         let agent = agent.filter(|agent| !agent.is_empty());
@@ -1198,6 +1199,7 @@ mod tests {
             answered: false,
             at: at.into(),
             file: Default::default(),
+            verified: true,
         }
     }
 

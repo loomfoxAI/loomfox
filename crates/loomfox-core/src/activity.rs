@@ -253,10 +253,17 @@ pub fn resolve(company: &Path, events: &mut [Event]) {
             kept.entry(id).or_insert(event);
         }
     }
+    let records = crate::kept::all(crate::kept::Kind::Activity, company);
     for event in events.iter_mut() {
         event.yours = false;
         event.disowned = false;
         if event.by != crate::fox::GOD || !STATUS.contains(&event.verb.as_str()) {
+            // Any other line is by who it names only when Loomfox kept it as written; else it is
+            // no one's, as a status move that says it is yours and isn't.
+            let (id, digest) = kept_id(event);
+            if event.by != crate::orchestrate::UNREGISTERED_HANDLE && records.get(&id) != Some(&digest) {
+                event.by = String::new();
+            }
             continue;
         }
         if let Some(id) = &event.mv
@@ -369,7 +376,28 @@ pub fn append(company: &Path, event: &Event) {
     let Ok(mut line) = serde_json::to_string(event) else { return };
     line.push('\n');
     let path = file(company);
+    // Its record before it can be read, so it is never seen unverified.
+    let (id, digest) = kept_id(event);
+    crate::kept::keep(crate::kept::Kind::Activity, company, &id, &digest, &serde_json::json!({ "company": company, "event": event }));
     let _ = crate::fs::append_line(&path, line.as_bytes());
+}
+
+/// An activity line's record ([`crate::kept`]): it has no id of its own, so its digest names it.
+pub fn kept_id(event: &Event) -> (String, String) {
+    let digest = crate::kept::digest(event);
+    (digest[..40].to_string(), digest)
+}
+
+/// The lines of `text` (activity.jsonl) Loomfox kept a record of, as written.
+fn kept_lines(company: &Path, text: &str) -> Vec<Event> {
+    let kept = crate::kept::all(crate::kept::Kind::Activity, company);
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Event>(line).ok())
+        .filter(|event| {
+            let (id, digest) = kept_id(event);
+            kept.get(&id) == Some(&digest)
+        })
+        .collect()
 }
 
 /// The latest `limit` events, newest first. Lines that don't parse are skipped.
@@ -383,27 +411,49 @@ pub fn recent(company: &Path, limit: usize) -> Vec<Event> {
 
 /// Whether an event with `verb` about `fox` was written at or after `since` (RFC 3339).
 pub fn has_since(company: &Path, verb: &str, fox: &str, since: &str) -> bool {
+    said_since(company, since, |event| event.verb == verb && event.fox.as_deref() == Some(fox))
+}
+
+/// Whether a line matching `wanted`, at or after `since`, counts as said already, for what is
+/// written only once ([`has_since`], [`has_task_since`]): a kept one, or one older than
+/// Loomfox's records ([`crate::kept::began`]), so the first look after an update says nothing
+/// again. A line a bot wrote since counts for nothing: it can't keep an alert from you. Newest
+/// first, up to `since`; only a matching line is checked against the records.
+fn said_since(company: &Path, since: &str, wanted: impl Fn(&Event) -> bool) -> bool {
     let text = crate::read_regular(&file(company)).unwrap_or_default();
-    text.lines().rev().filter_map(|line| serde_json::from_str::<Event>(line).ok()).take_while(|event| event.ts.as_str() >= since).any(
-        |event| event.verb == verb && event.fox.as_deref() == Some(fox),
-    )
+    let mut matching = text
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Event>(line).ok())
+        .take_while(|event| event.ts.as_str() >= since)
+        .filter(|event| wanted(event))
+        .peekable();
+    if matching.peek().is_none() {
+        return false;
+    }
+    let kept = crate::kept::all(crate::kept::Kind::Activity, company);
+    let began = crate::kept::began();
+    matching.any(|event| {
+        let (id, digest) = kept_id(&event);
+        kept.get(&id) == Some(&digest) || began.as_deref().is_none_or(|began| event.ts.as_str() < began)
+    })
 }
 
 /// The newest event with `verb` about `fox`.
 pub fn latest(company: &Path, verb: &str, fox: &str) -> Option<Event> {
     let text = crate::read_regular(&file(company)).unwrap_or_default();
-    text.lines()
+    kept_lines(company, &text)
+        .into_iter()
         .rev()
-        .filter_map(|line| serde_json::from_str::<Event>(line).ok())
         .find(|event| event.verb == verb && event.fox.as_deref() == Some(fox))
 }
 
 /// How many events with `verb` about `fox` were written at or after `since` (RFC 3339).
 pub fn count_since(company: &Path, verb: &str, fox: &str, since: &str) -> usize {
     let text = crate::read_regular(&file(company)).unwrap_or_default();
-    text.lines()
+    kept_lines(company, &text)
+        .into_iter()
         .rev()
-        .filter_map(|line| serde_json::from_str::<Event>(line).ok())
         .take_while(|event| event.ts.as_str() >= since)
         .filter(|event| event.verb == verb && event.fox.as_deref() == Some(fox))
         .count()
@@ -411,12 +461,7 @@ pub fn count_since(company: &Path, verb: &str, fox: &str, since: &str) -> usize 
 
 /// Whether an event with `verb` about task `task` was written at or after `since` (RFC 3339).
 pub fn has_task_since(company: &Path, verb: &str, task: &str, since: &str) -> bool {
-    let text = crate::read_regular(&file(company)).unwrap_or_default();
-    text.lines()
-        .rev()
-        .filter_map(|line| serde_json::from_str::<Event>(line).ok())
-        .take_while(|event| event.ts.as_str() >= since)
-        .any(|event| event.verb == verb && event.task.as_deref() == Some(task))
+    said_since(company, since, |event| event.verb == verb && event.task.as_deref() == Some(task))
 }
 
 /// When each task (by id) last moved status (to do, started, review, done, discarded), in Unix
@@ -453,6 +498,36 @@ mod tests {
         assert_eq!(moves.get("KTS-7"), time::parse_rfc3339("2026-12-09T18:40:00Z").as_ref());
         assert_eq!(moves.get("KTS-8"), time::parse_rfc3339("2026-12-09T10:00:00Z").as_ref());
         assert_eq!(moves.len(), 2);
+    }
+
+    /// A line counts as by who it names only when Loomfox kept it as written: a bot's line in
+    /// another's name, or a budget alert put in the file by hand, is unverified, and the checks
+    /// that look for an alert already sent never see it.
+    #[test]
+    fn a_line_is_by_who_it_names_only_when_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut kept = Event::new(verb::CREATED).task(Some("ALX-1".into()), "Plan").fox(Some("reed"));
+        kept.by = "reed".into();
+        append(dir.path(), &kept);
+        let mut planted = Event::new(verb::BUDGET_ALERT).fox(Some("reed")).detail("80%");
+        planted.by = "kit".into();
+        let line = format!("{}\n", serde_json::to_string(&planted).unwrap());
+        std::fs::OpenOptions::new().append(true).open(file(dir.path())).unwrap().write_all(line.as_bytes()).unwrap();
+        let events = recent(dir.path(), 10);
+        assert_eq!((events[0].verb.as_str(), events[0].by.as_str()), (verb::BUDGET_ALERT, ""), "no one's");
+        assert_eq!((events[1].verb.as_str(), events[1].by.as_str()), (verb::CREATED, "reed"));
+        assert!(!has_since(dir.path(), verb::BUDGET_ALERT, "reed", "2000-01-01T00:00:00Z"), "a planted alert sends none");
+        assert!(latest(dir.path(), verb::BUDGET_ALERT, "reed").is_none());
+        assert_eq!(count_since(dir.path(), verb::BUDGET_ALERT, "reed", "2000-01-01T00:00:00Z"), 0);
+        assert!(has_since(dir.path(), verb::CREATED, "reed", "2000-01-01T00:00:00Z"));
+        // A line from before Loomfox kept records was said already: not said again, though it
+        // is no one's.
+        let mut old = Event::new(verb::BUDGET_ALERT).fox(Some("sam")).detail("80%");
+        (old.by, old.ts) = ("sam".into(), "2001-01-01T00:00:00Z".into());
+        let line = format!("{}\n", serde_json::to_string(&old).unwrap());
+        std::fs::OpenOptions::new().append(true).open(file(dir.path())).unwrap().write_all(line.as_bytes()).unwrap();
+        assert!(has_since(dir.path(), verb::BUDGET_ALERT, "sam", "2000-01-01T00:00:00Z"));
+        assert!(recent(dir.path(), 10).iter().any(|event| event.fox.as_deref() == Some("sam") && event.by.is_empty()));
     }
 
     #[test]

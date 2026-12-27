@@ -777,7 +777,8 @@ pub fn on_decisions(company: &Company) -> Vec<Result<(Workflow, Run, Next), Stri
     for (workflow, mut run) in open(company) {
         let Some(n) = run.approval else { continue };
         let Ok(decided) = approval::get(&company.path, &n.to_string()) else { continue };
-        if !decided.status.decided() {
+        // A decision Loomfox has no record of yours for moves nothing.
+        if !decided.status.decided() || !decided.verified {
             continue;
         }
         let note = decided.decision_note.clone().unwrap_or_default();

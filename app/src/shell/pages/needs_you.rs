@@ -2252,8 +2252,13 @@ mod tests {
         std::fs::write(path, text).unwrap();
     }
 
+    /// An approval Reed asked for. One waiting is kept as Reed's, as Loomfox keeps the asking
+    /// when Reed's session files it; a decided one is from before Loomfox kept records.
     fn approval(co: &std::path::Path, n: u32, meta: &str) {
         write(co.join(format!("approvals/{n}-x.md")), &format!("+++\n{meta}+++\n"));
+        if meta.contains("status = \"pending\"") {
+            loomfox_core::approval::keep_request(co, &format!("{n}-x"), "reed", loomfox_core::approval::Kind::Decision).unwrap();
+        }
     }
 
     fn mail(co: &std::path::Path, id: &str, kind: &str, at: &str, subject: &str, sub: &str) {

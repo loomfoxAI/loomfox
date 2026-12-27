@@ -52,15 +52,11 @@ impl Sender {
         }
     }
 
-    pub(crate) fn name(&self, company: &Company) -> String {
+    pub fn name(&self, company: &Company) -> String {
         match self {
+            // As every bot is shown: a bot that renamed itself "You", or after another, isn't.
             Sender::Run(run) => match &run.worker {
-                Some(worker) => company
-                    .foxes()
-                    .into_iter()
-                    .find(|fox| fox.id == *worker)
-                    .map(|fox| fox.name)
-                    .unwrap_or_else(|| worker.clone()),
+                Some(worker) => crate::fox::shown_name(&company.path, worker),
                 None if run.is_yours() => format!("You · session {}", run.n),
                 None => format!("Your session {}", run.n),
             },
@@ -386,6 +382,9 @@ pub fn ask(company: &Company, run: &Run, subject: String, body: String, live: Li
 /// usual rule ([`needs_approval`]).
 pub fn reply(company: &Company, sender: &Sender, id: &str, body: String, live: Live) -> Result<Sent, String> {
     let original = mail::find(&company.path, id).ok_or_else(|| format!("There is no message {id}."))?;
+    if original.from == crate::channel::UNVERIFIED {
+        return Err(format!("Message {id} is an unverified note: Loomfox can't tell who wrote it, so a reply has nowhere to go. To write to the user, use `loomfox send --to you`."));
+    }
     let to = match original.from.strip_prefix("dispatch:").and_then(|n| n.parse::<u32>().ok()) {
         Some(n) => match dispatch::get(company, n) {
             Some(run) if is_live(&run, live) => run.handle(),
