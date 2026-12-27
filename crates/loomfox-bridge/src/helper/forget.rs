@@ -85,6 +85,8 @@ pub const GONE_WITHIN: Duration = Duration::from_secs(5);
 
 /// Said when a reset can't finish because something still holds the phone listener.
 pub const STILL_LISTENING: &str = "The phone helper may still be running, so pairing stays off until it stops.";
+/// Said when a phone is still listed after Remove all phones.
+pub const STILL_LISTED: &str = "A phone is still paired after Remove all phones. Try again.";
 
 /// Remove all phones: `store` is reset first, keeping its mark (pairing stays off), then the
 /// helper is asked to drop its listener and key. When it doesn't (no answer, or an error), `stop`
@@ -135,20 +137,34 @@ pub fn reset_alone(store: &Store) -> Result<(), String> {
 }
 
 /// At each start of the app or the helper, and while the helper waits: finishes a Remove all
-/// phones left unfinished (its mark is there) with [`reset_alone`]. None when there is nothing to
-/// finish, or `bridge/` is one others can open, which is left to Remove all phones.
+/// phones left unfinished (its mark is there) with a full reset, holding the phone listener's
+/// lock, and looks at the list. The mark is looked at again once the lock is held, since it is
+/// also there for a moment during any reset. When something holds the lock nothing is touched
+/// (the mark is there already): [`STILL_LISTENING`]. None when there is nothing to finish, or
+/// `bridge/` is one others can open, which is left to Remove all phones.
 pub fn finish_reset(store: &Store) -> Option<Result<(), String>> {
     if !store.reset_pending() || !store.private() {
         return None;
     }
-    Some(reset_alone(store))
+    let held = match listener_lock(store).map(|lock| local_socket::try_lock(&lock).map_err(|error| format!("{}: {error}", lock.display()))) {
+        None => None,
+        Some(Ok(Some(held))) => Some(held),
+        Some(Ok(None)) => return Some(Err(STILL_LISTENING.into())),
+        Some(Err(error)) => return Some(Err(error)),
+    };
+    if !store.reset_pending() {
+        return None;
+    }
+    let done = store.reset().and_then(|()| none_listed(store));
+    drop(held);
+    Some(done)
 }
 
 /// An error when any phone is still listed, the mark or not.
 fn none_listed(store: &Store) -> Result<(), String> {
     match store.listed_anyway()?.len() {
         0 => Ok(()),
-        _ => Err("A phone is still paired after Remove all phones. Try again.".into()),
+        _ => Err(STILL_LISTED.into()),
     }
 }
 

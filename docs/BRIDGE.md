@@ -624,6 +624,11 @@ It checks four rules:
 
 The one exception is the gap described above, in a folder others could write to.
 
+Its steps include counting the reset (`reset_generation`), once the folder is private and the
+lock is held again, before the second deletes. A count that fails still deletes, but the reset
+reports an error and leaves `reset_pending`, so pairing stays off. A reset that keeps its mark
+(the phone helper may still be running) takes the same steps but the last unmark.
+
 The test checks a model of the steps (`crates/loomfox-bridge/src/store_model.rs`), not the code
 itself. So a second test runs several hundred of the model's paths on real files and fails when
 the two differ: all six permissions on macOS and Linux, only a private folder on Windows. When the

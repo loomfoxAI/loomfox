@@ -3304,6 +3304,7 @@ phones.not_removed: "휴대폰을 지우지 못해 아직 연결할 수 있어�
 phones.reset_helper_off: "모든 휴대폰을 지웠어요. 휴대폰 도우미가 응답하지 않아 껐어요. 다시 켤 때까지 Loomfox가 직접 휴대폰 연결을 받아요."
 phones.reset_helper_failed_off: "모든 휴대폰을 지웠어요. 휴대폰 도우미가 직접 지우지 못해서(%{error}) 껐어요. 다시 켤 때까지 Loomfox가 직접 휴대폰 연결을 받아요."
 phones.reset_helper_stuck: "모든 휴대폰을 지웠지만, 휴대폰 도우미를 끄지 못해 아직 실행 중일 수 있어요. 휴대폰을 다시 연결하기 전에 이 컴퓨터를 다시 시작하세요."
+phones.reset_left_a_phone: "모든 휴대폰 지우기 후에도 연결된 휴대폰이 남아 있어요. 다시 시도하세요."
 phones.reset: "모든 휴대폰 지우기"
 phones.show_code: "코드 보기"
 phones.scan_title: "휴대폰으로 스캔하세요"

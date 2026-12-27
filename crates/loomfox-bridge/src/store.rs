@@ -64,6 +64,7 @@ enum Step {
     Decide,
     MakePrivate,
     Relock,
+    Count,
     Flush,
     Unmark,
     Leave,
@@ -326,12 +327,12 @@ impl Vault for Files {
         // Counted before the deletes: a pairing of another process that began before this
         // reset is refused from here on. One that can't be counted still deletes, but leaves
         // the mark, so pairing stays off.
-        let counted = count_reset(&self.dir);
+        let counted = step(Step::Count).and_then(|()| count_reset(&self.dir));
         self.clear()?;
-        // The deletes reach the disk before the mark goes. A failed flush is reported, but
-        // doesn't keep pairing off: the files are gone.
-        let synced = step(Step::Flush).and_then(|()| loomfox_host::private_files::sync_dir(&self.dir).map_err(|error| format!("{}: {error}", self.dir.display())));
         counted?;
+        // The deletes (and the count) reach the disk before the mark goes. A failed flush is
+        // reported, but doesn't keep pairing off: the files are gone.
+        let synced = step(Step::Flush).and_then(|()| loomfox_host::private_files::sync_dir(&self.dir).map_err(|error| format!("{}: {error}", self.dir.display())));
         if !unmark {
             return synced;
         }
