@@ -185,6 +185,7 @@ impl Focusable for FileViewer {
 
 impl Render for FileViewer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::render_stats::hit("FileViewer");
         let theme = cx.theme().clone();
         let note = |text: String| {
             div()

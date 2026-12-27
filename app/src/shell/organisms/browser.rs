@@ -901,6 +901,7 @@ impl Focusable for BrowserView {
 
 impl Render for BrowserView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::render_stats::hit("BrowserView");
         let theme = cx.theme().clone();
         let nav = |id: &'static str, label: &'static str| {
             Button::new(id, label).variant(ButtonVariant::Ghost).size(ButtonSize::Sm)

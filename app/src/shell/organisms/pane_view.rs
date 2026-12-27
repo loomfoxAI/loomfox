@@ -1262,6 +1262,7 @@ impl TabCard {
 
 impl Render for TabCard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::render_stats::hit("TabCard");
         let app: &App = cx;
         let theme = crate::tokens::theme::ActiveTheme::theme(app).clone();
         // A set width: text only wraps (and is measured wrapped) inside a definite width.

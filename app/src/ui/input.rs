@@ -916,6 +916,7 @@ impl EntityInputHandler for TextInput {
 
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::render_stats::hit("TextInput");
         let focused = self.focus_handle.is_focused(window);
         // The blink timer only runs while focused, so idle inputs never schedule frames.
         if focused && !self.disabled {
