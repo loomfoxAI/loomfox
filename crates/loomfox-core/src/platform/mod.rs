@@ -33,6 +33,12 @@ pub fn state_dir() -> Option<PathBuf> {
     sys::state_dir()
 }
 
+/// This user's home as the system gives it (the password database on macOS and Linux), never
+/// `$HOME`; from the environment on Windows.
+pub fn system_home() -> Option<PathBuf> {
+    sys::passwd_home()
+}
+
 /// Where a supervisor running as root (`loomfox-machine` on a Cloud computer) names the state
 /// folder of the user it runs Loomfox as; it counts only while it and its folder are root's
 /// alone ([`trusted_state_dir`]).

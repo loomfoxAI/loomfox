@@ -1958,7 +1958,8 @@ notice (`dx self-update` would break the match).
   apart from the state folder, so it doesn't vouch, as before; its state folder is the one the
   supervisor names in `/etc/loomfox-state-dir`. Release builds are no longer kept apart by an
   isolated `HOME` or `LOOMFOX_STATE_DIR`: test and screenshot runs that isolate that way use
-  debug builds.
+  debug builds. A host from a build before the note was added left none: if an install moves
+  its file, commands in its live sessions can't be placed until that host is swapped.
 - **Who wrote what**: records Loomfox vouches for (your posts, its notes, folder grants) live in
   its state folder, which bots don't work in; bots run as the same user, so one that sets out to
   write that folder directly is not stopped. The folder-trust ledger (`folder-trust.json`, what
@@ -2037,7 +2038,10 @@ notice (`dx self-update` would break the match).
   write one into a real state folder) and always vouch, unless `LOOMFOX_RELEASE_RULES` is set
   (`loomfox_host::release_rules`), which tests use to run the release rules on a folder of their
   own. In release builds the process that started the host is not the app by that alone
-  (`server::is_the_app`): only a process running one of the app's own files is. A bot's channel
+  (`server::is_the_app`): only a process running one of the app's own files is (next to the
+  host, in its bundle, or `/Applications/Loomfox.app`), and one seen doing so stays the app by
+  its pid and start time after an update moves that file (`server::runs_the_app`). Only the host
+  that holds the folder's lock leaves the `vouching-host` note. A bot's channel
   post counts as its own only when the host keeps it (`KEEP`, `keep.rs`): the post's `by` must be
   the session's own bot or run. An unverified post keeps what it claims in `claimed_by`, used
   only to end that run's "working". Not closed: a process that leaves its session (`setsid`

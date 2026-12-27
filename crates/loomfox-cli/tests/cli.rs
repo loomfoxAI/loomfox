@@ -5570,3 +5570,21 @@ fn a_host_vouches_by_the_release_rules_only_when_loomfox_started_it() {
     assert!(loomfox_core::list_dir(&env.host.join("host-start")).is_empty());
     stop();
 }
+
+/// Only the host that holds the folder's lock notes itself as the one that vouches: a second
+/// one started on the same folder, which exits at once, leaves the first one's note.
+#[cfg(unix)]
+#[test]
+fn a_host_that_loses_the_lock_leaves_the_first_ones_note() {
+    let env = Env::new();
+    let _host = env.host();
+    let note = env.home.join("Library/Application Support/Loomfox/vouching-host");
+    wait_until("the host's note", || note.exists());
+    let first: u32 = std::fs::read_to_string(env.host.join("host.pid")).unwrap().trim().parse().unwrap();
+    let mut second = env.process(&["session-host"]);
+    second.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let status = second.status().unwrap();
+    assert!(status.success());
+    assert!(std::fs::read_to_string(&note).unwrap().starts_with(&format!("{first} ")));
+    let _ = Process::new("kill").args(["-TERM", &first.to_string()]).status();
+}

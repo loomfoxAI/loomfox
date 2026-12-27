@@ -274,11 +274,19 @@ pub fn run(dir: &Path) -> io::Result<()> {
 /// (past its launch grace) is over, "host lost" ([`loomfox_core::run_end::reconcile_root`]).
 /// Only for an explicit root: the `session-host` command passes its own; tests pass none.
 pub fn run_in(dir: &Path, root: Option<PathBuf>) -> io::Result<()> {
-    starter();
+    // The app that started it is known as the app from the start, before an update can move
+    // its file.
+    if let Some(starter) = starter() {
+        runs_the_app(starter, app_files());
+    }
     prepare_dir(dir)?;
     loomfox_core::record_lock::prepare();
     let paths = Paths::new(dir);
     let Some(_lock) = transport::try_lock(&paths.lock)? else { return Ok(()) };
+    // The one host that serves here, now it holds the lock (one that lost it leaves no note).
+    if loomfox_core::channel::vouching() {
+        loomfox_core::platform::note_vouching_host();
+    }
     // No session runs yet: what a crashed host left of their skill plugins goes, before the
     // socket appears, so nothing can connect (and no launch can count on the host) mid-sweep.
     let skills = loomfox_core::session_skills::scratch(dir);
@@ -562,7 +570,7 @@ fn starter() -> Option<u32> {
 
 /// Whether the process `peer` is the app: this host's own process (a host the app runs in
 /// itself), or one that runs one of the app's own files (`apps`, [`app_files`]), by the file on
-/// disk, never its name. Debug builds (tests, whose hosts the test starts) count the process
+/// disk, never its name, now or when it was seen before ([`runs_the_app`]). Debug builds (tests, whose hosts the test starts) count the process
 /// that started this host too, while it is still its parent; a release build doesn't, as the
 /// command line a bot runs outside its session may start the host.
 fn is_the_app(peer: u32, apps: &[std::path::PathBuf]) -> bool {
@@ -572,7 +580,7 @@ fn is_the_app(peer: u32, apps: &[std::path::PathBuf]) -> bool {
     if cfg!(debug_assertions) && starter().is_some_and(|starter| starter == peer && loomfox_core::platform::lineage(std::process::id()).get(1) == Some(&peer)) {
         return true;
     }
-    apps.iter().any(|app| loomfox_core::platform::runs_file(peer, app))
+    runs_the_app(peer, apps)
 }
 
 /// The files the app is, beside the one this host runs (as the kernel resolved it): this one
@@ -594,10 +602,36 @@ fn app_files() -> &'static [std::path::PathBuf] {
                 apps.push(contents.join("MacOS").join(&app));
             }
         }
+        if cfg!(target_os = "macos") {
+            apps.push(std::path::PathBuf::from("/Applications/Loomfox.app/Contents/MacOS").join(&app));
+        }
         apps.dedup();
         apps.retain(|path| path.is_file());
         apps
     })
+}
+
+/// The processes seen running one of the app's files ([`is_the_app`]), by pid and when each
+/// started (pids are used again): each stays the app after an update moves or replaces its file,
+/// which the kernel then names elsewhere or not at all.
+fn known_apps() -> &'static Mutex<std::collections::HashSet<(u32, String)>> {
+    static KNOWN: std::sync::OnceLock<Mutex<std::collections::HashSet<(u32, String)>>> = std::sync::OnceLock::new();
+    KNOWN.get_or_init(Default::default)
+}
+
+/// Whether `peer` runs one of the app's files (`apps`) now, or did when it was seen before
+/// ([`known_apps`]); a match is kept.
+fn runs_the_app(peer: u32, apps: &[std::path::PathBuf]) -> bool {
+    let born = loomfox_core::platform::process_born(peer);
+    let mut known = known_apps().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if born.as_ref().is_some_and(|born| known.contains(&(peer, born.clone()))) {
+        return true;
+    }
+    let runs = apps.iter().any(|app| loomfox_core::platform::runs_file(peer, app));
+    if runs && let Some(born) = born {
+        known.insert((peer, born));
+    }
+    runs
 }
 
 /// Whether the program in session `own` (described by `meta`) may type into, or end, session
@@ -1800,13 +1834,17 @@ mod placed_tests {
         // the app's own files, by the file on disk.
         assert!(super::is_the_app(std::process::id(), &[]));
         assert!(!super::is_the_app(leader.id(), &[]));
-        let sleep = std::fs::canonicalize(loomfox_core::platform::exe_of(leader.id()).unwrap()).unwrap();
-        assert!(super::is_the_app(leader.id(), std::slice::from_ref(&sleep)));
         assert!(!super::is_the_app(leader.id(), &[std::path::PathBuf::from("/bin/sh")]));
         if loomfox_core::platform::under_a_session_host_of(leader.id()) == Some(false) {
-            assert!(matches!(super::caller_with(&state, Some(leader.id()), std::slice::from_ref(&sleep)), Caller::Outside { app: true }));
             assert!(matches!(super::caller_with(&state, Some(leader.id()), &[]), Caller::Unknown));
         }
+        let sleep = std::fs::canonicalize(loomfox_core::platform::exe_of(leader.id()).unwrap()).unwrap();
+        assert!(super::is_the_app(leader.id(), std::slice::from_ref(&sleep)));
+        if loomfox_core::platform::under_a_session_host_of(leader.id()) == Some(false) {
+            assert!(matches!(super::caller_with(&state, Some(leader.id()), std::slice::from_ref(&sleep)), Caller::Outside { app: true }));
+        }
+        // Seen as the app once, it stays the app (its file may move in an update).
+        assert!(super::is_the_app(leader.id(), &[]));
         let _ = child.kill();
         let _ = leader.kill();
         let _ = (child.wait(), leader.wait());
@@ -1856,5 +1894,38 @@ mod placed_tests {
         assert_eq!(super::nearest(&lineage, Some(1), vec![(4, 1, elsewhere)].into_iter()), None);
         let _ = child.kill();
         let _ = child.wait();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod app_tests {
+    use super::runs_the_app;
+
+    /// A process seen running the app's file stays the app after an update moves that file
+    /// away; a new process running the moved file is not one.
+    #[test]
+    fn the_app_stays_the_app_after_its_file_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Loomfox.app/loomfox-app");
+        std::fs::create_dir_all(app.parent().unwrap()).unwrap();
+        std::fs::copy("/bin/sleep", &app).unwrap();
+        let mut running = std::process::Command::new(&app).arg("30").spawn().unwrap();
+        let apps = [app.clone()];
+        let seen = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            runs_the_app(running.id(), &apps)
+        });
+        assert!(seen);
+        std::fs::rename(dir.path().join("Loomfox.app"), dir.path().join("Old.app")).unwrap();
+        std::fs::create_dir_all(app.parent().unwrap()).unwrap();
+        std::fs::copy("/bin/sleep", &app).unwrap();
+        assert!(runs_the_app(running.id(), &apps), "still the app it was");
+        let mut other = std::process::Command::new(dir.path().join("Old.app/loomfox-app")).arg("30").spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!runs_the_app(other.id(), &apps));
+        for child in [&mut running, &mut other] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }

@@ -48,6 +48,11 @@ pub fn named_by_root(file: &Path) -> Option<PathBuf> {
 }
 
 fn passwd_state_dir() -> Option<PathBuf> {
+    passwd_home().map(|home| state_in(&home))
+}
+
+/// The home the password database gives this process's user, never `$HOME`.
+pub fn passwd_home() -> Option<PathBuf> {
     let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
     let mut found: *mut libc::passwd = std::ptr::null_mut();
     let mut buffer = vec![0 as libc::c_char; 16 * 1024];
@@ -60,7 +65,7 @@ fn passwd_state_dir() -> Option<PathBuf> {
     // SAFETY: pw_dir points at a NUL-terminated string inside `buffer`, still alive here.
     let home = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
     let home = Path::new(OsStr::from_bytes(home.to_bytes()));
-    (home.is_absolute()).then(|| state_in(home))
+    home.is_absolute().then(|| home.to_path_buf())
 }
 
 pub fn catch_stop() {
