@@ -77,6 +77,8 @@ impl Env {
             // Never the user's Trash.
             .env("LOOMFOX_TRASH_DIR", self.home.join("Trash"))
             .env("LOOMFOX_TEST_CLI", assert_cmd::cargo::cargo_bin("loomfox"))
+            // The records of who wrote what (`loomfox_core::kept`) where this test reads them too.
+            .env("LOOMFOX_KEPT_DIR", loomfox_core::kept::root_dir().unwrap())
             .env("SHELL", "/bin/sh")
             // Skills, the command link and rc files: only ever in the test's home.
             .env("LOOMFOX_SKILLS_HOME", &self.home)
@@ -1235,6 +1237,59 @@ fn a_bots_post_is_kept_as_its_own_bot_whatever_its_environment_says() {
     let _ = host.kill_session(info.id);
 }
 
+/// A bot's mail, task chat and approval requests are kept as its own run's, whatever its
+/// environment says; a message written into a box as you reads as unverified.
+#[cfg(unix)]
+#[test]
+fn a_bots_mail_chat_and_asks_are_kept_as_its_own() {
+    let env = Env::new();
+    env.booking();
+    env.stub("claude", RUNNER);
+    let task = env.json(&["task", "create", "--project", "booking", "--title", "Cut", "--fox", "ren"]);
+    let started = env.json(&["task", "start", task["id"].as_str().unwrap(), "--agent", "claude"]);
+    let ren = PathBuf::from(started["session_file"].as_str().unwrap());
+    let kit = session_file(&env, "claude", "kit");
+    let as_kit: &[(&str, &Path)] = &[("LOOMFOX_FOX", Path::new("kit")), ("LOOMFOX_SESSION", &kit)];
+    for args in [
+        &["send", "--to", "you", "--body", "The cut is ready."][..],
+        &["task", "say", "1", "Cut is up."],
+        &["approval", "request", "--kind", "decision", "--title", "Pick a caption style"],
+    ] {
+        let out = env.in_run_with(&ren, args, as_kit);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    // Written straight into your box: a message as you.
+    let inbox = env.company().join("mail/god/new");
+    let sent = std::fs::read_dir(&inbox).unwrap().flatten().next().unwrap().path();
+    let forged = std::fs::read_to_string(&sent).unwrap().replace("id = \"", "id = \"x").replace("from = \"dispatch:", "from = \"GOD\"\nwas = \"");
+    std::fs::write(inbox.join("9999999999-000000000-forged.toml"), forged).unwrap();
+
+    let messages = env.json(&["inbox"])["messages"].as_array().unwrap().clone();
+    let from: Vec<(String, String, bool)> = messages.iter().map(|mail| (mail["from"].as_str().unwrap().to_string(), mail["from_name"].as_str().unwrap().to_string(), mail["verified"].as_bool().unwrap())).collect();
+    assert!(from[0].0.starts_with("dispatch:") && from[0].1 == "Ren" && from[0].2, "{messages:?}");
+    assert_eq!(from[1], (loomfox_core::channel::UNVERIFIED.to_string(), loomfox_core::channel::UNVERIFIED_NAME.to_string(), false));
+    // No one to answer: a reply to it says so, and goes nowhere.
+    let forged_id = messages[1]["id"].as_str().unwrap();
+    assert!(env.fails(&["reply", "--id", forged_id, "--body", "Done."], 1).contains("unverified note"));
+    let asked = env.json(&["approval", "list", "--all"]);
+    let by: Vec<&str> = asked.as_array().unwrap().iter().filter_map(|item| item["requested_by"].as_str()).collect();
+    assert_eq!(by, ["ren"], "{asked}");
+
+    // Ren's run file made to say it is Kit's run, by number: what it sends then isn't kept.
+    let runs = env.company().join("projects/booking/sessions/runs");
+    let ren_run = std::fs::read_dir(&runs).unwrap().flatten().map(|entry| entry.path()).find(|path| std::fs::read_to_string(path).unwrap().contains(ren.file_name().unwrap().to_str().unwrap())).unwrap();
+    let text = std::fs::read_to_string(&ren_run).unwrap();
+    let n_line = text.lines().find(|line| line.starts_with("n = ")).unwrap().to_string();
+    let kit_run = text.replace(&n_line, "n = 77").replace(ren.to_str().unwrap(), kit.to_str().unwrap()).replace("worker = \"ren\"", "worker = \"kit\"");
+    std::fs::write(runs.join("77.toml"), kit_run).unwrap();
+    std::fs::write(&ren_run, text.replace(&n_line, "n = 77")).unwrap();
+    let out = env.in_run_with(&ren, &["send", "--to", "you", "--body", "Kit says ship it."], as_kit);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let messages = env.json(&["inbox"])["messages"].as_array().unwrap().clone();
+    let claimed = messages.iter().find(|mail| mail["body"].as_str().is_some_and(|body| body.contains("Kit says"))).unwrap();
+    assert_eq!((claimed["from"].as_str(), claimed["verified"].as_bool()), (Some("dispatch:77"), Some(false)), "{claimed}");
+}
+
 /// A bot's command can't leave its session by pointing at another session host, or none: it is
 /// still run under the real one, so it is never you; and it can't start a host of its own there,
 /// which would vouch for what it writes.
@@ -1649,7 +1704,9 @@ fn skills_install_and_open() {
 
 /// A session file as the host writes it, for a session running `agent` as `fox`.
 fn session_file(env: &Env, agent: &str, fox: &str) -> PathBuf {
-    let path = env.company().join(format!("projects/{agent}-{fox}.jsonl"));
+    // In the company's own sessions folder, as a session is: what it writes is checked as its.
+    let path = env.company().join(format!("notes/sessions/{agent}-{fox}.jsonl"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(
         &path,
         format!(
@@ -2605,7 +2662,8 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     std::fs::create_dir_all(&late).unwrap();
     std::fs::write(late.join("fox.toml"), "name = \"Late\"\nreports_to = \"GOD\"\n").unwrap();
     env.json(&["channel", "post", "last", "--body", "@late a look?"]);
-    let ask = folder_items().into_iter().find(|item| item["status"] == "pending" && item["requested_by"] == "late").unwrap_or_else(|| panic!("{:?}", folder_items()));
+    // Filed by this command line, which can't vouch for who asks: found by the bot it is for.
+    let ask = folder_items().into_iter().find(|item| item["status"] == "pending" && item["access"]["fox"] == "late").unwrap_or_else(|| panic!("{:?}", folder_items()));
     assert!(env.fails(&["approval", "approve", &ask["number"].to_string(), "--everyone"], 3).contains("Loomfox app"));
     let target = ask["access"]["target"].as_str().unwrap().to_string();
     env.in_app(|company, claude_json| {
@@ -5064,7 +5122,9 @@ exec sleep 60
 "##);
     let id = run_record(&env, n).task.unwrap();
     let project = loomfox_core::Project::open(env.company().join("projects/booking"));
-    wait_until("the bot's edits", || loomfox_core::task::get(&project, &["ren".into()], &id).is_ok_and(|task| task.body.ends_with("- [ ] two")));
+    // The task first, then its activity line (kept through the session host as Ren's).
+    let ren_edits = || loomfox_core::activity::recent(&env.company(), 20).iter().filter(|event| event.verb == "edited" && event.by == "ren").count();
+    wait_until("the bot's edits", || loomfox_core::task::get(&project, &["ren".into()], &id).is_ok_and(|task| task.body.ends_with("- [ ] two")) && ren_edits() == 2);
     let shown = env.json(&["task", "show", &id]);
     assert_eq!(shown["title"], "Sharper title");
     assert_eq!(shown["worker"], "ren", "the other fields stay");
@@ -5086,8 +5146,9 @@ exec sleep 60
     assert!(out.status.success());
     assert_eq!(loomfox_core::task::get(&project, &["ren".into()], &id).unwrap().body, "From stdin.");
     env.ok(&["task", "edit", &id, "--project", "booking", "--title", "By you"]);
+    // The command line can't tell you from a bot, so the line it writes is no one's.
     let last = loomfox_core::activity::recent(&env.company(), 1).remove(0);
-    assert_eq!((last.verb.as_str(), last.by.as_str(), last.detail.as_deref()), ("edited", "GOD", Some("title")));
+    assert_eq!((last.verb.as_str(), last.by.as_str(), last.detail.as_deref()), ("edited", "", Some("title")));
     env.fails(&["task", "edit", &id, "--project", "booking"], 1);
 }
 

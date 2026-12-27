@@ -399,7 +399,7 @@ pub fn gate(company: &Path, request: &Request) -> Result<Gate, String> {
     let mine = browser_approvals(company, &request.fox, request.task.as_deref(), &host);
     let grant = mine
         .iter()
-        .find(|(item, step)| item.status == Status::Approved && !step.used && step.action == request.action);
+        .find(|(item, step)| item.allows() && !step.used && step.action == request.action);
     if let Some((item, _)) = grant {
         approval::mark_used(item)?;
         return Ok(Gate::Go { approval: Some(item.n) });
@@ -765,10 +765,10 @@ pub fn ask_password(company: &Path, request: &Request) -> Result<Gate, String> {
     let just = now.saturating_sub(SIGNED_IN_SECS);
     let moved = || {
         fox_approvals(company, &request.fox, request.task.as_deref()).into_iter().find(|(item, step)| {
-            request.action == "signin" && asked(step) && item.status == Status::Approved && !step.used && decided_since(item, just)
+            request.action == "signin" && asked(step) && item.allows() && !step.used && decided_since(item, just)
         })
     };
-    let approved = mine.iter().find(|(item, step)| item.status == Status::Approved && !step.used).cloned().or_else(moved);
+    let approved = mine.iter().find(|(item, step)| item.allows() && !step.used).cloned().or_else(moved);
     if let Some((item, _)) = approved {
         approval::mark_used(&item)?;
         return Ok(Gate::Go { approval: Some(item.n) });

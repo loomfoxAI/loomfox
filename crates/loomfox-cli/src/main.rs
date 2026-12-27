@@ -71,8 +71,15 @@ fn keep_post(channel: &std::path::Path, post: &loomfox_core::channel::Post) -> b
     loomfox_host::client::keep_post(&dir, channel, &post).is_ok()
 }
 
+/// [`keep_post`], for mail, task chat, activity and approval requests ([`loomfox_core::kept`]).
+fn keep_item(kind: loomfox_core::kept::Kind, _scope: &std::path::Path, item: &serde_json::Value) -> bool {
+    let Some(dir) = loomfox_host::dir() else { return false };
+    loomfox_host::client::keep_item(&dir, kind.as_str(), item).is_ok()
+}
+
 fn main() -> ExitCode {
     loomfox_core::channel::keep_through(keep_post);
+    loomfox_core::kept::keep_through(keep_item);
     // Helpers other programs run, outside the documented commands: an agent's hook reporting
     // its state, and the session host itself.
     let args: Vec<String> = std::env::args().skip(1).collect();

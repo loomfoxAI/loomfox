@@ -448,9 +448,12 @@ fn a_tasks_steps_never_say_you_decided_from_lines_bots_can_write() {
     for verb in ["started", "review", "assigned", "stopped"] {
         text.push_str(&format!("{{\"ts\":\"{now}\",\"by\":\"{god}\",\"verb\":\"{verb}\",\"task\":\"{id}\",\"fox\":\"{god}\"}}\n", god = loomfox_core::fox::GOD));
     }
-    let asked = "Ship\u{202E}it?\n\n“now”   or later";
-    text.push_str(&format!("{}\n", serde_json::json!({ "ts": now, "by": "mira", "verb": "asked", "task": id, "fox": "mira", "detail": asked })));
     std::fs::write(&file, text).unwrap();
+    // Mira's own question, as Loomfox keeps what her session writes.
+    let asked = "Ship\u{202E}it?\n\n“now”   or later";
+    let mut question = loomfox_core::activity::Event::new("asked").task(Some(id.clone()), "Ship it").fox(Some("mira")).detail(asked);
+    question.by = "mira".into();
+    loomfox_core::activity::append(&f.co, &question);
     let steps = loomfox_bridge::view::task_steps(&loomfox_core::Company::open(&f.co).unwrap(), &id, 50);
     assert!(steps.len() >= 8, "{steps:?}");
     for step in &steps {

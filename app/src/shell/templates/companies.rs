@@ -1103,7 +1103,10 @@ impl Shell {
     /// under it, the button's word, the page it opens and what the button does. Needs you, the
     /// Inbox and Code's Messages all show it this way.
     pub(in crate::shell) fn need_parts(&self, company: &CompanyView, need: &Need, now: u64) -> NeedParts {
-        let name_of = |id: &str| loomfox_core::approval::requester_words(id).or_else(|| company.profile(id).map(|fox| fox.name.clone())).unwrap_or_else(|| id.to_string());
+        // An id no bot of the company has is said as unknown, never as if it were a name.
+        let name_of = |id: &str| {
+            loomfox_core::approval::requester_words(id).or_else(|| company.profile(id).map(|fox| fox.name.clone())).unwrap_or_else(|| loomfox_core::fox::UNKNOWN_NAME.to_string())
+        };
         let portrait_of = |id: &str| company.profile(id).and_then(|fox| fox.portrait.clone());
         let (who, portrait, title, line, action): (String, _, String, String, SharedString) = match need {
             Need::Approval(item) => {
@@ -1154,12 +1157,15 @@ impl Shell {
                     _ => t!("needs.approve"),
                 }
                 .into();
-                // A folder several bots wait on: all of them, as the item says.
-                let who = match item.access.as_ref().filter(|ask| item.kind == Kind::Access && !ask.also.is_empty()) {
+                // An access request is for the bot it lets in, whoever filed it (another bot's
+                // post may have called it); a folder several bots wait on, all of them.
+                let access = item.access.as_ref().filter(|_| item.kind == Kind::Access);
+                let asker = access.map_or(item.requested_by.as_str(), |ask| ask.fox.as_str());
+                let who = match access.filter(|ask| !ask.also.is_empty()) {
                     Some(ask) => loomfox_core::approval::join_names(&ask.waiters().iter().map(|waiter| name_of(&waiter.fox)).collect::<Vec<_>>()),
-                    None => name_of(&item.requested_by),
+                    None => name_of(asker),
                 };
-                (who, portrait_of(&item.requested_by), item.title.clone(), line.join(" · "), action)
+                (who, portrait_of(asker), item.title.clone(), line.join(" · "), action)
             },
             Need::Question(run) => {
                 let who = run.fox.as_deref().map(name_of).unwrap_or_else(|| run.agent.clone());

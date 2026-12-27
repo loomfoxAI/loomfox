@@ -2555,6 +2555,7 @@ mod tests {
             tries: Vec::new(),
             body: String::new(),
             file: std::path::PathBuf::new(),
+            verified: true,
         }
     }
 

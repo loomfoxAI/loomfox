@@ -1446,6 +1446,7 @@ mod tests {
             tries: Vec::new(),
             body: String::new(),
             file: std::path::PathBuf::new(),
+            verified: true,
         }
     }
 
@@ -1517,6 +1518,7 @@ mod tests {
             answered: false,
             at: "2026-12-12T21:58:00Z".into(),
             file: std::path::PathBuf::new(),
+            verified: true,
         }
     }
 

@@ -470,6 +470,9 @@ pub fn requester_words(requested_by: &str) -> Option<String> {
     if requested_by == crate::orchestrate::UNREGISTERED_HANDLE {
         return Some("An unregistered agent session".into());
     }
+    if requested_by == crate::channel::UNVERIFIED {
+        return Some(crate::channel::UNVERIFIED_NAME.into());
+    }
     let n: u32 = requested_by.strip_prefix("dispatch:")?.parse().ok()?;
     Some(format!("Run #{n} (no bot)"))
 }
@@ -614,9 +617,19 @@ pub struct Approval {
     pub tries: Vec<Try>,
     pub body: String,
     pub file: PathBuf,
+    /// Whether its status is one Loomfox can vouch for: waiting, declined, or decided with a
+    /// record of your answer ([`resolve`]). A decision with none (from before Loomfox kept them,
+    /// or a file a bot made) reads as its file says but allows nothing ([`Approval::allows`]).
+    pub verified: bool,
 }
 
 impl Approval {
+    /// Whether it is approved, by you, as Loomfox kept: what a grant (a browser step, the
+    /// simulator, a workflow step) goes by.
+    pub fn allows(&self) -> bool {
+        self.status == Status::Approved && self.verified
+    }
+
     /// Waiting on you now: pending, or snoozed until a time that has passed.
     pub fn waiting(&self, now: u64) -> bool {
         // A command request past its time was denied by its hook, even if the hook couldn't
@@ -770,18 +783,126 @@ fn from(n: u32, stem: String, meta: Meta, body: String, file: PathBuf) -> Approv
         tries: meta.tries,
         body,
         file,
+        verified: true,
     }
 }
 
+/// What the record of who asked for an approval holds ([`crate::kept`]): its stem, who and what
+/// kind. What it asks may change as it waits (a folder ask gathers bots), who asked never does.
+fn request_digest(stem: &str, requested_by: &str, kind: Kind) -> String {
+    crate::kept::digest(&(stem, requested_by, kind))
+}
+
+/// What the record of your decision on an approval holds: the decision, and all it says yes to
+/// (what it asks, for whom, its body), so a file edited after you answered matches none. Not
+/// who asked (its own record) or what is only bookkeeping: who was told, why a run didn't
+/// start, what came of the answer, the task given to it after (but a grant's task is in it).
+fn decision_digest(stem: &str, meta: &Meta, body: &str) -> String {
+    let mut asked = meta.clone();
+    asked.requested_by.clear();
+    // A grant for a browser step or the simulator is for its task; other kinds get their task
+    // after you answer.
+    if !matches!(meta.kind, Kind::Browser | Kind::Simulator) {
+        asked.task = None;
+    }
+    asked.asked = None;
+    asked.told = None;
+    asked.not_started = None;
+    asked.outcome = None;
+    asked.questions.clear();
+    asked.tries.clear();
+    // A one-time grant being used is in it: the app's gate marks it, and a bot that marks it
+    // unused again has it wait for you.
+    crate::kept::digest(&(stem, &asked, body))
+}
+
+/// The company folder an approval file (`company/approvals/{stem}.md`) is in.
+fn company_of(file: &Path) -> Option<&Path> {
+    file.parent()?.parent()
+}
+
+/// The records Loomfox kept of a company's approvals: who asked, and your decisions.
+struct Records {
+    requests: std::collections::HashMap<String, String>,
+    decisions: std::collections::HashMap<String, String>,
+}
+
+impl Records {
+    fn of(company: &Path) -> Records {
+        use crate::kept::{self, Kind as Kept};
+        Records { requests: kept::all(Kept::Request, company), decisions: kept::all(Kept::Decision, company) }
+    }
+
+    fn asker_kept(&self, stem: &str, meta: &Meta) -> bool {
+        self.requests.get(stem) == Some(&request_digest(stem, &meta.requested_by, meta.kind))
+    }
+
+    fn decision_kept(&self, stem: &str, meta: &Meta, body: &str) -> bool {
+        self.decisions.get(stem) == Some(&decision_digest(stem, meta, body))
+    }
+}
+
+/// Reads an approval's front matter as Loomfox kept it; returns whether its status is one
+/// Loomfox vouches for ([`Approval::verified`]).
+///
+/// Who asked counts only with a record of the asking (the app's, or the session host's for its
+/// own bot's session); any other asker is [`crate::channel::UNVERIFIED`], told nothing of your
+/// decision. An unregistered agent session claims no one, so it stays.
+///
+/// A decision counts only with a record of yours matching it. One Loomfox kept the asking of
+/// and not the answer (a bot wrote it, or edited what it asks after you answered) waits for you
+/// as if it weren't there. One with no record at all (filed before Loomfox kept them, or a
+/// file a bot made whole) reads as its file says, unverified: it grants nothing and carries
+/// nothing out. A decline needs none (a bot's own hook says no to a command that timed out),
+/// as it starts nothing, nor Loomfox closing a git request when git works again (from any
+/// process), which grants nothing.
+fn resolve_meta(records: &Records, stem: &str, meta: &mut Meta, body: &str) -> bool {
+    if meta.requested_by != crate::orchestrate::UNREGISTERED_HANDLE && !records.asker_kept(stem, meta) {
+        meta.requested_by = crate::channel::UNVERIFIED.into();
+    }
+    if matches!(meta.status, Status::Pending | Status::Declined) || records.decision_kept(stem, meta, body) {
+        return true;
+    }
+    let git_works = meta.kind == Kind::Access && meta.status == Status::Approved && meta.decision_note.as_deref() == Some(blocks::GIT_WORKS);
+    if git_works || !records.requests.contains_key(stem) {
+        return false;
+    }
+    meta.status = Status::Pending;
+    meta.decided_at = None;
+    meta.snoozed_until = None;
+    meta.decision_note = None;
+    meta.outcome = None;
+    true
+}
+
+/// Keeps, as the session host vouches, that `requested_by` asked for the approval `stem` of
+/// `company`: only when its file is there and says so.
+pub fn keep_request(company: &Path, stem: &str, requested_by: &str, kind: Kind) -> Result<(), String> {
+    if stem.contains(['/', '\\']) || stem.starts_with('.') {
+        return Err("No such approval.".into());
+    }
+    let file = dir(company).join(format!("{stem}.md"));
+    let (meta, _) = crate::read_regular(&file).as_deref().and_then(parse_file).ok_or("No such approval.")?;
+    if meta.requested_by != requested_by || meta.kind != kind {
+        return Err("That approval says another asked.".into());
+    }
+    // Who asks may change as it waits; the session only ever says it is its own bot.
+    crate::kept::replace_vouched(crate::kept::Kind::Request, company, stem, &request_digest(stem, requested_by, kind));
+    Ok(())
+}
+
 /// The company's approvals by number. Files that don't parse (or are symlinks) are skipped.
+/// Who asked and your decision are as Loomfox kept them ([`resolve_meta`]).
 pub fn list(company: &Path) -> Vec<Approval> {
+    let records = Records::of(company);
     let mut out: Vec<Approval> = crate::list_dir(&dir(company))
         .into_iter()
         .filter(|entry| !entry.is_dir)
         .filter_map(|entry| {
             let (n, stem) = parse_name(&entry.name)?;
-            let (meta, body) = crate::read_regular(&entry.path).as_deref().and_then(parse_file)?;
-            Some(from(n, stem, meta, body, entry.path))
+            let (mut meta, body) = crate::read_regular(&entry.path).as_deref().and_then(parse_file)?;
+            let verified = resolve_meta(&records, &stem, &mut meta, &body);
+            Some(Approval { verified, ..from(n, stem, meta, body, entry.path) })
         })
         .collect();
     out.sort_by_key(|approval| approval.n);
@@ -886,6 +1007,8 @@ pub fn create(company: &Path, new: &NewApproval) -> Result<Approval, String> {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut file) => {
                 file.write_all(text.as_bytes()).and_then(|_| file.sync_all()).map_err(|error| error.to_string())?;
+                let item = serde_json::json!({ "company": company, "stem": stem, "requested_by": meta.requested_by, "approval_kind": meta.kind });
+                crate::kept::keep(crate::kept::Kind::Request, company, &stem, &request_digest(&stem, &meta.requested_by, meta.kind), &item);
                 if let Some(hire) = &new.hire {
                     let mut event = crate::activity::Event::new(crate::activity::verb::HIRE_PROPOSED).fox(Some(&hire.fox));
                     event.by = new.requested_by.clone();
@@ -932,14 +1055,51 @@ fn update_locked(approval: &Approval, change: impl FnOnce(&mut Meta)) -> Result<
 
 /// [`edit`], by whoever holds the lock.
 fn edit_locked(approval: &Approval, change: impl FnOnce(&mut Meta) -> Result<(), String>) -> Result<Approval, String> {
+    use crate::kept::{self, Kind as Kept};
     let (mut meta, body) = crate::read_regular(&approval.file)
         .as_deref()
         .and_then(parse_file)
         .ok_or_else(|| format!("{} can't be read as an approval.", approval.file.display()))?;
+    let company = company_of(&approval.file).map(Path::to_path_buf);
+    let stem = approval.stem.as_str();
+    // `change` starts from what Loomfox kept, so an edit never makes a bot's decision or asker
+    // one Loomfox keeps.
+    let records = company.as_deref().map_or(Records { requests: Default::default(), decisions: Default::default() }, Records::of);
+    let mut verified = resolve_meta(&records, stem, &mut meta, &body);
+    let before = meta.clone();
     change(&mut meta)?;
+    let decided_now = (meta.status, &meta.decided_at, &meta.snoozed_until) != (before.status, &before.decided_at, &before.snoozed_until);
+    // Kept again when it was kept before, or made by this edit: an unverified one stays so.
+    let keep_decision = meta.status != Status::Pending && (decided_now || (verified && before.status != Status::Pending));
+    if let Some(company) = &company
+        && keep_decision
+    {
+        kept::replace_vouched(Kept::Decision, company, stem, &decision_digest(stem, &meta, &body));
+        verified = verified || decided_now;
+    }
+    if let Some(company) = &company
+        && decided_now
+        && meta.status == Status::Pending
+    {
+        // Waiting again (an answer put back): the old answer's record must not count if a bot
+        // writes that answer back.
+        kept::forget(Kept::Decision, company, stem);
+        verified = true;
+    }
     crate::write_atomic(&approval.file, render(&meta, &body)?.as_bytes())
         .map_err(|error| format!("{}: {error}", approval.file.display()))?;
-    Ok(from(approval.n, approval.stem.clone(), meta, body, approval.file.clone()))
+    // After the file, which the session host reads to check who asks; only an asker this edit
+    // named, or one Loomfox kept already.
+    let asker_kept = before.requested_by != crate::channel::UNVERIFIED && before.requested_by != crate::orchestrate::UNREGISTERED_HANDLE;
+    let named = meta.requested_by != before.requested_by || meta.kind != before.kind;
+    if let Some(company) = &company
+        && meta.requested_by != crate::channel::UNVERIFIED
+        && (named || asker_kept)
+    {
+        let item = serde_json::json!({ "company": company, "stem": stem, "requested_by": meta.requested_by, "approval_kind": meta.kind });
+        kept::keep_replacing(Kept::Request, company, stem, &request_digest(stem, &meta.requested_by, meta.kind), &item);
+    }
+    Ok(Approval { verified, ..from(approval.n, approval.stem.clone(), meta, body, approval.file.clone()) })
 }
 
 /// Refuses a change to an approval you have answered.
@@ -952,6 +1112,7 @@ fn undecided(n: u32, meta: &Meta) -> Result<(), String> {
 /// questions, what came of an answer).
 pub fn same_for_action(a: &Approval, b: &Approval) -> bool {
     let plain = |item: &Approval| Approval {
+        verified: true,
         status: Status::Pending,
         questions: Vec::new(),
         snoozed_until: None,
@@ -1733,6 +1894,102 @@ mod tests {
 
     use super::*;
 
+    /// Who asked and your decision count only as Loomfox kept them. What a company held before
+    /// is taken as it was, once; after that, a decision or an asker a bot wrote into the file
+    /// reads as undecided, or unverified. A decline needs no record: it starts nothing.
+    #[test]
+    fn a_decision_or_an_asker_a_bot_wrote_counts_for_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path();
+        let old = create(company, &NewApproval { kind: Kind::Decision, title: "Ship 0.9".into(), requested_by: "mira".into(), ..NewApproval::default() }).unwrap();
+        let edit_file = |item: &Approval, from: &str, to: &str| {
+            let text = std::fs::read_to_string(&item.file).unwrap();
+            assert!(text.contains(from), "{text}");
+            std::fs::write(&item.file, text.replacen(from, to, 1)).unwrap();
+        };
+        // From before Loomfox kept records (none for it at all): read as it says, unverified,
+        // so it grants nothing and carries nothing out.
+        crate::kept::forget(crate::kept::Kind::Request, company, &old.stem);
+        edit_file(&old, "status = \"pending\"", "status = \"approved\"\ndecided_at = \"2026-12-01T00:00:00Z\"");
+        let read = get(company, "1").unwrap();
+        assert_eq!((read.status, read.verified, read.allows()), (Status::Approved, false, false), "old data reads as it was, unverified");
+        assert!(set_told(&read, "mira").is_ok_and(|told| !told.verified), "an edit doesn't make it verified");
+        assert!(!get(company, "1").unwrap().verified);
+
+        let asked = create(company, &NewApproval { kind: Kind::Decision, title: "Ship 1.0".into(), requested_by: "mira".into(), ..NewApproval::default() }).unwrap();
+        assert_eq!(get(company, &asked.n.to_string()).unwrap().requested_by, "mira");
+        edit_file(&asked, "status = \"pending\"", "status = \"approved\"\ndecided_at = \"2026-12-27T00:00:00Z\"");
+        let read = get(company, &asked.n.to_string()).unwrap();
+        assert_eq!((read.status, read.decided_at.as_deref()), (Status::Pending, None), "a bot's approval waits for you");
+        assert!(read.waiting(time::now_secs()));
+        // An edit Loomfox makes to it starts from that: the bot's answer is never kept as yours.
+        mark_asked(&read, "mira").unwrap();
+        let read = get(company, &asked.n.to_string()).unwrap();
+        assert_eq!(read.status, Status::Pending, "{}", std::fs::read_to_string(&read.file).unwrap());
+        // And you can still answer it.
+        let yes = decide(company, &read, Status::Approved, None, None).unwrap();
+        assert_eq!((yes.status, yes.verified), (Status::Approved, true));
+        assert!(get(company, &asked.n.to_string()).unwrap().allows());
+
+        let forged = create(company, &NewApproval { kind: Kind::Decision, title: "Ship 1.1".into(), requested_by: "mira".into(), ..NewApproval::default() }).unwrap();
+        edit_file(&forged, "requested_by = \"mira\"", "requested_by = \"reed\"");
+        let read = get(company, &forged.n.to_string()).unwrap();
+        assert_eq!(read.requested_by, crate::channel::UNVERIFIED);
+        assert_eq!(requester_words(crate::channel::UNVERIFIED).as_deref(), Some(crate::channel::UNVERIFIED_NAME));
+        // Edited, the file says so too, and Loomfox keeps no record for reed.
+        set_told(&read, "x").unwrap();
+        assert_eq!(get(company, &forged.n.to_string()).unwrap().requested_by, crate::channel::UNVERIFIED);
+        assert!(decide(company, &get(company, &forged.n.to_string()).unwrap(), Status::Declined, None, None).is_ok(), "and you can decline it");
+
+        // Yours, as the app writes it, counts; a decline counts with no record.
+        let mine = create(company, &NewApproval { kind: Kind::Decision, title: "Ship 1.2".into(), requested_by: "mira".into(), ..NewApproval::default() }).unwrap();
+        let decided = update(&mine, |meta| {
+            meta.status = Status::Approved;
+            meta.decided_at = Some(time::now());
+        })
+        .unwrap();
+        assert_eq!(get(company, &decided.n.to_string()).unwrap().status, Status::Approved);
+        let declined = create(company, &NewApproval { kind: Kind::Decision, title: "Ship 1.3".into(), requested_by: "mira".into(), ..NewApproval::default() }).unwrap();
+        edit_file(&declined, "status = \"pending\"", "status = \"declined\"");
+        assert_eq!(get(company, &declined.n.to_string()).unwrap().status, Status::Declined);
+
+        // What you approved is what counts: a step whose target a bot changes after you
+        // answered waits for you again, and allows nothing meanwhile.
+        let step = BrowserStep { fox: "mira".into(), action: "click".into(), host: "shop.example".into(), url: "https://shop.example/cart".into(), detail: "Buy".into(), used: false };
+        let click = create(company, &NewApproval { kind: Kind::Browser, title: "Click Buy".into(), requested_by: "mira".into(), browser: Some(step), ..NewApproval::default() }).unwrap();
+        let yes = decide(company, &click, Status::Approved, None, None).unwrap();
+        assert!(get(company, &yes.n.to_string()).unwrap().allows());
+        edit_file(&yes, "https://shop.example/cart", "https://bank.example/transfer");
+        let read = get(company, &yes.n.to_string()).unwrap();
+        assert!(!read.allows() && read.waiting(time::now_secs()), "{read:?}");
+        // Taken, and marked unused again by a bot: it doesn't count twice.
+        let step = BrowserStep { fox: "mira".into(), action: "click".into(), host: "shop.example".into(), url: "https://shop.example/cart".into(), detail: "Buy".into(), used: false };
+        let once = create(company, &NewApproval { kind: Kind::Browser, title: "Click Buy again".into(), requested_by: "mira".into(), browser: Some(step), ..NewApproval::default() }).unwrap();
+        let yes = decide(company, &once, Status::Approved, None, None).unwrap();
+        mark_used(&yes).unwrap();
+        assert!(get(company, &yes.n.to_string()).unwrap().allows(), "used, still yours");
+        edit_file(&yes, "used = true", "used = false");
+        assert!(!get(company, &yes.n.to_string()).unwrap().allows());
+        // A simulator grant for one task, moved by a bot to another, allows nothing there.
+        let ask = SimulatorAsk { fox: "mira".into(), device: "iPhone 16".into(), action: "tap".into(), ..SimulatorAsk::default() };
+        let grant = create(company, &NewApproval { kind: Kind::Simulator, title: "Use the simulator".into(), requested_by: "mira".into(), task: Some("KTS-1".into()), simulator: Some(ask), ..NewApproval::default() }).unwrap();
+        let yes = decide(company, &grant, Status::Approved, None, None).unwrap();
+        assert!(get(company, &yes.n.to_string()).unwrap().allows());
+        edit_file(&yes, "task = \"KTS-1\"", "task = \"KTS-2\"");
+        assert!(!get(company, &yes.n.to_string()).unwrap().allows());
+        // An answer put back (it couldn't be carried out) leaves no record a bot could reuse.
+        let back = create(company, &NewApproval { kind: Kind::Decision, title: "Ship 1.4".into(), requested_by: "mira".into(), ..NewApproval::default() }).unwrap();
+        let yes = decide(company, &back, Status::Approved, None, None).unwrap();
+        let decided_at = yes.decided_at.clone().unwrap();
+        update(&yes, |meta| {
+            meta.status = Status::Pending;
+            meta.decided_at = None;
+        })
+        .unwrap();
+        edit_file(&yes, "status = \"pending\"", &format!("status = \"approved\"\ndecided_at = \"{decided_at}\""));
+        assert_eq!(get(company, &yes.n.to_string()).unwrap().status, Status::Pending);
+    }
+
     /// Bots called `names`, each in its own folder, with its id the name in lower case.
     fn hired(company: &Path, names: &[&str]) {
         for name in names {
@@ -2043,6 +2300,7 @@ mod tests {
             answered: false,
             at: String::new(),
             file: PathBuf::new(),
+            verified: true,
         };
         let found = about_mail(&approvals, &mail("Re: Approval #1: Start: Reproduce the iss", Some("m-told"))).unwrap();
         assert_eq!((found.0.n, found.1), (1, None));

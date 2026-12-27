@@ -1198,7 +1198,7 @@ mod tests {
         let decision: Value = serde_json::from_str(&printed).unwrap();
         assert_eq!(decision["decision"], "block");
         let reason = decision["reason"].as_str().unwrap();
-        assert!(reason.contains("/v2/login") && reason.contains("Fern") && reason.contains("not by the user"));
+        assert!(reason.contains("/v2/login") && reason.contains("Fern") && reason.contains("not by the user"), "{reason}");
         assert!(waiting(&company, &Mailbox::Dispatch(1)).is_empty());
         assert_eq!(delivered(&company, &Mailbox::Dispatch(1)).len(), 1);
         assert_eq!(latest_status(&read(&file).unwrap()), Some(SessionStatus::Working));
