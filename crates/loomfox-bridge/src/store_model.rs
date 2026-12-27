@@ -5,6 +5,7 @@
 //!
 //! The bound: two resets, one pairing, one phone paired before and one new one. The steps are
 //! those of [`Store::reset`] and [`Store::add`]; change them here when they change there.
+//! [`Store::reset_keeping_mark`] takes the same steps but Unmark, so it leaves pairing off.
 //! `docs/BRIDGE.md` says in plain words what this checks.
 //!
 //! Not modelled: power loss, the network and the encryption; a `bridge/` that isn't there yet or
@@ -74,6 +75,9 @@ enum At {
     MarkPrivate,
     /// The lock file is still the one it holds, or it takes the one there now.
     Relock,
+    /// The reset generation is counted ([`GENERATION_FILE`]). One that fails still deletes, but
+    /// leaves the mark.
+    Count,
     DeleteKeyAgain,
     DeleteListAgain,
     SweepAgain,
@@ -340,7 +344,7 @@ impl Pairs {
             At::Lock => (s.folder.enter && s.lock.is_none(), !s.folder.enter || s.lock.is_some_and(|holder| holder != who) || self.faults),
             At::Relock => (s.lock.is_none_or(|holder| holder == who), s.lock != Some(who) && (s.lock.is_some() || self.faults)),
             At::TakeBack => (true, self.faults && !s.folder.others),
-            At::Sweep | At::SweepAgain | At::MakePrivate | At::Flush | At::Leave => (true, self.faults),
+            At::Sweep | At::SweepAgain | At::MakePrivate | At::Count | At::Flush | At::Leave => (true, self.faults),
             At::Decide | At::ReadFolder | At::ReadMark | At::ReadKey | At::ReadList | At::Ready => (true, false),
             At::Done | At::Error | At::Stopped => (false, false),
         }
@@ -382,8 +386,9 @@ impl Pairs {
             },
             At::Relock if works => {
                 lock = Some(who);
-                At::DeleteKeyAgain
+                At::Count
             },
+            At::Count => At::DeleteKeyAgain,
             At::DeleteKey | At::DeleteKeyAgain => {
                 if works {
                     key = None;
@@ -647,6 +652,7 @@ impl At {
             At::Sweep | At::SweepAgain => Step::Sweep,
             At::Decide => Step::Decide,
             At::Relock => Step::Relock,
+            At::Count => Step::Count,
             At::MakePrivate => Step::MakePrivate,
             At::Flush => Step::Flush,
             At::Unmark => Step::Unmark,

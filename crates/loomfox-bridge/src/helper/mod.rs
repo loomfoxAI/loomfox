@@ -139,8 +139,21 @@ pub fn install(unit: &unit::Unit, runner: &dyn unit::Runner, paths: &Paths, wait
     done
 }
 
-/// Turns an installed helper on (waiting for it to answer) or off.
+/// Whether an installed helper may be started as it is: its definition (read back from the file,
+/// [`unit::Unit::installed_program`]) and its record both name `program`, the program the caller
+/// checked is in a place that stays yours. Anything else (another copy, one that can't be read,
+/// no record) is installed again from `program` instead, so only a checked program ever starts.
+pub fn starts_as_installed(installed: Result<&Path, &str>, record: Option<&Record>, program: &Path) -> bool {
+    installed.is_ok_and(|installed| installed == program) && record.is_some_and(|record| Path::new(&record.program) == program)
+}
+
+/// Turns an installed helper on (waiting for it to answer) or off. `unit.program` must be one the
+/// caller checked: on installs the helper again from it when the service or the record names
+/// another program ([`starts_as_installed`]).
 pub fn set_on(unit: &unit::Unit, runner: &dyn unit::Runner, paths: &Paths, on: bool, wait: Duration) -> Result<Option<Status>, String> {
+    if on && !starts_as_installed(unit.installed_program().as_deref().map_err(String::as_str), record(paths).as_ref(), &unit.program) {
+        return install(unit, runner, paths, wait).map(Some);
+    }
     let mut record = record(paths).ok_or("The phone helper isn't installed.")?;
     if !on {
         // The record first: the app listens itself from now on, whatever the service does.
@@ -162,8 +175,13 @@ pub fn set_on(unit: &unit::Unit, runner: &dyn unit::Runner, paths: &Paths, on: b
 
 /// Starts the helper again (another build of the same program) and waits up to `wait` for it
 /// to answer as this build. On failure it is turned off, so the app listens itself; its
-/// service and record stay, for Repair or the switch.
+/// service and record stay, for Repair or the switch. `unit.program` must be one the caller
+/// checked: when the service or the record names another program, it is installed again from
+/// that one instead ([`starts_as_installed`]), and a failure removes it, as [`install`]'s does.
 pub fn restart(unit: &unit::Unit, runner: &dyn unit::Runner, paths: &Paths, wait: Duration) -> Result<Status, String> {
+    if !starts_as_installed(unit.installed_program().as_deref().map_err(String::as_str), record(paths).as_ref(), &unit.program) {
+        return install(unit, runner, paths, wait);
+    }
     let done = unit.restart(runner).and_then(|()| wait_ready(paths, wait));
     if done.is_err() {
         turn_off_after_failure(unit, runner, paths);
@@ -310,6 +328,14 @@ impl<E: Env + Clone + Send + Sync + 'static> Keeper<E> {
 
     /// Starts the listener while a phone is paired or a code is shown, stops it otherwise.
     fn keep(&self) {
+        // A Remove all phones left unfinished (this helper couldn't be stopped then) is finished
+        // as soon as no listener holds the lock: this one stops at once while the mark is there.
+        if self.store.reset_pending() {
+            let _changing = self.changing.lock().unwrap_or_else(|poison| poison.into_inner());
+            if self.current().is_none() {
+                let _ = forget::finish_reset(&self.store);
+            }
+        }
         let code = self.current().is_some_and(|listener| listener.code_shown());
         // A phone removed from the store by someone else (the app, while this helper hung) loses
         // its links now, not only at its next request.
@@ -446,6 +472,7 @@ pub fn serve<E: Env + Clone + Send + Sync + 'static>(options: Options, env: E, s
     let socket = local_socket::listen(&paths.socket, || Ok(())).map_err(|error| format!("{}: {error}", paths.socket.display()))?;
     socket.set_nonblocking(true).map_err(|error| error.to_string())?;
     store.tidy();
+    let _ = forget::finish_reset(&store);
     let keeper = Arc::new(Keeper {
         root,
         store,
@@ -638,6 +665,131 @@ mod tests {
     fn env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
         let vars: Vec<(String, OsString)> = vars.iter().map(|(name, value)| ((*name).to_string(), OsString::from(value))).collect();
         move |name| vars.iter().find(|(each, _)| each == name).map(|(_, value)| value.clone())
+    }
+
+    /// Records every command (all succeed) and the service's file as it was when each ran.
+    struct Capture {
+        file: PathBuf,
+        ran: Mutex<Vec<(String, Option<Vec<u8>>)>>,
+    }
+
+    impl unit::Runner for Capture {
+        fn run(&self, program: &str, args: &[String]) -> Result<unit::Ran, String> {
+            self.ran.lock().unwrap().push((format!("{program} {}", args.join(" ")), std::fs::read(&self.file).ok()));
+            Ok(unit::Ran { ok: true, out: String::new() })
+        }
+    }
+
+    impl Capture {
+        fn lines(&self) -> Vec<String> {
+            self.ran.lock().unwrap().iter().map(|(line, _)| line.clone()).collect()
+        }
+    }
+
+    /// A program in a temporary folder, and the checked one, as each system names them.
+    fn programs(os: unit::Os, tmp: &Path) -> (PathBuf, PathBuf) {
+        let checked = match os {
+            unit::Os::Windows => PathBuf::from(r"C:\Program Files\Loomfox\loomfox-app.exe"),
+            _ => PathBuf::from("/Applications/Loomfox.app/Contents/MacOS/loomfox-app"),
+        };
+        (tmp.join("tmp/old copy/loomfox-app"), checked)
+    }
+
+    fn service(os: unit::Os, tmp: &Path, program: &Path) -> unit::Unit {
+        unit::Unit {
+            os,
+            home: tmp.join("home"),
+            state: tmp.join("state"),
+            program: program.to_path_buf(),
+            args: vec!["--root".into(), "/Users/ren/loomfox".into()],
+            label: unit::LABEL.into(),
+            uid: 501,
+            user: r"STUDIO\ren".into(),
+            config_home: None,
+        }
+    }
+
+    /// The commands [`unit::Unit::install`] runs for `unit`, and the one that starts it.
+    fn install_commands(unit: &unit::Unit) -> (Vec<String>, usize) {
+        let file = unit.file().display().to_string();
+        match unit.os {
+            unit::Os::Mac => (vec!["launchctl bootout gui/501/si.loomfox.phone-helper".into(), "launchctl enable gui/501/si.loomfox.phone-helper".into(), format!("launchctl bootstrap gui/501 {file}")], 2),
+            unit::Os::Windows => (vec![format!("schtasks /Create /TN si.loomfox.phone-helper /XML {file} /F"), "schtasks /Run /TN si.loomfox.phone-helper".into()], 0),
+            unit::Os::Linux => (
+                vec![
+                    "systemctl --user daemon-reload".into(),
+                    "systemctl --user enable --now si-loomfox-phone-helper.service".into(),
+                    "systemctl --user restart si-loomfox-phone-helper.service".into(),
+                ],
+                0,
+            ),
+        }
+    }
+
+    /// A service (and a record) naming a program in a temporary folder is never started: turning
+    /// it on and the restart after an update write it again from the checked program and start
+    /// that, on every system. Either one stale is enough; both fine, it is started as it is.
+    #[test]
+    fn a_service_naming_another_program_is_installed_again_not_started() {
+        for os in [unit::Os::Mac, unit::Os::Windows, unit::Os::Linux] {
+            for restart in [false, true] {
+                for (file_stale, record_stale) in [(true, true), (true, false), (false, true), (false, false)] {
+                    let tmp = tempfile::tempdir().unwrap();
+                    let (old, checked) = programs(os, tmp.path());
+                    let paths = Paths::new(&tmp.path().join("state"));
+                    let quiet = Capture { file: PathBuf::new(), ran: Mutex::default() };
+                    service(os, tmp.path(), if file_stale { &old } else { &checked }).install(&quiet).unwrap();
+                    let program = if record_stale { &old } else { &checked };
+                    write_record(&paths, &Record { on: true, program: program.to_string_lossy().into_owned(), installed: String::new() }).unwrap();
+
+                    let unit = service(os, tmp.path(), &checked);
+                    let stub = Capture { file: unit.file(), ran: Mutex::default() };
+                    // No helper answers here, so each fails once it has started one.
+                    let done = if restart { super::restart(&unit, &stub, &paths, Duration::ZERO).map(drop) } else { set_on(&unit, &stub, &paths, true, Duration::ZERO).map(drop) };
+                    assert!(done.is_err(), "{os:?}");
+                    let ran = stub.lines();
+                    let case = format!("{os:?}, restart {restart}, file stale {file_stale}, record stale {record_stale}: {ran:#?}");
+                    if !file_stale && !record_stale {
+                        // Started as it is: no definition written.
+                        let first = match (os, restart) {
+                            (unit::Os::Mac, false) => "launchctl enable gui/501/si.loomfox.phone-helper",
+                            (unit::Os::Mac, true) => "launchctl kickstart -k gui/501/si.loomfox.phone-helper",
+                            (unit::Os::Windows, false) => "schtasks /Change /TN si.loomfox.phone-helper /ENABLE",
+                            (unit::Os::Windows, true) => "schtasks /End /TN si.loomfox.phone-helper",
+                            (unit::Os::Linux, false) => "systemctl --user enable --now si-loomfox-phone-helper.service",
+                            (unit::Os::Linux, true) => "systemctl --user restart si-loomfox-phone-helper.service",
+                        };
+                        assert_eq!(ran[0], first, "{case}");
+                        assert!(record(&paths).is_some(), "{case}: a failed start keeps the service, for Repair");
+                        continue;
+                    }
+                    let (install, starts) = install_commands(&unit);
+                    assert_eq!(ran[..install.len()], install[..], "{case}");
+                    // What the start found: the definition written again from the checked program.
+                    let written = stub.ran.lock().unwrap()[starts].1.clone().expect("the definition was there");
+                    std::fs::create_dir_all(unit.file().parent().unwrap()).unwrap();
+                    std::fs::write(unit.file(), &written).unwrap();
+                    assert_eq!(unit.installed_program(), Ok(checked.clone()), "{case}");
+                    let text = String::from_utf8_lossy(&written).replace('\0', "");
+                    assert!(!text.contains("old copy"), "{case}");
+                    assert!(record(&paths).is_none(), "{case}: a failed install leaves nothing");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_helper_starts_as_installed_only_when_its_service_and_record_name_the_checked_program() {
+        let checked = Path::new("/Applications/Loomfox.app/Contents/MacOS/loomfox-app");
+        let other = Path::new("/private/tmp/x/loomfox-app");
+        let names = |program: &Path| Record { on: true, program: program.to_string_lossy().into_owned(), installed: String::new() };
+        assert!(starts_as_installed(Ok(checked), Some(&names(checked)), checked));
+        assert!(!starts_as_installed(Ok(other), Some(&names(checked)), checked));
+        assert!(!starts_as_installed(Ok(checked), Some(&names(other)), checked));
+        assert!(!starts_as_installed(Err("unreadable"), Some(&names(checked)), checked));
+        assert!(!starts_as_installed(Ok(checked), None, checked));
+        // Compared as written, never resolved: a link to it is another program.
+        assert!(!starts_as_installed(Ok(Path::new("/Applications/Loomfox.app/Contents/MacOS/../MacOS/loomfox-app")), Some(&names(checked)), checked));
     }
 
     #[test]
