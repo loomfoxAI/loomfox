@@ -198,6 +198,8 @@ impl Shell {
                 this.phones.listed = Some(listed);
                 this.phones.listed_at.set(Some(Instant::now()));
                 this.phones.listing.set(false);
+                // A record found tampered with stops the app's own listener at once.
+                this.stop_phone_link_if_idle(cx);
                 cx.notify();
             });
         })
@@ -210,12 +212,17 @@ impl Shell {
     }
 
     /// Stops the link when no phone is paired and no code is shown, going by the list last
-    /// read (an unknown list keeps it).
+    /// read (an unknown list keeps it), and at once when the record reads as tampered with,
+    /// code and all ([`link_after_read`]).
     fn stop_phone_link_if_idle(&mut self, cx: &mut Context<Self>) {
-        let empty = matches!(&self.phones.listed, Some(Ok(phones)) if phones.is_empty());
-        if self.phones.code.is_none() && empty
-            && let Some(listener) = self.phones.listener.take()
-        {
+        let after = link_after_read(self.phones.code.is_some(), self.phones.listed.as_ref());
+        if after == LinkAfter::Keep {
+            return;
+        }
+        if after == LinkAfter::StopNow {
+            self.phones.code = None;
+        }
+        if let Some(listener) = self.phones.listener.take() {
             // Stopping waits for a pairing in progress, so it happens off the UI thread.
             cx.background_executor().spawn(async move { drop(listener) }).detach();
         }
@@ -658,6 +665,26 @@ impl Shell {
     }
 }
 
+/// What the app's own listener does after a read of the paired phones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkAfter {
+    Keep,
+    /// Nothing paired and no code shown.
+    Stop,
+    /// The record reads as tampered with: stop now, and put away a code shown.
+    StopNow,
+}
+
+/// `listed` is the last read (None: not read yet). An unknown read that isn't tampered (a
+/// passing I/O error) keeps the listener, as does a code shown with nothing paired yet.
+fn link_after_read(code_shown: bool, listed: Option<&Result<Vec<Phone>, String>>) -> LinkAfter {
+    match listed {
+        Some(Err(error)) if error == store::TAMPERED => LinkAfter::StopNow,
+        Some(Ok(phones)) if phones.is_empty() && !code_shown => LinkAfter::Stop,
+        _ => LinkAfter::Keep,
+    }
+}
+
 /// "Paired Dec 3 · Wi-Fi · seen now".
 fn phone_line(phone: &Phone, connected: bool, now: u64) -> String {
     let paired = loomfox_core::time::parse_rfc3339(&phone.paired).map(|at| {
@@ -710,4 +737,26 @@ fn qr_code(code: &Code) -> AnyElement {
             .size_full(),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tampered_record_stops_the_link_at_once() {
+        let tampered: Result<Vec<Phone>, String> = Err(store::TAMPERED.into());
+        assert_eq!(link_after_read(true, Some(&tampered)), LinkAfter::StopNow, "even with a code shown");
+        assert_eq!(link_after_read(false, Some(&tampered)), LinkAfter::StopNow);
+        // A passing read error keeps it, as does a list not read yet.
+        let failed: Result<Vec<Phone>, String> = Err("Resource temporarily unavailable".into());
+        assert_eq!(link_after_read(false, Some(&failed)), LinkAfter::Keep);
+        assert_eq!(link_after_read(false, None), LinkAfter::Keep);
+        // Nothing paired: stops unless a code is shown.
+        let none: Result<Vec<Phone>, String> = Ok(Vec::new());
+        assert_eq!(link_after_read(false, Some(&none)), LinkAfter::Stop);
+        assert_eq!(link_after_read(true, Some(&none)), LinkAfter::Keep);
+        let one: Result<Vec<Phone>, String> = Ok(vec![Phone { key: "ab".into(), name: "Test phone".into(), paired: String::new(), seen: String::new(), via: String::new() }]);
+        assert_eq!(link_after_read(false, Some(&one)), LinkAfter::Keep);
+    }
 }
