@@ -1946,9 +1946,15 @@ notice (`dx self-update` would break the match).
   you), or one whose `LOOMFOX_SESSION` or `LOOMFOX_FOX` says it is in a session no host places. A
   session's bot is the one it was started as (`meta.fox`); a session another session started
   with no bot, or a shell tab, is unknown, never you. Outside every session the command line is
-  you, but decides nothing (approvals, retry, snooze, project trust, land on main, reporting
-  lines, budgets, souls, folder grants are the app's; `worker create` files a hire), and what it
-  posts is unverified. A process whose parent ended is still placed by its session leader's
+  you, but decides nothing itself: approve, request changes, decline, retry, snooze, project
+  trust (and `project create --trust-hooks`), land on main, reporting lines, budgets, souls and
+  `worker create --trust-folders` are asked in the app (`approval::ask`, see "Asks from the
+  command line" under Needs you) and done only when you say yes there; `worker create` files a
+  hire; revoking folder access needs no yes. From a bot's session, a shell tab, a caller whose
+  `LOOMFOX_SESSION` or `LOOMFOX_FOX` says it is in a session, or one that can't be placed, they
+  are refused (exit 3) and nothing is asked. On Windows a caller no host places and no variable
+  puts in a session may ask too (it is never you there); a command a bot asks to run, and a git
+  or macOS block, are answered on their own page only. What it posts is unverified. A process whose parent ended is still placed by its session leader's
   parents, and the command line asks only a host that is among its own parents or its session
   leader's (the socket's peer pid), so a listener a bot starts can't name it. A bot's channel
   post counts as its own only when the host keeps it (`KEEP`, `keep.rs`): the post's `by` must be
@@ -2484,7 +2490,25 @@ notice (`dx self-update` would break the match).
     file exactly so and still waits, then keeps it in `your-moves/` as an in-app move is kept,
     and it reads "You moved OPN-5 to Done from Terminal". Not me writes it to the
     `.not-yours.jsonl` beside it: the line stays no one's and the task's history adds "You said
-    this wasn't you". Unanswered, it stops asking after a day (`ASK_FOR_SECS`). Nothing decides anything on a line's `by`. Left out: Reconnect (Loomfox can't tell that a connector's
+    this wasn't you". Unanswered, it stops asking after a day (`ASK_FOR_SECS`).
+    **Asks from the command line** go the same way: `loomfox approval approve 4`, `worker set
+    mira --monthly-usd 20` and the rest of what only you decide, run outside every session,
+    append one `terminal_ask` line (`activity::ask_from_terminal`: by you, the `terminal`
+    detail, a fresh move id, and the act in `ask`, `activity::TerminalAct`) and change nothing.
+    It never shows in the feed (`activity::recent` leaves it out). Needs you shows it as its own
+    item only while its act applies now (`TerminalAct::shown`: the approval is waiting, or a
+    folder request set aside; the bot or project is there; every text prints as itself, line
+    breaks and tabs aside): "Set Mira's monthly budget to $20.00?", with what it comes to read
+    from the records it names (an approval's kind, who asked, its whole text and a digest of its
+    file; a value from → to; the repository's resolved folder; how far a folder Allow reaches;
+    what is known of an answer cut short). Its Yes, do it waits the decision delay like a move's,
+    restarted whenever what it shows changes, and `activity::confirm_ask` keeps the yes only
+    while the line still waits and what it comes to, read again at the click, is what the card
+    showed; then the app does it as its own buttons do (`Shell::do_terminal_ask`: decisions
+    through `decide_step_in`, a folder Allow through `allow_folder` with the reach asked,
+    anything else through `TerminalAct::apply`). A bot can write the same line: it is just an
+    ask, and nothing is done without your yes on the card that shows it in full. A yes is kept
+    once, so it is never replayed. Nothing decides anything on a line's `by`. Left out: Reconnect (Loomfox can't tell that a connector's
     sign-in ran out) and the connectors count in Waiting on you. Needs you lists an approval as
     the board does: its kind's chip (Approve, Hire, Budget; a decision has none), what it is
     (a hire: its approval's words without "Hire", "A Translator bot"), who asks, by when, and

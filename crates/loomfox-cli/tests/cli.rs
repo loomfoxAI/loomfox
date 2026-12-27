@@ -118,6 +118,13 @@ impl Env {
         act(&self.company(), &self.home.join(".claude.json"))
     }
 
+    /// Runs, from your own terminal, something only you may do: it is asked in the Loomfox app
+    /// and nothing changes yet. Returns the ask's move id.
+    fn asks(&self, args: &[&str]) -> String {
+        let asked = self.json(args);
+        asked["asked"].as_str().unwrap_or_else(|| panic!("loomfox {args:?} asked nothing: {asked}")).to_string()
+    }
+
     fn fails(&self, args: &[&str], code: i32) -> String {
         let output = self.cmd(args).output().unwrap();
         assert_eq!(output.status.code(), Some(code), "loomfox {args:?}: {}", String::from_utf8_lossy(&output.stdout));
@@ -824,9 +831,10 @@ fn projects_are_renamed_hidden_and_removed() {
         serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["land_on_main"].clone()
     };
     assert_eq!(land(&["--json", "project", "show", "site"]), false);
-    let refused = env.cmd(&["project", "land-on-main", "site"]).env("LOOMFOX_STATE_DIR", &state).output().unwrap();
-    assert_eq!(refused.status.code(), Some(3), "the command line can't tell you from a bot");
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("Loomfox app"));
+    // From your terminal it is asked in the app, and nothing changes until you say yes there.
+    let asked = env.cmd(&["project", "land-on-main", "site"]).env("LOOMFOX_STATE_DIR", &state).output().unwrap();
+    assert!(asked.status.success() && String::from_utf8_lossy(&asked.stdout).contains("Asked in the Loomfox app"), "{asked:?}");
+    assert_eq!(land(&["--json", "project", "show", "site"]), false);
     let act = |on: bool| serde_json::json!({ "act": "land_on_main", "project": "site", "on": on });
     assert_eq!(env.as_app_with(act(true), &[("LOOMFOX_STATE_DIR", &state)])["land_on_main"], true);
     assert_eq!(land(&["--json", "project", "show", "site"]), true);
@@ -934,8 +942,10 @@ fn a_folder_of_your_own_runs_its_hooks_only_once_trusted_and_background_reads_ne
     assert_eq!(fired(), 0, "an untrusted folder ran its own programs");
 
     // Trusted: the user's actions run its hooks and filters; background reads still don't.
-    let (ok, _) = run(&["project", "trust", "scheduler"]);
-    assert!(!ok, "the command line can't tell you from a bot: trusting is the app's");
+    // From your terminal it is only asked in the app: nothing runs until you say yes there.
+    let (ok, out) = run(&["project", "trust", "scheduler"]);
+    assert!(ok && out.contains("Asked in the Loomfox app"), "{out}");
+    assert_eq!(env.json(&["project", "show", "scheduler"])["git_trusted"], false);
     env.as_app(serde_json::json!({ "act": "trust_project", "project": "scheduler" }));
     assert_eq!(env.json(&["project", "show", "scheduler"])["git_trusted"], true);
     assert!(run(&["task", "create", "--project", "scheduler", "--title", "Shorter breaks"]).0);
@@ -981,7 +991,7 @@ fn foxes_are_made_renamed_and_validated() {
     // `you` (the default), `user` and the stored id all mean the user; the id stays "GOD".
     let ada = env.hire(&["--name", "Ada"]);
     assert_eq!((ada["reports_to"].as_str(), ada["reports_to_name"].as_str()), (Some("GOD"), Some("You")));
-    assert!(env.fails(&["fox", "set", "ada", "--reports-to", "ren"], 3).contains("Loomfox app"));
+    assert_eq!(env.asks(&["fox", "set", "ada", "--reports-to", "ren"]).len(), 32);
     let renamed = env.json(&["fox", "rename", "kit", "--name", "Kit Mori"]);
     assert_eq!((renamed["id"].as_str(), renamed["name"].as_str()), (Some("kit"), Some("Kit Mori")));
     assert!(env.ok(&["fox", "show", "kit"]).starts_with("Kit Mori (kit)"));
@@ -993,7 +1003,7 @@ fn foxes_are_made_renamed_and_validated() {
     assert_eq!(env.ok(&["worker", "soul", "kit"]).trim(), "Kit Mori has no soul yet.");
     let soul = env.root.join("kit-soul.md");
     std::fs::write(&soul, "# Kit\n\nPlayful, precise.\n").unwrap();
-    assert!(env.fails(&["worker", "soul", "kit", "--set", soul.to_str().unwrap()], 3).contains("Loomfox app"));
+    assert_eq!(env.asks(&["worker", "soul", "kit", "--set", soul.to_str().unwrap()]).len(), 32);
     loomfox_core::worker::set_soul(&env.company(), "kit", "# Kit\n\nPlayful, precise.\n").unwrap();
     assert_eq!(env.json(&["worker", "soul", "kit"])["soul"].as_str(), Some("# Kit\n\nPlayful, precise."));
     env.booking();
@@ -2037,7 +2047,7 @@ fn an_answer_cut_short_is_tried_again_only_by_you_and_only_once() {
         let refused = as_agent(&["approval", "retry", &n, "--yes"]);
         assert_eq!(refused.status.code(), Some(3), "{stop}");
         assert!(String::from_utf8_lossy(&refused.stderr).contains("Only you can try an approval again."));
-        assert!(env.fails(&["approval", "retry", &n, "--yes"], 3).contains("Loomfox app"));
+        assert_eq!(env.asks(&["approval", "retry", &n, "--yes"]).len(), 32);
         // You are told how far it got first.
         let item = loomfox_core::approval::get(&env.company(), &n).unwrap();
         let warned = loomfox_core::approval::outcome::warning(&item).unwrap_or_default();
@@ -2094,12 +2104,21 @@ fn approvals_are_requested_by_agents_and_decided_only_by_you() {
     assert_eq!(refused.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&refused.stderr).contains("Only you can decide approvals."));
     assert_eq!(env.json(&["approval", "show", "1"])["status"], "pending");
-    // Your own shell in Loomfox is not an agent.
-    // Nor anyone at the command line, which can't tell you from a bot: not your own terminal,
-    // not a shell tab (anyone may type into it).
-    assert!(env.fails(&["approval", "request-changes", "1", "--note", "Swap the music clip."], 3).contains("Loomfox app"));
+    // Nor anyone at the command line, which can't tell you from a bot. From a shell tab (anyone
+    // may type into it), or a caller that only says it is in a session, it is refused and
+    // nothing is asked; from your own terminal it is asked in the app, and nothing changes.
+    let asks = || std::fs::read_to_string(env.company().join("activity.jsonl")).unwrap_or_default().matches("\"terminal_ask\"").count();
     let shell = session_file(&env, "shell", "");
     assert_eq!(env.in_session(None, &shell, &["approval", "approve", "1"]).status.code(), Some(3));
+    let claimed = env.cmd(&["approval", "approve", "1"]).env("LOOMFOX_SESSION", env.home.join("nowhere.jsonl")).output().unwrap();
+    assert_eq!(claimed.status.code(), Some(3));
+    let claimed = env.cmd(&["worker", "set", "ren", "--monthly-usd", "500"]).env("LOOMFOX_FOX", "ren").output().unwrap();
+    assert_eq!(claimed.status.code(), Some(3));
+    assert_eq!(as_agent(&["worker", "soul", "ren", "--set", "/dev/null"]).status.code(), Some(3));
+    assert_eq!(asks(), 0, "a refused caller asks nothing");
+    assert_eq!(env.asks(&["approval", "request-changes", "1", "--note", "Swap the music clip."]).len(), 32);
+    assert_eq!(asks(), 1);
+    assert_eq!(env.json(&["approval", "show", "1"])["status"], "pending", "asked, not decided");
     let told = env.decide("1", "changes_requested", Some("Swap the music clip."));
     // The note goes to Ren as mail (`decided::follow_up`), never typed into a terminal.
     assert_eq!(told["told"].as_str(), Some("ren"), "{told}");
@@ -2162,7 +2181,7 @@ fn approvals_are_requested_by_agents_and_decided_only_by_you() {
     env.ok(&["task", "create", "--project", "booking", "--title", "Hero", "--fox", "sora"]);
     // Snoozing is yours too.
     as_agent(&["approval", "request", "--kind", "decision", "--title", "Pick a caption style"]);
-    assert!(env.fails(&["approval", "snooze", "4", "--until", "2099-01-01T09:00:00Z"], 3).contains("Loomfox app"));
+    assert_eq!(env.asks(&["approval", "snooze", "4", "--until", "2099-01-01T09:00:00Z"]).len(), 32);
     let caption = loomfox_core::approval::get(&env.company(), "4").unwrap();
     loomfox_core::approval::snooze(&caption, "2099-01-01T09:00:00Z").unwrap();
     assert!(!env.ok(&["approval", "list"]).contains("caption"));
@@ -2422,7 +2441,7 @@ fn dispatches_mail_each_other_and_done_merges_memory() {
     let refused = env.in_run(Path::new(&ren_file), &["approval", "approve", &item["number"].to_string()]);
     assert!(!refused.status.success(), "a bot allowed itself");
     // Not from the command line at all: it can't tell you from a bot. Allow is the app's.
-    assert!(env.fails(&["approval", "approve", &item["number"].to_string()], 3).contains("Loomfox app"));
+    assert_eq!(env.asks(&["approval", "approve", &item["number"].to_string()]).len(), 32);
     let target = item["access"]["target"].as_str().unwrap().to_string();
     env.in_app(|company, claude_json| {
         loomfox_core::folder_trust::grant_folder(company, "kit", Path::new(&target), claude_json, true).unwrap();
@@ -2543,7 +2562,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     let number = asked[0]["number"].to_string();
     let refused = env.cmd(&["approval", "approve", &number]).env("LOOMFOX_SESSION", env.home.join("nowhere.jsonl")).output().unwrap();
     assert!(!refused.status.success(), "a bot allowed its own folder");
-    assert!(env.fails(&["approval", "decline", &number], 3).contains("Loomfox app"));
+    assert_eq!(env.asks(&["approval", "decline", &number]).len(), 32);
     env.as_app(serde_json::json!({ "act": "access_not_now", "approval": number }));
     let waiting: Vec<Value> = env.json(&["approval", "list"]).as_array().unwrap().iter().filter(|item| item["kind"] == "access").cloned().collect();
     assert_eq!(waiting.len(), 0, "{waiting:?}");
@@ -2560,8 +2579,12 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
 
     // Hired with your OK, given in the app (the command line can't give it): Claude Code's
     // record for every channel folder, one key added and every other byte of the file kept.
-    assert!(env.fails(&["fox", "create", "--name", "Mira", "--trust-folders"], 3).contains("Loomfox app"));
-    env.hire(&["--name", "Mira"]);
+    // From your terminal the hire is filed and its folder access asked in the app; nothing is
+    // granted until you say yes there.
+    let filed = env.json(&["fox", "create", "--name", "Mira", "--trust-folders"]);
+    assert_eq!(filed["asked"].as_str().map(str::len), Some(32), "{filed}");
+    assert!(!std::fs::read_to_string(env.company().join("foxes/mira/fox.toml")).unwrap().contains("trust_folders = true"));
+    env.decide(&filed["approval"]["number"].to_string(), "approved", None);
     env.in_app(|company, claude_json| loomfox_core::folder_trust::grant(company, "mira", claude_json).unwrap());
     let key = channel.canonicalize().unwrap().to_string_lossy().into_owned();
     let text = std::fs::read_to_string(&claude_json).unwrap();
@@ -2573,7 +2596,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     // Allow on their Folder access item, in the app (the command line can't): Kit, Ren and Sora
     // are let into this folder, and answer when called again.
     assert!(env.fails(&["channel", "allow", "contribution", notes[0]["id"].as_str().unwrap()], 3).contains("Loomfox app"));
-    assert!(env.fails(&["approval", "approve", &number], 3).contains("Loomfox app"));
+    assert_eq!(env.asks(&["approval", "approve", &number]).len(), 32);
     env.in_app(|company, claude_json| {
         for bot in ["ren", "kit", "sora"] {
             loomfox_core::folder_trust::grant_folder(company, bot, &channel, claude_json, true).unwrap();
@@ -2645,7 +2668,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     assert!(!sent.status.success() && String::from_utf8_lossy(&sent.stderr).contains("trusting its folder"), "{sent:?}");
     assert!(!env.home.join("typed-nadia").exists(), "agent send typed into the trust prompt");
     // Allow is the app's: from the command line it is refused, and nothing is typed in.
-    assert!(env.fails(&["approval", "approve", &nadia["number"].to_string()], 3).contains("Loomfox app"));
+    assert_eq!(env.asks(&["approval", "approve", &nadia["number"].to_string()]).len(), 32);
     assert!(!env.home.join("typed-nadia").exists(), "something was typed into the trust prompt");
     std::fs::write(&claude_json, "{}\n").unwrap();
 
@@ -2664,7 +2687,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$HOME/typed-$LOOMFOX_FOX";
     env.json(&["channel", "post", "last", "--body", "@late a look?"]);
     // Filed by this command line, which can't vouch for who asks: found by the bot it is for.
     let ask = folder_items().into_iter().find(|item| item["status"] == "pending" && item["access"]["fox"] == "late").unwrap_or_else(|| panic!("{:?}", folder_items()));
-    assert!(env.fails(&["approval", "approve", &ask["number"].to_string(), "--everyone"], 3).contains("Loomfox app"));
+    assert_eq!(env.asks(&["approval", "approve", &ask["number"].to_string(), "--everyone"]).len(), 32);
     let target = ask["access"]["target"].as_str().unwrap().to_string();
     env.in_app(|company, claude_json| {
         loomfox_core::folder_trust::grant_everyone(company, claude_json).unwrap();
@@ -2777,7 +2800,7 @@ fn codex_skips_its_trust_prompt_only_in_projects_you_trust() {
     assert!(!bot.status.success(), "{bot:?}");
     // Nor from your terminal: Allow is the app's, which lets Ren's Codex work in the project's
     // folders (by its own launch flags).
-    assert!(env.fails(&["approval", "approve", &n], 3).contains("Loomfox app"));
+    assert_eq!(env.asks(&["approval", "approve", &n]).len(), 32);
     env.in_app(|company, _| {
         loomfox_core::fox::trust_project(company, "ren", "site").unwrap();
         loomfox_core::approval::project_allowed(company, "ren", "site").unwrap();

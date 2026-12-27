@@ -66,6 +66,10 @@ pub mod verb {
     pub const DELETED: &str = "deleted";
     /// You brought a deleted task back with Undo (`task`, `title`).
     pub const UNDELETED: &str = "undeleted";
+    /// The command line, run as you outside every session, asks you in the app to confirm
+    /// something only you may do (`ask`: what, [`super::TerminalAct`]). Nothing is done until you
+    /// say yes there ([`super::confirm_terminal`]); it is never shown in the feed.
+    pub const TERMINAL_ASK: &str = "terminal_ask";
 }
 
 /// The `detail` of a status line you made from your phone. Bots can write this file too, so a
@@ -94,8 +98,271 @@ pub(crate) fn from_terminal() -> bool {
     FROM_TERMINAL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+
 /// The verbs of a task's status moves.
 const STATUS: [&str; 5] = [verb::STARTED, verb::REVIEW, verb::DONE, verb::TODO, verb::DISCARDED];
+
+/// Whether a line with `verb` by you counts only as you kept it, or said in the app it was you:
+/// a status move, or something the command line asks you to confirm.
+fn yours_only_kept(verb: &str) -> bool {
+    STATUS.contains(&verb) || verb == verb::TERMINAL_ASK
+}
+
+/// Something only you may do, asked from the command line (as you, outside every session) and
+/// done by the app once you confirm it there, exactly as shown ([`TerminalAct::shown`]): the
+/// command line runs as the same user as every bot, so it can't do these itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "act", rename_all = "snake_case")]
+pub enum TerminalAct {
+    /// Approve, request changes on, or decline approval `n`, with your note. A folder request's
+    /// Allow reaches as far as `reach` says (the bots waiting on it, by default).
+    Decide {
+        n: u32,
+        status: crate::approval::Status,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reach: Option<Reach>,
+    },
+    /// Try again on your answer to approval `n` that was cut short.
+    Retry { n: u32 },
+    /// Put approval `n` aside until `until` (RFC 3339).
+    Snooze { n: u32, until: String },
+    /// Let `project`'s repository run its own git hooks and filters.
+    TrustRepo { project: String },
+    /// Approving a task in `project` lands it on main (`on`), or only marks it done.
+    LandOnMain { project: String, on: bool },
+    /// Bot `fox` reports to `to` (a bot's id, or you).
+    ReportsTo { fox: String, to: String },
+    /// Bot `fox`'s monthly budget, in cents.
+    Budget { fox: String, cents: u64 },
+    /// Bot `fox`'s soul, the whole text (empty removes it).
+    Soul { fox: String, text: String },
+    /// Let bot `fox`'s agent work in the company's channel folders and its own DM folder.
+    GrantFolders { fox: String },
+}
+
+/// How far a folder request's Allow reaches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reach {
+    /// The bots waiting on it, in its folder.
+    Waiting,
+    /// The bots waiting on it, in all channel folders.
+    AllFolders,
+    /// Every bot, now and later.
+    Everyone,
+}
+
+/// The longest text (a soul, a note) the command line may ask you to confirm: shown whole, so
+/// kept readable.
+pub const MAX_ASKED_TEXT: usize = 20_000;
+
+/// What an ask from the command line comes to, read now from the records it names: the card
+/// shows exactly this, and a yes counts only while it still reads the same ([`confirm_ask`]).
+/// Every text prints as itself (checked); the app still escapes it by the shared rule.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AskShown {
+    /// The act's tag, as in the file ("decide", "budget", …).
+    pub act: &'static str,
+    /// What it is on: an approval's title, a project's or a bot's name.
+    pub target: String,
+    /// An approval's number, a project's or bot's id.
+    pub id: String,
+    /// An approval's kind and who asked (as [`crate::approval::requester_words`] reads them: a
+    /// request with no record names no one).
+    pub kind: Option<crate::approval::Kind>,
+    pub asker: Option<String>,
+    /// The approval's text, the soul or the note, in full.
+    pub body: String,
+    /// The decision ("approved", …) or the value it changes from → to.
+    pub before: Option<String>,
+    pub after: Option<String>,
+    /// The folder it reaches: a repository's resolved path.
+    pub place: Option<String>,
+    /// What is known of an answer cut short, said before trying it again.
+    pub warning: Option<String>,
+    /// A digest of the approval's whole file: any change to it, shown or not, makes a yes given
+    /// before it count for nothing.
+    pub digest: String,
+}
+
+/// Whether `text` prints as itself, line breaks and tabs aside.
+fn readable(text: &str) -> bool {
+    text.len() <= MAX_ASKED_TEXT && text.split(['\n', '\t']).all(|part| !crate::visible::needs_escape(part))
+}
+
+impl TerminalAct {
+    /// The act's tag, as in the file.
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Self::Decide { .. } => "decide",
+            Self::Retry { .. } => "retry",
+            Self::Snooze { .. } => "snooze",
+            Self::TrustRepo { .. } => "trust_repo",
+            Self::LandOnMain { .. } => "land_on_main",
+            Self::ReportsTo { .. } => "reports_to",
+            Self::Budget { .. } => "budget",
+            Self::Soul { .. } => "soul",
+            Self::GrantFolders { .. } => "grant_folders",
+        }
+    }
+
+    /// What it comes to now in `company` ([`AskShown`]), or None when it can't be asked about
+    /// or done: what it names isn't there, isn't in a state it applies to, or holds text that
+    /// doesn't print as itself. A command a bot asks to run, and a git or macOS block, are
+    /// answered on their own page, never from here.
+    pub fn shown(&self, company: &Path, now: u64) -> Option<AskShown> {
+        let plain = |text: &str| !crate::visible::needs_escape(text);
+        let view = crate::Company::open(company)?;
+        let foxes = view.foxes();
+        let bot = |id: &str| foxes.iter().find(|fox| fox.id == id && plain(&fox.id) && plain(&fox.name));
+        let project = |id: &str| view.projects().into_iter().find(|project| project.id == id && plain(&project.id) && plain(&project.name));
+        let base = AskShown { act: self.tag(), ..AskShown::default() };
+        let approval = |n: u32| {
+            let item = crate::approval::get(company, &n.to_string()).ok()?;
+            let blocked = item.kind == crate::approval::Kind::Access
+                && item.access.as_ref().is_some_and(|ask| matches!(ask.kind, crate::approval::AccessKind::Git | crate::approval::AccessKind::Macos));
+            let command = crate::approval::command::is_command(&item) || crate::approval::command::record(company, item.n).is_some();
+            let texts = [&item.summary, &item.on_approval, &item.risks, &item.body];
+            (!blocked && !command && plain(&item.title) && texts.iter().all(|text| readable(text))).then_some(item)
+        };
+        let of_item = |item: &crate::approval::Approval| {
+            // What it says, as its page has it: the summary, what approving does, the risks, then
+            // the rest of its text.
+            let body = [&item.summary, &item.on_approval, &item.risks, &item.body].iter().map(|part| part.trim()).filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
+            AskShown {
+                target: item.title.clone(),
+                id: item.n.to_string(),
+                kind: Some(item.kind),
+                asker: Some(item.requested_by.clone()),
+                body,
+                digest: crate::kept::digest(&crate::read_regular(&item.file).unwrap_or_default()),
+                ..base.clone()
+            }
+        };
+        match self {
+            Self::Decide { n, status, note, reach } => {
+                use crate::approval::Status;
+                if !matches!(status, Status::Approved | Status::ChangesRequested | Status::Declined) || !note.as_deref().is_none_or(readable) {
+                    return None;
+                }
+                // A folder request you set aside (Not now) can still be allowed, as on its page.
+                let set_aside = |item: &crate::approval::Approval| {
+                    item.kind == crate::approval::Kind::Access && item.status == Status::Declined && item.decision_note.as_deref() == Some(crate::approval::NOT_NOW) && *status == Status::Approved
+                };
+                let item = approval(*n).filter(|item| item.waiting(now) || set_aside(item))?;
+                // How far an Allow reaches is a folder request's alone, and only when it allows.
+                if reach.is_some() && (item.kind != crate::approval::Kind::Access || *status != Status::Approved) {
+                    return None;
+                }
+                let reach = match reach.unwrap_or(Reach::Waiting) {
+                    Reach::Waiting => "waiting",
+                    Reach::AllFolders => "all_folders",
+                    Reach::Everyone => "everyone",
+                };
+                let place = (item.kind == crate::approval::Kind::Access && *status == Status::Approved).then(|| reach.to_string());
+                Some(AskShown { before: note.clone(), after: Some(status.as_str().to_string()), place, ..of_item(&item) })
+            },
+            Self::Retry { n } => {
+                let item = approval(*n).filter(crate::approval::Approval::can_retry)?;
+                Some(AskShown { warning: crate::approval::outcome::warning(&item), after: Some(item.status.as_str().to_string()), ..of_item(&item) })
+            },
+            Self::Snooze { n, until } => {
+                time::parse_rfc3339(until).filter(|at| *at > now)?;
+                let item = approval(*n).filter(|item| item.waiting(now))?;
+                Some(AskShown { after: Some(until.clone()), ..of_item(&item) })
+            },
+            Self::TrustRepo { project: id } => {
+                let project = project(id)?;
+                let repo = project.repo()?;
+                let place = std::fs::canonicalize(&repo).ok()?.to_string_lossy().into_owned();
+                plain(&place).then_some(())?;
+                Some(AskShown { target: project.name.clone(), id: project.id.clone(), place: Some(place), ..base })
+            },
+            Self::LandOnMain { project: id, on } => {
+                let project = project(id)?;
+                Some(AskShown { target: project.name.clone(), id: project.id.clone(), before: Some(project.land_on_main.to_string()), after: Some(on.to_string()), ..base })
+            },
+            Self::ReportsTo { fox, to } => {
+                let current = bot(fox)?;
+                let manager = if to == crate::fox::GOD { crate::fox::GOD.to_string() } else { bot(to).map(|manager| manager.id.clone())? };
+                (manager != current.id).then_some(())?;
+                Some(AskShown { target: current.name.clone(), id: current.id.clone(), before: Some(current.reports_to.clone()), after: Some(manager), ..base })
+            },
+            Self::Budget { fox, cents } => {
+                let current = bot(fox)?;
+                let before = current.budget.map(|budget| budget.limit.to_string()).unwrap_or_default();
+                Some(AskShown { target: current.name.clone(), id: current.id.clone(), before: Some(before), after: Some(cents.to_string()), ..base })
+            },
+            Self::Soul { fox, text } => {
+                let current = bot(fox)?;
+                readable(text).then_some(())?;
+                Some(AskShown { target: current.name.clone(), id: current.id.clone(), body: text.clone(), ..base })
+            },
+            Self::GrantFolders { fox } => {
+                let current = bot(fox)?;
+                Some(AskShown { target: current.name.clone(), id: current.id.clone(), before: Some(current.trust_folders.to_string()), ..base })
+            },
+        }
+    }
+
+    /// Does the act, for what the app doesn't do itself: everything but deciding and trying an
+    /// approval again, which go through the app's own decision ([`Self::is_decision`]).
+    pub fn apply(&self, company: &Path) -> Result<(), String> {
+        match self {
+            Self::Decide { .. } | Self::Retry { .. } => Err("Decisions are made by the app's own decision.".into()),
+            Self::Snooze { n, until } => crate::approval::get(company, &n.to_string()).and_then(|item| crate::approval::snooze(&item, until)).map(|_| ()),
+            Self::TrustRepo { project } => {
+                let view = crate::Company::open(company).ok_or("The company's folder is gone.")?;
+                let repo = view.projects().into_iter().find(|found| found.id == *project).and_then(|found| found.repo()).ok_or("That project has no git repository.")?;
+                crate::git::trust(&repo).map(|_| ())
+            },
+            Self::LandOnMain { project, on } => crate::project::set_land_on_main(company, project, *on).map(|_| ()),
+            Self::ReportsTo { fox, to } => crate::fox::set_reports_to(company, fox, to),
+            Self::Budget { fox, cents } => crate::fox::set_monthly_budget(company, fox, *cents as f64 / 100.0),
+            Self::Soul { fox, text } => crate::worker::set_soul(company, fox, text),
+            Self::GrantFolders { fox } => {
+                let claude_json = crate::folder_trust::user_claude_json().ok_or("No home folder to keep Claude Code's trust in.")?;
+                crate::folder_trust::grant(company, fox, &claude_json)
+            },
+        }
+    }
+
+    /// Whether the app does it with its own decision on an approval.
+    pub fn is_decision(&self) -> bool {
+        matches!(self, Self::Decide { .. } | Self::Retry { .. })
+    }
+}
+
+/// You said yes, with a click in the app, to `event` (an ask from the command line as
+/// [`pending_terminal`] gave it) as the card showed it (`shown`): it is kept as yours, and its
+/// act comes back for the app to do. Only while that very line still waits, unchanged, and what
+/// it comes to still reads exactly as shown; otherwise nothing is written and nothing is done.
+pub fn confirm_ask(company: &Path, event: &Event, shown: &AskShown, now: u64) -> Result<TerminalAct, String> {
+    let act = event.ask.clone().ok_or("That isn't an ask.")?;
+    if act.shown(company, now).as_ref() != Some(shown) {
+        return Err("What that ask comes to changed since it was shown.".into());
+    }
+    confirm_terminal(company, event, now)?;
+    Ok(act)
+}
+
+/// Asks you in the app to confirm `act` (the command line, as you, outside every session): one
+/// [`verb::TERMINAL_ASK`] line with a fresh move id, which waits for your yes like a move from
+/// the command line ([`pending_terminal`]). Nothing is done until then. Refused when it doesn't
+/// apply now ([`TerminalAct::applies`]).
+pub fn ask_from_terminal(company: &Path, act: TerminalAct) -> Result<Event, String> {
+    if act.shown(company, time::now_secs()).is_none() {
+        return Err("That can't be asked for now: what it names isn't there, or isn't in a state it applies to, or has characters that don't print as themselves.".into());
+    }
+    let id = move_id().ok_or("No random move id.")?;
+    let event = Event { ts: time::now(), by: crate::fox::GOD.into(), verb: verb::TERMINAL_ASK.into(), detail: Some(TERMINAL.into()), mv: Some(id), ask: Some(act), ..Event::default() };
+    let mut line = serde_json::to_string(&event).map_err(|error| error.to_string())?;
+    line.push('\n');
+    crate::fs::append_line(&file(company), line.as_bytes()).map_err(|error| error.to_string())?;
+    Ok(event)
+}
 
 /// Where your own status moves are kept, as Loomfox wrote them in-process when you made them
 /// (the status picker, Start, the phone): the app's own state folder (`LOOMFOX_STATE_DIR`),
@@ -179,6 +446,16 @@ fn well_formed(event: &Event, tasks: &std::collections::HashMap<String, crate::t
     plain && id_ok && from_ok && task_ok && STATUS.contains(&event.verb.as_str())
 }
 
+/// [`well_formed`], for something the command line asks you to confirm: its plain fields, a move
+/// id as [`move_id`] makes them, nothing of a move's, and an act that applies now.
+fn well_formed_ask(event: &Event, company: &Path, now: u64) -> bool {
+    let fields = [Some(&event.ts), Some(&event.by), Some(&event.verb), event.detail.as_ref(), event.mv.as_ref()];
+    let plain = fields.iter().flatten().all(|text| !crate::visible::needs_escape(text));
+    let id_ok = event.mv.as_deref().is_some_and(|id| id.len() == 32 && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+    let bare = event.task.is_none() && event.title.is_none() && event.fox.is_none() && event.from.is_none();
+    plain && id_ok && bare && event.verb == verb::TERMINAL_ASK && event.ask.as_ref().is_some_and(|act| act.shown(company, now).is_some())
+}
+
 /// The company's tasks, by short id.
 fn tasks_by_id(company: &Path) -> std::collections::HashMap<String, crate::task::Task> {
     let Some(view) = crate::Company::open(company) else { return Default::default() };
@@ -205,13 +482,13 @@ pub fn pending_terminal(company: &Path, now: u64) -> Vec<Event> {
     }
     events
         .iter()
-        .filter(|event| event.by == crate::fox::GOD && STATUS.contains(&event.verb.as_str()) && event.detail.as_deref() == Some(TERMINAL))
+        .filter(|event| event.by == crate::fox::GOD && yours_only_kept(&event.verb) && event.detail.as_deref() == Some(TERMINAL))
         .filter(|event| !event.yours && !event.disowned)
         .filter(|event| {
             event.mv.as_deref().is_some_and(|id| lines.get(id) == Some(&1) && !kept.contains(id) && !declined.contains(id))
         })
         .filter(|event| time::parse_rfc3339(&event.ts).is_some_and(|at| at <= now + 60 && now.saturating_sub(at) < ASK_FOR_SECS))
-        .filter(|event| well_formed(event, &tasks))
+        .filter(|event| if event.verb == verb::TERMINAL_ASK { well_formed_ask(event, company, now) } else { well_formed(event, &tasks) })
         .cloned()
         .collect()
 }
@@ -257,7 +534,7 @@ pub fn resolve(company: &Path, events: &mut [Event]) {
     for event in events.iter_mut() {
         event.yours = false;
         event.disowned = false;
-        if event.by != crate::fox::GOD || !STATUS.contains(&event.verb.as_str()) {
+        if event.by != crate::fox::GOD || !yours_only_kept(&event.verb) {
             // Any other line is by who it names only when Loomfox kept it as written; else it is
             // no one's, as a status move that says it is yours and isn't.
             let (id, digest) = kept_id(event);
@@ -304,6 +581,9 @@ pub struct Event {
     /// A status move from the command line ([`TERMINAL`]): the status it moved from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// Something the command line asks you to confirm ([`verb::TERMINAL_ASK`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<TerminalAct>,
     /// Set by [`resolve`] only, never read from the file: the line is a status move of yours.
     #[serde(skip)]
     pub yours: bool,
@@ -337,7 +617,7 @@ impl Event {
     /// didn't find yours is no one's (`by` empty, no phone), since a bot may have written it.
     pub fn shown(&self) -> Event {
         let mut shown = self.clone();
-        if self.by == crate::fox::GOD && STATUS.contains(&self.verb.as_str()) && !self.yours {
+        if self.by == crate::fox::GOD && yours_only_kept(&self.verb) && !self.yours {
             shown.by = String::new();
             if matches!(shown.detail.as_deref(), Some(PHONE | TERMINAL)) {
                 shown.detail = None;
@@ -406,7 +686,8 @@ pub fn recent(company: &Path, limit: usize) -> Vec<Event> {
     // Which lines are yours is worked out over the whole file, in its order, before any is left out.
     let mut events: Vec<Event> = text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
     resolve(company, &mut events);
-    events.into_iter().rev().take(limit).collect()
+    // An ask from the command line is a question to you, not something that happened.
+    events.into_iter().rev().filter(|event| event.verb != verb::TERMINAL_ASK).take(limit).collect()
 }
 
 /// Whether an event with `verb` about `fox` was written at or after `since` (RFC 3339).

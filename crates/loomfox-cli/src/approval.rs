@@ -2,7 +2,8 @@
 //! sessions cost. The files are `loomfox_core::approval`'s and `loomfox_core::usage`'s.
 //!
 //! Deciding is for the user, in the app: the command line runs as the same user as every bot
-//! and can't tell you from one, so it never decides ([`agent_session`] is never yours).
+//! and can't tell you from one, so it never decides itself. From outside every session it asks
+//! you in the app, which decides once you say yes there ([`ask`]); from a session it is refused.
 
 use std::path::Path;
 
@@ -18,8 +19,8 @@ use crate::{Fail, Out, Result};
 /// process and the ones it was started under), never from `LOOMFOX_SESSION` or `LOOMFOX_FOX`,
 /// which anything can set. None outside every session ([`outside_every_session`]: your own
 /// terminal, or a process that left its session; never one started under a session host, which
-/// can't be pointed elsewhere): you, but nothing such a command writes is
-/// taken for yours, and it decides nothing ([`refuse_agents`]). In a shell tab (anyone may type
+/// can't be pointed elsewhere): you, but it decides nothing itself: what only you may do is asked
+/// in the app ([`ask`]). In a shell tab (anyone may type
 /// into it), or a session another session started with no bot, an unknown caller (`agent`
 /// "unknown", no bot), never you. A session's bot is the one it was started as.
 pub fn agent_session() -> Option<usage::Session> {
@@ -461,14 +462,52 @@ pub fn request_hire(
     ))
 }
 
-/// Deciding is the app's: refused here, always ([`refuse_agents`]).
-fn decide() -> Result<Out> {
-    refuse_agents("Only you can decide approvals.").map(|()| Out::new(String::new(), Value::Null))
+/// Whether what only you may do can be asked for from here: outside every session, as far as can
+/// be told ([`agent_session`] is None). On Windows, where the chain of parents isn't read, a
+/// caller no session host places and no variable puts in a session may ask too: it is never you
+/// there, but nothing it asks is done without your yes in the app.
+pub fn may_ask() -> bool {
+    if agent_session().is_none() {
+        return true;
+    }
+    let claimed = ["LOOMFOX_SESSION", "LOOMFOX_FOX"].iter().any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
+    cfg!(windows) && told().is_none() && !claimed
 }
 
-/// Trying a cut-short answer again is the app's too.
-fn retry() -> Result<Out> {
-    refuse_agents("Only you can try an approval again.").map(|()| Out::new(String::new(), Value::Null))
+/// What only you may do (`act`), from the command line: outside every session it is asked in the
+/// Loomfox app, and done once you choose Yes there, exactly as the app shows it
+/// ([`loomfox_core::activity::ask_from_terminal`]). From a bot's session, a shell tab or anything
+/// that can't be placed, refused with `refused` ([`refuse_agents`]), and nothing is written.
+pub fn ask(here: &Here, act: loomfox_core::activity::TerminalAct, refused: &str) -> Result<Out> {
+    if !may_ask() {
+        refuse_agents(refused)?;
+    }
+    let asked = loomfox_core::activity::ask_from_terminal(&here.company.path, act)?;
+    let tag = asked.ask.as_ref().map(|act| act.tag()).unwrap_or_default();
+    Ok(Out::new(
+        "Asked in the Loomfox app: open Needs you and choose Yes, do it. Nothing changes until you do.",
+        json!({ "asked": asked.mv, "act": tag }),
+    ))
+}
+
+/// Deciding is yours, in the app: from outside every session it is asked there ([`ask`]).
+fn decide(here: &Here, key: &str, status: Status, note: Option<String>, reach: Option<loomfox_core::activity::Reach>, code: Option<&str>) -> Result<Out> {
+    const REFUSED: &str = "Only you can decide approvals.";
+    if !may_ask() {
+        refuse_agents(REFUSED)?;
+    }
+    let item = approval::get(&here.company.path, key)?;
+    if code.is_some() || approval::command::is_command(&item) || approval::command::record(&here.company.path, item.n).is_some() {
+        return Err(Fail { message: "A command a bot asks to run is allowed or denied in the Loomfox app, where it is shown whole: open Needs you.".into(), code: 3 });
+    }
+    let act = loomfox_core::activity::TerminalAct::Decide { n: item.n, status, note, reach };
+    ask(here, act, REFUSED)
+}
+
+/// Trying a cut-short answer again is yours too: asked in the app, which shows what is known.
+fn retry(here: &Here, key: &str) -> Result<Out> {
+    let n = approval::get(&here.company.path, key)?.n;
+    ask(here, loomfox_core::activity::TerminalAct::Retry { n }, "Only you can try an approval again.")
 }
 
 
@@ -594,9 +633,15 @@ pub fn approval(global: &Global, command: ApprovalCommand) -> Result<Out> {
             let value = approval_json(&here, &item);
             Ok(Out::new(describe(&here, &item, record.as_ref()), value))
         },
-        // Deciding is the app's ([`refuse_agents`]): the command line can't tell you from a bot.
-        ApprovalCommand::Approve { .. } | ApprovalCommand::RequestChanges { .. } | ApprovalCommand::Decline { .. } => decide(),
-        ApprovalCommand::Retry { .. } => retry(),
+        // Deciding is yours, in the app ([`ask`]): the command line can't tell you from a bot.
+        ApprovalCommand::Approve { approval: key, note, all_folders, everyone, code } => {
+            use loomfox_core::activity::Reach;
+            let reach = if everyone { Some(Reach::Everyone) } else if all_folders { Some(Reach::AllFolders) } else { None };
+            decide(&here, &key, Status::Approved, note, reach, code.as_deref())
+        },
+        ApprovalCommand::RequestChanges { approval: key, note } => decide(&here, &key, Status::ChangesRequested, Some(note), None, None),
+        ApprovalCommand::Decline { approval: key, note } => decide(&here, &key, Status::Declined, note, None, None),
+        ApprovalCommand::Retry { approval: key, yes: _ } => retry(&here, &key),
         ApprovalCommand::RevokeFolders { bot, folder } => {
             // Taking access back is safe from anywhere: it only ever gives less.
             let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
@@ -646,13 +691,11 @@ pub fn approval(global: &Global, command: ApprovalCommand) -> Result<Out> {
             ))
         },
         ApprovalCommand::Snooze { approval: key, until } => {
-            refuse_agents("Only you can decide approvals.")?;
             let item = approval::get(&here.company.path, &key)?;
             let until = until.unwrap_or_else(|| {
                 time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(time::now_secs() + 86_400))
             });
-            let snoozed = approval::snooze(&item, &until)?;
-            Ok(Out::new(format!("Snoozed #{} until {until}.", snoozed.n), approval_json(&here, &snoozed)))
+            ask(&here, loomfox_core::activity::TerminalAct::Snooze { n: item.n, until }, "Only you can decide approvals.")
         },
     }
 }

@@ -342,7 +342,7 @@ pub(in crate::shell) fn asks_phrase(item: &Approval) -> String {
     t!(key).into_owned()
 }
 
-fn kind_word(kind: Kind) -> String {
+pub(in crate::shell) fn kind_word(kind: Kind) -> String {
     let key = match kind {
         Kind::Publish => "appr.kind_publish",
         Kind::Hire => "home.hire",

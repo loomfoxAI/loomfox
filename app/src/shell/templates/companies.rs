@@ -646,7 +646,7 @@ pub(in crate::shell) fn needs(company: &CompanyView, now: u64) -> Vec<Need<'_>> 
     out.extend(loomfox_core::needs::mail_waiting(&company.home.approvals, &company.home.mail).into_iter().map(Need::Mail));
     out.extend(company.home.conflicts.iter().map(Need::Memory));
     out.extend(company.profiles.iter().filter(|fox| over_budget(fox)).map(Need::Budget));
-    out.extend(company.home.terminal_moves.iter().filter(|event| crate::shell::pages::needs_you::terminal_task(company, event).is_some()).map(Need::Terminal));
+    out.extend(company.home.terminal_moves.iter().filter(|event| crate::shell::pages::needs_you::TerminalMove::of(company, event).is_some()).map(Need::Terminal));
     out
 }
 

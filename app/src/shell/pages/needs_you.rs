@@ -95,7 +95,7 @@ pub(in crate::shell) struct NyUi {
     pub filter: NyFilter,
     /// The move from the command line the settle delay last started for: Yes and Not me wait
     /// until it has stood selected and unchanged that long.
-    pub terminal_seen: Option<loomfox_core::activity::Event>,
+    pub terminal_seen: Option<TerminalMove>,
 }
 
 /// Open's filter chips: everything, or only access requests, decisions or replies.
@@ -803,7 +803,8 @@ pub(in crate::shell) fn terminal_task<'a>(company: &'a CompanyView, event: &loom
 
 /// What a move shows, every part from the task's record and escaped by the shared rule: its
 /// short id, title, bot (name and portrait), the status it left → the one it reached, and when.
-#[derive(Clone)]
+/// An ask from the command line shows what it comes to (`ask`), read from the records it names.
+#[derive(Clone, PartialEq)]
 pub(in crate::shell) struct TerminalMove {
     pub event: loomfox_core::activity::Event,
     pub id: String,
@@ -812,10 +813,106 @@ pub(in crate::shell) struct TerminalMove {
     pub moved: String,
     pub to: String,
     pub at: Option<u64>,
+    pub ask: Option<AskWords>,
+}
+
+/// An ask from the command line in words, every part escaped by the shared rule: its one-line
+/// question, the facts under it (kind and who asked, from → to, the folder it reaches, what is
+/// known of an answer cut short) and the text it carries in full (an approval's, a soul, a note).
+#[derive(Clone, PartialEq)]
+pub(in crate::shell) struct AskWords {
+    pub shown: loomfox_core::activity::AskShown,
+    pub question: String,
+    pub facts: Vec<String>,
+    pub body: String,
+}
+
+/// A bot's name for `id` (you for GOD), as the company's records have it; an id they don't
+/// have reads as an unknown bot, never as itself.
+fn who_words(company: &CompanyView, id: &str) -> String {
+    let shown = loomfox_core::visible::escaped;
+    match id {
+        GOD => t!("common.you").into_owned(),
+        "" => t!("needs.ask_no_one").into_owned(),
+        id => company.profile(id).map(|profile| shown(&profile.name)).unwrap_or_else(|| loomfox_core::fox::UNKNOWN_NAME.to_string()),
+    }
+}
+
+impl AskWords {
+    fn of(company: &CompanyView, ask: &loomfox_core::activity::AskShown) -> Self {
+        let shown = loomfox_core::visible::escaped;
+        let target = shown(&ask.target);
+        let n = shown(&ask.id);
+        let money = |cents: &str| cents.parse::<u64>().map(|cents| format!("${}.{:02}", cents / 100, cents % 100)).unwrap_or_else(|_| t!("needs.ask_no_budget").into_owned());
+        let after = ask.after.as_deref().unwrap_or_default();
+        let before = ask.before.as_deref().unwrap_or_default();
+        let question = match ask.act {
+            "decide" => match after {
+                "approved" => t!("needs.ask_approve", n = n, title = target),
+                "changes_requested" => t!("needs.ask_changes", n = n, title = target),
+                _ => t!("needs.ask_decline", n = n, title = target),
+            },
+            "retry" => t!("needs.ask_retry", n = n, title = target),
+            "snooze" => t!("needs.ask_snooze", n = n, title = target, until = shown(after)),
+            "trust_repo" => t!("needs.ask_trust_repo", project = target),
+            "land_on_main" if after == "true" => t!("needs.ask_land_on", project = target),
+            "land_on_main" => t!("needs.ask_land_off", project = target),
+            "reports_to" => t!("needs.ask_reports_to", bot = target, to = who_words(company, after)),
+            "budget" => t!("needs.ask_budget", bot = target, usd = money(after)),
+            "soul" if ask.body.trim().is_empty() => t!("needs.ask_soul_remove", bot = target),
+            "soul" => t!("needs.ask_soul", bot = target),
+            _ => t!("needs.ask_grant_folders", bot = target),
+        }
+        .into_owned();
+        let mut facts = Vec::new();
+        if let (Some(kind), Some(asker)) = (ask.kind, ask.asker.as_deref()) {
+            let who = match asker {
+                loomfox_core::channel::UNVERIFIED => loomfox_core::channel::UNVERIFIED_NAME.to_string(),
+                asker => who_words(company, asker),
+            };
+            facts.push(t!("appr.kind_from", kind = crate::shell::pages::approval_detail::kind_word(kind), who = who).into_owned());
+        }
+        match (ask.act, ask.place.as_deref()) {
+            ("decide", Some("everyone")) => facts.push(t!("needs.ask_reach_everyone").into_owned()),
+            ("decide", Some("all_folders")) => facts.push(t!("needs.ask_reach_all").into_owned()),
+            ("decide", Some(_)) => facts.push(t!("needs.ask_reach_waiting").into_owned()),
+            (_, Some(place)) => facts.push(t!("needs.ask_place", place = shown(place)).into_owned()),
+            _ => {},
+        }
+        match ask.act {
+            "reports_to" => facts.push(t!("needs.ask_from_to", from = who_words(company, before), to = who_words(company, after)).into_owned()),
+            "budget" => facts.push(t!("needs.ask_from_to", from = money(before), to = money(after)).into_owned()),
+            "grant_folders" if before == "true" => facts.push(t!("needs.ask_has_folders").into_owned()),
+            _ => {},
+        }
+        if let Some(warning) = &ask.warning {
+            facts.push(shown(warning));
+        }
+        // An approval's text, then your note; a soul alone.
+        let body = match (ask.act, ask.before.as_deref()) {
+            ("decide", Some(note)) if !note.is_empty() => format!("{}\n\n{}", ask.body, t!("needs.ask_note", note = note)),
+            _ => ask.body.clone(),
+        };
+        Self { shown: ask.clone(), question, facts, body: body.lines().map(shown).collect::<Vec<_>>().join("\n") }
+    }
 }
 
 impl TerminalMove {
     pub(in crate::shell) fn of(company: &CompanyView, event: &loomfox_core::activity::Event) -> Option<Self> {
+        if event.ask.is_some() {
+            let ask = company.home.terminal_asks.get(event.mv.as_deref()?)?;
+            let words = AskWords::of(company, ask);
+            return Some(Self {
+                event: event.clone(),
+                id: String::new(),
+                title: words.question.clone(),
+                bot: None,
+                moved: String::new(),
+                to: String::new(),
+                at: loomfox_core::time::parse_rfc3339(&event.ts),
+                ask: Some(words),
+            });
+        }
         let (row, task) = terminal_task(company, event)?;
         let shown = loomfox_core::visible::escaped;
         let bot = row.fox.as_deref().map(|fox| match company.profile(fox) {
@@ -830,6 +927,7 @@ impl TerminalMove {
             moved: format!("{} → {}", status_word(event.from.as_deref().unwrap_or_default()), status_word(&event.verb)),
             to: status_word(&event.verb),
             at: loomfox_core::time::parse_rfc3339(&event.ts),
+            ask: None,
         })
     }
 
@@ -845,6 +943,11 @@ impl TerminalMove {
 /// What a move from the command line asks, as `(title, line)`: "OPN-5 moved to Done from
 /// Terminal. Was this you?", and its task, bot, statuses and when.
 pub(in crate::shell) fn terminal_words(shown: &TerminalMove, now: u64) -> (String, String) {
+    if let Some(ask) = &shown.ask {
+        let mut line = ask.facts.first().cloned().unwrap_or_default();
+        line = if line.is_empty() { shown.ago(now) } else { format!("{line} · {}", shown.ago(now)) };
+        return (ask.question.clone(), line);
+    }
     let title = t!("needs.terminal_one", task = shown.id, to = shown.to).into_owned();
     let mut line = t!("needs.terminal_move", task = shown.id, title = shown.title, from_to = shown.moved, when = shown.ago(now)).into_owned();
     if let Some((bot, _)) = &shown.bot {
@@ -860,6 +963,9 @@ fn terminal_card(shown: &TerminalMove, now: u64, theme: &Theme) -> AnyElement {
         Some(at) => format!("{} · {}", clock(at, now), shown.ago(now)),
         None => String::new(),
     };
+    if let Some(ask) = &shown.ask {
+        return ask_card(ask, when, theme);
+    }
     div()
         .flex()
         .flex_col()
@@ -906,6 +1012,36 @@ fn terminal_card(shown: &TerminalMove, now: u64, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
+/// An ask from the command line in full, as plain text (never Markdown): the facts, the text it
+/// carries, when, then why Loomfox asks.
+fn ask_card(ask: &AskWords, when: String, theme: &Theme) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .max_w(px(620.0))
+        .child(probed_wide(
+            "ny-pv-ask",
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .px(px(14.0))
+                .py(px(10.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(theme.border)
+                .children(ask.facts.iter().map(|fact| div().text_size(px(13.5)).line_height(px(20.0)).text_color(theme.foreground).child(fact.clone())))
+                .when(!ask.body.is_empty(), |this| {
+                    this.child(div().pt(px(4.0)).text_size(px(13.5)).line_height(px(21.0)).text_color(theme.foreground).whitespace_normal().children(ask.body.lines().map(|line| div().min_h(px(21.0)).child(line.to_string()))))
+                })
+                .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(when)),
+        ))
+        .child(div().pt(px(4.0)).text_size(px(13.0)).line_height(px(20.0)).text_color(theme.muted_foreground).child(t!("needs.ask_why").into_owned()))
+        .into_any_element()
+}
+
 /// A move from the command line, one item each. The row only opens (selects) it; Yes and Not
 /// me are in `terminal`, which only the wide window's detail draws, beside the move in full.
 fn terminal_row(company: &CompanyView, need: &Need, event: &loomfox_core::activity::Event, parts: NeedParts, now: u64) -> Option<Row> {
@@ -943,7 +1079,7 @@ fn terminal_row(company: &CompanyView, need: &Need, event: &loomfox_core::activi
         page_label: t!("needs.open_it").into(),
         approval: None,
         terminal: Some(TerminalAnswer {
-            yes: btn(t!("needs.terminal_yes_one"), Act::Do(NeedAction::ConfirmTerminal(event.clone()))),
+            yes: btn(if shown.ask.is_some() { t!("needs.ask_yes") } else { t!("needs.terminal_yes_one") }, Act::Do(NeedAction::ConfirmTerminal(event.clone()))),
             no: btn(t!("needs.terminal_no"), Act::Do(NeedAction::DeclineTerminal(event.clone()))),
             shown,
         }),
@@ -1069,24 +1205,78 @@ impl Shell {
     /// the settle delay ([`Self::ny_settle_terminal`]); then it is checked, now, against its
     /// line ([`loomfox_core::activity::confirm_terminal`]), and left as it is if that changed or
     /// was answered already.
+    ///
+    /// An ask from the command line is checked the same way, and its yes counts only while what
+    /// it comes to, read again now, is what the detail showed ([`loomfox_core::activity::confirm_ask`]);
+    /// then the app does it, as from its own buttons.
     pub(in crate::shell) fn answer_terminal(&mut self, event: &loomfox_core::activity::Event, yours: bool, cx: &mut Context<Self>) {
         let Some(company) = self.current_company().map(|company| company.path.clone()) else { return };
         let now_ms = crate::shell::pages::approval_detail::now_ms();
-        if self.co.ny.terminal_seen.as_ref() != Some(event) {
-            // Not the move the delay ran for: it starts for this one now.
+        let rows = self.ny_rows(cx);
+        let shown = rows.iter().filter_map(|row| row.terminal.as_ref()).map(|terminal| terminal.shown.clone()).find(|shown| shown.event == *event);
+        if shown.is_none() || self.co.ny.terminal_seen != shown {
+            // Not the move the delay ran for, or it reads differently now: it starts again.
             self.ny_settle_terminal(cx);
             return;
         }
+        let Some(shown) = shown else { return };
         if !self.co.nyd.decisions.ready(now_ms) {
             return;
         }
         let now = loomfox_core::time::now_secs();
-        let answered = if yours { loomfox_core::activity::confirm_terminal(&company, event, now) } else { loomfox_core::activity::decline_terminal(&company, event, now) };
-        self.co.ny.notice = answered.is_err().then(|| t!("needs.terminal_changed").into_owned());
+        let answered = match (&shown.ask, yours) {
+            (Some(ask), true) => loomfox_core::activity::confirm_ask(&company, event, &ask.shown, now).map(Some),
+            (None, true) => loomfox_core::activity::confirm_terminal(&company, event, now).map(|()| None),
+            (_, false) => loomfox_core::activity::decline_terminal(&company, event, now).map(|()| None),
+        };
         // The move that takes its place waits the delay too.
         self.co.nyd.decisions.settle(now_ms);
+        self.co.ny.notice = match &answered {
+            Err(_) if shown.ask.is_some() => Some(t!("needs.ask_changed").into_owned()),
+            Err(_) => Some(t!("needs.terminal_changed").into_owned()),
+            Ok(_) => None,
+        };
+        if let Ok(Some(act)) = answered {
+            self.do_terminal_ask(company, act, cx);
+        }
         self.reload(cx);
         cx.notify();
+    }
+
+    /// Does what an ask from the command line asked, once you said yes to it: a decision on an
+    /// approval through the app's own decision, as its buttons make it; anything else directly.
+    fn do_terminal_ask(&mut self, company: PathBuf, act: loomfox_core::activity::TerminalAct, cx: &mut Context<Self>) {
+        use loomfox_core::activity::{Reach, TerminalAct};
+        let failed = |why: String| t!("needs.ask_failed", why = why).into_owned();
+        match act {
+            TerminalAct::Decide { n, status, note, reach } => {
+                let item = loomfox_core::approval::get(&company, &n.to_string());
+                match item {
+                    Ok(item) if item.kind == Kind::Access && status == Status::Approved => {
+                        use crate::host::summon::Scope;
+                        let waiting = || item.access.as_ref().map(|ask| ask.waiters().into_iter().map(|waiter| waiter.fox).collect()).unwrap_or_default();
+                        let scope = match reach.unwrap_or(Reach::Waiting) {
+                            Reach::Waiting => Scope::Folder(waiting()),
+                            Reach::AllFolders => Scope::Bots(waiting()),
+                            Reach::Everyone => Scope::Everyone,
+                        };
+                        if self.co.nyd.decisions.begin(&company, n, crate::shell::pages::approval_detail::now_ms()) {
+                            self.allow_folder(company, item, scope, true, cx);
+                        }
+                    },
+                    Ok(_) => {
+                        self.decide_step_in(company, n, status, note.as_deref(), cx);
+                    },
+                    Err(why) => self.co.ny.notice = Some(failed(why)),
+                }
+            },
+            TerminalAct::Retry { n } => self.retry_approval(n, cx),
+            act => {
+                if let Err(why) = act.apply(&company) {
+                    self.co.ny.notice = Some(failed(why));
+                }
+            },
+        }
     }
 
     /// Restarts the settle delay when the selected item is a move from the command line it
@@ -1094,7 +1284,7 @@ impl Shell {
     /// read shown while Needs you is open.
     pub(in crate::shell) fn ny_settle_terminal(&mut self, cx: &mut Context<Self>) {
         let rows = self.ny_rows(cx);
-        let shown = self.ny_selected_ix(&rows).and_then(|ix| rows[ix].terminal.as_ref()).map(|terminal| terminal.shown.event.clone());
+        let shown = self.ny_selected_ix(&rows).and_then(|ix| rows[ix].terminal.as_ref()).map(|terminal| terminal.shown.clone());
         if shown != self.co.ny.terminal_seen {
             if shown.is_some() {
                 self.co.nyd.decisions.settle(crate::shell::pages::approval_detail::now_ms());
@@ -2687,6 +2877,39 @@ mod tests {
         settle();
         click(cx, "ny-pv-terminal-yes");
         assert_eq!(waiting(&co), 0);
+    }
+
+    /// An ask from the command line (a budget for Mira) is one item: shown in full, done only by
+    /// Yes, do it on its detail, as it was shown, once. Changed under the card, the yes waits
+    /// the delay again and then does what it now shows, never what it showed before.
+    #[gpui::test]
+    fn an_ask_is_done_only_by_its_yes_as_shown(cx: &mut gpui::TestAppContext) {
+        let (_dir, root, co) = terminal_root_with("Mira", &|_| Vec::new());
+        let budget = || loomfox_core::Company::open(&co).unwrap().foxes().into_iter().find(|fox| fox.id == "mira").and_then(|fox| fox.budget).map(|budget| budget.limit);
+        let asked = loomfox_core::activity::ask_from_terminal(&co, loomfox_core::activity::TerminalAct::Budget { fox: "mira".into(), cents: 2_000 }).unwrap();
+        let mv = asked.mv.clone().unwrap();
+        let (shell, cx) = open_inbox(cx, root, 1440.0);
+        let rows = terminal_rows(&shell, cx);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].ask, "Set Mira's monthly budget to $20.00?");
+        let words = rows[0].terminal.as_ref().unwrap().shown.ask.clone().unwrap();
+        assert_eq!(words.facts, ["no budget → $20.00"]);
+        click(cx, "ny-primary-0");
+        assert!(cx.debug_bounds("ny-pv-ask").is_some(), "the ask in full");
+        assert_eq!(budget(), None, "Open does nothing");
+        // Changed under the card: the yes waits again, then sets what is shown now.
+        settle();
+        loomfox_core::fox::set_monthly_budget(&co, "mira", 7.0).unwrap();
+        shell.update(cx, |shell, cx| shell.reload(cx));
+        cx.run_until_parked();
+        click(cx, "ny-pv-terminal-yes");
+        assert_eq!(budget(), Some(700), "too soon after it changed");
+        assert_eq!(terminal_rows(&shell, cx)[0].terminal.as_ref().unwrap().shown.ask.as_ref().unwrap().facts, ["$7.00 → $20.00"]);
+        settle();
+        click(cx, "ny-pv-terminal-yes");
+        assert_eq!(budget(), Some(2_000));
+        assert!(terminal_rows(&shell, cx).is_empty());
+        assert!(loomfox_core::activity::pending_terminal(&co, loomfox_core::time::now_secs()).iter().all(|event| event.mv.as_deref() != Some(mv.as_str())));
     }
 
     /// A narrow window has no detail: the move can be opened, never answered.

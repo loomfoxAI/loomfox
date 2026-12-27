@@ -142,6 +142,9 @@ pub struct HomeView {
     /// Status moves the `loomfox` command line made as you, waiting for you to say whether they
     /// were you, oldest first ([`loomfox_core::activity::pending_terminal`]).
     pub terminal_moves: Vec<loomfox_core::activity::Event>,
+    /// What each ask among them comes to, read when it was loaded, by move id
+    /// ([`loomfox_core::activity::TerminalAct::shown`]).
+    pub terminal_asks: HashMap<String, loomfox_core::activity::AskShown>,
     /// When each bot last took a browser step, in seconds.
     pub browsing: HashMap<String, u64>,
     /// Each bot's agent sessions started today (local time).
@@ -1361,6 +1364,7 @@ fn home(
     let tasks = || rows.iter().filter_map(|row| row.task.as_ref());
     let lines = usage::read_month(company, &month);
     let spend_report = usage::month_report(company, &month, &sessions);
+    let terminal_moves = loomfox_core::activity::pending_terminal(company, now);
     HomeView {
         spend: lines.iter().filter_map(|line| line.usd).sum(),
         spend_report,
@@ -1392,7 +1396,11 @@ fn home(
             read
         },
         conflicts: loomfox_core::Company::open(company).map(|view| loomfox_core::dispatch::conflicts(&view)).unwrap_or_default(),
-        terminal_moves: loomfox_core::activity::pending_terminal(company, now),
+        terminal_asks: terminal_moves
+            .iter()
+            .filter_map(|event| Some((event.mv.clone()?, event.ask.as_ref()?.shown(company, now)?)))
+            .collect(),
+        terminal_moves,
         browsing: loomfox_core::browser::last_steps(company),
         runs_today: runs_today(&sessions, &by_session, now),
     }
