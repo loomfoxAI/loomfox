@@ -809,3 +809,47 @@ fn agent_lock_files_open_only_next_to_their_file() {
         assert!(has(&out, line), "{line}: {}", said(&out));
     }
 }
+
+// An agent's own file that is a link is refused, and none can be made a link.
+#[test]
+fn an_agent_file_that_is_a_link_is_refused() {
+    let world = World::new("agentlink");
+    let outside = world.base.join("outside.txt");
+    std::fs::write(&outside, "true\n").unwrap();
+    let entry = world.home.join(".claude/stats-cache.json");
+    std::os::unix::fs::symlink(&outside, &entry).unwrap();
+    assert!(world.plan("ren").check().unwrap_err().contains("stats-cache.json"));
+    let out = under_profile(&world, &world.plan("ren"), &format!("{TRY}t write-through sh -c 'echo x >> \"$HOME/.claude/stats-cache.json\"'\n"));
+    assert!(has(&out, "no write-through"), "{}", said(&out));
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "true\n");
+    std::fs::remove_file(&entry).unwrap();
+    let script = format!(
+        "{TRY}t make-link ln -s '{o}' \"$HOME/.claude/stats-cache.json\"\nt move-link sh -c \"ln -s '{o}' \\\"$TMPDIR/l\\\" && mv \\\"$TMPDIR/l\\\" \\\"$HOME/.claude/stats-cache.json\\\"\"\nt plain-file sh -c 'echo {{}} > \"$HOME/.claude/stats-cache.json\"'\n",
+        o = outside.display()
+    );
+    let out = world.fenced("ren", &script);
+    for line in ["no make-link", "no move-link", "ok plain-file"] {
+        assert!(has(&out, line), "{line}: {}", said(&out));
+    }
+}
+
+// A protected link whose target goes up (`..`) through a worktree folder keeps that folder
+// where it is.
+#[test]
+fn a_folder_a_link_passes_through_is_kept() {
+    let world = World::new("dotdot");
+    let outside = world.base.join("outside.sh");
+    std::fs::write(&outside, "true\n").unwrap();
+    let sub = world.work.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let up = "../".repeat(world.work.components().count());
+    let target = format!("{}/{up}{}", sub.display(), outside.strip_prefix("/").unwrap().display());
+    std::os::unix::fs::symlink(&target, world.home.join(".claude/hooks/up.sh")).unwrap();
+    let why = world.plan("ren").check().unwrap_err();
+    assert!(why.contains("holds") && why.contains("/work"), "{why}");
+    let script = format!("{TRY}t move-sub mv '{s}' '{s}2'\nt remove-sub rmdir '{s}'\nt write-other sh -c 'echo x > other.txt'\n", s = sub.display());
+    let out = under_profile(&world, &world.plan("ren"), &script);
+    for line in ["no move-sub", "no remove-sub", "ok write-other"] {
+        assert!(has(&out, line), "{line}: {}", said(&out));
+    }
+}

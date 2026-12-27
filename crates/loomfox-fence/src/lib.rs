@@ -103,14 +103,21 @@ const LINK_HOPS: usize = 32;
 /// and what the last one points to (a hook that is a link into a project), and the folders
 /// links lead to looked through the same way. An error when that can't be done in full.
 pub fn shielded(home: &Path) -> Result<Vec<PathBuf>, String> {
+    look(home).map(|(kept, _)| kept)
+}
+
+/// [`shielded`], and the folders the links' paths pass through on the way (a `..` in a
+/// target leaves a folder), which stay where they are.
+fn look(home: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     let mut out = Vec::new();
+    let mut passed = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut budget = WALK_ENTRIES;
     for path in protected(home) {
         out.push(path.clone());
-        let end = follow(&path, &mut out)?;
+        let end = follow(&path, &mut out, &mut passed)?;
         if end.is_dir() {
-            walk(&end, WALK_DEPTH, &mut seen, &mut budget, &mut out)?;
+            walk(&end, WALK_DEPTH, &mut seen, &mut budget, &mut out, &mut passed)?;
         }
     }
     // A folder's protection covers what is in it.
@@ -121,7 +128,9 @@ pub fn shielded(home: &Path) -> Result<Vec<PathBuf>, String> {
             kept.push(path);
         }
     }
-    Ok(kept)
+    passed.sort();
+    passed.dedup();
+    Ok((kept, passed))
 }
 
 /// `path` with its folder made real.
@@ -135,7 +144,7 @@ fn in_real_folder(path: &Path) -> PathBuf {
 /// Follow `path` one part at a time, as the kernel does: every link met on the way, in
 /// the middle of the path or at its end, is noted (as itself, in its real folder) and its
 /// target spliced in. Returns where the path ends, noted too, even when nothing is there yet.
-fn follow(path: &Path, out: &mut Vec<PathBuf>) -> Result<PathBuf, String> {
+fn follow(path: &Path, out: &mut Vec<PathBuf>, passed: &mut Vec<PathBuf>) -> Result<PathBuf, String> {
     use std::ffi::OsString;
     let parts = |path: &Path| -> Vec<OsString> {
         path.components()
@@ -153,6 +162,7 @@ fn follow(path: &Path, out: &mut Vec<PathBuf>) -> Result<PathBuf, String> {
     let mut hops = 0;
     while let Some(part) = todo.pop() {
         if part == ".." {
+            passed.push(at.clone());
             at.pop();
             continue;
         }
@@ -176,7 +186,7 @@ fn follow(path: &Path, out: &mut Vec<PathBuf>) -> Result<PathBuf, String> {
     Ok(at)
 }
 
-fn walk(dir: &Path, depth: usize, seen: &mut std::collections::HashSet<PathBuf>, budget: &mut usize, out: &mut Vec<PathBuf>) -> Result<(), String> {
+fn walk(dir: &Path, depth: usize, seen: &mut std::collections::HashSet<PathBuf>, budget: &mut usize, out: &mut Vec<PathBuf>, passed: &mut Vec<PathBuf>) -> Result<(), String> {
     if !seen.insert(real(dir)) {
         return Ok(());
     }
@@ -190,12 +200,12 @@ fn walk(dir: &Path, depth: usize, seen: &mut std::collections::HashSet<PathBuf>,
         let path = entry.path();
         let kind = entry.file_type().map_err(|error| format!("{} can't be read: {error}", path.display()))?;
         if kind.is_symlink() {
-            let end = follow(&path, out)?;
+            let end = follow(&path, out, passed)?;
             if end.is_dir() {
-                walk(&end, depth - 1, seen, budget, out)?;
+                walk(&end, depth - 1, seen, budget, out, passed)?;
             }
         } else if kind.is_dir() {
-            walk(&path, depth - 1, seen, budget, out)?;
+            walk(&path, depth - 1, seen, budget, out, passed)?;
         }
     }
     Ok(())
@@ -231,14 +241,23 @@ impl Plan {
     }
 
     /// [`Plan::check`], returning the protected set it looked through.
-    fn checked(&self) -> Result<Vec<PathBuf>, String> {
+    fn checked(&self) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
         let named = [&self.home, &self.root, &self.state, &self.host].into_iter().chain(&self.open).chain(&self.git_dirs).chain(&self.read_only).chain(self.bot_folder.iter()).chain(&self.sockets).chain(self.tmp.iter());
         for path in named {
             if path.to_string_lossy().chars().any(|ch| ch == '"' || ch == '\\' || ch.is_control()) {
                 return Err(format!("{path:?} has a quote, backslash or control character"));
             }
         }
-        let shielded = shielded(&self.home)?;
+        // The agents' own entries are opened as named: none may be a link or lie elsewhere.
+        for path in self.agent_entries() {
+            if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return Err(format!("{} is a link", path.display()));
+            }
+            if real(&path) != in_real_folder(&path) {
+                return Err(format!("{} resolves elsewhere", path.display()));
+            }
+        }
+        let (shielded, passed) = look(&self.home)?;
         let closed: Vec<PathBuf> = [&self.root, &self.state, &self.host].iter().filter(|path| !path.as_os_str().is_empty()).map(|path| real(path)).collect();
         for path in self.open.iter().chain(&self.git_dirs).chain(self.bot_folder.iter()).chain(self.tmp.iter()) {
             if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
@@ -261,8 +280,25 @@ impl Plan {
             if let Some(file) = shielded.iter().map(|file| in_real_folder(file)).find(|file| resolved.starts_with(file)) {
                 return Err(format!("{} is inside {}", path.display(), file.display()));
             }
+            if let Some(dir) = passed.iter().find(|dir| dir.starts_with(&resolved)) {
+                return Err(format!("{} holds {}", path.display(), dir.display()));
+            }
         }
-        Ok(shielded)
+        Ok((shielded, passed))
+    }
+
+    /// What the agents write as they run: folders and files.
+    fn agent_writable(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let (folders, mut files) = agent_writable(&self.home);
+        if self.claude_json_writable {
+            files.push(self.home.join(".claude.json"));
+        }
+        (folders, files)
+    }
+
+    fn agent_entries(&self) -> Vec<PathBuf> {
+        let (folders, files) = self.agent_writable();
+        folders.into_iter().chain(files).collect()
     }
 
     /// The Seatbelt profile and its parameters (`-D` pairs). Reads are open but for Loomfox's
@@ -271,10 +307,11 @@ impl Plan {
     pub fn profile(&self) -> (String, Vec<(String, String)>) {
         // check() refuses a plan when the links can't be followed in full; the profile alone
         // still closes what is named.
-        self.profile_with(shielded(&self.home).unwrap_or_else(|_| protected(&self.home)))
+        let (shielded, passed) = look(&self.home).unwrap_or_else(|_| (protected(&self.home), Vec::new()));
+        self.profile_with(shielded, passed)
     }
 
-    fn profile_with(&self, shielded: Vec<PathBuf>) -> (String, Vec<(String, String)>) {
+    fn profile_with(&self, shielded: Vec<PathBuf>, passed: Vec<PathBuf>) -> (String, Vec<(String, String)>) {
         let mut params: Vec<(String, String)> = Vec::new();
         let mut param = |path: &Path| -> String {
             let key = format!("P{}", params.len());
@@ -302,13 +339,10 @@ impl Plan {
         lines.push(rule("allow file-read* process-exec", readable.iter().map(|path| format!("(subpath {})", param(path)))));
 
         // What the agents write as they run.
-        let (folders, files) = agent_writable(&self.home);
-        let mut files = files;
-        if self.claude_json_writable {
-            files.push(self.home.join(".claude.json"));
-        }
-        let folders = paths(&folders.iter().collect::<Vec<_>>());
-        let files = paths(&files.iter().collect::<Vec<_>>());
+        // As named, in their real folders: never what an entry that is a link points to.
+        let (folders, files) = self.agent_writable();
+        let folders: Vec<PathBuf> = folders.iter().map(|path| in_real_folder(path)).collect();
+        let files: Vec<PathBuf> = files.iter().map(|path| in_real_folder(path)).collect();
         let mut agent: Vec<String> = folders.iter().map(|path| format!("(subpath {})", param(path))).collect();
         for path in &files {
             agent.push(format!("(literal {})", param(path)));
@@ -320,6 +354,11 @@ impl Plan {
             }
         }
         lines.push(rule("allow file-write*", agent.iter().cloned()));
+        // None of the files may be made a link, by `ln -s` or moved into place.
+        if !files.is_empty() {
+            let named: Vec<String> = files.iter().map(|path| format!("(literal {})", param(path))).collect();
+            lines.push(format!("(deny file-write-create (require-all (vnode-type SYMLINK) (require-any {})))", named.join(" ")));
+        }
 
         // Loomfox's own folders stay closed to writing whatever the agents' entries above
         // open, but for the session's own folders in them.
@@ -330,7 +369,7 @@ impl Plan {
         // and as resolved, and none of the folders above them moved away.
         let shielded = paths(&shielded.iter().collect::<Vec<_>>());
         lines.push(rule("deny file-write*", shielded.iter().map(|path| format!("(subpath {})", param(path)))));
-        let mut above: Vec<PathBuf> = shielded.iter().flat_map(|path| ancestors(path)).collect();
+        let mut above: Vec<PathBuf> = shielded.iter().flat_map(|path| ancestors(path)).chain(passed.iter().flat_map(|dir| std::iter::once(dir.clone()).chain(ancestors(dir)))).collect();
         above.sort();
         above.dedup();
         lines.push(rule("deny file-write-unlink", above.iter().map(|path| format!("(literal {})", param(path)))));
@@ -391,8 +430,8 @@ impl Plan {
     /// `program args` run inside the fence: the program and arguments to start instead, once
     /// the plan passes [`Plan::check`].
     pub fn wrap(&self, program: &str, args: &[String]) -> Result<(String, Vec<String>), String> {
-        let shielded = self.checked()?;
-        let (profile, params) = self.profile_with(shielded);
+        let (shielded, passed) = self.checked()?;
+        let (profile, params) = self.profile_with(shielded, passed);
         let mut out: Vec<String> = Vec::new();
         for (key, value) in params {
             out.push("-D".into());
