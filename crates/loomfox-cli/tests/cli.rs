@@ -1727,6 +1727,26 @@ fn a_killed_session_ends() {
     );
 }
 
+/// A bot's session can't end, or type into, a session of yours (or another bot's): only you
+/// can, from outside every session.
+#[cfg(unix)]
+#[test]
+fn a_bot_never_ends_or_types_into_a_session_not_its_own() {
+    let env = Env::new();
+    env.booking();
+    env.stub("claude", "exec sleep 60");
+    let session = env.json(&["agent", "launch", "--project", "booking"])["session"].as_u64().unwrap().to_string();
+    let agent = session_file(&env, "claude", "ren");
+    for args in [&["agent", "kill", &session][..], &["agent", "send", &session, "rm -rf ."], &["agent", "keys", &session, "enter"]] {
+        let out = env.in_session(Some("ren"), &agent, args);
+        assert_eq!(out.status.code(), Some(3), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Only you can"), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let list = env.json(&["agent", "list"]);
+    assert!(list.as_array().unwrap().iter().any(|s| s["session"].to_string() == session && s["status"] != "exited"), "{list}");
+    env.ok(&["agent", "kill", &session]);
+}
+
 #[cfg(unix)]
 #[test]
 fn skills_install_and_open() {

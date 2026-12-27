@@ -184,6 +184,9 @@ pub(crate) fn own_author(meta: &Value, company: &Company, session: &Path) -> Res
     if meta["launch"] == "shell" {
         return Err("A shell tab is no bot's.".into());
     }
+    if meta["spawned_by"]["unknown"] == true {
+        return Err("A session started by a caller no one can name is no one's.".into());
+    }
     if let Some(bot) = meta["fox"].as_str().filter(|id| !id.is_empty()) {
         if fox::is_reserved_name(bot) || bot == fox::GOD || bot.starts_with(loomfox_core::notes_skill::BY) {
             return Err("That author is Loomfox's to vouch for.".into());
@@ -250,6 +253,8 @@ mod tests {
         assert!(keep(&reserved, &post("a5", "loomfox")).is_err());
         let no_bot = json!({ "fox": "", "launch": "claude", "session": session, "spawned_by": { "fox": "ren" } });
         assert!(keep(&no_bot, &post("a6", "dispatch:1")).is_err(), "a run started from a bot's session is no one's");
+        let by_unknown = json!({ "fox": "ren", "launch": "claude", "session": session, "spawned_by": { "unknown": true } });
+        assert!(keep(&by_unknown, &post("a6b", "ren")).is_err(), "started by a caller no one can name: no one's, whatever bot it says");
         let elsewhere = tmp.path().join("companies/other/channels/general");
         std::fs::create_dir_all(&elsewhere).unwrap();
         assert!(super::keep(&ren, &json!({ "kind": "post", "channel": elsewhere, "post": post("a7", "ren") })).is_err());

@@ -614,7 +614,7 @@ mod tests {
         let again = post(company, &Mailbox::Dispatch(2), note("Weekly?")).unwrap();
         let taken = take(company, &Mailbox::Dispatch(2));
         put_back(company, &Mailbox::Dispatch(2), &taken);
-        assert_eq!(waiting(company, &Mailbox::Dispatch(2)).iter().map(|mail| mail.id.clone()).collect::<Vec<_>>(), [again.id.clone()]);
+        assert_eq!(waiting(company, &Mailbox::Dispatch(2)).iter().map(|mail| mail.id.clone()).collect::<Vec<_>>(), std::slice::from_ref(&again.id));
         assert_eq!(take(company, &Mailbox::Dispatch(2)).len(), 1);
         let _ = posted;
     }

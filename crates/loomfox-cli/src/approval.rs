@@ -79,7 +79,8 @@ fn placed() -> Option<usage::Session> {
     let (_, meta) = told()?;
     let agent = meta["launch"].as_str().filter(|agent| !agent.is_empty() && *agent != "shell")?;
     let fox = meta["fox"].as_str().filter(|fox| !fox.is_empty() && *fox != fox::GOD).map(str::to_string);
-    if fox.is_none() && meta.get("spawned_by").is_some() {
+    // Started by a caller the host couldn't name: no one's, whatever bot it names.
+    if (fox.is_none() && meta.get("spawned_by").is_some()) || meta["spawned_by"]["unknown"] == true {
         return None;
     }
     let file = std::path::PathBuf::from(meta["session"].as_str().filter(|file| !file.is_empty())?);
@@ -110,6 +111,11 @@ pub fn mover() -> String {
         Some((_, meta)) if meta["launch"] == "shell" && meta.get("spawned_by").is_none() && meta["fox"].as_str().unwrap_or_default().is_empty() => fox::GOD.to_string(),
         _ => author(),
     }
+}
+
+/// The id of the session this command runs in, as the session host tells it.
+pub fn session_id() -> Option<u64> {
+    told().map(|(id, _)| *id)
 }
 
 /// The session file of the session this command runs in ([`agent_session`]), if it has one.

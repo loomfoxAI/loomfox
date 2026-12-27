@@ -1972,13 +1972,24 @@ notice (`dx self-update` would break the match).
   only to end that run's "working". Not closed: a process that leaves its session (`setsid`
   after its parent ends) is outside every session, so it is you from Terminal, and it decides
   nothing without your yes in the app; a
-  client speaking raw socket frames can start a session (`SPAWN`) as any bot with a program of
-  its own; a session host started on Windows inside a session isn't refused (it can't tell), and
+  client speaking raw socket frames can start a session (`SPAWN`) as any bot with a program and
+  arguments of its own (the host doesn't build the spawn itself yet); a session host started on Windows inside a session isn't refused (it can't tell), and
   vouches. An agent whose sandbox blocks local sockets (macOS Seatbelt with network denied) can't
   ask the host, so it is an unknown caller: Loomfox sets no Codex sandbox flags, and the same
-  sandbox keeps it from writing the company folder anyway. `agent send` and `agent keys` from a
-  bot's session type only into sessions of its own bot; a session of yours, into another of
-  yours. A session host from before this change keeps no bot posts, so they show as unverified
+  sandbox keeps it from writing the company folder anyway. `agent send`, `agent keys` and `agent kill` from
+  a bot's session touch only sessions of its own bot or ones its session started; a session of
+  yours, another of yours; a shell tab, only ones it started. The session host holds every
+  caller to the same, whatever it sends (`server::caller` and `may_touch` on `TAKE`, `INPUT`,
+  `INJECT` and `KILL`): a caller it can't place (under some session host but in none of its
+  sessions, or a chain that can't be read) is refused, and a program in a session never counts
+  as a person typing, so its input never answers a trust prompt (refused while one waits). A
+  session started from inside another (`SPAWN`) is marked `spawned_by` with that session, and
+  starts with its parent's `SHELL` and `LOOMFOX_AGENT_PATH`, not the caller's; one started by a
+  caller the host can't place is marked `spawned_by = { unknown = true }` and is no one's, nor
+  any bot's it names. On Windows every caller the host can't place counts as outside, as
+  before. A bot may still start another bot's session (a mention or an untagged post wakes
+  every bot it calls, `summon::answer_all`, from the posting bot's session): its program,
+  arguments and prompt are what the caller sends. A session host from before this change keeps no bot posts, so they show as unverified
   until it is replaced. The CLI's tests run
   their commands inside a test session host (`Env::in_session`, `Env::in_run`) and your
   decisions in a process standing in for the app (`Env::as_app`), so the suite fails when run
