@@ -1126,6 +1126,7 @@ impl Render for DiffView {
             .track_focus(&self.focus)
             .key_context("DiffView")
             .on_key_down(cx.listener(Self::on_key))
+            .debug_selector(|| "diff-view".into())
             .size_full()
             .flex()
             .flex_col()

@@ -416,10 +416,11 @@ impl Shell {
         let handle = self.strip_scroll(&path, id, tabs.active);
         let target = self.panes.target.filter(|_| cx.has_active_drag());
         // A file tab's path bar starts at the project's folder and carries its git letter.
+        let mut fresh = false;
         if let Some(Tab::Viewer(viewer)) = tabs.active_tab().map(|tab| &tab.tab) {
             let base = self.selected_row().and_then(|row| self.project_of(row)).map(|project| project.path.clone());
             let letter = tabs.active_tab().and_then(|tab| self.file_letter(tab, cx));
-            viewer.update(cx, |viewer, _| viewer.set_context(base, letter));
+            fresh = viewer.update(cx, |viewer, _| viewer.set_context(base, letter));
         }
         let body = match tabs.active_tab() {
             Some(tab) => div()
@@ -429,7 +430,15 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .children(self.terminal_header(id, tabs.active, tab, split, theme, cx))
-                .child(div().flex_1().min_h_0().min_w_0().flex().child(tab_body(tab)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .flex()
+                        .debug_selector(move || format!("tab-body-{id}"))
+                        .child(tab_body(tab, fresh)),
+                )
                 .into_any_element(),
             None => div()
                 .flex_1()
@@ -1158,13 +1167,18 @@ impl Shell {
     }
 }
 
-/// A tab's content. A terminal is cached: output in one pane, or anything else redrawing the
-/// window, doesn't draw the other terminals again. It is drawn again when it notifies, its
-/// screen notifies, its pane changes size, or the window is refreshed (focus, zoom, language).
-fn tab_body(tab: &OpenTab) -> AnyElement {
+/// A tab's content. Terminal, file, Markdown and diff tabs are cached: output in one pane, or
+/// anything else redrawing the window, doesn't draw the other tabs again. Each is drawn again
+/// when it notifies, a view it holds notifies (a terminal's screen, a text box), its pane
+/// changes size, or the window is refreshed (focus, zoom, language). `fresh`: what it shows
+/// changed just now, mid-draw, where a notify comes too late for this frame, so it is drawn
+/// afresh. Browser and Mobile tabs stay uncached.
+fn tab_body(tab: &OpenTab, fresh: bool) -> AnyElement {
+    let cached = |view: gpui::AnyView| view.cached(gpui::StyleRefinement::default().size_full()).into_any_element();
     match &tab.tab {
-        Tab::Terminal(view) => view.clone().cached(gpui::StyleRefinement::default().size_full()).into_any_element(),
-        _ => tab.view().into_any_element(),
+        _ if fresh => tab.view().into_any_element(),
+        Tab::Terminal(_) | Tab::Viewer(_) | Tab::Markdown(_) | Tab::Diff(_) => cached(tab.view()),
+        Tab::Browser(_) | Tab::Simulator(_) => tab.view().into_any_element(),
     }
 }
 
