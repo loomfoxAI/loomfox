@@ -12,7 +12,7 @@ use crate::shell::{
     MODES, RAIL, Shell, profile_target,
 };
 use crate::tokens::brand;
-use crate::tokens::icons::{CHEVRON_RIGHT, PLUS, icon};
+use crate::tokens::icons::{PLUS, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::kbd::Kbd;
@@ -334,22 +334,8 @@ impl Shell {
                 })
                 .on_click(cx.listener(move |this, _, window, cx| this.toggle_review(path.clone(), window, cx)))
         });
-        // The bot's own skills and memories, on the way to its profile.
-        let carries = profile
-            .map(|p| format!("{} · {}", crate::i18n::count(p.skills.len(), "main.skills"), crate::i18n::count(p.memories.len(), "main.memories")));
-        let profile_button = row.fox.clone().map(|fox| {
-            let tip: SharedString = match &carries {
-                Some(carries) => t!("main.bot_profile_of_carries", name = name, carries = carries).into(),
-                None => t!("main.bot_profile_of", name = name).into(),
-            };
-            let button = header_pill("wt-bot-profile", theme)
-                .gap(px(7.0))
-                .child(crate::shell::molecules::foxes::fox_badge(&name, portrait, 16.0))
-                .child(t!("main.bot_profile"))
-                .child(icon(CHEVRON_RIGHT).size(px(14.0)).text_color(theme.muted_foreground))
-                .on_click(cx.listener(move |this, _, window, cx| this.open_profile(fox.clone(), window, cx)));
-            Tooltip::new("wt-bot-profile-tip", tip).trigger(button)
-        });
+        // Who the bot is, what it is for and its skills, in a card (organisms::bot_card).
+        let profile_button = row.fox.as_deref().map(|fox| self.bot_profile_pill(row, fox, theme, cx));
         div()
             .flex_none()
             .flex()
@@ -393,7 +379,7 @@ impl Shell {
 }
 
 /// The header's outlined pill button, after the boards' `.btn`.
-fn header_pill(id: &'static str, theme: &Theme) -> Stateful<Div> {
+pub(in crate::shell) fn header_pill(id: &'static str, theme: &Theme) -> Stateful<Div> {
     div()
         .id(id)
         .flex()

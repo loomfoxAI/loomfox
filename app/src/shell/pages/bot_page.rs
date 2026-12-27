@@ -59,6 +59,9 @@ impl BotTab {
     pub(in crate::shell) const ALL: [Self; 8] =
         [Self::Profile, Self::Memory, Self::Connectors, Self::Tasks, Self::Runs, Self::Costs, Self::Budget, Self::Browser];
 
+    /// The tabs Code mode's full profile sheet shows: tasks and their runs live in Companies.
+    pub(in crate::shell) const IN_SHEET: [Self; 6] = [Self::Profile, Self::Memory, Self::Connectors, Self::Costs, Self::Budget, Self::Browser];
+
     /// Its English name: `LOOMFOX_SCREENSHOT_PAGE=worker:<id>:<tab>` takes its first word.
     #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
     pub(in crate::shell) fn name(self) -> &'static str {
@@ -743,11 +746,13 @@ impl Shell {
             .filter(|(_, task)| !task.archived)
             .collect();
         let connectors: Vec<&Connector> = data.connectors.iter().filter(|c| fox.connectors.contains(&c.id)).collect();
-        let tab = self.co.worker_tab;
+        let sheet = self.in_bot_sheet();
+        let shown: &'static [BotTab] = if sheet { &BotTab::IN_SHEET } else { &BotTab::ALL };
+        let tab = Some(self.co.worker_tab).filter(|tab| shown.contains(tab)).unwrap_or_default();
         self.co.bot.tab.set(tab);
-        let selected = BotTab::ALL.iter().position(|t| *t == tab).unwrap_or(0);
+        let selected = shown.iter().position(|t| *t == tab).unwrap_or(0);
         let mut tabs = Tabs::new("worker-tabs", selected).variant(TabsVariant::Line);
-        for each in BotTab::ALL {
+        for each in shown.iter().copied() {
             let count = match each {
                 BotTab::Connectors => Some(self.co.bot.draft.edit.connectors.len()),
                 BotTab::Tasks => Some(tasks.len()),
@@ -759,8 +764,8 @@ impl Shell {
                 None => each.label().to_string(),
             });
         }
-        let tabs = tabs.on_select(cx.listener(|this, ix: &usize, _, cx| {
-            this.co.worker_tab = BotTab::ALL.get(*ix).copied().unwrap_or_default();
+        let tabs = tabs.on_select(cx.listener(move |this, ix: &usize, _, cx| {
+            this.co.worker_tab = shown.get(*ix).copied().unwrap_or_default();
             this.co.bot.access_open = None;
             cx.notify();
         }));
@@ -780,7 +785,9 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap_5()
-                .max_w(px(1240.0))
+                // In Code's sheet it takes the sheet's width; × sits over its top right.
+                .when(!sheet, |this| this.max_w(px(1240.0)))
+                .when(sheet, |this| this.pr(px(40.0)))
                 .child(self.bot_header(company, fox, &connectors, now, theme, cx))
                 .child(probed("worker-tabs", tabs))
                 .when_some(self.co.error.clone(), |this, error| this.child(error_line(error, theme)))
@@ -866,7 +873,9 @@ impl Shell {
             _ => state.label().to_string(),
         };
         // "Working on OPN-1" opens that task.
-        let on = on.filter(|_| state == WorkerState::Working).map(|(_, project, key)| (project, key));
+        // In Code's sheet the task stays words: tasks open in Companies.
+        let sheet = self.in_bot_sheet();
+        let on = on.filter(|_| state == WorkerState::Working && !sheet).map(|(_, project, key)| (project, key));
         let glyph = state.glyph();
         let agent = if fox.agent.is_empty() { t!("bots.default_agent").into_owned() } else { self.agent_label(&fox.agent) };
         let tools = std::iter::once(agent).chain(connectors.iter().map(|c| c.name.clone())).collect::<Vec<_>>().join(" + ");
@@ -948,7 +957,7 @@ impl Shell {
                             .child(tools),
                     ),
             )
-            .when(!leads && !pending, |this| {
+            .when(!leads && !pending && !sheet, |this| {
                 this.child(probed(
                     "worker-make-lead",
                     Button::new("worker-make-lead", t!("lead.make").to_string()).variant(ButtonVariant::Ghost).size(ButtonSize::Sm).on_click(
@@ -956,14 +965,14 @@ impl Shell {
                     ),
                 ))
             })
-            .when(!pending, |this| this.child(probed(
+            .when(!pending && !sheet, |this| this.child(probed(
                 "worker-fire",
                 Button::new("worker-fire", t!("fire.fire").to_string())
                     .variant(ButtonVariant::Ghost)
                     .size(ButtonSize::Sm)
                     .on_click(cx.listener(move |this, _, _, cx| this.open_fire(&fire_id, None, cx))),
             )))
-            .child(probed(
+            .when(!sheet, |this| this.child(probed(
                 "worker-message",
                 Button::new("worker-message", t!("bots.message").to_string()).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(
                     cx.listener(move |this, _, _, cx| this.go(Page::Direct(message_id.clone()), cx)),
@@ -983,7 +992,7 @@ impl Shell {
                 )
                 .h(px(28.0))
                 .when(pending, |this| this.opacity(0.5).cursor_default()),
-            ))
+            )))
             .into_any_element()
     }
 
@@ -1472,13 +1481,14 @@ impl Shell {
                     .into_any_element()
             })
             .collect();
-        let company_link: AnyElement = probed(
+        // Companies' Connectors page: not from Code's sheet.
+        let company_link: Option<AnyElement> = (!self.in_bot_sheet()).then(|| probed(
             "worker-company-connectors",
             link("worker-company-connectors", t!("bot.company_connectors").to_string()).on_click(cx.listener(|this, _, _, cx| this.go(Page::Connectors, cx))),
-        );
+        ));
         let can_use = boxed(
             titled(t!("bot.can_use", name = fox.name).to_string(), Some(t!("bot.of_connectors", have = have.len(), all = data.connectors.len()).into_owned()), theme),
-            Some(company_link),
+            company_link,
             if rows_have.is_empty() {
                 div().p_4().child(quiet(
                     &if data.connectors.is_empty() { t!("bot.no_company_connectors") } else { t!("bot.no_connectors") },

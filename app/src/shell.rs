@@ -208,6 +208,8 @@ pub struct Shell {
     agent_settings: AgentSettings,
     new_fox: NewFoxForm,
     profile: molecules::portraits::ProfileForm,
+    /// Code mode's Bot profile card and its full profile sheet.
+    bot_card: organisms::bot_card::BotCardUi,
     skills_sheet: organisms::skills_sheet::SkillsSheet,
     /// Companies › Skills.
     skl: pages::skills_library::SkillsUi,
@@ -426,6 +428,7 @@ impl Shell {
             new_fox: NewFoxForm::new(cx),
             updates: organisms::update_card::UpdateState::new(),
             profile: molecules::portraits::ProfileForm::new(cx),
+            bot_card: organisms::bot_card::BotCardUi::new(cx),
             skills_sheet: organisms::skills_sheet::SkillsSheet::new(cx),
             skl: pages::skills_library::SkillsUi::new(cx),
             bots: pages::bots::BotsUi::new(cx),
@@ -924,6 +927,7 @@ impl Shell {
         if ix != self.company {
             self.direct_leave_company();
             self.clear_fire_state();
+            self.reset_bot_card(cx);
         }
         self.company = ix;
         self.sync_agents(cx);
@@ -939,6 +943,10 @@ impl Shell {
     }
 
     fn select_worktree(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        // Another row's header has its own pill: the card of this one goes.
+        if self.bot_card.card.as_ref().is_some_and(|(row, _)| Some(row) != path.as_ref()) {
+            self.bot_card.card = None;
+        }
         self.selected = path;
         if self.right_tab == organisms::right_panel::MCP_TAB {
             self.mcp_opened(cx);
@@ -1444,6 +1452,7 @@ impl Shell {
             || self.agent_settings.open
             || self.new_fox.open
             || self.profile.open
+            || self.bot_card.open()
             || self.tasks.new_task.open
             || self.tasks.new_project.open
             || self.projects.add.import.open
@@ -2117,7 +2126,7 @@ impl Shell {
              add={} project_menu={:?} remove={} collapsed={} view={:?} panes={:?} focused={} tab_menu={:?} \
              pane_menu={:?} setup={} step={} kind={} skip_confirm={} rc_confirm={} replace_confirm={} setup_page={} \
              setup_done={:?} projects={} tab_sets={} settings_project={:?} ps_trusted={:?} ps_setup={:?} task_note={:?} fronts={:?} bar={:?} fire={:?} org_undo={:?} org_drag={:?} np_source={:?} np_trust={} \
-             globe={:?} globe_menu={} gs={:?} company_search={} company_find={} new_globe={:?} setup_detail={:?} user={:?} you_row={:?} group_edit={:?} welcome_company={:?} zero_counts={} nt={:?} tp={} tp_tab={:?} tp_panel={} nc={:?} wf={} mode={} unread={} needs={:?} {} co_page={:?} bots={:?}/{:?}/{:?} profile={} bot_tab={:?} bot_dirty={} bot_leave={:?} ch_thread={:?} portrait_open={} clipboard={:?}",
+             globe={:?} globe_menu={} gs={:?} company_search={} company_find={} new_globe={:?} setup_detail={:?} user={:?} you_row={:?} group_edit={:?} welcome_company={:?} zero_counts={} nt={:?} tp={} tp_tab={:?} tp_panel={} nc={:?} wf={} mode={} unread={} needs={:?} {} co_page={:?} bots={:?}/{:?}/{:?} profile={} bot_tab={:?} bot_dirty={} bot_leave={:?} ch_thread={:?} portrait_open={} clipboard={:?} bot_card={:?} bot_sheet={:?} bot_draft={:?}",
             self.menu.open,
             self.menu.submenu,
             self.agent_settings.open,
@@ -2254,6 +2263,9 @@ impl Shell {
             self.ch.thread,
             self.co.bot.portrait_open,
             cx.read_from_clipboard().and_then(|item| item.text()),
+            self.bot_card.card.as_ref().map(|(_, fox)| fox),
+            self.bot_card.sheet.as_ref().map(|sheet| &sheet.fox),
+            self.co.bot.fox,
         )
     }
 
@@ -2369,6 +2381,8 @@ impl Render for Shell {
                 .flex_1()
                 .min_h_0()
                 .flex()
+                // The full profile sheet comes first: the dialogs it opens draw over it.
+                .children(self.bot_sheet_view(&theme, window, cx))
                 .child(self.rail(&theme, cx))
                 .when(self.projects.state.view.sidebar, |this| this.child(self.sidebar(&theme, cx)))
                 .child(self.main(&theme, cx))
