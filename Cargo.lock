@@ -4296,6 +4296,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "loomfox-fence"
+version = "0.1.7"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "loomfox-host"
 version = "0.1.7"
 dependencies = [

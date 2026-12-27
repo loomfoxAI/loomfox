@@ -1,0 +1,13 @@
+[package]
+name = "loomfox-fence"
+description = "Prototype: the fence the session host puts around each agent session on macOS (a Seatbelt profile)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
