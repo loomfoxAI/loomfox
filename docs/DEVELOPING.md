@@ -1887,13 +1887,17 @@ while something draws. The Shell is never cached, so every frame renders it: its
 frame count. Use it to find input that redraws the window without changing anything on screen.
 Off, it costs one atomic load per render.
 
-Code mode's terminal tabs and the Files panel are cached views (`AnyView::cached`): a frame reuses
-what they drew last unless they were notified, their bounds changed or the window was refreshed.
-So a terminal printing in one pane doesn't render the other panes or Files again. Anything that
-changes what a cached view shows must reach it as a notify on that view (or on a view it renders
-as a child); a model it only reads, a value pushed in without `cx.notify()`, or a rem size change
-that keeps its bounds leaves it stale. A cached view is also laid out on its own in its bounds, so
-its root needs a full size. `app/src/shell/cached_views.rs` and the terminal view's tests cover these.
+Code mode's terminal, file, Markdown and diff tabs and the Files panel are cached views
+(`AnyView::cached`): a frame reuses what they drew last unless they were notified, their bounds
+changed or the window was refreshed. So a terminal printing in one pane doesn't render the other
+panes or Files again. Browser and Mobile tabs are not cached. Anything that changes what a cached
+view shows must reach it as a notify on that view (or on a view it renders as a child); a model it
+only reads, a value pushed in without `cx.notify()`, a file it checks while drawing, or a rem size
+change that keeps its bounds leaves it stale. A notify sent while the window draws (from a prepaint
+callback, say) schedules nothing, so defer it with `cx.defer`; a value the Shell hands over while
+it draws (Files' row, a file tab's git letter) draws that view uncached for the frame instead. A
+cached view is also laid out on its own in its bounds, so its root needs a full size.
+`app/src/shell/cached_views.rs` and the terminal view's tests cover these.
 
 ### Hot reload
 
