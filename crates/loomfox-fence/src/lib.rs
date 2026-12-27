@@ -6,11 +6,9 @@
 //!   session host's folder), for reading and writing, except the worktrees the session works in
 //!   and the bot's own notes folder. What a bot posts, mails or asks goes to the host over its
 //!   socket, and only the host writes records.
-//! - Agent settings that could plant something that later runs outside the fence: Claude Code's
-//!   settings, hooks, plugins, agents and commands; Codex's config and rules. They become
-//!   read-only; sign-in tokens, history and temp files stay writable.
-//! - Asking an outside program to do the work: opening apps (LaunchServices), Apple Events,
-//!   launchd jobs, LaunchAgents, `at` and cron, and Unix sockets other than the ones named.
+//! - Agent settings and the files your shell, git and programs start from: read-only.
+//!   Sign-in tokens, history and temp files stay writable.
+//! - Handing work to programs outside the fence.
 //!
 //! macOS only: a Seatbelt profile, applied by running the agent under `/usr/bin/sandbox-exec`
 //! ([`Plan::wrap`]). Every process the agent starts inherits it and can't leave it. Paths go in
@@ -36,27 +34,26 @@ pub struct Plan {
     /// Folders the session works in, read and write: its worktree or the project's own repo.
     pub open: Vec<PathBuf>,
     /// Git folders those worktrees share (a linked worktree's main `.git`), read and write but
-    /// their `hooks/`.
+    /// their config, attributes and hooks, which the host keeps.
     pub git_dirs: Vec<PathBuf>,
     /// Read-only (and runnable) things the agent's launch needs from closed folders: the shims,
     /// the session's skills plugin and the skill folders it links to, its MCP config.
     pub read_only: Vec<PathBuf>,
-    /// The bot's own notes, shared by its Claude Code and Codex sessions, closed to other bots
-    /// (they live under the closed Loomfox folder, so only this plan opens them).
+    /// The bot's own notes, shared by its Claude Code and Codex sessions.
     pub bot_folder: Option<PathBuf>,
-    /// Unix sockets the session may connect to (the host's, the app's browser and simulator
-    /// sockets). DNS, the SSH agent and the GPG agent are always allowed.
+    /// Unix sockets the session may connect to by name (the host's, the app's browser and
+    /// simulator sockets, the session's `SSH_AUTH_SOCK`). DNS and the launchd SSH agent are
+    /// always allowed.
     pub sockets: Vec<PathBuf>,
-    /// The session's own temp folder (its `TMPDIR`), read and write. Sockets there and in the
-    /// open folders may be connected to: they are the session's own (a dev server, a language
-    /// server), never an outside program's.
+    /// The session's own temp folder (its `TMPDIR`, made fresh for it by [`session_tmp`]): read
+    /// and write, and the one folder whose sockets it may connect to.
     pub tmp: Option<PathBuf>,
+    /// Whether `~/.claude.json` stays writable for the session.
+    pub claude_json_writable: bool,
 }
 
 /// The agent settings a fenced session may read but not change, under `home`. Folders close
-/// with everything in them. Left writable on purpose: `~/.claude.json` (Claude Code rewrites it
-/// as it runs, but it also holds user-scope MCP servers: an open decision), Claude Code's
-/// history, todos and shell snapshots, and Codex's `auth.json`, sessions, logs and history.
+/// with everything in them; sign-in tokens, history, sessions and temp files are not listed.
 pub fn agent_settings(home: &Path) -> Vec<PathBuf> {
     let claude = home.join(".claude");
     let codex = home.join(".codex");
@@ -65,28 +62,59 @@ pub fn agent_settings(home: &Path) -> Vec<PathBuf> {
         .map(|name| claude.join(name))
         .collect();
     out.extend(["config.toml", "rules", "hooks.json", "AGENTS.md", "prompts", "skills"].iter().map(|name| codex.join(name)));
-    out.extend(["Library/LaunchAgents"].iter().map(|name| home.join(name)));
+    out.push(home.join("Library/LaunchAgents"));
     out
 }
 
-/// Project-level agent settings inside the folders a session may write, matched anywhere:
-/// a bot could otherwise leave hooks or MCP servers that your own unfenced agent loads later.
-/// The `.claude` and `.git` entries themselves are closed too: a folder made elsewhere and
-/// moved into place (or a `.git` file pointing at other hooks) would pass every rule about
-/// what is inside them.
-const PROJECT_SETTINGS: [&str; 6] = [
-    r"/\.claude$",
-    r"/\.claude/settings(\.local)?\.json$",
-    r"/\.claude/(hooks|agents|commands)(/|$)",
-    r"/\.mcp\.json$",
-    r"/\.codex(/|$)",
-    r"/\.git$",
-];
+/// Files and folders the user's own shell, git and programs start from, under `home`, and the
+/// folders on a usual `PATH` a user can write: read-only for a fenced session.
+pub fn startup_files(home: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = [
+        ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout", ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile", ".inputrc", ".config/fish",
+        ".gitconfig", ".config/git", ".ssh/config", ".ssh/rc", ".local/bin", "bin", ".cargo/bin", "go/bin", ".bun/bin", ".deno/bin", ".npm-global/bin",
+    ]
+    .iter()
+    .map(|name| home.join(name))
+    .collect();
+    out.extend(["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"].iter().map(PathBuf::from));
+    out
+}
+
+/// Agent settings matched in any folder, whoever's project it is: a folder holding them, made
+/// anywhere and moved into a project, would pass every rule about the project. Only the
+/// user's own `~/.claude` and `~/.codex` are opened again ([`Plan::profile`]).
+const AGENT_FOLDERS: [&str; 3] = [r"/\.claude(/|$)", r"/\.mcp\.json$", r"/\.codex(/|$)"];
+
+/// What the host keeps in a git folder, matched in every folder the session may write.
+const GIT_KEPT: [&str; 3] = [r"/\.git$", r"/\.git/(config|config\.worktree|info/attributes|hooks(/.*)?)$", r"/\.git/worktrees/[^/]+/config\.worktree$"];
 
 /// System folders a fenced session must not write: `at` and cron queues.
 const SYSTEM_QUEUES: [&str; 2] = ["/private/var/at", "/usr/lib/cron"];
 
 impl Plan {
+    /// Whether every folder this plan opens is one it can safely open: a real folder (its own
+    /// last part not a link), resolving to its resolved parent plus its own name, and neither
+    /// one of Loomfox's own folders nor holding one.
+    pub fn check(&self) -> Result<(), String> {
+        let closed: Vec<PathBuf> = [&self.root, &self.state, &self.host].iter().filter(|path| !path.as_os_str().is_empty()).map(|path| real(path)).collect();
+        for path in self.open.iter().chain(&self.git_dirs).chain(self.bot_folder.iter()).chain(self.tmp.iter()) {
+            if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return Err(format!("{} is a link", path.display()));
+            }
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                return Err(format!("{} has no parent", path.display()));
+            };
+            let resolved = real(path);
+            if resolved != real(parent).join(name) {
+                return Err(format!("{} resolves elsewhere", path.display()));
+            }
+            if let Some(dir) = closed.iter().find(|dir| dir.starts_with(&resolved)) {
+                return Err(format!("{} holds {}", path.display(), dir.display()));
+            }
+        }
+        Ok(())
+    }
+
     /// The Seatbelt profile and its parameters (`-D` pairs).
     pub fn profile(&self) -> (String, Vec<(String, String)>) {
         let mut params: Vec<(String, String)> = Vec::new();
@@ -95,71 +123,90 @@ impl Plan {
             params.push((key.clone(), path.to_string_lossy().into_owned()));
             format!("(param \"{key}\")")
         };
+        let paths = |list: &[&PathBuf]| both(&list.iter().map(|path| path.as_path()).collect::<Vec<_>>());
         let mut lines = vec!["(version 1)".to_string(), "(allow default)".to_string()];
 
         // Loomfox's own folders, closed both ways (later rules win in Seatbelt, so every
         // opening comes after this).
-        let closed: Vec<PathBuf> = both(&[&self.root, &self.state, &self.host]);
+        let closed = paths(&[&self.root, &self.state, &self.host]);
         lines.push(rule("deny file-read* file-write*", closed.iter().map(|path| format!("(subpath {})", param(path)))));
 
         // What the session works in. Reading a folder's own entry (stat, realpath, getcwd)
         // along the way down to it, but not listing it.
-        let mut opened: Vec<PathBuf> = both(&self.open.iter().chain(&self.git_dirs).chain(self.bot_folder.iter()).chain(self.tmp.iter()).map(PathBuf::as_path).collect::<Vec<_>>());
-        let readable = both(&self.read_only.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+        let writable_list: Vec<&PathBuf> = self.open.iter().chain(&self.git_dirs).chain(self.bot_folder.iter()).chain(self.tmp.iter()).collect();
+        let opened = paths(&writable_list);
+        let readable = paths(&self.read_only.iter().collect::<Vec<_>>());
         let mut walk: Vec<PathBuf> = opened.iter().chain(&readable).flat_map(|path| ancestors(path)).collect();
         walk.sort();
         walk.dedup();
         lines.push(rule("allow file-read-metadata", walk.iter().map(|path| format!("(literal {})", param(path)))));
-        opened.sort();
-        opened.dedup();
         lines.push(rule("allow file-read* file-write*", opened.iter().map(|path| format!("(subpath {})", param(path)))));
         lines.push(rule("allow file-read* process-exec", readable.iter().map(|path| format!("(subpath {})", param(path)))));
+        // The opened folders themselves stay where they are: none is removed, moved, or
+        // replaced by something else under its name.
+        lines.push(rule("deny file-write-unlink file-write-create", opened.iter().map(|path| format!("(literal {})", param(path)))));
 
-        // Agent settings, and git hooks of the shared git folders: read-only.
-        let settings = both(&agent_settings(&self.home).iter().map(PathBuf::as_path).collect::<Vec<_>>());
-        let hooks: Vec<PathBuf> = both(&self.git_dirs.iter().map(|dir| dir.join("hooks")).collect::<Vec<_>>().iter().map(PathBuf::as_path).collect::<Vec<_>>());
-        let mut filters: Vec<String> = settings.iter().chain(&hooks).map(|path| format!("(subpath {})", param(path))).collect();
-        for dir in both(&self.open.iter().map(PathBuf::as_path).collect::<Vec<_>>()) {
+        // Agent settings in any folder; the user's own agent folders open again after.
+        lines.push(rule("deny file-write*", AGENT_FOLDERS.iter().map(|regex| format!("(regex #\"{regex}\")"))));
+        let agent_homes = paths(&[&self.home.join(".claude"), &self.home.join(".codex")]);
+        lines.push(rule("allow file-write*", agent_homes.iter().map(|path| format!("(subpath {})", param(path)))));
+        lines.push(rule("deny file-write-unlink file-write-create", agent_homes.iter().map(|path| format!("(literal {})", param(path)))));
+
+        // Read-only: agent settings, startup files, what the host keeps in git folders.
+        let mut kept: Vec<PathBuf> = agent_settings(&self.home);
+        kept.extend(startup_files(&self.home));
+        if !self.claude_json_writable {
+            kept.push(self.home.join(".claude.json"));
+        }
+        for dir in &self.git_dirs {
+            kept.extend(["config", "config.worktree", "info/attributes", "hooks"].iter().map(|name| dir.join(name)));
+        }
+        let kept = paths(&kept.iter().collect::<Vec<_>>());
+        let mut filters: Vec<String> = kept.iter().map(|path| format!("(subpath {})", param(path))).collect();
+        for dir in &paths(&writable_list) {
+            let dir = param(dir);
+            filters.extend(GIT_KEPT.iter().map(|regex| format!("(require-all (subpath {dir}) (regex #\"{regex}\"))")));
+        }
+        for dir in paths(&self.git_dirs.iter().collect::<Vec<_>>()) {
             let dir = param(&dir);
-            filters.extend(PROJECT_SETTINGS.iter().map(|regex| format!("(require-all (subpath {dir}) (regex #\"{regex}\"))")));
+            filters.push(format!("(require-all (subpath {dir}) (regex #\"/worktrees/[^/]+/config\\.worktree$\"))"));
         }
         filters.extend(SYSTEM_QUEUES.iter().map(|path| format!("(subpath \"{path}\")")));
         lines.push(rule("deny file-write*", filters.into_iter()));
 
-        // Nothing closed can be moved out from under its path: renaming `~/.claude` away, or
-        // `~/Library/Application Support`, would leave what's inside open under the new name.
-        let mut guarded: Vec<PathBuf> = closed.iter().chain(&settings).chain(&hooks).flat_map(|path| ancestors(path)).collect();
+        // Nothing closed or kept can be moved out from under its path.
+        let mut guarded: Vec<PathBuf> = closed.iter().chain(&kept).flat_map(|path| ancestors(path)).collect();
         guarded.sort();
         guarded.dedup();
         lines.push(rule("deny file-write-unlink", guarded.iter().map(|path| format!("(literal {})", param(path)))));
 
-        // No outside program does the work: no opening apps or documents through
-        // LaunchServices, no Apple Events (and no reaching the service that carries them).
-        // launchd already refuses job submissions from any sandboxed process.
+        // Work stays inside the fence: no opening apps or documents, no Apple Events.
         lines.push("(deny lsopen)".into());
         lines.push("(deny appleevent-send)".into());
         lines.push("(deny mach-lookup (global-name \"com.apple.coreservices.appleevents\"))".into());
 
-        // Unix sockets: only the named ones, DNS, the SSH agent and the GPG agent. A server
-        // outside the fence (tmux, screen, Docker, another app) would run what it is sent.
+        // Unix sockets: the named ones, those in the session's own temp folder, DNS and the
+        // launchd SSH agent. No socket is moved or linked in from elsewhere.
         lines.push("(deny network-outbound (remote unix-socket))".into());
-        let mut sockets: Vec<String> = both(&self.sockets.iter().map(PathBuf::as_path).collect::<Vec<_>>()).iter().map(|path| format!("(path-literal {})", param(path))).collect();
-        for dir in both(&self.open.iter().chain(self.tmp.iter()).map(PathBuf::as_path).collect::<Vec<_>>()) {
-            sockets.push(format!("(subpath {})", param(&dir)));
-        }
+        let mut sockets: Vec<String> = paths(&self.sockets.iter().collect::<Vec<_>>()).iter().map(|path| format!("(path-literal {})", param(path))).collect();
+        let own = paths(&self.tmp.iter().collect::<Vec<_>>());
+        sockets.extend(own.iter().map(|dir| format!("(subpath {})", param(dir))));
         sockets.push("(path-literal \"/private/var/run/mDNSResponder\")".into());
         sockets.push("(path-regex #\"^/private/tmp/com\\.apple\\.launchd\\.[^/]+/Listeners$\")".into());
-        let gnupg = real(&self.home.join(".gnupg"));
-        sockets.push(format!("(path-regex #\"^{}/S\\.gpg-agent\")", regex_escape(&gnupg.to_string_lossy())));
         for socket in sockets {
             lines.push(format!("(allow network-outbound (remote unix-socket {socket}))"));
         }
+        let outside = own.iter().map(|dir| format!("(require-not (subpath {}))", param(dir))).collect::<Vec<_>>().join(" ");
+        lines.push(format!("(deny file-write-unlink (require-all (vnode-type SOCKET) {outside}))"));
+        lines.push("(deny file-link (vnode-type SOCKET))".into());
 
         (lines.join("\n"), params)
     }
 
-    /// `program args` run inside the fence: the program and arguments to start instead.
-    pub fn wrap(&self, program: &str, args: &[String]) -> (String, Vec<String>) {
+    /// `program args` run inside the fence: the program and arguments to start instead, once
+    /// the plan passes [`Plan::check`].
+    pub fn wrap(&self, program: &str, args: &[String]) -> Result<(String, Vec<String>), String> {
+        self.check()?;
         let (profile, params) = self.profile();
         let mut out: Vec<String> = Vec::new();
         for (key, value) in params {
@@ -170,7 +217,24 @@ impl Plan {
         out.push(profile);
         out.push(program.to_string());
         out.extend(args.iter().cloned());
-        (SANDBOX_EXEC.to_string(), out)
+        Ok((SANDBOX_EXEC.to_string(), out))
+    }
+}
+
+/// A fresh temp folder for one session under `parent`, open only to you (0700), made new
+/// (never one that was already there).
+pub fn session_tmp(parent: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+        let dir = parent.join(format!("lf-{}-{n}-{stamp:x}", std::process::id()));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(real(&dir)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -220,16 +284,6 @@ pub fn real(path: &Path) -> PathBuf {
 /// Every folder above `path`, not `/` itself.
 fn ancestors(path: &Path) -> Vec<PathBuf> {
     path.ancestors().skip(1).filter(|dir| dir.components().any(|part| matches!(part, Component::Normal(_)))).map(Path::to_path_buf).collect()
-}
-
-fn regex_escape(text: &str) -> String {
-    text.chars().fold(String::new(), |mut out, ch| {
-        if "\\.^$|?*+()[]{}".contains(ch) {
-            out.push('\\');
-        }
-        out.push(ch);
-        out
-    })
 }
 
 /// Whether the process `pid` runs in a sandbox: a fenced session's program, or anything it

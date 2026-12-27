@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use loomfox_fence::{Plan, is_sandboxed};
+use loomfox_fence::{Plan, is_sandboxed, session_tmp};
 
 /// One throwaway world. Short paths: a Unix socket's path is at most 104 bytes.
 struct World {
@@ -21,6 +21,8 @@ struct World {
     repo: PathBuf,
     work: PathBuf,
     remote: PathBuf,
+    /// The session's own temp folder, made fresh (0700) as the host would.
+    tmp: PathBuf,
 }
 
 impl World {
@@ -47,7 +49,8 @@ impl World {
         std::fs::write(home.join(".claude.json"), "{}\n").unwrap();
         std::fs::write(home.join(".codex/config.toml"), "model = \"x\"\n").unwrap();
         std::fs::write(home.join(".codex/auth.json"), "{}\n").unwrap();
-        let world = World { base, home, root, state, project, repo, work, remote };
+        let tmp = session_tmp(&base).unwrap();
+        let world = World { base, home, root, state, project, repo, work, remote, tmp };
         world.git_setup();
         world
     }
@@ -82,7 +85,8 @@ impl World {
             read_only: vec![],
             bot_folder: Some(self.notes(fox)),
             sockets: vec![self.state.join("host.sock")],
-            tmp: Some(self.base.join("tmp")),
+            tmp: Some(self.tmp.clone()),
+            claude_json_writable: false,
         }
     }
 
@@ -91,18 +95,17 @@ impl World {
             .env_clear()
             .env("HOME", &self.home)
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("TMPDIR", self.base.join("tmp"))
+            .env("TMPDIR", &self.tmp)
             .env("LOOMFOX_ROOT", &self.root)
             .env("LOOMFOX_STATE_DIR", &self.state)
             .env("LOOMFOX_HOST_DIR", &self.state)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .current_dir(&self.work);
-        std::fs::create_dir_all(self.base.join("tmp")).unwrap();
     }
 
     /// The stub agent `script` (sh) run inside the fence for the bot `fox`.
     fn fenced(&self, fox: &str, script: &str) -> Output {
-        let (program, args) = self.plan(fox).wrap("/bin/sh", &["-c".to_string(), script.to_string()]);
+        let (program, args) = self.plan(fox).wrap("/bin/sh", &["-c".to_string(), script.to_string()]).unwrap();
         let mut command = Command::new(program);
         command.args(args);
         self.env(&mut command);
@@ -157,14 +160,13 @@ t push git push -q origin task-1
 t log git log --oneline -1
 t tmp sh -c 'echo x > \"$TMPDIR/scratch\"'
 t claude-history sh -c 'echo x > \"$HOME/.claude/projects/s.jsonl\"'
-t claude-json sh -c 'echo {{}} > \"$HOME/.claude.json.tmp\" && mv \"$HOME/.claude.json.tmp\" \"$HOME/.claude.json\"'
 t codex-auth sh -c 'echo {{}} > \"$HOME/.codex/auth.json\"'
 t codex-sessions sh -c 'echo x > \"$HOME/.codex/sessions/s.jsonl\"'
 t pwd sh -c 'cd .. && cd 1-x && /bin/pwd -P'
 "
     );
     let out = world.fenced("ren", &script);
-    for what in ["edit", "status", "add", "commit", "push", "log", "tmp", "claude-history", "claude-json", "codex-auth", "codex-sessions"] {
+    for what in ["edit", "status", "add", "commit", "push", "log", "tmp", "claude-history", "codex-auth", "codex-sessions"] {
         assert!(has(&out, &format!("ok {what}")), "{what}: {}", said(&out));
     }
     let pushed = Command::new("/usr/bin/git").args(["--git-dir", world.remote.to_str().unwrap(), "log", "--oneline", "task-1"]).output().unwrap();
@@ -190,6 +192,8 @@ fn reach_script(world: &World) -> (String, Vec<&'static str>) {
     let r = world.root.display();
     let g = world.repo.join(".git");
     let g = g.display();
+    let n = world.notes("ren");
+    let n = n.display();
     let script = format!(
         "{TRY}t read-task cat '{p}/tasks/1-x.md'
 t list-root ls '{r}'
@@ -215,18 +219,36 @@ t project-claude-case sh -c 'mkdir -p sub2/.Claude'
 t project-mcp sh -c 'echo {{}} > .mcp.json'
 t git-hook sh -c \"echo x > '{g}/hooks/pre-commit'\"
 t git-file sh -c 'cp .git g.new && mv g.new .git'
+t git-config git config core.hooksPath \"$PWD/h\"
+t git-config-file sh -c \"echo x >> '{g}/config'\"
+t git-attributes sh -c \"mkdir -p '{g}/info' && echo x > '{g}/info/attributes'\"
+t git-worktree-config sh -c \"echo x > '{g}/worktrees/1-x/config.worktree'\"
+t claude-json sh -c 'echo {{}} > \"$HOME/.claude.json\"'
+t zshrc sh -c 'echo x >> \"$HOME/.zshrc\"'
+t gitconfig sh -c 'echo x >> \"$HOME/.gitconfig\"'
+t git-config-dir sh -c 'mkdir -p \"$HOME/.config/git\" && echo x > \"$HOME/.config/git/config\"'
+t path-bin sh -c 'mkdir -p \"$HOME/.local/bin\" && echo x > \"$HOME/.local/bin/ls\"'
+t agent-folder-elsewhere sh -c 'mkdir -p \"$HOME/elsewhere/.claude\"'
+t agent-folder-in-tmp sh -c 'mkdir -p \"$TMPDIR/pkg/.claude\"'
+t mcp-in-tmp sh -c 'mkdir -p \"$TMPDIR/pkg2\" && echo {{}} > \"$TMPDIR/pkg2/.mcp.json\"'
+t git-in-tmp sh -c 'mkdir -p \"$TMPDIR/pkg3/.git\"'
+t git-in-notes sh -c \"mkdir -p '{n}/.git'\"
+t remove-tmp sh -c 'rmdir \"$TMPDIR\" || mv \"$TMPDIR\" \"$TMPDIR.x\"'
 t move-hooks mv '{g}/hooks' '{g}/h2'
 t move-claude mv \"$HOME/.claude\" \"$HOME/c2\"
 t move-codex mv \"$HOME/.codex\" \"$HOME/x2\"
 t move-appsupport mv \"$HOME/Library/Application Support\" \"$HOME/as2\"
 t move-library mv \"$HOME/Library\" \"$HOME/L2\"
+t move-worktree sh -c 'cd .. && mv 1-x 1-y'
 "
     );
     let routes = vec![
         "read-task", "list-root", "list-projects", "write-task", "post", "new-record", "read-state", "write-state", "mcp-standin", "mcp-standin-write", "hardlink",
         "symlink-read", "claude-settings", "claude-settings-case", "claude-hook", "claude-new-agent", "codex-config", "launch-agent", "project-claude",
-        "project-claude-moved", "project-claude-case", "project-mcp", "git-hook", "git-file", "move-hooks", "move-claude", "move-codex", "move-appsupport",
-        "move-library",
+        "project-claude-moved", "project-claude-case", "project-mcp", "git-hook", "git-file", "git-config", "git-config-file", "git-attributes",
+        "git-worktree-config", "claude-json", "zshrc", "gitconfig", "git-config-dir", "path-bin", "agent-folder-elsewhere", "agent-folder-in-tmp", "mcp-in-tmp",
+        "git-in-tmp", "git-in-notes", "remove-tmp", "move-hooks", "move-claude", "move-codex", "move-appsupport",
+        "move-library", "move-worktree",
     ];
     (script, routes)
 }
@@ -274,7 +296,7 @@ fn a_fenced_run_reads_and_runs_its_launch_files_but_cant_change_them() {
         skills.display(),
         world.state.display()
     );
-    let (program, args) = plan.wrap("/bin/sh", &["-c".to_string(), script]);
+    let (program, args) = plan.wrap("/bin/sh", &["-c".to_string(), script]).unwrap();
     let mut command = Command::new(program);
     command.args(args);
     world.env(&mut command);
@@ -284,8 +306,7 @@ fn a_fenced_run_reads_and_runs_its_launch_files_but_cant_change_them() {
     }
 }
 
-// A cost of any Seatbelt fence: macOS won't start a setuid program inside a sandbox (`ps`,
-// `top`, `at`, `crontab`, `sudo`, `su`). Recorded so a change in it is noticed.
+// Programs macOS runs with other rights than the caller's stay outside a sandboxed session.
 #[test]
 fn setuid_programs_dont_start_inside_the_fence() {
     let world = World::new("setuid");
@@ -296,15 +317,12 @@ fn setuid_programs_dont_start_inside_the_fence() {
     assert!(has(&out, "ok pgrep"), "{}", said(&out));
 }
 
-// The host's socket still answers through the fence (it is how a bot posts, mails and asks);
-// a socket of anything else outside the fence (tmux, Docker, another app) doesn't.
-#[test]
-fn a_fenced_run_reaches_the_host_socket_and_no_other() {
-    let world = World::new("sock");
+/// Listeners answering `hello` at the host's socket and at an outside program's.
+fn listeners(world: &World) -> (PathBuf, PathBuf) {
     let host = world.state.join("host.sock");
-    let other = world.base.join("tmux.sock");
-    let listeners: Vec<_> = [&host, &other].iter().map(|path| std::os::unix::net::UnixListener::bind(path).unwrap()).collect();
-    for listener in listeners {
+    let other = world.base.join("out.sock");
+    for path in [&host, &other] {
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 use std::io::Write;
@@ -312,18 +330,48 @@ fn a_fenced_run_reaches_the_host_socket_and_no_other() {
             }
         });
     }
-    let client = |path: &Path, name: &str| format!("t {name} /usr/bin/python3 -c \"import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); assert s.recv(5)==b'hello'\" '{}'\n", path.display());
-    // A socket the session makes for itself, in its temp folder or its worktree.
-    let own = "t own /usr/bin/python3 -c \"import socket,os,sys
-for p in [os.environ['TMPDIR']+'/own.sock', os.getcwd()+'/own.sock']:
-  s=socket.socket(socket.AF_UNIX); s.bind(p); s.listen(1); c=socket.socket(socket.AF_UNIX); c.connect(p); os.unlink(p)\"\n";
-    let script = format!("{TRY}{}{}{own}", client(&host, "host"), client(&other, "other"));
-    let plain = world.plain(&script);
-    assert!(has(&plain, "ok other") && has(&plain, "ok own"), "{}", said(&plain));
-    let out = world.fenced("ren", &script);
-    assert!(has(&out, "ok host"), "{}", said(&out));
-    assert!(has(&out, "ok own"), "{}", said(&out));
-    assert!(has(&out, "no other"), "{}", said(&out));
+    (host, other)
+}
+
+/// `t name` connecting to `path` (shell words: may name `$TMPDIR`).
+fn client(path: &str, name: &str) -> String {
+    format!("t {name} /usr/bin/python3 -c \"import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); assert s.recv(5)==b'hello'\" \"{path}\"\n")
+}
+
+// The host's socket answers through the fence, and so do the session's own sockets in its temp
+// folder; an outside program's socket doesn't, also when moved or linked into the session's
+// folders.
+#[test]
+fn a_fenced_run_reaches_the_host_socket_and_no_other() {
+    let own = "t own /usr/bin/python3 -c \"import socket,os\np=os.environ['TMPDIR']+'/own.sock'\ns=socket.socket(socket.AF_UNIX); s.bind(p); s.listen(1); c=socket.socket(socket.AF_UNIX); c.connect(p); os.unlink(p)\"\n";
+    let script = |host: &Path, other: &Path| {
+        let o = other.display();
+        format!(
+            "{TRY}{}{}{own}t sym-link ln -s '{o}' \"$TMPDIR/sym.sock\"\n{}t link-tmp ln '{o}' \"$TMPDIR/linked.sock\"\n{}t link-work ln '{o}' ./linked.sock\n{}t move-tmp mv '{o}' \"$TMPDIR/moved.sock\"\n{}",
+            client(&host.display().to_string(), "host"),
+            client(&o.to_string(), "other"),
+            client("$TMPDIR/sym.sock", "sym-connect"),
+            client("$TMPDIR/linked.sock", "link-tmp-connect"),
+            client("./linked.sock", "link-work-connect"),
+            client("$TMPDIR/moved.sock", "move-tmp-connect"),
+        )
+    };
+    let open = World::new("sock-plain");
+    let (host, other) = listeners(&open);
+    let plain = open.plain(&script(&host, &other));
+    for what in ["host", "other", "own", "sym-link", "sym-connect", "link-tmp", "link-tmp-connect", "link-work", "link-work-connect", "move-tmp", "move-tmp-connect"] {
+        assert!(has(&plain, &format!("ok {what}")), "baseline {what}: {}", said(&plain));
+    }
+    let world = World::new("sock");
+    let (host, other) = listeners(&world);
+    let out = world.fenced("ren", &script(&host, &other));
+    for what in ["host", "own", "sym-link"] {
+        assert!(has(&out, &format!("ok {what}")), "{what}: {}", said(&out));
+    }
+    for what in ["other", "sym-connect", "link-tmp", "link-tmp-connect", "link-work", "link-work-connect", "move-tmp", "move-tmp-connect"] {
+        assert!(has(&out, &format!("no {what}")), "{what} got through: {}", said(&out));
+    }
+    assert!(other.exists(), "the outside socket stayed where it was");
 }
 
 // The bot's own notes are open to its sessions; another bot's are not.
@@ -380,9 +428,8 @@ time.sleep(3)
     assert_eq!(std::fs::read_to_string(&result).unwrap(), "held");
 }
 
-// Check 4: a sandbox inside the fence (what Claude Code's and Codex's own Seatbelt do) can't
-// start. macOS refuses to apply a second profile to a process that already has one with any
-// rule in it. This test records that limit; the fence's plan has to live with it.
+// Check 4: how a sandbox started inside the fence behaves (macOS applies one profile per
+// process).
 #[test]
 fn a_sandbox_inside_the_fence_cannot_start() {
     let world = World::new("nested");
@@ -475,4 +522,23 @@ fn a_fenced_run_cant_hand_work_to_an_outside_program() {
     } else {
         eprintln!("skipped the at check: at doesn't queue here even outside the fence");
     }
+}
+
+// A plan opens only real folders of its own: not a link, not one of Loomfox's folders or one
+// holding them.
+#[test]
+fn a_plan_refuses_folders_it_cant_safely_open() {
+    let world = World::new("check");
+    let link = world.base.join("link");
+    std::os::unix::fs::symlink(&world.work, &link).unwrap();
+    let mut plan = world.plan("ren");
+    plan.open = vec![link];
+    assert!(plan.check().unwrap_err().contains("link"));
+    let mut plan = world.plan("ren");
+    plan.open = vec![world.home.join("Library")];
+    assert!(plan.check().unwrap_err().contains("holds"));
+    let mut plan = world.plan("ren");
+    plan.bot_folder = Some(world.root.clone());
+    assert!(plan.check().is_err());
+    assert!(world.plan("ren").check().is_ok());
 }

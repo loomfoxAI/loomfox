@@ -1,9 +1,12 @@
 //! Runs a command inside the fence, for trying things by hand:
 //! `fence_run <home> <root> <state> <open> <git_dir> <notes> <socket> -- <program> <args…>`.
+//! The command gets a fresh temp folder of its own as `TMPDIR`, removed when it ends.
+//! `FENCE_CLAUDE_JSON=1` leaves `~/.claude.json` writable.
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let split = args.iter().position(|arg| arg == "--").expect("-- before the command");
     let [home, root, state, open, git_dir, notes, socket] = <[String; 7]>::try_from(args[..split].to_vec()).expect("seven paths");
+    let tmp = loomfox_fence::session_tmp(&std::env::temp_dir()).expect("a temp folder");
     let plan = loomfox_fence::Plan {
         home: home.into(),
         root: root.into(),
@@ -14,9 +17,11 @@ fn main() {
         read_only: vec![],
         bot_folder: Some(notes.into()),
         sockets: vec![socket.into()],
-        tmp: std::env::var_os("TMPDIR").map(Into::into),
+        tmp: Some(tmp.clone()),
+        claude_json_writable: std::env::var_os("FENCE_CLAUDE_JSON").is_some_and(|value| value == "1"),
     };
-    let (program, wrapped) = plan.wrap(&args[split + 1], &args[split + 2..]);
-    let status = std::process::Command::new(program).args(wrapped).status().unwrap();
+    let (program, wrapped) = plan.wrap(&args[split + 1], &args[split + 2..]).unwrap_or_else(|why| panic!("{why}"));
+    let status = std::process::Command::new(program).args(wrapped).env("TMPDIR", &tmp).status().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
     std::process::exit(status.code().unwrap_or(1));
 }
