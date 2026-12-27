@@ -17,6 +17,7 @@
 
 pub mod awake;
 pub mod control;
+pub mod forget;
 pub mod unit;
 
 use std::io::Read;
@@ -310,6 +311,11 @@ impl<E: Env + Clone + Send + Sync + 'static> Keeper<E> {
     /// Starts the listener while a phone is paired or a code is shown, stops it otherwise.
     fn keep(&self) {
         let code = self.current().is_some_and(|listener| listener.code_shown());
+        // A phone removed from the store by someone else (the app, while this helper hung) loses
+        // its links now, not only at its next request.
+        if let Some(listener) = self.current() {
+            listener.cut_unlisted();
+        }
         match self.store.list() {
             Ok(phones) if !phones.is_empty() || code => {
                 if self.current().is_none() {

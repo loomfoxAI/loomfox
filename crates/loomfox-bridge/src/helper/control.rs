@@ -76,6 +76,23 @@ impl std::fmt::Debug for Code {
     }
 }
 
+/// Why a question to the helper got no good answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unanswered {
+    /// Nothing answered: no socket, a write that failed, no answer in time, or one unreadable.
+    NoAnswer(String),
+    /// It answered, with this error.
+    Failed(String),
+}
+
+impl Unanswered {
+    pub fn message(self) -> String {
+        match self {
+            Unanswered::NoAnswer(error) | Unanswered::Failed(error) => error,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Answer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,11 +105,19 @@ struct Answer {
 #[derive(Clone, Debug)]
 pub struct Client {
     socket: PathBuf,
+    /// How long it waits for an answer ([`ANSWER`] unless set).
+    wait: Duration,
 }
 
 impl Client {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
-        Self { socket: socket.into() }
+        Self { socket: socket.into(), wait: ANSWER }
+    }
+
+    /// The same client, waiting at most `wait` for each answer.
+    pub fn waiting(mut self, wait: Duration) -> Self {
+        self.wait = wait;
+        self
     }
 
     pub fn socket(&self) -> &Path {
@@ -125,21 +150,31 @@ impl Client {
     }
 
     pub fn reset(&self) -> Result<(), String> {
-        self.ask(&Ask::Reset).map(drop)
+        self.reset_or_why().map_err(Unanswered::message)
+    }
+
+    /// Remove all phones, saying whether the helper answered at all.
+    pub fn reset_or_why(&self) -> Result<(), Unanswered> {
+        self.ask_or_why(&Ask::Reset).map(drop)
     }
 
     fn ask(&self, ask: &Ask) -> Result<(serde_json::Value, Stream), String> {
-        let mut stream = local_socket::connect(&self.socket).map_err(|error| format!("The phone helper isn't running ({error})."))?;
-        stream.set_read_timeout(Some(ANSWER)).map_err(|error| error.to_string())?;
-        stream.set_write_timeout(Some(ANSWER)).map_err(|error| error.to_string())?;
-        let mut line = serde_json::to_vec(ask).map_err(|error| error.to_string())?;
+        self.ask_or_why(ask).map_err(Unanswered::message)
+    }
+
+    fn ask_or_why(&self, ask: &Ask) -> Result<(serde_json::Value, Stream), Unanswered> {
+        let none = Unanswered::NoAnswer;
+        let mut stream = local_socket::connect(&self.socket).map_err(|error| none(format!("The phone helper isn't running ({error}).")))?;
+        stream.set_read_timeout(Some(self.wait)).map_err(|error| none(error.to_string()))?;
+        stream.set_write_timeout(Some(self.wait)).map_err(|error| none(error.to_string()))?;
+        let mut line = serde_json::to_vec(ask).map_err(|error| none(error.to_string()))?;
         line.push(b'\n');
-        stream.write_all(&line).map_err(|error| format!("The phone helper went away ({error})."))?;
+        stream.write_all(&line).map_err(|error| none(format!("The phone helper went away ({error}).")))?;
         let mut answer = Vec::new();
-        BufReader::new((&stream).take(MAX_ANSWER)).read_until(b'\n', &mut answer).map_err(|error| format!("The phone helper didn't answer ({error})."))?;
-        let answer: Answer = serde_json::from_slice(&answer).map_err(|_| "The phone helper's answer can't be read.".to_string())?;
+        BufReader::new((&stream).take(MAX_ANSWER)).read_until(b'\n', &mut answer).map_err(|error| none(format!("The phone helper didn't answer ({error}).")))?;
+        let answer: Answer = serde_json::from_slice(&answer).map_err(|_| none("The phone helper's answer can't be read.".to_string()))?;
         match answer {
-            Answer { error: Some(error), .. } => Err(error),
+            Answer { error: Some(error), .. } => Err(Unanswered::Failed(error)),
             Answer { ok, .. } => Ok((ok.unwrap_or(serde_json::Value::Null), stream)),
         }
     }
