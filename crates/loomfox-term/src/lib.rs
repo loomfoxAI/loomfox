@@ -453,6 +453,11 @@ impl Terminal {
         term.grid().display_offset() != before
     }
 
+    /// Whether the view is scrolled back from the end, which typing brings it down to.
+    pub fn scrolled_back(&self) -> bool {
+        self.term.lock().grid().display_offset() != 0
+    }
+
     /// Whether the program switched arrows to application mode (DECCKM), for [`key_to_bytes`].
     pub fn app_cursor(&self) -> bool {
         self.term.lock().mode().contains(TermMode::APP_CURSOR)

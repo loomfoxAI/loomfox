@@ -914,6 +914,11 @@ impl TerminalView {
         let Some(terminal) = &self.terminal else {
             return;
         };
+        // Typing scrolls the view back down to the end, which a program that doesn't echo
+        // never redraws.
+        if terminal.scrolled_back() {
+            cx.notify();
+        }
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
         if modifiers.platform {
@@ -1542,6 +1547,38 @@ mod tests {
         assert_eq!(drawn.get(), 0, "already at the bottom");
         cx.simulate_event(wheel(3.0));
         assert_eq!(drawn.get(), 1, "back into the history");
+    }
+
+    /// Typing brings a view scrolled back down to the end: it is drawn again there, even for a
+    /// program that doesn't echo (a cached tab is drawn again only when notified).
+    #[gpui::test]
+    fn typing_while_scrolled_back_redraws_at_the_end(cx: &mut gpui::TestAppContext) {
+        use gpui::{ScrollDelta, ScrollEvent, point, px};
+        struct Mute;
+        impl loomfox_term::Backend for Mute {
+            fn input(&self, _: Vec<u8>) {}
+            fn resize(&self, _: GridSize) {}
+            fn kill(&self) {}
+        }
+        cx.update(crate::tokens::theme::init);
+        let (terminal, mut feed) = Terminal::remote(std::sync::Arc::new(Mute), 1, "sh", GridSize::default());
+        let lines: String = (1..=200).map(|n| format!("{n}\r\n")).collect();
+        feed.output(lines.as_bytes());
+        let (view, cx) = cx.add_window_view(|_, cx| TerminalView::with_terminal(Ok(terminal), Launch::Shell, None, "sh".into(), "Menlo".into(), cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let focus = view.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        });
+        cx.simulate_event(ScrollEvent { position: point(px(100.0), px(100.0)), delta: ScrollDelta::Lines(point(0.0, 3.0)), ..Default::default() });
+        let drawn = Rc::new(std::cell::Cell::new(0));
+        let counter = drawn.clone();
+        cx.update(|_, cx| cx.observe(&view, move |_, _| counter.set(counter.get() + 1)).detach());
+        cx.simulate_keystrokes("a");
+        assert_eq!(drawn.get(), 1, "drawn at the end");
+        assert!(!view.read_with(cx, |view, _| view.terminal.as_ref().unwrap().scrolled_back()));
+        cx.simulate_keystrokes("b");
+        assert_eq!(drawn.get(), 1, "at the end already: the echo redraws it");
     }
 
     /// A task merged with its session open: Loomfox ends the program as its folder goes, and the
