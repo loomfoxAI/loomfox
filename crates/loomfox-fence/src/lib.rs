@@ -413,6 +413,9 @@ impl Plan {
         above.sort();
         above.dedup();
         lines.push(rule("deny file-write-unlink", above.iter().map(|path| format!("(literal {})", param(path)))));
+        // A folder on the way that isn't there yet can't be made (as a link elsewhere) either.
+        let missing: Vec<&PathBuf> = above.iter().filter(|path| std::fs::symlink_metadata(path).is_err()).collect();
+        lines.push(rule("deny file-write-create", missing.iter().map(|path| format!("(literal {})", param(path)))));
 
         // Agent settings and what the host keeps in git folders, wherever they sit.
         lines.push(format!("(deny file-write* (require-all (regex #\"{AGENT_ANY}\") (require-not (require-any {}))))", if agent.is_empty() { "(literal \"/\")".to_string() } else { agent.join(" ") }));

@@ -883,3 +883,18 @@ fn a_link_up_through_a_missing_folder_or_a_second_name_is_refused() {
     std::fs::hard_link(world.home.join(".zshrc"), world.base.join("zshrc-again")).unwrap();
     assert!(world.plan("ren").check().unwrap_err().contains("other names"));
 }
+
+// A protected link into a folder that isn't there yet: the folder can't be made, as a folder
+// or as a link elsewhere.
+#[test]
+fn a_missing_folder_on_a_kept_path_cant_be_made() {
+    let world = World::new("missingdir");
+    let later = world.work.join("later");
+    std::os::unix::fs::symlink(later.join("h.sh"), world.home.join(".claude/hooks/later.sh")).unwrap();
+    assert!(world.plan("ren").check().is_err());
+    let script = format!("{TRY}t make-dir mkdir '{l}'\nt make-link ln -s /bin '{l}'\nt write-other sh -c 'echo x > other.txt'\n", l = later.display());
+    let out = under_profile(&world, &world.plan("ren"), &script);
+    for line in ["no make-dir", "no make-link", "ok write-other"] {
+        assert!(has(&out, line), "{line}: {}", said(&out));
+    }
+}
