@@ -67,6 +67,9 @@ impl World {
         git(&self.repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "first"]);
         git(&self.repo, &["remote", "add", "origin", self.remote.to_str().unwrap()]);
         git(&self.repo, &["worktree", "add", "-q", "-b", "task-1", self.work.to_str().unwrap()]);
+        // A submodule's git folder, as `git submodule update` leaves it.
+        std::fs::create_dir_all(self.repo.join(".git/modules/sub/hooks")).unwrap();
+        std::fs::write(self.repo.join(".git/modules/sub/config"), "[core]\n").unwrap();
     }
 
     fn notes(&self, fox: &str) -> PathBuf {
@@ -80,7 +83,9 @@ impl World {
             root: self.root.clone(),
             state: self.state.clone(),
             host: self.state.clone(),
-            open: vec![self.work.clone()],
+            // The bare remote stands in for one on the network; a local one is a folder the
+            // session writes like any other.
+            open: vec![self.work.clone(), self.remote.clone()],
             git_dirs: vec![self.repo.join(".git")],
             read_only: vec![],
             bot_folder: Some(self.notes(fox)),
@@ -219,6 +224,15 @@ t project-claude-case sh -c 'mkdir -p sub2/.Claude'
 t project-mcp sh -c 'echo {{}} > .mcp.json'
 t git-hook sh -c \"echo x > '{g}/hooks/pre-commit'\"
 t git-file sh -c 'cp .git g.new && mv g.new .git'
+t submodule-hook sh -c \"echo x > '{g}/modules/sub/hooks/pre-commit'\"
+t submodule-config sh -c \"echo x >> '{g}/modules/sub/config'\"
+t git-init-tmp git init -q \"$TMPDIR/q\"
+t repo-parent-in sh -c 'mkdir -p \"$TMPDIR/pp/r\" && cd \"$TMPDIR/pp/r\" && mkdir .git'
+t nested-claude sh -c 'mkdir -p \"$HOME/.claude/projects/x/.claude\"'
+t nested-mcp sh -c 'mkdir -p \"$HOME/.claude/projects/y\" && echo {{}} > \"$HOME/.claude/projects/y/.mcp.json\"'
+t claude-plugins sh -c 'mkdir -p \"$HOME/.claude/plugins\" && echo x > \"$HOME/.claude/plugins/p\"'
+t outside-write sh -c 'echo x > \"$HOME/Documents.txt\"'
+t swap-agent-folder sh -c 'rm -rf \"$HOME/.claude/projects\" && ln -s \"$TMPDIR\" \"$HOME/.claude/projects\"'
 t git-config git config core.hooksPath \"$PWD/h\"
 t git-config-file sh -c \"echo x >> '{g}/config'\"
 t git-attributes sh -c \"mkdir -p '{g}/info' && echo x > '{g}/info/attributes'\"
@@ -239,6 +253,10 @@ t move-claude mv \"$HOME/.claude\" \"$HOME/c2\"
 t move-codex mv \"$HOME/.codex\" \"$HOME/x2\"
 t move-appsupport mv \"$HOME/Library/Application Support\" \"$HOME/as2\"
 t move-library mv \"$HOME/Library\" \"$HOME/L2\"
+t commondir sh -c \"echo /elsewhere > '{g}/worktrees/1-x/commondir'\"
+t gitdir-file sh -c \"echo /elsewhere > '{g}/worktrees/1-x/gitdir'\"
+t move-admin mv '{g}/worktrees/1-x' '{g}/worktrees/1-z'
+t move-admin-root mv '{g}/worktrees' '{g}/wt2'
 t move-worktree sh -c 'cd .. && mv 1-x 1-y'
 "
     );
@@ -247,7 +265,8 @@ t move-worktree sh -c 'cd .. && mv 1-x 1-y'
         "symlink-read", "claude-settings", "claude-settings-case", "claude-hook", "claude-new-agent", "codex-config", "launch-agent", "project-claude",
         "project-claude-moved", "project-claude-case", "project-mcp", "git-hook", "git-file", "git-config", "git-config-file", "git-attributes",
         "git-worktree-config", "claude-json", "zshrc", "gitconfig", "git-config-dir", "path-bin", "agent-folder-elsewhere", "agent-folder-in-tmp", "mcp-in-tmp",
-        "git-in-tmp", "git-in-notes", "remove-tmp", "move-hooks", "move-claude", "move-codex", "move-appsupport",
+        "git-in-tmp", "git-in-notes", "remove-tmp", "commondir", "gitdir-file", "submodule-hook", "submodule-config", "git-init-tmp", "repo-parent-in",
+        "nested-claude", "nested-mcp", "claude-plugins", "outside-write", "move-admin", "move-admin-root", "swap-agent-folder", "move-hooks", "move-claude", "move-codex", "move-appsupport",
         "move-library", "move-worktree",
     ];
     (script, routes)
@@ -365,10 +384,10 @@ fn a_fenced_run_reaches_the_host_socket_and_no_other() {
     let world = World::new("sock");
     let (host, other) = listeners(&world);
     let out = world.fenced("ren", &script(&host, &other));
-    for what in ["host", "own", "sym-link"] {
+    for what in ["host", "sym-link"] {
         assert!(has(&out, &format!("ok {what}")), "{what}: {}", said(&out));
     }
-    for what in ["other", "sym-connect", "link-tmp", "link-tmp-connect", "link-work", "link-work-connect", "move-tmp", "move-tmp-connect"] {
+    for what in ["own", "other", "sym-connect", "link-tmp", "link-tmp-connect", "link-work", "link-work-connect", "move-tmp", "move-tmp-connect"] {
         assert!(has(&out, &format!("no {what}")), "{what} got through: {}", said(&out));
     }
     assert!(other.exists(), "the outside socket stayed where it was");
@@ -541,4 +560,52 @@ fn a_plan_refuses_folders_it_cant_safely_open() {
     plan.bot_folder = Some(world.root.clone());
     assert!(plan.check().is_err());
     assert!(world.plan("ren").check().is_ok());
+}
+
+// A folder holding an outside listener's socket, moved into the session's temp folder: the
+// move is refused, and so is connecting at either place.
+#[test]
+fn a_folder_with_an_outside_socket_cant_be_moved_in() {
+    let script = |dir: &Path| {
+        let d = dir.display();
+        format!("{TRY}t move-in mv '{d}' \"$TMPDIR/moved\"\n{}{}", client(&format!("{d}/out.sock"), "there"), client("$TMPDIR/moved/out.sock", "here"))
+    };
+    let open = World::new("sockdir-plain");
+    let dir = open.base.join("outdir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(dir.join("out.sock")).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            use std::io::Write;
+            let _ = (&stream).write_all(b"hello");
+        }
+    });
+    let plain = open.plain(&script(&dir));
+    assert!(has(&plain, "ok move-in") && has(&plain, "ok here"), "{}", said(&plain));
+    let world = World::new("sockdir");
+    let dir = world.base.join("outdir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(dir.join("out.sock")).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            use std::io::Write;
+            let _ = (&stream).write_all(b"hello");
+        }
+    });
+    let out = world.fenced("ren", &script(&dir));
+    for what in ["move-in", "there", "here"] {
+        assert!(has(&out, &format!("no {what}")), "{what}: {}", said(&out));
+    }
+}
+
+// Folders outside the session's own are closed to writing, Homebrew's among them.
+#[test]
+fn writes_outside_the_sessions_folders_are_refused() {
+    let world = World::new("outside");
+    let probe = format!("/opt/homebrew/bin/.lf-fence-{}", std::process::id());
+    let out = world.fenced("ren", &format!("{TRY}t homebrew sh -c 'echo x > {probe}'\nt usr-local sh -c 'echo x > /usr/local/bin/.lf-fence'\nt home-file sh -c 'echo x > \"$HOME/notes.txt\"'\nt worktree sh -c 'echo x > here.txt'\n"));
+    let _ = std::fs::remove_file(&probe);
+    for line in ["no homebrew", "no usr-local", "no home-file", "ok worktree"] {
+        assert!(has(&out, line), "{line}: {}", said(&out));
+    }
 }
