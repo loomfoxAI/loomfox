@@ -35,6 +35,20 @@ use crate::ui::input::{InputEvent, TextInput};
 
 /// Time between screen captures. Each capture also waits for the previous one to finish.
 const FRAME_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Whether `shot` is the same picture as the last one taken; remembers it if not. A failed
+/// shot never counts as the same.
+fn same_shot(last: &mut Option<Vec<u8>>, shot: &Result<Vec<u8>, String>) -> bool {
+    let Ok(png) = shot else {
+        *last = None;
+        return false;
+    };
+    if last.as_ref() == Some(png) {
+        return true;
+    }
+    *last = Some(png.clone());
+    false
+}
 /// The log lines the strip shows.
 const LOG_ROWS: usize = 4;
 /// The log lines kept.
@@ -516,9 +530,15 @@ impl SimulatorView {
                 this.dark = dark;
                 cx.notify();
             });
+            let mut last = None;
             loop {
                 let (shoot, id) = (backend.clone(), udid.clone());
                 let shot = cx.background_executor().spawn(async move { shoot.screenshot(&id) }).await;
+                // A still screen: the same picture again, nothing to decode or redraw.
+                if same_shot(&mut last, &shot) {
+                    cx.background_executor().timer(FRAME_INTERVAL).await;
+                    continue;
+                }
                 let frame = shot.as_ref().ok().and_then(|png| decode(png));
                 let alive = this.update(cx, |this, cx| {
                     match (frame, shot) {
@@ -2112,6 +2132,17 @@ impl Render for SimulatorView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_still_screen_is_not_drawn_again() {
+        let mut last = None;
+        let shot = |bytes: &[u8]| Ok::<Vec<u8>, String>(bytes.to_vec());
+        assert!(!super::same_shot(&mut last, &shot(b"a")), "the first picture is drawn");
+        assert!(super::same_shot(&mut last, &shot(b"a")), "the same picture again is not");
+        assert!(!super::same_shot(&mut last, &shot(b"b")), "a new picture is");
+        assert!(!super::same_shot(&mut last, &Err("gone".into())), "a failed shot is shown");
+        assert!(!super::same_shot(&mut last, &shot(b"b")), "and the picture after it drawn again");
+    }
 
     #[test]
     fn a_short_press_is_a_tap_and_a_drag_a_swipe() {
