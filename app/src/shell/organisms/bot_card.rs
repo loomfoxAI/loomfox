@@ -1,10 +1,13 @@
-//! Code mode's Bot profile: the session header's pill opens a card under it (who the bot is,
-//! what it is for, its skills, See full profile), and See full profile opens the bot page in a
-//! sheet over Code. Nothing here changes the mode: modes switch only from the top bar.
+//! Code mode's Bot profile: the session header's pill, its bot's face and a bot's face or name in
+//! the sidebar each open a card beside what was clicked (who the bot is, what it is for, its
+//! skills, See full profile), and See full profile opens the bot page in a sheet over Code.
+//! Nothing here changes the mode: modes switch only from the top bar.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
-use gpui::{AnyElement, Context, FocusHandle, FontWeight, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, FocusHandle, FontWeight, Pixels, SharedString, Window, div, prelude::*, px};
 use loomfox_core::Level;
 
 use crate::data::{FoxView, WorktreeRow};
@@ -26,10 +29,13 @@ const CARD_SKILLS: usize = 12;
 pub(in crate::shell) struct BotCardUi {
     /// The card open: the session row it was opened from and its bot.
     pub card: Option<(PathBuf, String)>,
+    /// What opened it (the pill, the header's face, a sidebar row): the card sits beside it.
+    pub anchor: SharedString,
     /// What the bot's SOUL.md says it is for, read when the card opened.
     pub gist: Option<String>,
-    /// The pill: Enter or Space opens the card, and focus comes back to it when the card closes.
-    pub trigger: FocusHandle,
+    /// Each opener's focus: Enter or Space on it opens the card, and focus comes back to it when
+    /// the card closes.
+    triggers: RefCell<HashMap<SharedString, FocusHandle>>,
     /// See full profile, focused when the card opens.
     pub go: FocusHandle,
     /// The sheet's ×, focused when the sheet opens so Escape reaches it.
@@ -47,7 +53,25 @@ pub(in crate::shell) struct BotSheet {
 
 impl BotCardUi {
     pub fn new(cx: &mut Context<Shell>) -> Self {
-        Self { card: None, gist: None, trigger: cx.focus_handle().tab_stop(true), go: cx.focus_handle(), close: cx.focus_handle(), sheet: None }
+        Self {
+            card: None,
+            anchor: SharedString::default(),
+            gist: None,
+            triggers: RefCell::default(),
+            go: cx.focus_handle(),
+            close: cx.focus_handle(),
+            sheet: None,
+        }
+    }
+
+    /// The focus of the opener named `anchor`, made the first time it is drawn.
+    fn trigger(&self, anchor: &SharedString, cx: &mut Context<Shell>) -> FocusHandle {
+        self.triggers.borrow_mut().entry(anchor.clone()).or_insert_with(|| cx.focus_handle().tab_stop(true)).clone()
+    }
+
+    /// The card is open from `anchor` for this row and bot.
+    fn open_at(&self, anchor: &str, row: &PathBuf, fox: &str) -> bool {
+        self.anchor == anchor && self.card.as_ref().is_some_and(|(path, id)| path == row && id == fox)
     }
 
     /// The card or the sheet is up (Web pages, native views, hide under them).
@@ -97,45 +121,69 @@ pub(in crate::shell) fn card_skills(skills: &[(String, Level)]) -> Vec<(String, 
 impl Shell {
     /// The header's Bot profile pill and the card it opens.
     pub(in crate::shell) fn bot_profile_pill(&self, row: &WorktreeRow, fox: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let company = self.current_company();
-        let profile = company.and_then(|company| company.profile(fox));
+        let profile = self.current_company().and_then(|company| company.profile(fox));
         let name = crate::shell::molecules::foxes::display(profile, fox);
         let portrait = profile.and_then(|p| p.portrait.as_ref());
-        let open = self.bot_card.card.as_ref().is_some_and(|(path, id)| *path == row.path && id == fox);
-        let trigger = self.bot_card.trigger.clone();
-        let (path, id) = (row.path.clone(), fox.to_string());
+        let open = self.bot_card.open_at("wt-bot-profile", &row.path, fox);
         let pill = crate::shell::templates::code_mode::header_pill("wt-bot-profile", theme)
             .gap(px(7.0))
             .when(open, |this| this.bg(theme.accent).border_color(brand::fox_orange()))
             .child(fox_badge(&name, portrait, 16.0))
             .child(t!("main.bot_profile"))
-            .child(icon(CHEVRON_RIGHT).size(px(14.0)).text_color(theme.muted_foreground));
-        let popover = Popover::new("wt-bot-card", open)
-            .side(Side::Bottom)
-            .align(Align::End)
+            .child(icon(CHEVRON_RIGHT).size(px(14.0)).text_color(theme.muted_foreground))
+            .into_any_element();
+        self.bot_card_anchor("wt-bot-profile", row.path.clone(), fox, pill, (Side::Bottom, Align::End), px(999.0), theme, cx)
+    }
+
+    /// `child` (the pill, a face, a name) opening the bot's card beside it, on a click or on
+    /// Enter or Space while it has focus. The click stays its own: a row under it isn't selected.
+    /// Focus goes into the card, and back to `child` when Escape closes it.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::shell) fn bot_card_anchor(
+        &self,
+        anchor: &str,
+        row: PathBuf,
+        fox: &str,
+        child: AnyElement,
+        (side, align): (Side, Align),
+        radius: Pixels,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let anchor: SharedString = anchor.to_string().into();
+        let profile = self.current_company().and_then(|company| company.profile(fox));
+        let open = self.bot_card.open_at(&anchor, &row, fox);
+        let trigger = self.bot_card.trigger(&anchor, cx);
+        let (path, id, at) = (row.clone(), fox.to_string(), anchor.clone());
+        let popover = Popover::new(SharedString::from(format!("{anchor}-card")), open)
+            .side(side)
+            .align(align)
             .width(px(344.0))
             .padded(false)
             .initial_focus(self.bot_card.go.clone())
             .on_open_change(cx.listener(move |this, open: &bool, window, cx| {
                 if *open {
-                    this.open_bot_card(path.clone(), id.clone(), window, cx);
+                    this.open_bot_card_at(at.clone(), path.clone(), id.clone(), window, cx);
                 } else {
                     this.close_bot_card(window, cx);
                 }
             }))
-            .trigger(pill)
+            .trigger(child)
             .when(open, |this| this.children(profile.map(|fox| self.bot_card_body(fox, theme, cx))));
-        let (key_path, key_id) = (row.path.clone(), fox.to_string());
+        let (key_path, key_id, key_at) = (row, fox.to_string(), anchor.clone());
         let key_trigger = trigger.clone();
         probed(
-            "wt-bot-profile",
+            anchor.clone(),
             div()
-                .id("wt-bot-profile-focus")
+                .id(SharedString::from(format!("{anchor}-focus")))
+                .flex_none()
                 .track_focus(&trigger)
-                .rounded_full()
+                .rounded(radius)
                 .focus(|style| style.shadow(vec![crate::ui::popover::box_shadow(brand::fox_orange(), 0.0, 0.0, 2.0)]))
+                // A row under it doesn't take the click.
+                .on_click(|_, _, cx| cx.stop_propagation())
                 .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
-                    // Only the pill itself: Enter on See full profile is its own.
+                    // Only the opener itself: Enter on See full profile is its own.
                     if !key_trigger.is_focused(window) || event.keystroke.modifiers.modified() {
                         return;
                     }
@@ -143,7 +191,7 @@ impl Shell {
                         if this.bot_card.card.is_some() {
                             this.close_bot_card(window, cx);
                         } else {
-                            this.open_bot_card(key_path.clone(), key_id.clone(), window, cx);
+                            this.open_bot_card_at(key_at.clone(), key_path.clone(), key_id.clone(), window, cx);
                         }
                         cx.stop_propagation();
                     }
@@ -237,7 +285,8 @@ impl Shell {
             .into_any_element()
     }
 
-    pub(in crate::shell) fn open_bot_card(&mut self, row: PathBuf, fox: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn open_bot_card_at(&mut self, anchor: SharedString, row: PathBuf, fox: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.bot_card.anchor = anchor;
         let dir = self.current_company().and_then(|company| company.profile(&fox)).map(|p| p.path.clone());
         self.bot_card.gist = dir.and_then(|dir| {
             let read = |name: &str| loomfox_core::read_regular(&dir.join(name)).unwrap_or_default();
@@ -254,8 +303,9 @@ impl Shell {
         if self.bot_card.card.take().is_none() {
             return;
         }
-        if self.bot_card.go.is_focused(window) || window.focused(cx).is_none() {
-            window.focus(&self.bot_card.trigger, cx);
+        let trigger = self.bot_card.triggers.borrow().get(&self.bot_card.anchor).cloned();
+        if let Some(trigger) = trigger.filter(|_| self.bot_card.go.is_focused(window) || window.focused(cx).is_none()) {
+            window.focus(&trigger, cx);
         }
         cx.notify();
     }
@@ -385,9 +435,10 @@ impl Shell {
     }
 
     /// For screenshot runs: opens the card (or with `sheet`, the full profile) for the first bot
-    /// whose id or name contains `needle`, selecting one of its sessions.
+    /// whose id or name contains `needle`, selecting one of its sessions; `anchor` says what it
+    /// opens beside (`face`: the header's face; else the pill).
     #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
-    pub fn show_bot_card(&mut self, needle: &str, sheet: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn show_bot_card(&mut self, needle: &str, sheet: bool, anchor: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(fox) = self.current_company().and_then(|company| {
             company.profiles.iter().find(|p| p.id.contains(needle) || p.name.contains(needle)).map(|p| p.id.clone())
         }) else {
@@ -399,7 +450,8 @@ impl Shell {
         if sheet {
             self.open_bot_sheet(&fox, window, cx);
         } else {
-            self.open_bot_card(row, fox, window, cx);
+            let anchor = if anchor == "face" { "wt-face" } else { "wt-bot-profile" };
+            self.open_bot_card_at(anchor.into(), row, fox, window, cx);
         }
     }
 }

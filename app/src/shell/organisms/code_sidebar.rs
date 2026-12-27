@@ -1234,14 +1234,31 @@ impl Shell {
                         .gap(px(7.0))
                         .min_w_0()
                         .when_some(who, |this, (face, name)| {
-                            this.child(face).child(
-                                div()
-                                    .map(|this| if short_name(&name) { this.flex_none() } else { this.flex_shrink(1.0).min_w(px(NAME_MIN)).truncate() })
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(brand::cream())
-                                    .child(name),
-                            )
+                            let short = short_name(&name);
+                            let name = div()
+                                .map(|this| if short { this.flex_none() } else { this.flex_shrink(1.0).min_w(px(NAME_MIN)).truncate() })
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(brand::cream())
+                                .child(name);
+                            match row.fox.as_deref() {
+                                // A bot's face and name open its card beside them; the rest of the row brings its tab up.
+                                Some(fox) => {
+                                    let who = div().flex().items_center().gap(px(7.0)).min_w_0().child(face).child(name).into_any_element();
+                                    let opener = self.bot_card_anchor(
+                                        &format!("session-who-{id}"),
+                                        path.clone(),
+                                        fox,
+                                        who,
+                                        (crate::ui::popover::Side::Right, crate::ui::popover::Align::Start),
+                                        px(6.0),
+                                        theme,
+                                        cx,
+                                    );
+                                    this.child(div().map(|this| if short { this.flex_none() } else { this.flex_shrink(1.0).min_w(px(NAME_MIN + 25.0)) }).child(opener))
+                                },
+                                None => this.child(face).child(name),
+                            }
                         })
                         .child(div().flex_none().child(mark))
                         .child(

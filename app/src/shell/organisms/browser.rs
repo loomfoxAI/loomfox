@@ -487,6 +487,12 @@ impl BrowserView {
         }
     }
 
+    /// Whether the page is hidden under something drawn over it (a menu, a card, a sheet).
+    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
+    pub fn is_suppressed(&self) -> bool {
+        self.suppressed.get()
+    }
+
     pub fn set_suppressed(&self, suppressed: bool) {
         self.suppressed.set(suppressed);
         if suppressed {

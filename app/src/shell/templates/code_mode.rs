@@ -9,7 +9,7 @@ use crate::data::WorktreeRow;
 
 use crate::shell::organisms::terminal_view::Launch;
 use crate::shell::{
-    MODES, RAIL, Shell, profile_target,
+    MODES, RAIL, Shell,
 };
 use crate::tokens::brand;
 use crate::tokens::icons::{PLUS, icon};
@@ -350,7 +350,11 @@ impl Shell {
                     .px(px(22.0))
                     .py(px(14.0))
                     .on_children_prepainted(|bounds, _, _| crate::probe::record_all("wt-head-", &bounds))
-                    .child(profile_target("wt-face", row.fox.clone(), face, cx))
+                    .child(match row.fox.as_deref() {
+                        // The bot's face opens its card, as the Bot profile pill does.
+                        Some(fox) => self.bot_card_anchor("wt-face", row.path.clone(), fox, face, (crate::ui::popover::Side::Bottom, crate::ui::popover::Align::Start), px(10.0), theme, cx),
+                        None => face,
+                    })
                     .child(
                         div()
                             .flex_1()
