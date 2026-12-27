@@ -898,3 +898,17 @@ fn a_missing_folder_on_a_kept_path_cant_be_made() {
         assert!(has(&out, line), "{line}: {}", said(&out));
     }
 }
+
+// `mktemp` works in the fence: with the session's tools first on PATH, plain `mktemp` and
+// `mktemp -t` make their files in the session's temp folder; given a template or a folder it
+// does as told.
+#[test]
+fn mktemp_works_inside_the_fence() {
+    let world = World::new("mktemp");
+    loomfox_fence::session_tools(&world.tmp).unwrap();
+    let script = "PATH=\"$TMPDIR/bin:$PATH\"\nt() { n=$1; shift; out=$(\"$@\" 2>/dev/null) && case $out in \"$TMPDIR\"/*|./*|*/1-x/*) echo \"ok $n\";; *) echo \"elsewhere $n $out\";; esac || echo \"no $n\"; }\nt plain mktemp\nt dir mktemp -d\nt prefix mktemp -t x\nt dir-prefix mktemp -dt x\nt folder mktemp -p \"$TMPDIR\"\nt template mktemp ./here.XXXXXX\nt system /usr/bin/mktemp\n";
+    let out = world.fenced("ren", script);
+    for line in ["ok plain", "ok dir", "ok prefix", "ok dir-prefix", "ok folder", "ok template", "no system"] {
+        assert!(has(&out, line), "{line}: {}", said(&out));
+    }
+}

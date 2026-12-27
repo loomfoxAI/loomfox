@@ -21,8 +21,11 @@ fn main() {
         tmp: Some(tmp.clone()),
         claude_json_writable: std::env::var_os("FENCE_CLAUDE_JSON").is_some_and(|value| value == "1"),
     };
+    let bin = loomfox_fence::session_tools(&tmp).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    eprintln!("fence_run: agent note: {}", loomfox_fence::AGENT_NOTE);
     let (program, wrapped) = plan.wrap(&args[split + 1], &args[split + 2..]).unwrap_or_else(|why| panic!("{why}"));
-    let status = std::process::Command::new(program).args(wrapped).env("TMPDIR", &tmp).env("CLAUDE_CODE_TMPDIR", &tmp).env("TMPPREFIX", tmp.join("zsh")).env("PYTHONPYCACHEPREFIX", tmp.join("pycache")).status().unwrap();
+    let status = std::process::Command::new(program).args(wrapped).env("PATH", &path).env("TMPDIR", &tmp).env("CLAUDE_CODE_TMPDIR", &tmp).env("TMPPREFIX", tmp.join("zsh")).env("PYTHONPYCACHEPREFIX", tmp.join("pycache")).status().unwrap();
     let _ = std::fs::remove_dir_all(&tmp);
     std::process::exit(status.code().unwrap_or(1));
 }

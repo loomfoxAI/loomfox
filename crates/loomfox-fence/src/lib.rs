@@ -498,6 +498,37 @@ fn regex_escape(text: &str) -> String {
     })
 }
 
+/// A line for the agent's instructions: where its temp files go.
+pub const AGENT_NOTE: &str = "Use $TMPDIR for temporary files; /tmp is read-only in this session.";
+
+/// What [`session_tools`] puts in the session's temp folder: `mktemp` that, given no folder
+/// and no template, makes its file in `$TMPDIR` (macOS's own uses the user temp folder).
+const MKTEMP: &str = r#"#!/bin/sh
+skip=
+for arg in "$@"; do
+  if [ -n "$skip" ]; then skip=; continue; fi
+  case $arg in
+    -p*|-[dqu]*p*|--tmpdir*) exec /usr/bin/mktemp "$@" ;;
+    -t|-[dqu]*t) skip=1 ;;
+    -*) ;;
+    *) exec /usr/bin/mktemp "$@" ;;
+  esac
+done
+exec /usr/bin/mktemp -p "${TMPDIR:-/tmp}" "$@"
+"#;
+
+/// The session's own tools, in `bin` under its temp folder `tmp`; the host puts the returned
+/// folder first on the session's `PATH`.
+pub fn session_tools(tmp: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::io::Write;
+    let bin = tmp.join("bin");
+    std::fs::DirBuilder::new().mode(0o700).create(&bin)?;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(bin.join("mktemp"))?;
+    file.write_all(MKTEMP.as_bytes())?;
+    Ok(bin)
+}
+
 /// A fresh temp folder for one session under `parent`, open only to you (0700), made new
 /// (never one that was already there).
 pub fn session_tmp(parent: &Path) -> std::io::Result<PathBuf> {
