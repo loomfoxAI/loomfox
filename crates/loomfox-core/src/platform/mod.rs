@@ -111,10 +111,18 @@ pub fn args_of(pid: u32) -> Option<Vec<String>> {
 /// told: a parent whose parent can't be read before the chain reaches the system's first
 /// process, a Loomfox program whose arguments can't be read, or Windows, where neither is read.
 pub fn under_a_session_host() -> Option<bool> {
+    under_a_session_host_of(std::process::id())
+}
+
+/// [`under_a_session_host`], for the process `me` (the session host asks it of a caller, by the
+/// pid the kernel gives for its socket).
+pub fn under_a_session_host_of(me: u32) -> Option<bool> {
     // A process can leave its parents (its own parent ends, and it is the first process's), but
     // not its session without `setsid`: its session leader's parents are walked too. A leader
     // that can't be read is as a parent that can't be.
-    let me = std::process::id();
+    if me <= 1 {
+        return None;
+    }
     let mut under = host_among_parents(me)?;
     match sys::session_of(me) {
         Some(leader) if leader > 1 && leader != me => under |= host_among_parents_of_leader(leader)?,

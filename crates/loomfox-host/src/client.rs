@@ -480,13 +480,28 @@ pub fn keep_item(dir: &Path, kind: &str, item: &Value) -> Result<(), String> {
     if answer["ok"].as_bool() == Some(true) { Ok(()) } else { Err(answer["why"].as_str().unwrap_or("The session host kept nothing.").to_string()) }
 }
 
+/// Asks the host in `dir` to keep a post or message of yours from the command line outside every
+/// session (`body`, as [`keep_post`] and [`keep_item`] send them, its `origin` saying Terminal).
+/// The host keeps it only when the kernel says this process has no session host among its
+/// parents. Any host may be asked: this process wasn't started under one, and one that isn't
+/// Loomfox's keeps nothing that counts, so a "yes" from it changes nothing.
+pub fn keep_terminal(dir: &Path, body: &Value) -> Result<(), String> {
+    let answer = ask_on(dir, kind::KEEP, body, kind::KEPT, false).map_err(|error| error.to_string())?;
+    if answer["ok"].as_bool() == Some(true) { Ok(()) } else { Err(answer["why"].as_str().unwrap_or("The session host kept nothing.").to_string()) }
+}
+
 /// One question on a connection of its own: `HELLO`, then `ask`, then the first `reply`. Fails
 /// for a host whose `WELCOME` doesn't say `identity` (it would never answer).
 fn ask_once(dir: &Path, ask: u8, body: &Value, reply: u8) -> io::Result<Value> {
+    ask_on(dir, ask, body, reply, true)
+}
+
+/// [`ask_once`]; `placed`: only of a host this process was started under.
+fn ask_on(dir: &Path, ask: u8, body: &Value, reply: u8, placed: bool) -> io::Result<Value> {
     let mut stream = transport::connect(&Paths::new(dir).socket)?;
     // Any program can listen at a folder the caller names: only the host this process was
     // started under (its parents, or its session's) can say which session it is in.
-    if !started_under(&stream) {
+    if placed && !started_under(&stream) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "this session host didn't start this process"));
     }
     stream.set_read_timeout(Some(REPLY))?;

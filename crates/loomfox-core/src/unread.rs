@@ -177,6 +177,7 @@ mod tests {
             at: String::new(),
             file: Default::default(),
             verified: true,
+            origin: None,
         };
         let runs = |n: u32| (n == 14).then(|| "OPN-4".to_string());
         assert_eq!(task_of(&mail("worker:mira", Some("OPN-5")), runs).as_deref(), Some("OPN-5"));

@@ -78,6 +78,7 @@ sidebar.new_worktree: "새 워크트리"
 sidebar.detached_at: "%{sha}에서 분리됨"
 
 common.you: "나"
+common.you_from_terminal: "나 (터미널에서)"
 
 session.terminal: "터미널"
 

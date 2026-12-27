@@ -423,6 +423,15 @@ fn serve(stream: Stream, state: Shared, peer: Option<u32>) {
                         Ok(()) => json!({ "ok": true }),
                         Err(why) => json!({ "ok": false, "why": why }),
                     },
+                    // Outside every session, as the kernel tells it (no session host among the
+                    // caller's parents, every one of them read): a post or message of yours from
+                    // the command line, said to be from Terminal.
+                    None if peer.is_some_and(|peer| loomfox_core::platform::under_a_session_host_of(peer) == Some(false)) => {
+                        match crate::keep::keep_terminal(&frame.value()) {
+                            Ok(()) => json!({ "ok": true }),
+                            Err(why) => json!({ "ok": false, "why": why }),
+                        }
+                    },
                     None => json!({ "ok": false, "why": "Not in a session Loomfox started." }),
                 };
                 let _ = sender.send(Frame::json(kind::KEPT, frame.id, &answer));

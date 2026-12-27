@@ -2301,6 +2301,7 @@ mod tests {
             at: String::new(),
             file: PathBuf::new(),
             verified: true,
+            origin: None,
         };
         let found = about_mail(&approvals, &mail("Re: Approval #1: Start: Reproduce the iss", Some("m-told"))).unwrap();
         assert_eq!((found.0.n, found.1), (1, None));

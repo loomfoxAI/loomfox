@@ -1954,13 +1954,24 @@ notice (`dx self-update` would break the match).
   `LOOMFOX_SESSION` or `LOOMFOX_FOX` says it is in a session, or one that can't be placed, they
   are refused (exit 3) and nothing is asked. On Windows a caller no host places and no variable
   puts in a session may ask too (it is never you there); a command a bot asks to run, and a git
-  or macOS block, are answered on their own page only. What it posts is unverified. A process whose parent ended is still placed by its session leader's
+  or macOS block, are answered on their own page only. What it posts, sends and replies as you
+  there is yours "from Terminal": the post or message carries `origin = "terminal"`
+  (`activity::set_you_at_terminal`, set by the command line only when it is outside every
+  session), and the session host keeps it (`KEEP` with no session to place the caller in,
+  `keep::keep_terminal`) only when the kernel says the caller has no session host among its
+  parents (`platform::under_a_session_host_of`, on the socket's peer pid) and only as you with
+  that origin, in a company's channel or mail. It shows as "You, from Terminal", never as plain
+  you, and a copy written into the file is unverified. With no session host running (the app
+  closed), nothing can keep it, so it is unverified. A bot that leaves its session (`setsid`
+  after its parent ends) can post as you from Terminal, but it can't decide anything: every
+  decision waits for your yes in the app. A process whose parent ended is still placed by its session leader's
   parents, and the command line asks only a host that is among its own parents or its session
   leader's (the socket's peer pid), so a listener a bot starts can't name it. A bot's channel
   post counts as its own only when the host keeps it (`KEEP`, `keep.rs`): the post's `by` must be
   the session's own bot or run. An unverified post keeps what it claims in `claimed_by`, used
   only to end that run's "working". Not closed: a process that leaves its session (`setsid`
-  after its parent ends) is outside every session, so it is you, and it decides nothing; a
+  after its parent ends) is outside every session, so it is you from Terminal, and it decides
+  nothing without your yes in the app; a
   client speaking raw socket frames can start a session (`SPAWN`) as any bot with a program of
   its own; a session host started on Windows inside a session isn't refused (it can't tell), and
   vouches. An agent whose sandbox blocks local sockets (macOS Seatbelt with network denied) can't

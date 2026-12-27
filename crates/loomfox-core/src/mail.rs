@@ -118,6 +118,10 @@ pub struct Mail {
     /// ([`crate::kept`]). One that isn't says so in its sender's name, and is never yours.
     #[serde(skip)]
     pub verified: bool,
+    /// Where a message of yours was sent from, when not the app: [`crate::activity::TERMINAL`],
+    /// the `loomfox` command line outside every session ([`crate::channel::YOU_FROM_TERMINAL`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 pub fn root(company: &Path) -> PathBuf {
@@ -151,6 +155,9 @@ fn resolve(company: &Path, mut mail: Mail) -> Mail {
     // An unregistered agent session claims no one, under the one name it has.
     if mail.from == crate::orchestrate::UNREGISTERED_HANDLE {
         mail.from_name = crate::orchestrate::UNREGISTERED.into();
+    } else if mail.verified && mail.from == crate::fox::GOD && mail.origin.is_some() {
+        // Kept as yours from the command line (only the session host keeps those).
+        mail.from_name = crate::channel::YOU_FROM_TERMINAL.into();
     } else if !mail.verified {
         if mail.from == crate::fox::GOD {
             mail.from = crate::channel::UNVERIFIED.into();
@@ -291,7 +298,11 @@ fn post_as(company: &Path, mailbox: &Mailbox, new: NewMail, id: String) -> Resul
         at: time::now(),
         file: PathBuf::new(),
         verified: false,
+        origin: None,
     };
+    if mail.from == crate::fox::GOD {
+        mail.origin = crate::activity::your_origin();
+    }
     let text = toml::to_string(&mail).map_err(|error| error.to_string())?;
     // Oldest first by name: the second, then its nanoseconds, as an id fixed by what it is for
     // ([`post_once`]) says nothing of when it was sent.

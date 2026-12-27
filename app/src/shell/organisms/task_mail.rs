@@ -158,6 +158,7 @@ mod tests {
             at: "2026-12-13T02:25:16Z".into(),
             file: Default::default(),
             verified: true,
+            origin: None,
         }
     }
 

@@ -28,6 +28,42 @@ pub(crate) fn keep(meta: &Value, body: &Value) -> Result<(), String> {
     }
 }
 
+/// Keeps what the command line wrote as you outside every session (the caller's parents, read
+/// from the kernel, hold no session host): a post or a message by you whose `origin` says it is
+/// from Terminal ([`loomfox_core::activity::TERMINAL`]), in a company's channel or mail. Shown as
+/// "You, from Terminal", never as plain you; nothing else is kept from there.
+pub(crate) fn keep_terminal(body: &Value) -> Result<(), String> {
+    let terminal = Some(loomfox_core::activity::TERMINAL);
+    match body["kind"].as_str() {
+        Some("post") => {
+            let post: Post = serde_json::from_value(body["post"].clone()).map_err(|error| format!("Not a post: {error}"))?;
+            if post.by != fox::GOD || post.origin.as_deref() != terminal {
+                return Err("Only your own post from Terminal is kept from outside every session.".into());
+            }
+            let dir = body["channel"].as_str().map(PathBuf::from).ok_or("No channel.")?;
+            let name = dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            let company = provenance::channel_company(&dir, &name).and_then(|dir| Company::open(&dir)).ok_or("That channel isn't a company's.")?;
+            let channel = channel_at(&company, &dir).ok_or("That channel isn't a company's.")?;
+            channel::keep_vouched(&channel, &post);
+            Ok(())
+        },
+        Some("mail") => {
+            let mail: loomfox_core::mail::Mail = serde_json::from_value(body["mail"].clone()).map_err(|error| format!("Not a message: {error}"))?;
+            if mail.from != fox::GOD || mail.origin.as_deref() != terminal {
+                return Err("Only your own message from Terminal is kept from outside every session.".into());
+            }
+            let dir = body["company"].as_str().map(PathBuf::from).ok_or("No company.")?;
+            let company = Company::open(&dir).ok_or("That isn't a company.")?;
+            if !is_company(&company, body["company"].as_str()) {
+                return Err("That isn't a company.".into());
+            }
+            loomfox_core::kept::keep_vouched(loomfox_core::kept::Kind::Mail, &company.path, &mail.id, &loomfox_core::mail::kept_digest(&mail));
+            Ok(())
+        },
+        _ => Err("From outside every session only your posts and messages are kept.".into()),
+    }
+}
+
 /// Whether `dir` is `company`'s own folder.
 fn is_company(company: &Company, dir: Option<&str>) -> bool {
     let real = |path: &Path| std::fs::canonicalize(path).ok();
@@ -204,6 +240,18 @@ mod tests {
         std::fs::create_dir_all(&elsewhere).unwrap();
         assert!(super::keep(&ren, &json!({ "kind": "post", "channel": elsewhere, "post": post("a7", "ren") })).is_err());
         assert!(super::keep(&ren, &json!({ "kind": "mail", "channel": general.dir, "post": post("a8", "ren") })).is_err());
+        // A session's own caller asking for you from Terminal is refused like any other you.
+        let terminal = |id: &str, by: &str, origin: Option<&str>| Post { origin: origin.map(str::to_string), ..post(id, by) };
+        assert!(keep(&ren, &terminal("a9", loomfox_core::fox::GOD, Some(loomfox_core::activity::TERMINAL))).is_err());
+        // From outside every session (the server checks the caller's parents first): only you,
+        // only said to be from Terminal, only in a company's channel; never a bot, never plain you.
+        let outside = |post: &Post| super::keep_terminal(&json!({ "kind": "post", "channel": general.dir, "post": post }));
+        assert!(outside(&terminal("b1", loomfox_core::fox::GOD, Some(loomfox_core::activity::TERMINAL))).is_ok());
+        assert!(outside(&terminal("b2", loomfox_core::fox::GOD, None)).is_err(), "plain you");
+        assert!(outside(&terminal("b3", "ren", Some(loomfox_core::activity::TERMINAL))).is_err(), "a bot");
+        assert!(outside(&terminal("b4", channel::LOOMFOX, Some(loomfox_core::activity::TERMINAL))).is_err());
+        assert!(super::keep_terminal(&json!({ "kind": "post", "channel": elsewhere, "post": terminal("b5", loomfox_core::fox::GOD, Some(loomfox_core::activity::TERMINAL)) })).is_err(), "no company's");
+        assert!(super::keep_terminal(&json!({ "kind": "chat", "post": terminal("b6", loomfox_core::fox::GOD, Some(loomfox_core::activity::TERMINAL)) })).is_err());
 
         // What the channel shows: ren's own post as Ren; the one written for Kit as unverified.
         let lines: Vec<String> = [&own, &as_kit].iter().map(|post| serde_json::to_string(post).unwrap()).collect();

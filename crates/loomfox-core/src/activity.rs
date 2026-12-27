@@ -98,6 +98,22 @@ pub(crate) fn from_terminal() -> bool {
     FROM_TERMINAL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Set once by the `loomfox` command line when it runs outside every session, as far as it can
+/// tell (no session host among its parents, the whole chain read, no variable saying it is in a
+/// session): what it posts and sends as you is yours "from Terminal" ([`TERMINAL`] as a post's
+/// or message's `origin`), once the session host has checked the same from the kernel.
+static YOU_AT_TERMINAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says this process is the `loomfox` command line run outside every session.
+pub fn set_you_at_terminal() {
+    YOU_AT_TERMINAL.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The `origin` a post or message this process writes as you gets: [`TERMINAL`] from the command
+/// line outside every session ([`set_you_at_terminal`]), else none.
+pub(crate) fn your_origin() -> Option<String> {
+    (YOU_AT_TERMINAL.load(std::sync::atomic::Ordering::Relaxed) && !crate::channel::vouching()).then(|| TERMINAL.to_string())
+}
 
 /// The verbs of a task's status moves.
 const STATUS: [&str; 5] = [verb::STARTED, verb::REVIEW, verb::DONE, verb::TODO, verb::DISCARDED];

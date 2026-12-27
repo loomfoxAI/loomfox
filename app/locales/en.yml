@@ -73,6 +73,7 @@ sidebar.new_worktree: "New worktree"
 sidebar.detached_at: "detached at %{sha}"
 
 common.you: "You"
+common.you_from_terminal: "You, from Terminal"
 
 session.terminal: "Terminal"
 
