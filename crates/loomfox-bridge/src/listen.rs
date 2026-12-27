@@ -314,6 +314,21 @@ impl Listener {
         reset
     }
 
+    /// Ends the links of phones that are no longer in the list (removed by another process),
+    /// reading the list under the pairing lock. It never writes to the store, so a phone that
+    /// paired again meanwhile keeps its new record and its link.
+    pub fn cut_unlisted(&self) {
+        let _pairing = self.shared.pairing.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Ok(phones) = self.shared.phones.list() else { return };
+        let live: Vec<[u8; 32]> = self.shared.live.lock().unwrap_or_else(|poison| poison.into_inner()).keys().copied().collect();
+        for key in live {
+            let hex = store::hex(&key);
+            if !phones.iter().any(|phone| phone.key == hex) {
+                self.shared.cut(&key);
+            }
+        }
+    }
+
     /// Whether a phone is being paired now: it has used the code shown, and its record is not
     /// written yet. Stopping then would cut off a phone about to be paired. A connection that
     /// hasn't proved itself never counts.

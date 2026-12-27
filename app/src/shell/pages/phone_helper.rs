@@ -169,14 +169,137 @@ pub(in crate::shell) fn update_for(status: &Status, record: Option<&Record>, exe
     if status.build != build { Update::Restart } else { Update::None }
 }
 
-/// The helper is installed only from a place the app stays: never from the disk image it came on
-/// or a copy macOS moved aside to open (App Translocation).
-pub(in crate::shell) fn stable_location(os: Os, exe: &Path) -> Result<(), String> {
-    let text = exe.to_string_lossy();
-    if os == Os::Mac && (text.starts_with("/Volumes/") || text.contains("/AppTranslocation/")) {
-        return Err(t!("helper.move_first").into_owned());
+/// One step of the program's path, as [`check_location`] needs it (Unix: `lstat`). Windows
+/// never makes one outside tests.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::shell) struct Stat {
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub dir: bool,
+}
+
+/// Why the helper won't be installed from where the app is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum Unstable {
+    /// macOS: the disk image it came on, or a copy macOS moved aside to open (App Translocation).
+    DiskImage,
+    /// A temporary folder, which anyone may write to or the system may empty.
+    Temporary,
+    /// This folder (or the program) can be changed by someone other than you or the system.
+    OthersCanChange(PathBuf),
+    /// This step couldn't be looked at, so it counts as unsafe.
+    Unchecked(PathBuf),
+}
+
+/// The temporary folders every Unix system has, as named (their real paths come from the caller).
+const UNIX_TEMP: [&str; 5] = ["/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp", "/dev/shm"];
+/// macOS's `admin` group: its members can become root already, so a folder it may change (such
+/// as /Applications, root:admin 0775) is as safe as one only the system may change.
+const MAC_ADMIN_GID: u32 = 80;
+const GROUP_WRITE: u32 = 0o020;
+const OTHER_WRITE: u32 = 0o002;
+const STICKY: u32 = 0o1000;
+
+/// The helper's service starts this program at every sign-in, so it must be one nobody else can
+/// swap. `exe` is its real path (no links), `temp` the real paths of the temporary folders, `me`
+/// your user id, and `stat` looks at one step of the path. Always strict; tests and debug runs
+/// skip it only at the app's call site ([`stable_location`]).
+///
+/// - Never from a temporary folder, on any system; on macOS never from a disk image or App
+///   Translocation.
+/// - Unix: every step, the program included, must be yours or root's, and nobody else may write
+///   to it. A world-writable folder with the sticky bit owned by root (`/Users/Shared`) is let
+///   through, since nobody can replace what you put in it; temporary folders are refused above
+///   all the same. On macOS a folder the `admin` group may write to is let through too.
+/// - Windows: only the temporary folders are refused. Who may write to each folder (its access
+///   list) isn't checked yet; see DEVELOPING.md's known gaps.
+pub(in crate::shell) fn check_location(os: Os, exe: &Path, temp: &[PathBuf], me: u32, stat: &dyn Fn(&Path) -> Option<Stat>) -> Result<(), Unstable> {
+    if os == Os::Mac && (exe.starts_with("/Volumes") || exe.components().any(|part| part.as_os_str() == "AppTranslocation")) {
+        return Err(Unstable::DiskImage);
+    }
+    let fixed = UNIX_TEMP.iter().filter(|_| os != Os::Windows).map(PathBuf::from);
+    if temp.iter().cloned().chain(fixed).any(|dir| !dir.as_os_str().is_empty() && exe.starts_with(&dir)) {
+        return Err(Unstable::Temporary);
+    }
+    if os == Os::Windows {
+        return Ok(());
+    }
+    for step in exe.ancestors().filter(|step| !step.as_os_str().is_empty()) {
+        let Some(at) = stat(step) else { return Err(Unstable::Unchecked(step.to_path_buf())) };
+        let others = || Err(Unstable::OthersCanChange(step.to_path_buf()));
+        if at.uid != me && at.uid != 0 {
+            return others();
+        }
+        if at.mode & OTHER_WRITE != 0 && !(at.dir && at.mode & STICKY != 0 && at.uid == 0) {
+            return others();
+        }
+        if at.mode & GROUP_WRITE != 0 && at.mode & OTHER_WRITE == 0 && !(os == Os::Mac && at.gid == MAC_ADMIN_GID) {
+            return others();
+        }
     }
     Ok(())
+}
+
+/// The real paths of this computer's temporary folders: the fixed Unix ones, the system's
+/// (`std::env::temp_dir`, and on Windows `%TEMP%`, `%TMP%` and `%SystemRoot%\Temp`).
+fn temp_dirs() -> Vec<PathBuf> {
+    use loomfox_core::platform::RealPath;
+    let mut dirs: Vec<PathBuf> = UNIX_TEMP.iter().filter(|_| !cfg!(windows)).map(PathBuf::from).collect();
+    dirs.push(std::env::temp_dir());
+    if cfg!(windows) {
+        dirs.extend(["TEMP", "TMP"].iter().filter_map(std::env::var_os).map(PathBuf::from));
+        dirs.extend(std::env::var_os("SystemRoot").map(|root| PathBuf::from(root).join("Temp")));
+    }
+    let real: Vec<PathBuf> = dirs.iter().filter_map(|dir| dir.real_path().ok()).collect();
+    dirs.extend(real);
+    dirs
+}
+
+#[cfg(unix)]
+fn real_stat(path: &Path) -> Option<Stat> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some(Stat { mode: meta.mode(), uid: meta.uid(), gid: meta.gid(), dir: meta.is_dir() })
+}
+
+/// Never asked: Windows checks only the temporary folders.
+#[cfg(not(unix))]
+fn real_stat(_: &Path) -> Option<Stat> {
+    None
+}
+
+/// Tests and debug builds run from scratch folders (often under /private/tmp), so there
+/// `LOOMFOX_HELPER_ANY_PLACE=1` skips the check. A release build never reads it.
+fn any_place() -> bool {
+    cfg!(any(test, debug_assertions)) && std::env::var_os("LOOMFOX_HELPER_ANY_PLACE").is_some_and(|on| on == "1")
+}
+
+/// What the person is told when the app's place won't do.
+fn unstable_reason(os: Os) -> String {
+    if os == Os::Mac { t!("helper.move_first").into_owned() } else { t!("helper.unsafe_place").into_owned() }
+}
+
+/// The helper is installed only from a place the app stays and nobody else can change
+/// ([`check_location`]): for Install helper, Repair, turning it on, and the reinstall after an
+/// update. A path that can't be resolved fails too.
+pub(in crate::shell) fn stable_location(os: Os, exe: &Path) -> Result<(), String> {
+    use loomfox_core::platform::RealPath;
+    if any_place() {
+        return Ok(());
+    }
+    let exe = exe.real_path().map_err(|_| unstable_reason(os))?;
+    let (me, _) = unit::this_user();
+    check_location(os, &exe, &temp_dirs(), me, &real_stat).map_err(|_| unstable_reason(os))
+}
+
+/// [`stable_location`] for this app's own program. Runs off the UI thread.
+fn this_location() -> Result<(), String> {
+    if cfg!(feature = "screenshot") {
+        return Ok(());
+    }
+    stable_location(Os::THIS, &this_exe()?)
 }
 
 /// Where the service starts the helper, and with what.
@@ -298,6 +421,13 @@ fn install_now(root: Option<PathBuf>) -> Result<Status, String> {
     helper::install(&unit, &*runner()?, &paths, READY)
 }
 
+/// Whether turning the helper on must install it again: its service names another program than
+/// this app's (one installed from another copy, maybe from a place since refused), and only this
+/// app's program was checked.
+pub(in crate::shell) fn turn_on_installs(record: Option<&Record>, exe: &Path) -> bool {
+    record.is_none_or(|record| Path::new(&record.program) != exe)
+}
+
 fn set_on_now(root: Option<PathBuf>, on: bool) -> Result<(), String> {
     if cfg!(feature = "screenshot") {
         return fake::set_on(on);
@@ -305,7 +435,22 @@ fn set_on_now(root: Option<PathBuf>, on: bool) -> Result<(), String> {
     let paths = paths()?;
     // Turning it on starts the program the service names, so it must be one that stays.
     let unit = this_unit(root.as_deref(), &paths, on)?;
+    if on && turn_on_installs(helper::record(&paths).as_ref(), &unit.program) {
+        return helper::install(&unit, &*runner()?, &paths, READY).map(drop);
+    }
     helper::set_on(&unit, &*runner()?, &paths, on, READY).map(drop)
+}
+
+/// Stops a helper that didn't answer Remove all phones (or failed it): its record says off and
+/// its service is stopped, every step required ([`forget::stop`]). Runs off the UI thread.
+pub(in crate::shell) fn stop_helper_now(root: Option<PathBuf>) -> Result<(), String> {
+    if cfg!(feature = "screenshot") {
+        return fake::set_on(false);
+    }
+    let paths = paths()?;
+    // Stopping uses only the service's name, never the program's place.
+    let unit = this_unit(Some(root.as_deref().unwrap_or(Path::new("/"))), &paths, false)?;
+    helper::forget::stop(&unit, &*runner()?, &paths)
 }
 
 fn uninstall_now(root: Option<PathBuf>) -> Result<(), String> {
@@ -404,10 +549,53 @@ impl Shell {
         let root = self.root.clone();
         self.begin_helper_change(Busy::Updating(update));
         cx.spawn(async move |this, cx| {
-            let done = cx.background_executor().spawn(async move { update_now(root, update) }).await;
-            let _ = this.update(cx, |this, cx| this.end_helper_change(done.map(drop), cx));
+            let done = cx
+                .background_executor()
+                .spawn(async move {
+                    // A reinstall points the service at this program and a restart starts it again:
+                    // both refused before anything changes when it is in a place others can
+                    // change. The helper keeps running as it is.
+                    this_location()?;
+                    Ok::<_, String>(update_now(root, update).map(drop))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match done {
+                Ok(done) => this.end_helper_change(done, cx),
+                Err(why) => this.refuse_helper_change(t!("helper.update_refused", error = why).into_owned(), None, cx),
+            });
         })
         .detach();
+    }
+
+    /// A change refused before it touched anything (the app is in a place others can change):
+    /// the helper stands as it did, the app keeps its listener, and the reason is shown.
+    fn refuse_helper_change(&mut self, why: String, listener: Option<std::sync::Arc<loomfox_bridge::listen::Listener>>, cx: &mut Context<Self>) {
+        self.phones.helper.busy = None;
+        self.phones.helper.changes.set(self.phones.helper.changes.get() + 1);
+        self.phones.helper.error = Some(why);
+        if let Some(listener) = listener {
+            // Its code went off screen with the change.
+            listener.cancel_code();
+            if self.phones.listener.is_none() {
+                self.phones.listener = Some(listener);
+            } else {
+                cx.background_executor().spawn(async move { drop(listener) }).detach();
+            }
+        }
+        self.refresh_helper(cx);
+        self.phones_changed();
+        cx.notify();
+    }
+
+    /// After Remove all phones stopped a helper that didn't answer: it stands off now, so the
+    /// app takes the phones back.
+    pub(in crate::shell) fn helper_turned_off(&mut self, cx: &mut Context<Self>) {
+        self.phones.helper.changes.set(self.phones.helper.changes.get() + 1);
+        if let Some(probe) = self.phones.helper.probe.as_mut() {
+            probe.helper = Helper::Off;
+            probe.record.iter_mut().for_each(|record| record.on = false);
+        }
+        self.refresh_helper(cx);
     }
 
     fn begin_helper_change(&mut self, busy: Busy) {
@@ -449,7 +637,7 @@ impl Shell {
     }
 
     /// Stops the app's own listener (off the UI thread) so the helper can take its lock, then
-    /// runs `change` there.
+    /// runs `change` there. Used to install (or repair) the helper and to turn it on.
     fn hand_to_helper(&mut self, busy: Busy, change: impl FnOnce() -> Result<(), String> + Send + 'static, cx: &mut Context<Self>) {
         if self.phones.helper.busy.is_some() || self.phones.busy {
             return;
@@ -462,11 +650,19 @@ impl Shell {
             let done = cx
                 .background_executor()
                 .spawn(async move {
+                    // Both start the program the service names: refused before anything changes
+                    // when it is in a place others can change, and the app keeps listening.
+                    if let Err(why) = this_location() {
+                        return Err((why, listener));
+                    }
                     drop(listener);
-                    change()
+                    Ok(change())
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| this.end_helper_change(done, cx));
+            let _ = this.update(cx, |this, cx| match done {
+                Ok(done) => this.end_helper_change(done, cx),
+                Err((why, listener)) => this.refuse_helper_change(why, listener, cx),
+            });
         })
         .detach();
         cx.notify();
@@ -865,12 +1061,146 @@ mod tests {
         assert_eq!(update_for(&status("b0"), None, exe, "b1"), Update::Restart);
     }
 
+    const ME: u32 = 501;
+    const ROOT: u32 = 0;
+
+    /// A made-up file system: each path's mode and owner. Paths not listed can't be looked at.
+    fn fs(entries: &[(&str, u32, u32, u32)]) -> impl Fn(&Path) -> Option<Stat> {
+        let entries: Vec<(PathBuf, Stat)> = entries.iter().map(|(path, mode, uid, gid)| (PathBuf::from(path), Stat { mode: *mode, uid: *uid, gid: *gid, dir: mode & 0o40000 != 0 })).collect();
+        move |path| entries.iter().find(|(at, _)| at == path).map(|(_, stat)| *stat)
+    }
+
+    const DIR: u32 = 0o40000;
+    const FILE: u32 = 0o100000;
+
+    /// A clean Linux install: /usr/lib/loomfox/loomfox-app, all root's and 0755.
+    fn linux_clean() -> Vec<(&'static str, u32, u32, u32)> {
+        vec![("/", DIR | 0o755, ROOT, 0), ("/usr", DIR | 0o755, ROOT, 0), ("/usr/lib", DIR | 0o755, ROOT, 0), ("/usr/lib/loomfox", DIR | 0o755, ROOT, 0), ("/usr/lib/loomfox/loomfox-app", FILE | 0o755, ROOT, 0)]
+    }
+
+    fn check(os: Os, exe: &str, entries: &[(&str, u32, u32, u32)]) -> Result<(), Unstable> {
+        check_location(os, Path::new(exe), &[PathBuf::from("/private/var/folders/x/T")], ME, &fs(entries))
+    }
+
+    fn with(mut entries: Vec<(&'static str, u32, u32, u32)>, path: &'static str, mode: u32, uid: u32, gid: u32) -> Vec<(&'static str, u32, u32, u32)> {
+        entries.retain(|(at, ..)| *at != path);
+        entries.push((path, mode, uid, gid));
+        entries
+    }
+
     #[test]
-    fn it_installs_only_from_where_the_app_stays() {
-        assert!(stable_location(Os::Mac, Path::new(EXE)).is_ok());
-        assert!(stable_location(Os::Mac, Path::new("/Volumes/Loomfox/Loomfox.app/Contents/MacOS/loomfox-app")).is_err());
-        assert!(stable_location(Os::Mac, Path::new("/private/var/folders/x/T/AppTranslocation/1234/d/Loomfox.app/Contents/MacOS/loomfox-app")).is_err());
-        assert!(stable_location(Os::Linux, Path::new("/Volumes/data/loomfox-app")).is_ok());
+    fn linux_installs_only_from_folders_nobody_else_can_change() {
+        const EXE: &str = "/usr/lib/loomfox/loomfox-app";
+        assert_eq!(check(Os::Linux, EXE, &linux_clean()), Ok(()));
+        // A folder in the path the group (not root's) may write to.
+        assert_eq!(check(Os::Linux, EXE, &with(linux_clean(), "/usr/lib/loomfox", DIR | 0o775, ROOT, 100)), Err(Unstable::OthersCanChange("/usr/lib/loomfox".into())));
+        // Anyone may write to it.
+        assert_eq!(check(Os::Linux, EXE, &with(linux_clean(), "/usr/lib", DIR | 0o757, ROOT, 0)), Err(Unstable::OthersCanChange("/usr/lib".into())));
+        // The program itself.
+        assert_eq!(check(Os::Linux, EXE, &with(linux_clean(), EXE, FILE | 0o777, ROOT, 0)), Err(Unstable::OthersCanChange(EXE.into())));
+        // Even root's own group may not write to it: only macOS's admin group is let through.
+        assert_eq!(check(Os::Linux, EXE, &with(linux_clean(), "/usr/lib/loomfox", DIR | 0o775, ROOT, 0)), Err(Unstable::OthersCanChange("/usr/lib/loomfox".into())));
+        // Another user's folder.
+        assert_eq!(check(Os::Linux, EXE, &with(linux_clean(), "/usr/lib/loomfox", DIR | 0o755, 1002, 1002)), Err(Unstable::OthersCanChange("/usr/lib/loomfox".into())));
+        // A step that can't be looked at counts as unsafe.
+        let missing: Vec<_> = linux_clean().into_iter().filter(|(at, ..)| *at != "/usr").collect();
+        assert_eq!(check(Os::Linux, EXE, &missing), Err(Unstable::Unchecked("/usr".into())));
+        // A world-writable folder with the sticky bit, owned by root, lets your own files through;
+        // the same folder of another user's, or without the sticky bit, doesn't.
+        let shared = vec![("/", DIR | 0o755, ROOT, 0), ("/srv", DIR | 0o1777, ROOT, 0), ("/srv/loomfox", DIR | 0o755, ME, ME), ("/srv/loomfox/loomfox-app", FILE | 0o755, ME, ME)];
+        assert_eq!(check(Os::Linux, "/srv/loomfox/loomfox-app", &shared), Ok(()));
+        assert!(check(Os::Linux, "/srv/loomfox/loomfox-app", &with(shared.clone(), "/srv", DIR | 0o1777, 1002, 0)).is_err());
+        assert!(check(Os::Linux, "/srv/loomfox/loomfox-app", &with(shared, "/srv", DIR | 0o777, ROOT, 0)).is_err());
+        // Temporary folders, sticky and root's as they are, are refused all the same.
+        let temp = vec![("/", DIR | 0o755, ROOT, 0), ("/tmp", DIR | 0o1777, ROOT, 0), ("/tmp/x", DIR | 0o755, ME, ME), ("/tmp/x/loomfox-app", FILE | 0o755, ME, ME)];
+        assert_eq!(check(Os::Linux, "/tmp/x/loomfox-app", &temp), Err(Unstable::Temporary));
+        for dir in ["/var/tmp/x/loomfox-app", "/dev/shm/loomfox-app", "/private/tmp/x/loomfox-app"] {
+            assert_eq!(check(Os::Linux, dir, &linux_clean()), Err(Unstable::Temporary), "{dir}");
+        }
+        // By whole steps, not by text: /tmpfoo isn't /tmp.
+        assert_ne!(check(Os::Linux, "/tmpfoo/loomfox-app", &[]), Err(Unstable::Temporary));
+        // Not a Mac: /Volumes is a folder like any other.
+        let volumes = vec![("/", DIR | 0o755, ROOT, 0), ("/Volumes", DIR | 0o755, ROOT, 0), ("/Volumes/data", DIR | 0o755, ME, ME), ("/Volumes/data/loomfox-app", FILE | 0o755, ME, ME)];
+        assert_eq!(check(Os::Linux, "/Volumes/data/loomfox-app", &volumes), Ok(()));
+    }
+
+    #[test]
+    fn a_home_install_of_yours_is_fine() {
+        const EXE: &str = "/home/me/Applications/loomfox/loomfox-app";
+        let home = vec![
+            ("/", DIR | 0o755, ROOT, 0),
+            ("/home", DIR | 0o755, ROOT, 0),
+            ("/home/me", DIR | 0o750, ME, ME),
+            ("/home/me/Applications", DIR | 0o755, ME, ME),
+            ("/home/me/Applications/loomfox", DIR | 0o755, ME, ME),
+            (EXE, FILE | 0o755, ME, ME),
+        ];
+        assert_eq!(check(Os::Linux, EXE, &home), Ok(()));
+        assert!(check(Os::Linux, EXE, &with(home, "/home/me/Applications", DIR | 0o775, ME, ME)).is_err(), "your group may write to it");
+    }
+
+    #[test]
+    fn a_mac_installs_only_from_where_the_app_stays() {
+        const APP: &str = "/Applications/Loomfox.app/Contents/MacOS/loomfox-app";
+        // /Applications is root:admin 0775 on every Mac; the app dragged in is yours.
+        let mac = vec![
+            ("/", DIR | 0o755, ROOT, 0),
+            ("/Applications", DIR | 0o775, ROOT, 80),
+            ("/Applications/Loomfox.app", DIR | 0o755, ME, 80),
+            ("/Applications/Loomfox.app/Contents", DIR | 0o755, ME, 80),
+            ("/Applications/Loomfox.app/Contents/MacOS", DIR | 0o755, ME, 80),
+            (APP, FILE | 0o755, ME, 80),
+        ];
+        assert_eq!(check(Os::Mac, APP, &mac), Ok(()));
+        // The admin group counts only on a Mac, and only for the group bit.
+        assert!(check(Os::Linux, APP, &mac).is_err());
+        assert!(check(Os::Mac, APP, &with(mac.clone(), "/Applications", DIR | 0o775, ROOT, 20)).is_err(), "the staff group may write to it");
+        assert!(check(Os::Mac, APP, &with(mac.clone(), "/Applications/Loomfox.app", DIR | 0o777, ME, 80)).is_err());
+        assert_eq!(check(Os::Mac, "/Volumes/Loomfox/Loomfox.app/Contents/MacOS/loomfox-app", &mac), Err(Unstable::DiskImage));
+        assert_eq!(check(Os::Mac, "/private/var/folders/x/T/AppTranslocation/1234/d/Loomfox.app/Contents/MacOS/loomfox-app", &mac), Err(Unstable::DiskImage));
+        // The system's temporary folder (as given) and the fixed ones.
+        assert_eq!(check(Os::Mac, "/private/var/folders/x/T/Loomfox.app/Contents/MacOS/loomfox-app", &mac), Err(Unstable::Temporary));
+        assert_eq!(check(Os::Mac, "/private/tmp/Loomfox.app/Contents/MacOS/loomfox-app", &mac), Err(Unstable::Temporary));
+        // ~/Applications, yours.
+        let home = vec![
+            ("/", DIR | 0o755, ROOT, 0),
+            ("/Users", DIR | 0o755, ROOT, 80),
+            ("/Users/ren", DIR | 0o750, ME, 20),
+            ("/Users/ren/Applications", DIR | 0o755, ME, 20),
+            ("/Users/ren/Applications/Loomfox.app", DIR | 0o755, ME, 20),
+            ("/Users/ren/Applications/Loomfox.app/Contents", DIR | 0o755, ME, 20),
+            ("/Users/ren/Applications/Loomfox.app/Contents/MacOS", DIR | 0o755, ME, 20),
+            ("/Users/ren/Applications/Loomfox.app/Contents/MacOS/loomfox-app", FILE | 0o755, ME, 20),
+        ];
+        assert_eq!(check(Os::Mac, "/Users/ren/Applications/Loomfox.app/Contents/MacOS/loomfox-app", &home), Ok(()));
+    }
+
+    /// Forward slashes, so the paths split into the same steps on every system.
+    #[test]
+    fn windows_refuses_temporary_folders() {
+        let temp = [PathBuf::from("C:/Users/ren/AppData/Local/Temp")];
+        let none = |_: &Path| None;
+        assert_eq!(check_location(Os::Windows, Path::new("C:/Users/ren/AppData/Local/Temp/x/loomfox-app.exe"), &temp, ME, &none), Err(Unstable::Temporary));
+        // Its access list isn't looked at yet (see DEVELOPING.md's known gaps).
+        assert_eq!(check_location(Os::Windows, Path::new("C:/Program Files/Loomfox/loomfox-app.exe"), &temp, ME, &none), Ok(()));
+        // The fixed Unix folders mean nothing there.
+        assert_eq!(check_location(Os::Windows, Path::new("/tmp/loomfox-app.exe"), &[], ME, &none), Ok(()));
+    }
+
+    #[test]
+    fn a_program_that_isnt_there_is_refused() {
+        // Fails closed: its real path can't be found, so nothing is installed from it.
+        assert!(stable_location(Os::THIS, Path::new("/nowhere/Loomfox.app/Contents/MacOS/loomfox-app")).is_err());
+    }
+
+    #[test]
+    fn turning_it_on_installs_again_when_the_service_names_another_program() {
+        let exe = Path::new(EXE);
+        assert!(!turn_on_installs(Some(&record(EXE)), exe));
+        // Installed from a copy in Downloads, now opened from Applications: the service would
+        // start the unchecked copy, so it is set up again for this one.
+        assert!(turn_on_installs(Some(&record("/Users/ren/Downloads/Loomfox.app/Contents/MacOS/loomfox-app")), exe));
+        assert!(turn_on_installs(None, exe));
     }
 
     #[test]

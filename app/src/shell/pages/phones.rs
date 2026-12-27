@@ -9,13 +9,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled, canvas, div, point, prelude::FluentBuilder, px, size};
-use loomfox_bridge::helper::control;
+use loomfox_bridge::helper::control::{self, Unanswered};
+use loomfox_bridge::helper::forget::{self, HelperReset};
 use loomfox_bridge::listen::{self, Listener};
 use loomfox_bridge::store::{self, Phone, State, Store};
 
 use crate::shell::Shell;
 use crate::shell::pages::onboarding::probed;
-use crate::shell::pages::phone_helper::{HelperUi, helper_client};
+use crate::shell::pages::phone_helper::{HelperUi, helper_client, stop_helper_now};
 use crate::shell::templates::companies::CARD_GAP;
 use crate::tokens::brand;
 use crate::tokens::icons::{CLOCK, SCAN_QR_CODE, SHIELD, SMARTPHONE, icon};
@@ -197,6 +198,8 @@ impl Shell {
                 this.phones.listed = Some(listed);
                 this.phones.listed_at.set(Some(Instant::now()));
                 this.phones.listing.set(false);
+                // A record found tampered with stops the app's own listener at once.
+                this.stop_phone_link_if_idle(cx);
                 cx.notify();
             });
         })
@@ -209,12 +212,17 @@ impl Shell {
     }
 
     /// Stops the link when no phone is paired and no code is shown, going by the list last
-    /// read (an unknown list keeps it).
+    /// read (an unknown list keeps it), and at once when the record reads as tampered with,
+    /// code and all ([`link_after_read`]).
     fn stop_phone_link_if_idle(&mut self, cx: &mut Context<Self>) {
-        let empty = matches!(&self.phones.listed, Some(Ok(phones)) if phones.is_empty());
-        if self.phones.code.is_none() && empty
-            && let Some(listener) = self.phones.listener.take()
-        {
+        let after = link_after_read(self.phones.code.is_some(), self.phones.listed.as_ref());
+        if after == LinkAfter::Keep {
+            return;
+        }
+        if after == LinkAfter::StopNow {
+            self.phones.code = None;
+        }
+        if let Some(listener) = self.phones.listener.take() {
             // Stopping waits for a pairing in progress, so it happens off the UI thread.
             cx.background_executor().spawn(async move { drop(listener) }).detach();
         }
@@ -294,7 +302,9 @@ impl Shell {
     }
 
     /// Signs a phone out off the UI thread (it waits for an action the phone is taking, and
-    /// for the lock file), then rereads the list and stops the link if none is left.
+    /// for the lock file), then rereads the list and stops the link if none is left. While the
+    /// helper is in use the phone leaves the shared list first, then the helper is asked to cut
+    /// its links ([`forget::sign_out`]): a helper that hangs or is gone can't keep it.
     fn sign_out_phone(&mut self, key: String, cx: &mut Context<Self>) {
         let Some(store) = phone_store() else { return };
         if self.phones.busy {
@@ -307,18 +317,28 @@ impl Shell {
             let (signed_out, listed) = cx
                 .background_executor()
                 .spawn(async move {
+                    // Err((still paired, why)).
                     let signed_out = match (&listener, helper_client()) {
-                        (_, Some(client)) => client.sign_out(&key),
-                        (Some(listener), None) => listener.sign_out(&key),
-                        (None, None) => store.remove(&key),
+                        (_, Some(client)) => {
+                            let signed = forget::sign_out(&store, &client, &key);
+                            match (signed.removed, signed.warning) {
+                                (Err(error), _) => Err((true, error)),
+                                (Ok(_), Some(warning)) => Err((false, warning)),
+                                (Ok(_), None) => Ok(()),
+                            }
+                        },
+                        (Some(listener), None) => listener.sign_out(&key).map(drop).map_err(|error| (false, error)),
+                        (None, None) => store.remove(&key).map(drop).map_err(|error| (false, error)),
                     };
                     (signed_out, store.list())
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.phones.busy = false;
-                if let Err(error) = signed_out {
-                    this.phones.error = Some(error);
+                match signed_out {
+                    Err((true, error)) => this.phones.error = Some(t!("phones.not_removed", error = error).into_owned()),
+                    Err((false, error)) => this.phones.error = Some(error),
+                    Ok(()) => {},
                 }
                 this.phones.listed = Some(listed);
                 this.phones.listed_at.set(Some(Instant::now()));
@@ -330,34 +350,61 @@ impl Shell {
     }
 
     /// Remove all phones: signs every phone out and deletes the key and the list, off the UI
-    /// thread; the next pairing makes a new secret, so a new Mac key.
+    /// thread; the next pairing makes a new secret, so a new Mac key. While the helper is in use
+    /// the shared files go first, then the helper drops its listener and key; one that doesn't
+    /// answer is turned off ([`forget::reset`]), and the page says so.
     fn reset_phones(&mut self, cx: &mut Context<Self>) {
         let Some(store) = phone_store() else { return };
-        if self.phones.busy {
+        if self.phones.busy || self.phones.helper.busy.is_some() {
             return;
         }
         self.phones.error = None;
         self.phones.code = None;
         self.phones.busy = true;
         let listener = self.phones.listener.take();
+        let root = self.root.clone();
         cx.spawn(async move |this, cx| {
-            let (reset, listed) = cx
+            let (reset, helper, listed) = cx
                 .background_executor()
                 .spawn(async move {
-                    let reset = match (&listener, helper_client()) {
-                        (_, Some(client)) => client.reset(),
-                        (Some(listener), None) => listener.reset(),
-                        (None, None) => store.reset(),
+                    let (reset, helper) = match helper_client() {
+                        Some(client) => {
+                            // A listener of the app's own (there shouldn't be one) would hold the
+                            // lock that tells a stopped helper is gone.
+                            drop(listener);
+                            let done = forget::reset(&store, &client, || stop_helper_now(root), forget::GONE_WITHIN);
+                            (done.store, Some(done.helper))
+                        },
+                        None => {
+                            let reset = match &listener {
+                                Some(listener) => listener.reset(),
+                                None => store.reset(),
+                            };
+                            drop(listener);
+                            (reset, None)
+                        },
                     };
-                    drop(listener);
-                    (reset, store.list())
+                    (reset, helper, store.list())
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.phones.busy = false;
-                if let Err(error) = reset {
-                    this.phones.error = Some(error);
-                }
+                let helper = match helper {
+                    Some(HelperReset::Stopped(asked)) => {
+                        this.helper_turned_off(cx);
+                        Some(match asked {
+                            Unanswered::NoAnswer(_) => t!("phones.reset_helper_off").into_owned(),
+                            Unanswered::Failed(error) => t!("phones.reset_helper_failed_off", error = error).into_owned(),
+                        })
+                    },
+                    Some(HelperReset::Stuck { .. }) => Some(t!("phones.reset_helper_stuck").into_owned()),
+                    Some(HelperReset::Done) | None => None,
+                };
+                this.phones.error = match (reset, helper) {
+                    (Err(error), Some(helper)) => Some(format!("{error} {helper}")),
+                    (Err(error), None) => Some(error),
+                    (Ok(()), helper) => helper,
+                };
                 this.phones.listed = Some(listed);
                 this.phones.listed_at.set(Some(Instant::now()));
                 cx.notify();
@@ -448,7 +495,10 @@ impl Shell {
                     if tampered {
                         return card.child(probed(
                             "phones-reset",
-                            Button::new("phones-reset", t!("phones.reset").to_string()).variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, _, cx| this.reset_phones(cx))),
+                            Button::new("phones-reset", t!("phones.reset").to_string())
+                                .variant(ButtonVariant::Outline)
+                                .disabled(self.phones.helper.busy.is_some())
+                                .on_click(cx.listener(|this, _, _, cx| this.reset_phones(cx))),
                         ));
                     }
                     card.child(probed(
@@ -626,6 +676,26 @@ impl Shell {
     }
 }
 
+/// What the app's own listener does after a read of the paired phones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkAfter {
+    Keep,
+    /// Nothing paired and no code shown.
+    Stop,
+    /// The record reads as tampered with: stop now, and put away a code shown.
+    StopNow,
+}
+
+/// `listed` is the last read (None: not read yet). An unknown read that isn't tampered (a
+/// passing I/O error) keeps the listener, as does a code shown with nothing paired yet.
+fn link_after_read(code_shown: bool, listed: Option<&Result<Vec<Phone>, String>>) -> LinkAfter {
+    match listed {
+        Some(Err(error)) if error == store::TAMPERED => LinkAfter::StopNow,
+        Some(Ok(phones)) if phones.is_empty() && !code_shown => LinkAfter::Stop,
+        _ => LinkAfter::Keep,
+    }
+}
+
 /// "Paired Dec 3 · Wi-Fi · seen now".
 fn phone_line(phone: &Phone, connected: bool, now: u64) -> String {
     let paired = loomfox_core::time::parse_rfc3339(&phone.paired).map(|at| {
@@ -678,4 +748,26 @@ fn qr_code(code: &Code) -> AnyElement {
             .size_full(),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tampered_record_stops_the_link_at_once() {
+        let tampered: Result<Vec<Phone>, String> = Err(store::TAMPERED.into());
+        assert_eq!(link_after_read(true, Some(&tampered)), LinkAfter::StopNow, "even with a code shown");
+        assert_eq!(link_after_read(false, Some(&tampered)), LinkAfter::StopNow);
+        // A passing read error keeps it, as does a list not read yet.
+        let failed: Result<Vec<Phone>, String> = Err("Resource temporarily unavailable".into());
+        assert_eq!(link_after_read(false, Some(&failed)), LinkAfter::Keep);
+        assert_eq!(link_after_read(false, None), LinkAfter::Keep);
+        // Nothing paired: stops unless a code is shown.
+        let none: Result<Vec<Phone>, String> = Ok(Vec::new());
+        assert_eq!(link_after_read(false, Some(&none)), LinkAfter::Stop);
+        assert_eq!(link_after_read(true, Some(&none)), LinkAfter::Keep);
+        let one: Result<Vec<Phone>, String> = Ok(vec![Phone { key: "ab".into(), name: "Test phone".into(), paired: String::new(), seen: String::new(), via: String::new() }]);
+        assert_eq!(link_after_read(false, Some(&one)), LinkAfter::Keep);
+    }
 }

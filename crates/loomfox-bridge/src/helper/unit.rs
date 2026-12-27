@@ -330,6 +330,22 @@ impl Unit {
         }
     }
 
+    /// Turns it off as [`Unit::set_on`] does, but every step must work, the stop of the running
+    /// program included: for a helper that has to be gone (it didn't answer Remove all phones).
+    pub fn stop(&self, runner: &dyn Runner) -> Result<(), String> {
+        match self.os {
+            Os::Mac => {
+                must(runner, "launchctl", &["disable", &self.target()])?;
+                must(runner, "launchctl", &["bootout", &self.target()])
+            },
+            Os::Windows => {
+                must(runner, "schtasks", &["/Change", "/TN", &self.task_name(), "/DISABLE"])?;
+                must(runner, "schtasks", &["/End", "/TN", &self.task_name()])
+            },
+            Os::Linux => must(runner, "systemctl", &["--user", "disable", "--now", &self.systemd_name()]),
+        }
+    }
+
     /// Starts it again (a helper of another build, after an update).
     pub fn restart(&self, runner: &dyn Runner) -> Result<(), String> {
         match self.os {
