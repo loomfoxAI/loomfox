@@ -1743,7 +1743,7 @@ fn a_bot_never_ends_or_types_into_a_session_not_its_own() {
         assert!(String::from_utf8_lossy(&out.stderr).contains("Only you can"), "{}", String::from_utf8_lossy(&out.stderr));
     }
     let list = env.json(&["agent", "list"]);
-    assert!(list.as_array().unwrap().iter().any(|s| s["session"].to_string() == session && s["status"] != "exited"), "{list}");
+    assert!(list.as_array().unwrap().iter().any(|s| s["session"].as_u64() == session.parse().ok() && s["status"] != "exited"), "{list}");
     env.ok(&["agent", "kill", &session]);
 }
 

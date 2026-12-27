@@ -251,7 +251,17 @@ pub fn dir() -> Option<PathBuf> {
 /// parents are read, it always may (a known gap).
 pub fn may_serve(dir: &std::path::Path) -> Result<bool, &'static str> {
     if !cfg!(windows) {
-        match loomfox_core::platform::under_a_session_host() {
+        // Started apart from the program that started it, which may still be ending: its chain
+        // reads once that program is gone.
+        let mut under = loomfox_core::platform::under_a_session_host();
+        for _ in 0..40 {
+            if under.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            under = loomfox_core::platform::under_a_session_host();
+        }
+        match under {
             Some(false) => {},
             Some(true) => return Err("refused inside a Loomfox session"),
             None => return Err("refused: what started it can't be told"),

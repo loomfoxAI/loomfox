@@ -150,6 +150,11 @@ fn a_host_name(path: &Path) -> bool {
 /// Only another user's process (as root's `login` is) may keep its arguments from us: its short
 /// name says it is no host.
 fn is_session_host(pid: u32) -> Option<bool> {
+    // The kernel's short name for the file it runs comes first: what isn't a Loomfox program's
+    // is no host, without reading its arguments (most of a chain, every time a caller is told).
+    if sys::name_of(pid).is_some_and(|name| !name.is_empty() && !loomfox_named(&name)) {
+        return Some(false);
+    }
     match args_of(pid) {
         Some(args) => {
             let named = args.first().is_some_and(|program| a_host_name(Path::new(program))) || sys::exe_of(pid).is_some_and(|exe| a_host_name(&exe));
@@ -157,9 +162,15 @@ fn is_session_host(pid: u32) -> Option<bool> {
         },
         None => {
             let name = sys::name_of(pid)?;
-            if name.is_empty() || name.starts_with("loomfox") || name.starts_with("Loomfox") { None } else { Some(false) }
+            if name.is_empty() || loomfox_named(&name) { None } else { Some(false) }
         },
     }
+}
+
+/// Whether the kernel's short name for a program (at most 15 or 16 bytes) may be a Loomfox
+/// program's.
+fn loomfox_named(name: &str) -> bool {
+    name.starts_with("loomfox") || name.starts_with("Loomfox")
 }
 
 /// Whether `pid` is a Loomfox session host that may say who a process is ([`vouching_host_of`]):

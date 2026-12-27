@@ -412,9 +412,10 @@ fn serve(stream: Stream, state: Shared, peer: Option<u32>) {
     };
     let mut input = stream;
     // Who is at the other end, once told: a session's program, or a process outside every session
-    // (the app, a terminal of yours). Unknown isn't kept: a program may connect before its
-    // session is in the list.
-    let mut known: Option<Caller> = None;
+    // (the app, a terminal of yours). Told now, while the caller waits for its welcome: typing
+    // and ending a session get no answer, so a caller may be gone by the time they are read.
+    // Unknown isn't kept: a program may connect before its session is in the list.
+    let mut known: Option<Caller> = Some(caller(&state, peer)).filter(|who| !matches!(who, Caller::Unknown));
     while let Ok(Some(frame)) = Frame::read(&mut input) {
         match frame.kind {
             // Typing, Loomfox's typing and ending a session: from inside a session only into its
