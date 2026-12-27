@@ -28,6 +28,53 @@ pub(crate) fn keep(meta: &Value, body: &Value) -> Result<(), String> {
     }
 }
 
+/// Keeps what the command line wrote as you outside every session (the caller's parents, read
+/// from the kernel, hold no session host): a post or a message by you whose `origin` says it is
+/// from Terminal ([`loomfox_core::activity::TERMINAL`]), in a company's channel or mail. Shown as
+/// "You, from Terminal", never as plain you; nothing else is kept from there.
+pub(crate) fn keep_terminal(body: &Value) -> Result<(), String> {
+    let terminal = Some(loomfox_core::activity::TERMINAL);
+    match body["kind"].as_str() {
+        Some("post") => {
+            let post: Post = serde_json::from_value(body["post"].clone()).map_err(|error| format!("Not a post: {error}"))?;
+            if post.by != fox::GOD || post.origin.as_deref() != terminal {
+                return Err("Only your own post from Terminal is kept from outside every session.".into());
+            }
+            let dir = body["channel"].as_str().map(PathBuf::from).ok_or("No channel.")?;
+            let name = dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            let company = provenance::channel_company(&dir, &name).and_then(|dir| Company::open(&dir)).ok_or("That channel isn't a company's.")?;
+            let channel = channel_at(&company, &dir).ok_or("That channel isn't a company's.")?;
+            channel::keep_vouched(&channel, &post);
+            Ok(())
+        },
+        Some("mail") => {
+            let mail: loomfox_core::mail::Mail = serde_json::from_value(body["mail"].clone()).map_err(|error| format!("Not a message: {error}"))?;
+            if mail.from != fox::GOD || mail.origin.as_deref() != terminal {
+                return Err("Only your own message from Terminal is kept from outside every session.".into());
+            }
+            let dir = body["company"].as_str().map(PathBuf::from).ok_or("No company.")?;
+            let company = Company::open(&dir).ok_or("That isn't a company.")?;
+            if !is_company(&company, body["company"].as_str()) {
+                return Err("That isn't a company.".into());
+            }
+            loomfox_core::kept::keep_vouched(loomfox_core::kept::Kind::Mail, &company.path, &mail.id, &loomfox_core::mail::kept_digest(&mail));
+            Ok(())
+        },
+        // An approval you filed from here (a hire): asked by you. It still waits for your decision.
+        Some("request") => {
+            let dir = body["company"].as_str().map(PathBuf::from).ok_or("No company.")?;
+            let company = Company::open(&dir).ok_or("That isn't a company.")?;
+            if !is_company(&company, body["company"].as_str()) || body["requested_by"].as_str() != Some(fox::GOD) {
+                return Err("Only an approval you filed is kept from outside every session.".into());
+            }
+            let stem = body["stem"].as_str().ok_or("No approval.")?;
+            let kind: loomfox_core::approval::Kind = serde_json::from_value(body["approval_kind"].clone()).map_err(|error| format!("Not an approval kind: {error}"))?;
+            loomfox_core::approval::keep_request(&company.path, stem, fox::GOD, kind)
+        },
+        _ => Err("From outside every session only your posts, messages and approvals are kept.".into()),
+    }
+}
+
 /// Whether `dir` is `company`'s own folder.
 fn is_company(company: &Company, dir: Option<&str>) -> bool {
     let real = |path: &Path| std::fs::canonicalize(path).ok();
@@ -100,7 +147,10 @@ fn keep_request(meta: &Value, body: &Value, company: &Company, session: &Path) -
         return Err("That approval isn't the session's company's.".into());
     }
     let stem = body["stem"].as_str().ok_or("No approval.")?;
-    let own = own_author(meta, company, session)?;
+    // Your own agent session (no bot, not a shell tab, started by nothing else) asks as you, as
+    // the command line there says (a browser step of yours).
+    let yours = meta["launch"] != "shell" && meta["fox"].as_str().unwrap_or_default().is_empty() && meta.get("spawned_by").is_none();
+    let own = if yours && body["requested_by"].as_str() == Some(fox::GOD) { fox::GOD.to_string() } else { own_author(meta, company, session)? };
     if body["requested_by"].as_str() != Some(own.as_str()) {
         return Err(format!("An approval from this session is kept only as {own}'s."));
     }
@@ -133,6 +183,9 @@ fn keep_post(meta: &Value, body: &Value, company: &Company, session: &Path) -> R
 pub(crate) fn own_author(meta: &Value, company: &Company, session: &Path) -> Result<String, String> {
     if meta["launch"] == "shell" {
         return Err("A shell tab is no bot's.".into());
+    }
+    if meta["spawned_by"]["unknown"] == true {
+        return Err("A session started by a caller no one can name is no one's.".into());
     }
     if let Some(bot) = meta["fox"].as_str().filter(|id| !id.is_empty()) {
         if fox::is_reserved_name(bot) || bot == fox::GOD || bot.starts_with(loomfox_core::notes_skill::BY) {
@@ -200,10 +253,32 @@ mod tests {
         assert!(keep(&reserved, &post("a5", "loomfox")).is_err());
         let no_bot = json!({ "fox": "", "launch": "claude", "session": session, "spawned_by": { "fox": "ren" } });
         assert!(keep(&no_bot, &post("a6", "dispatch:1")).is_err(), "a run started from a bot's session is no one's");
+        let by_unknown = json!({ "fox": "ren", "launch": "claude", "session": session, "spawned_by": { "unknown": true } });
+        assert!(keep(&by_unknown, &post("a6b", "ren")).is_err(), "started by a caller no one can name: no one's, whatever bot it says");
         let elsewhere = tmp.path().join("companies/other/channels/general");
         std::fs::create_dir_all(&elsewhere).unwrap();
         assert!(super::keep(&ren, &json!({ "kind": "post", "channel": elsewhere, "post": post("a7", "ren") })).is_err());
         assert!(super::keep(&ren, &json!({ "kind": "mail", "channel": general.dir, "post": post("a8", "ren") })).is_err());
+        // A session's own caller asking for you from Terminal is refused like any other you.
+        let terminal = |id: &str, by: &str, origin: Option<&str>| Post { origin: origin.map(str::to_string), ..post(id, by) };
+        assert!(keep(&ren, &terminal("a9", loomfox_core::fox::GOD, Some(loomfox_core::activity::TERMINAL))).is_err());
+        // From outside every session (the server checks the caller's parents first): only you,
+        // only said to be from Terminal, only in a company's channel; never a bot, never plain you.
+        let outside = |post: &Post| super::keep_terminal(&json!({ "kind": "post", "channel": general.dir, "post": post }));
+        assert!(outside(&terminal("b1", loomfox_core::fox::GOD, Some(loomfox_core::activity::TERMINAL))).is_ok());
+        assert!(outside(&terminal("b2", loomfox_core::fox::GOD, None)).is_err(), "plain you");
+        assert!(outside(&terminal("b3", "ren", Some(loomfox_core::activity::TERMINAL))).is_err(), "a bot");
+        assert!(outside(&terminal("b4", channel::LOOMFOX, Some(loomfox_core::activity::TERMINAL))).is_err());
+        assert!(super::keep_terminal(&json!({ "kind": "post", "channel": elsewhere, "post": terminal("b5", loomfox_core::fox::GOD, Some(loomfox_core::activity::TERMINAL)) })).is_err(), "no company's");
+        assert!(super::keep_terminal(&json!({ "kind": "chat", "post": terminal("b6", loomfox_core::fox::GOD, Some(loomfox_core::activity::TERMINAL)) })).is_err());
+        // An approval asked as you from your own agent session (no bot, not a shell tab, started
+        // by nothing else) names you; from a shell tab or a session a bot started, it doesn't.
+        let mine = loomfox_core::approval::create(&company, &loomfox_core::approval::NewApproval { kind: loomfox_core::approval::Kind::Decision, title: "Use the browser".into(), requested_by: loomfox_core::fox::GOD.into(), ..Default::default() }).unwrap();
+        let request = |meta: &serde_json::Value| super::keep(meta, &json!({ "kind": "request", "company": company, "stem": mine.stem, "requested_by": loomfox_core::fox::GOD, "approval_kind": mine.kind }));
+        assert!(request(&json!({ "fox": "", "launch": "claude", "session": session })).is_ok());
+        assert!(request(&json!({ "fox": "", "launch": "shell", "session": session })).is_err());
+        assert!(request(&json!({ "fox": "", "launch": "claude", "session": session, "spawned_by": { "fox": "ren" } })).is_err());
+        assert!(request(&ren).is_err(), "a bot's session asks as its bot");
 
         // What the channel shows: ren's own post as Ren; the one written for Kit as unverified.
         let lines: Vec<String> = [&own, &as_kit].iter().map(|post| serde_json::to_string(post).unwrap()).collect();

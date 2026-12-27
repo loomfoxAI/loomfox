@@ -195,6 +195,71 @@ fn mark_began() {
     }
 }
 
+/// Which messages a company's mailboxes (`scope`, the company) handed over: `taken` when one was delivered, not when it
+/// was put back because it couldn't be. Kept with the records, never in the box a bot can move
+/// files in, so a message moved back to waiting by hand is delivered once only ([`delivered`]).
+pub(crate) fn note_delivery(scope: &Path, id: &str, taken: bool) {
+    let Some(file) = delivery_log(scope) else { return };
+    if !plain(id) {
+        return;
+    }
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let line = format!("{} {id}\n", if taken { "take" } else { "back" });
+    let _ = crate::fs::append_line(&file, line.as_bytes());
+}
+
+/// The ids `scope` delivered and didn't put back ([`note_delivery`]).
+pub(crate) fn delivered(scope: &Path) -> std::collections::HashSet<String> {
+    let text = delivery_log(scope).and_then(|file| crate::read_regular(&file)).unwrap_or_default();
+    let mut out = std::collections::HashSet::new();
+    for (what, id) in text.lines().filter_map(|line| line.split_once(' ')) {
+        match what {
+            "take" => out.insert(id.to_string()),
+            _ => out.remove(id),
+        };
+    }
+    out
+}
+
+fn delivery_log(scope: &Path) -> Option<PathBuf> {
+    let key = crate::fs::folder_key(scope)?;
+    Some(root()?.join("delivered").join(format!("{key}.log")))
+}
+
+/// Marks bot `fox` of `company` as a hire waiting for you, with the records, never in the bot's
+/// own folder: it waits until your decision on its hire clears the mark ([`clear_hiring`]),
+/// whatever its `fox.toml` or the approval's file says. Any process may mark: a mark only takes
+/// trust away.
+pub(crate) fn mark_hiring(company: &Path, fox: &str) {
+    let Some(dir) = hiring_dir(company) else { return };
+    if plain(fox) && std::fs::create_dir_all(&dir).is_ok() {
+        let _ = crate::write_atomic(&dir.join(fox), b"");
+    }
+}
+
+/// Clears [`mark_hiring`]'s mark: you decided the hire (only a process that vouches clears it).
+pub(crate) fn clear_hiring(company: &Path, fox: &str) {
+    if crate::channel::vouching()
+        && plain(fox)
+        && let Some(dir) = hiring_dir(company)
+    {
+        let _ = std::fs::remove_file(dir.join(fox));
+    }
+}
+
+/// The bots of `company` marked as hires waiting for you ([`mark_hiring`]).
+pub(crate) fn hiring(company: &Path) -> std::collections::HashSet<String> {
+    let Some(dir) = hiring_dir(company) else { return Default::default() };
+    crate::list_dir(&dir).into_iter().filter(|entry| !entry.is_dir && plain(&entry.name)).map(|entry| entry.name).collect()
+}
+
+fn hiring_dir(company: &Path) -> Option<PathBuf> {
+    let key = crate::fs::folder_key(company)?;
+    Some(root()?.join("hiring").join(key))
+}
+
 /// Removes `id`'s record: its item is gone.
 pub(crate) fn forget(kind: Kind, scope: &Path, id: &str) {
     if crate::channel::vouching()

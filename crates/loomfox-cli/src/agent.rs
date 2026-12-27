@@ -45,19 +45,22 @@ fn find(host: &Arc<Host>, id: u64) -> Result<Info> {
         .ok_or_else(|| Fail::from(format!("No session {id}; see `loomfox agent list`.")))
 }
 
-/// Typing into another session's terminal is the user's: a bot's agent may type only into a
-/// session of its own bot, never into another bot's (where what it typed would run as that bot)
-/// or one of yours; a session of yours, into another of yours. Outside every session, you may
-/// type anywhere.
-fn may_type_into(info: &Info) -> Result<()> {
+/// Typing into another session's terminal, or ending it, is the user's: a bot's agent may touch
+/// only a session of its own bot, or one its session started, never another bot's (where what
+/// it typed would run as that bot) or one of yours; a session of yours, another of yours. An
+/// unknown caller (a shell tab), only one it started. Outside every session, you may touch any.
+/// The session host holds every caller to the same ([`loomfox_host::server`]'s `may_touch`).
+fn may_touch(info: &Info, what: &str) -> Result<()> {
     let Some(caller) = crate::approval::agent_session() else { return Ok(()) };
     let target = info.meta["fox"].as_str().unwrap_or_default();
     let yours = |fox: &str| fox.is_empty() && info.meta.get("spawned_by").is_none();
+    let started_it = crate::approval::session_id().is_some_and(|own| info.meta["spawned_by"]["session"].as_u64() == Some(own) || info.id == own);
     match caller.fox.as_deref() {
-        Some(own) if !own.is_empty() && own == target => Ok(()),
+        _ if started_it => Ok(()),
+        Some(own) if !own.is_empty() && own == target && info.meta["spawned_by"]["unknown"] != true => Ok(()),
         // A session of yours (not a shell tab) into another of yours.
         None if caller.agent != "unknown" && yours(target) => Ok(()),
-        _ => Err(Fail { message: "Only you can type into another session. Send it mail instead: loomfox send.".into(), code: 3 }),
+        _ => Err(Fail { message: format!("Only you can {what} another session. Send it mail instead: loomfox send."), code: 3 }),
     }
 }
 
@@ -341,7 +344,7 @@ pub fn agent(global: &Global, command: AgentCommand) -> Result<Out> {
             let host = host()?;
             let info = find(&host, session)?;
             running(&info)?;
-            may_type_into(&info)?;
+            may_touch(&info, "type into")?;
             let mut bytes = loomfox_term::sanitize_paste(&text).into_bytes();
             if enter {
                 bytes.push(b'\r');
@@ -362,7 +365,7 @@ pub fn agent(global: &Global, command: AgentCommand) -> Result<Out> {
             let host = host()?;
             let info = find(&host, session)?;
             running(&info)?;
-            may_type_into(&info)?;
+            may_touch(&info, "type into")?;
             type_into(&host, &info, &bytes)?;
             Ok(Out::new(
                 format!("Pressed {} in session {session}.", keys.join(" ")),
@@ -373,6 +376,7 @@ pub fn agent(global: &Global, command: AgentCommand) -> Result<Out> {
         AgentCommand::Kill { session } => {
             let host = host()?;
             let info = find(&host, session)?;
+            may_touch(&info, "end")?;
             host.kill_session(info.id).map_err(|error| Fail::from(error.to_string()))?;
             std::thread::sleep(Duration::from_millis(100));
             host.close();

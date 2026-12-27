@@ -111,10 +111,18 @@ pub fn args_of(pid: u32) -> Option<Vec<String>> {
 /// told: a parent whose parent can't be read before the chain reaches the system's first
 /// process, a Loomfox program whose arguments can't be read, or Windows, where neither is read.
 pub fn under_a_session_host() -> Option<bool> {
+    under_a_session_host_of(std::process::id())
+}
+
+/// [`under_a_session_host`], for the process `me` (the session host asks it of a caller, by the
+/// pid the kernel gives for its socket).
+pub fn under_a_session_host_of(me: u32) -> Option<bool> {
     // A process can leave its parents (its own parent ends, and it is the first process's), but
     // not its session without `setsid`: its session leader's parents are walked too. A leader
     // that can't be read is as a parent that can't be.
-    let me = std::process::id();
+    if me <= 1 {
+        return None;
+    }
     let mut under = host_among_parents(me)?;
     match sys::session_of(me) {
         Some(leader) if leader > 1 && leader != me => under |= host_among_parents_of_leader(leader)?,
@@ -129,21 +137,83 @@ fn host_among_parents_of_leader(leader: u32) -> Option<bool> {
     Some(is_session_host(leader)? || host_among_parents(leader)?)
 }
 
-/// Whether `pid` is a Loomfox session host, as far as can be told: None for a Loomfox program
-/// whose arguments can't be read. Only another user's process (as root's `login` is) may keep
-/// its arguments from us: its short name says it is no host.
+/// The names a Loomfox program's file has: the command line, the app, the app's bundle.
+const HOSTS: [&str; 3] = ["loomfox", "loomfox-app", "Loomfox"];
+
+fn a_host_name(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| HOSTS.contains(&name.to_string_lossy().trim_end_matches(".exe")))
+}
+
+/// Whether `pid` is a Loomfox session host, as far as can be told, for "is this inside a
+/// host?" (so it counts broadly): run as `session-host`, by a file named as a Loomfox program or
+/// with a first argument that says so. None for a Loomfox program whose arguments can't be read.
+/// Only another user's process (as root's `login` is) may keep its arguments from us: its short
+/// name says it is no host.
 fn is_session_host(pid: u32) -> Option<bool> {
-    const HOSTS: [&str; 3] = ["loomfox", "loomfox-app", "Loomfox"];
+    // The kernel's short name for the file it runs comes first: what isn't a Loomfox program's
+    // is no host, without reading its arguments (most of a chain, every time a caller is told).
+    if sys::name_of(pid).is_some_and(|name| !name.is_empty() && !loomfox_named(&name)) {
+        return Some(false);
+    }
     match args_of(pid) {
         Some(args) => {
-            let program = args.first().and_then(|program| Path::new(program).file_name()).map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-            Some(HOSTS.contains(&program.trim_end_matches(".exe")) && args.get(1).map(String::as_str) == Some("session-host"))
+            let named = args.first().is_some_and(|program| a_host_name(Path::new(program))) || sys::exe_of(pid).is_some_and(|exe| a_host_name(&exe));
+            Some(named && args.get(1).map(String::as_str) == Some("session-host"))
         },
         None => {
             let name = sys::name_of(pid)?;
-            if name.is_empty() || name.starts_with("loomfox") || name.starts_with("Loomfox") { None } else { Some(false) }
+            if name.is_empty() || loomfox_named(&name) { None } else { Some(false) }
         },
     }
+}
+
+/// Whether the kernel's short name for a program (at most 15 or 16 bytes) may be a Loomfox
+/// program's.
+fn loomfox_named(name: &str) -> bool {
+    name.starts_with("loomfox") || name.starts_with("Loomfox")
+}
+
+/// Whether `pid` is a Loomfox session host that may say who a process is ([`vouching_host_of`]):
+/// the file it runs, as the kernel resolved it (never its first argument), is a Loomfox
+/// program's, run as `session-host`. False when either can't be read.
+fn is_verified_host(pid: u32) -> bool {
+    sys::exe_of(pid).is_some_and(|exe| a_host_name(&exe)) && args_of(pid).is_some_and(|args| args.get(1).map(String::as_str) == Some("session-host"))
+}
+
+/// The session host that may say which session the process `me` is in: the outermost one among
+/// its parents (else among its session leader's), a verified Loomfox program
+/// ([`is_verified_host`]), so a host a bot starts inside its own session never vouches for what
+/// runs under it. None when there is none, or when a parent can't be read before the chain
+/// reaches the system's first process (it fails closed).
+pub fn vouching_host_of(me: u32) -> Option<u32> {
+    let chain = |from: u32, with_self: bool| -> Option<Vec<u32>> {
+        let mut out = if with_self { vec![from] } else { Vec::new() };
+        let mut at = from;
+        for _ in 0..64 {
+            let parent = sys::parent_of(at)?;
+            if parent <= 1 {
+                return Some(out);
+            }
+            out.push(parent);
+            at = parent;
+        }
+        None
+    };
+    let parents = chain(me, false)?;
+    let leader = sys::session_of(me).filter(|leader| *leader > 1 && *leader != me);
+    let leaders = match leader {
+        Some(leader) => chain(leader, true)?,
+        None => Vec::new(),
+    };
+    vouching_of(&parents, &leaders, is_session_host, is_verified_host)
+}
+
+/// [`vouching_host_of`] over the chain of `parents` (nearest first) and the session leader's
+/// (`leaders`, the leader first): the outermost process that is (or may be: `host` is None) a
+/// session host, of the parents, else of the leader's, if `verified` says it is a real one.
+fn vouching_of(parents: &[u32], leaders: &[u32], host: impl Fn(u32) -> Option<bool>, verified: impl Fn(u32) -> bool) -> Option<u32> {
+    let outermost = |chain: &[u32]| chain.iter().rev().copied().find(|pid| host(*pid) != Some(false));
+    outermost(parents).or_else(|| outermost(leaders)).filter(|pid| verified(*pid))
 }
 
 /// Whether a session host is among `pid`'s parents, up to the system's first process. None when
@@ -701,6 +771,27 @@ mod tests {
         assert!(chain.len() > 1, "{chain:?}");
         assert!(chain.iter().skip(1).all(|pid| sys::name_of(*pid).is_some_and(|name| !name.is_empty())), "{chain:?}");
         assert_eq!(under_a_session_host(), Some(false), "{chain:?}");
+    }
+
+    /// Only the outermost session host above a process may say who it is, and only a verified
+    /// one: a host started inside a session (or a look-alike that can't be told from one) never.
+    #[test]
+    fn only_the_outermost_verified_host_vouches() {
+        // 10 runs the CLI; 20 is a host a bot started in its session; 30 is the app's host.
+        let host = |pid: u32| match pid {
+            20 | 30 => Some(true),
+            25 => None,
+            _ => Some(false),
+        };
+        let real = |pid: u32| pid == 30 || pid == 20;
+        assert_eq!(vouching_of(&[11, 20, 21, 30, 31], &[], host, real), Some(30), "the outermost, not the nearest");
+        assert_eq!(vouching_of(&[11, 20, 21], &[], host, real), Some(20));
+        assert_eq!(vouching_of(&[11, 20, 21, 30], &[], host, |pid| pid == 20), None, "the outermost isn't verified: none");
+        assert_eq!(vouching_of(&[11, 20, 25], &[], host, real), None, "one that can't be told from a host, above it: none");
+        assert_eq!(vouching_of(&[11, 12], &[40, 30, 41], host, real), Some(30), "else the session leader's");
+        assert_eq!(vouching_of(&[11, 12], &[], host, real), None);
+        // A plain process here has none.
+        assert_eq!(vouching_host_of(std::process::id()), None);
     }
 }
 

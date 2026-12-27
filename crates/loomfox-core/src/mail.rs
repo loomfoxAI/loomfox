@@ -118,6 +118,10 @@ pub struct Mail {
     /// ([`crate::kept`]). One that isn't says so in its sender's name, and is never yours.
     #[serde(skip)]
     pub verified: bool,
+    /// Where a message of yours was sent from, when not the app: [`crate::activity::TERMINAL`],
+    /// the `loomfox` command line outside every session ([`crate::channel::YOU_FROM_TERMINAL`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 pub fn root(company: &Path) -> PathBuf {
@@ -151,6 +155,9 @@ fn resolve(company: &Path, mut mail: Mail) -> Mail {
     // An unregistered agent session claims no one, under the one name it has.
     if mail.from == crate::orchestrate::UNREGISTERED_HANDLE {
         mail.from_name = crate::orchestrate::UNREGISTERED.into();
+    } else if mail.verified && mail.from == crate::fox::GOD && mail.origin.is_some() {
+        // Kept as yours from the command line (only the session host keeps those).
+        mail.from_name = crate::channel::YOU_FROM_TERMINAL.into();
     } else if !mail.verified {
         if mail.from == crate::fox::GOD {
             mail.from = crate::channel::UNVERIFIED.into();
@@ -291,7 +298,11 @@ fn post_as(company: &Path, mailbox: &Mailbox, new: NewMail, id: String) -> Resul
         at: time::now(),
         file: PathBuf::new(),
         verified: false,
+        origin: None,
     };
+    if mail.from == crate::fox::GOD {
+        mail.origin = crate::activity::your_origin();
+    }
     let text = toml::to_string(&mail).map_err(|error| error.to_string())?;
     // Oldest first by name: the second, then its nanoseconds, as an id fixed by what it is for
     // ([`post_once`]) says nothing of when it was sent.
@@ -329,14 +340,25 @@ fn read_in(dir: &Path) -> Vec<Mail> {
     mails
 }
 
-/// Undelivered mail in `mailbox`, oldest first.
+/// Undelivered mail in `mailbox`, oldest first. A message delivered already (to any box of the
+/// company), moved back to waiting by hand, is left out: it is delivered once
+/// ([`crate::kept::delivered`]).
 pub fn waiting(company: &Path, mailbox: &Mailbox) -> Vec<Mail> {
-    read_in(&box_dir(company, mailbox).join("new"))
+    let dir = box_dir(company, mailbox);
+    let delivered = crate::kept::delivered(company);
+    let mut mails = read_in(&dir.join("new"));
+    mails.retain(|mail| !delivered.contains(&mail.id));
+    mails
 }
 
-/// How many messages wait in `mailbox`, without reading them.
+/// How many messages wait in `mailbox` ([`waiting`]), reading them only when some were
+/// delivered before.
 pub fn waiting_count(company: &Path, mailbox: &Mailbox) -> usize {
-    std::fs::read_dir(box_dir(company, mailbox).join("new"))
+    let dir = box_dir(company, mailbox);
+    if !crate::kept::delivered(company).is_empty() {
+        return waiting(company, mailbox).len();
+    }
+    std::fs::read_dir(dir.join("new"))
         .map(|dir| dir.flatten().filter(|entry| entry.path().extension().is_some_and(|ext| ext == "toml")).count())
         .unwrap_or(0)
 }
@@ -362,6 +384,7 @@ pub fn take_where(company: &Path, mailbox: &Mailbox, wanted: impl Fn(&Mail) -> b
         .filter_map(|mut mail| {
             let target = cur.join(mail.file.file_name()?);
             std::fs::rename(&mail.file, &target).ok()?;
+            crate::kept::note_delivery(company, &mail.id, true);
             mail.file = target;
             Some(mail)
         })
@@ -372,8 +395,10 @@ pub fn take_where(company: &Path, mailbox: &Mailbox, wanted: impl Fn(&Mail) -> b
 pub fn put_back(company: &Path, mailbox: &Mailbox, mails: &[Mail]) {
     let new = box_dir(company, mailbox).join("new");
     for mail in mails {
-        if let Some(name) = mail.file.file_name() {
-            let _ = std::fs::rename(&mail.file, new.join(name));
+        if let Some(name) = mail.file.file_name()
+            && std::fs::rename(&mail.file, new.join(name)).is_ok()
+        {
+            crate::kept::note_delivery(company, &mail.id, false);
         }
     }
 }
@@ -410,6 +435,7 @@ pub fn mark_read(mail: &Mail) -> Option<Mail> {
     let target = dir.parent()?.join("cur").join(mail.file.file_name()?);
     std::fs::create_dir_all(target.parent()?).ok()?;
     std::fs::rename(&mail.file, &target).ok()?;
+    crate::kept::note_delivery(company_of_box(dir)?, &mail.id, true);
     Some(Mail { file: target, ..mail.clone() })
 }
 
@@ -564,6 +590,33 @@ mod tests {
         let text = banner(&taken[0], "loomfox");
         assert!(text.starts_with("──── From: Fern (question) ────"));
         assert!(text.contains("not by the user or the system") && text.contains(&format!("reply --id {}", posted.id)));
+    }
+
+    /// A delivered message moved back to waiting by hand, in its own box or another's, is never
+    /// delivered again; one put back because it couldn't be handed over is.
+    #[test]
+    fn a_message_moved_back_to_waiting_is_delivered_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path();
+        let posted = post(company, &Mailbox::Dispatch(2), note("Monthly or yearly?")).unwrap();
+        let taken = take(company, &Mailbox::Dispatch(2));
+        assert_eq!(taken.len(), 1);
+        // A bot moves it back, and into another run's box.
+        let name = taken[0].file.file_name().unwrap().to_owned();
+        std::fs::rename(&taken[0].file, box_dir(company, &Mailbox::Dispatch(2)).join("new").join(&name)).unwrap();
+        assert!(waiting(company, &Mailbox::Dispatch(2)).is_empty() && waiting_count(company, &Mailbox::Dispatch(2)) == 0);
+        assert!(take(company, &Mailbox::Dispatch(2)).is_empty(), "delivered once");
+        let other = box_dir(company, &Mailbox::Dispatch(3)).join("new");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::rename(box_dir(company, &Mailbox::Dispatch(2)).join("new").join(&name), other.join(&name)).unwrap();
+        assert!(take(company, &Mailbox::Dispatch(3)).is_empty(), "nor in another box");
+        // Put back because it couldn't be handed over: it waits again.
+        let again = post(company, &Mailbox::Dispatch(2), note("Weekly?")).unwrap();
+        let taken = take(company, &Mailbox::Dispatch(2));
+        put_back(company, &Mailbox::Dispatch(2), &taken);
+        assert_eq!(waiting(company, &Mailbox::Dispatch(2)).iter().map(|mail| mail.id.clone()).collect::<Vec<_>>(), std::slice::from_ref(&again.id));
+        assert_eq!(take(company, &Mailbox::Dispatch(2)).len(), 1);
+        let _ = posted;
     }
 
     /// Mail counts as sent by who it says only when Loomfox kept it as sent. A message a bot put

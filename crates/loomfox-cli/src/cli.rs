@@ -358,8 +358,9 @@ pub enum ProjectCommand {
         /// Use this existing folder where it is.
         #[arg(long, value_name = "DIR")]
         path: Option<PathBuf>,
-        /// Refused: trusting a repository is done in the Loomfox app (Settings, the project, Trust
-        /// repository). Until then git works there with its hooks and filters off.
+        /// Trust its hooks too: from your own terminal this is asked in the Loomfox app once the
+        /// project is made (Needs you), and done when you say yes there; from a bot it is refused.
+        /// Until then git works there with its hooks and filters off.
         #[arg(long)]
         trust_hooks: bool,
     },
@@ -381,13 +382,15 @@ pub enum ProjectCommand {
         /// The project's id.
         project: String,
     },
-    /// Refused: trusting a repository is done in the Loomfox app (Settings, the project, Trust
-    /// repository). Until then git runs there with its hooks and filters off.
+    /// Let a project's repository run its own hooks and filters: from your own terminal this is
+    /// asked in the Loomfox app (Needs you) and done when you say yes there; from a bot it is
+    /// refused. Until then git runs there with its hooks and filters off.
     Trust {
         /// The project's id.
         project: String,
     },
-    /// Land on main when approved: refused here. Only you change it, in the Loomfox app.
+    /// Land on main when approved: asked in the Loomfox app from your own terminal (done when you
+    /// say yes there), refused from a bot.
     LandOnMain {
         /// The project's id.
         project: String,
@@ -449,7 +452,7 @@ pub enum FoxCommand {
         channel: Option<String>,
         /// Let its agent (Claude Code, Codex) work in this company's channel folders, and in its
         /// own DM folder, without asking to trust them. Only you can give this, in the Loomfox
-        /// app: from the command line it is refused.
+        /// app: from your own terminal it is asked there with the hire; from a bot it is refused.
         #[arg(long)]
         trust_folders: bool,
     },
@@ -463,7 +466,8 @@ pub enum FoxCommand {
         /// The bot's id.
         #[arg(value_name = "WORKER")]
         fox: String,
-        /// A Markdown file to write as its SOUL.md: refused here. A soul is written in the app.
+        /// A Markdown file to write as its SOUL.md: asked in the Loomfox app from your own terminal
+        /// (shown whole, written when you say yes there), refused from a bot.
         #[arg(long, value_name = "FILE")]
         set: Option<PathBuf>,
     },
@@ -475,7 +479,8 @@ pub enum FoxCommand {
         #[arg(long)]
         name: String,
     },
-    /// Change who a bot reports to, or its monthly budget: refused here. Done in the Loomfox app.
+    /// Change who a bot reports to, or its monthly budget, one at a time: asked in the Loomfox app
+    /// from your own terminal (done when you say yes there), refused from a bot.
     Set {
         /// The bot's id.
         #[arg(value_name = "WORKER")]
@@ -725,36 +730,38 @@ pub enum ApprovalCommand {
     },
     /// One approval.
     Show { approval: String },
-    /// Approve: refused here. Only you decide, in the Loomfox app (Needs you): the command line
-    /// runs as the same user as every bot and can't tell you from one.
+    /// Approve. Only you decide: from your own terminal this asks you in the Loomfox app (Needs
+    /// you) and is done when you say yes there; from a bot it is refused. The command line runs as
+    /// the same user as every bot and can't tell you from one.
     Approve {
         approval: String,
         #[arg(long)]
         note: Option<String>,
-        /// Refused with the rest: folder access is given in the app.
+        /// On a folder request: let the bots waiting on it into all channel folders.
         #[arg(long, conflicts_with = "everyone")]
         all_folders: bool,
-        /// Refused with the rest: folder access is given in the app.
+        /// On a folder request: let every bot in, now and later.
         #[arg(long)]
         everyone: bool,
-        /// Refused with the rest: a command a bot asks to run is allowed in the app.
+        /// Refused: a command a bot asks to run is allowed in the app, where it is shown whole.
         #[arg(long)]
         code: Option<String>,
     },
-    /// Send it back with what to change: refused here, as Approve. Done in the Loomfox app.
+    /// Send it back with what to change: asked in the app, as Approve.
     RequestChanges {
         approval: String,
         #[arg(long)]
         note: String,
     },
-    /// Try again on an answer that was cut short: refused here, as Approve. Done in the Loomfox app.
+    /// Try again on an answer that was cut short: asked in the app, as Approve, which shows what
+    /// is known of how far it got.
     Retry {
         approval: String,
-        /// Refused with the rest.
+        /// Kept for older scripts: the app shows what is known before you say yes.
         #[arg(long)]
         yes: bool,
     },
-    /// Decline: refused here, as Approve. Done in the Loomfox app.
+    /// Decline: asked in the app, as Approve.
     Decline {
         approval: String,
         #[arg(long)]
@@ -769,7 +776,7 @@ pub enum ApprovalCommand {
         /// The answer, in a few sentences.
         text: String,
     },
-    /// Put it aside until a time: refused here, as Approve. Done in the Loomfox app.
+    /// Put it aside until a time: asked in the app, as Approve.
     Snooze {
         approval: String,
         #[arg(long, value_name = "TIME")]
@@ -1181,7 +1188,8 @@ pub enum ChannelCommand {
     },
     /// Allow the bots a Loomfox note asks your OK for to work in the company's channel folders,
     /// and wake them for the post they were called for. Only you can allow this, in the Loomfox
-    /// app: from the command line it is refused.
+    /// app (or with `loomfox approval approve N` from your own terminal, which asks you there):
+    /// this command is refused.
     Allow {
         name: String,
         /// The note's id (it says "… need your OK to work in #name's folder").

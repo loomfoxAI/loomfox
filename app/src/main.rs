@@ -97,20 +97,22 @@ fn main() {
     }
     // `loomfox session-host`: the background process that keeps tabs' programs (see host.rs).
     if args.first().map(String::as_str) == Some("session-host") {
-        // Never one host inside another's session: a bot could start one there, on a folder of
-        // its own, to vouch for what it writes.
-        if loomfox_core::platform::under_a_session_host() == Some(true) {
-            eprintln!("loomfox session-host: refused inside a Loomfox session");
-            std::process::exit(1);
-        }
         let Some(dir) = host::dir() else {
             eprintln!("loomfox session-host: no HOME");
             std::process::exit(1);
         };
+        // Never one host inside another's session: a bot could start one there, on a folder of
+        // its own, to vouch for what it writes.
+        let vouches = host::may_serve(&dir).unwrap_or_else(|why| {
+            eprintln!("loomfox session-host: {why}");
+            std::process::exit(1);
+        });
         // SIGTERM, SIGINT and SIGHUP stop it tidily: its sessions end, then it exits 0.
         loomfox_core::platform::catch_stop();
         // The app starts it; the notes it writes (a run stopped at a trust prompt) are Loomfox's.
-        loomfox_core::channel::vouch_for_own_posts();
+        if vouches {
+            loomfox_core::channel::vouch_for_own_posts();
+        }
         if let Err(error) = host::server::run_in(&dir, host::data_root()) {
             eprintln!("loomfox session-host: {error}");
             std::process::exit(1);

@@ -1519,6 +1519,7 @@ mod tests {
             at: "2026-12-12T21:58:00Z".into(),
             file: std::path::PathBuf::new(),
             verified: true,
+            origin: None,
         }
     }
 

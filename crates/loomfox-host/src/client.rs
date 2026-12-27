@@ -480,13 +480,28 @@ pub fn keep_item(dir: &Path, kind: &str, item: &Value) -> Result<(), String> {
     if answer["ok"].as_bool() == Some(true) { Ok(()) } else { Err(answer["why"].as_str().unwrap_or("The session host kept nothing.").to_string()) }
 }
 
+/// Asks the host in `dir` to keep a post or message of yours from the command line outside every
+/// session (`body`, as [`keep_post`] and [`keep_item`] send them, its `origin` saying Terminal).
+/// The host keeps it only when the kernel says this process has no session host among its
+/// parents. Any host may be asked: this process wasn't started under one, and one that isn't
+/// Loomfox's keeps nothing that counts, so a "yes" from it changes nothing.
+pub fn keep_terminal(dir: &Path, body: &Value) -> Result<(), String> {
+    let answer = ask_on(dir, kind::KEEP, body, kind::KEPT, false).map_err(|error| error.to_string())?;
+    if answer["ok"].as_bool() == Some(true) { Ok(()) } else { Err(answer["why"].as_str().unwrap_or("The session host kept nothing.").to_string()) }
+}
+
 /// One question on a connection of its own: `HELLO`, then `ask`, then the first `reply`. Fails
 /// for a host whose `WELCOME` doesn't say `identity` (it would never answer).
 fn ask_once(dir: &Path, ask: u8, body: &Value, reply: u8) -> io::Result<Value> {
+    ask_on(dir, ask, body, reply, true)
+}
+
+/// [`ask_once`]; `placed`: only of a host this process was started under.
+fn ask_on(dir: &Path, ask: u8, body: &Value, reply: u8, placed: bool) -> io::Result<Value> {
     let mut stream = transport::connect(&Paths::new(dir).socket)?;
     // Any program can listen at a folder the caller names: only the host this process was
     // started under (its parents, or its session's) can say which session it is in.
-    if !started_under(&stream) {
+    if placed && !started_under(&stream) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "this session host didn't start this process"));
     }
     stream.set_read_timeout(Some(REPLY))?;
@@ -505,16 +520,22 @@ fn ask_once(dir: &Path, ask: u8, body: &Value, reply: u8) -> io::Result<Value> {
     Err(io::Error::other("the session host went away"))
 }
 
-/// Whether the program at the other end of `stream` is one this process was started under: one
-/// of its parents, or of its session leader's, as the kernel keeps them.
+/// Whether the program at the other end of `stream` is the session host this process was
+/// started under: the outermost among its parents (or its session leader's), a verified
+/// Loomfox program, as the kernel keeps them ([`loomfox_core::platform::vouching_host_of`]). A
+/// host a bot starts inside its session, or a listener at a folder it names, never is. On
+/// Windows, where no parents are read, any of them is one of its parents as before.
 fn started_under(stream: &transport::Stream) -> bool {
     let Some(peer) = transport::peer_pid(stream).filter(|pid| *pid > 1) else { return false };
     let me = std::process::id();
-    let mut chain = loomfox_core::platform::lineage(me);
-    if let Some(leader) = loomfox_core::platform::session_of(me).filter(|leader| *leader > 1) {
-        chain.extend(loomfox_core::platform::lineage(leader));
+    if cfg!(windows) {
+        let mut chain = loomfox_core::platform::lineage(me);
+        if let Some(leader) = loomfox_core::platform::session_of(me).filter(|leader| *leader > 1) {
+            chain.extend(loomfox_core::platform::lineage(leader));
+        }
+        return chain.contains(&peer);
     }
-    chain.contains(&peer)
+    loomfox_core::platform::vouching_host_of(me) == Some(peer)
 }
 
 /// Starts this executable as the session host for `dir` ([`start_host`]).
