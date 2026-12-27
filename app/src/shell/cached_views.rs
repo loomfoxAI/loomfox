@@ -315,3 +315,24 @@ fn a_resized_image_is_placed_again(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(centred(cx), "fitted in the middle of its new place");
 }
+
+/// A Markdown tab behind another isn't drawn, so its links stay as last found: once a linked
+/// file appears, quiet refreshes after the first don't draw the window for it again.
+#[gpui::test]
+fn a_hidden_markdown_tab_asks_for_one_frame_when_a_link_changes(cx: &mut TestAppContext) {
+    let (_dir, shell, cx, folder, _printing, _idle) = open(cx);
+    std::fs::write(folder.join("notes.md"), "See [the list](todo.md).\n").unwrap();
+    std::fs::write(folder.join("main.rs"), "fn main() {}\n").unwrap();
+    shell.update_in(cx, |shell, window, cx| {
+        shell.open_file(folder.join("notes.md"), window, cx);
+        shell.open_file(folder.join("main.rs"), window, cx);
+    });
+    settle(&shell, cx);
+    std::fs::write(folder.join("todo.md"), "- one\n").unwrap();
+    shell.update(cx, |shell, cx| shell.refresh_quiet(cx));
+    settle(&shell, cx);
+    let frames = drawn("Shell");
+    shell.update(cx, |shell, cx| shell.refresh_quiet(cx));
+    cx.run_until_parked();
+    assert_eq!(drawn("Shell"), frames, "nothing changed since");
+}

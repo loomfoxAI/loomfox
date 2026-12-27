@@ -435,8 +435,8 @@ pub struct MarkdownView {
     root: Option<PathBuf>,
     /// Generated text with no file behind it (Release notes): Preview only, nothing to save.
     read_only: bool,
-    /// Where each link went when last drawn: a relative link turns on or off as its file
-    /// comes and goes, which nothing notifies (see [`Self::recheck_links`]).
+    /// Where each link went when last drawn, or last found changed: a relative link turns on
+    /// or off as its file comes and goes, which nothing notifies (see [`Self::recheck_links`]).
     links_drawn: Vec<LinkTarget>,
     _change: Subscription,
 }
@@ -589,8 +589,14 @@ impl MarkdownView {
     /// Draws the tab again when a link would now go somewhere else than where it went when
     /// drawn (its file was created or removed since). The Shell calls it as its refresh lands,
     /// since a cached tab isn't drawn again for that on its own.
+    /// Kept as found, so a tab nobody sees (behind another) asks for one frame, not one each time.
     pub fn recheck_links(&mut self, cx: &mut Context<Self>) {
-        if self.preview && self.link_targets() != self.links_drawn {
+        if !self.preview {
+            return;
+        }
+        let now = self.link_targets();
+        if now != self.links_drawn {
+            self.links_drawn = now;
             cx.notify();
         }
     }
