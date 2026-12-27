@@ -8,6 +8,10 @@
 //! (a wrong code doesn't even cancel the one shown), and anything wrong ends the
 //! connection with no answer.
 //!
+//! A connection on a tailnet address is let as far as the upgrade only when Tailscale names the
+//! device it comes from as yours: this computer's Tailscale user, with no tags ([`Gate`]). Any
+//! other is closed before the upgrade and costs its address a wait, as a failed handshake does.
+//!
 //! One listener per state folder, whoever starts first: the app, or the phone helper that keeps
 //! it while the app is closed ([`crate::helper`]). [`Listener::start`] takes the state folder's
 //! `phone-listener.lock` for the listener's life and fails with [`ANOTHER`] while another
@@ -26,7 +30,7 @@ use tungstenite::Message;
 use tungstenite::protocol::WebSocketConfig;
 
 use crate::pairing::{self, Offer};
-use crate::tailscale::Tailnet;
+use crate::tailscale::{self, Answer, Owners, Tailnet};
 use crate::proto::{self, Hello, Reply};
 use crate::store::{self, MacKey, Store};
 use crate::Service;
@@ -65,8 +69,21 @@ pub const LOCK_FILE: &str = "phone-listener.lock";
 /// How often a listener asks Tailscale how it stands ([`Config::tailnet`]).
 const TAILNET_EVERY: Duration = Duration::from_secs(30);
 
-/// Asks Tailscale how it stands ([`crate::tailscale::status`]); it may take seconds.
-pub type AskTailnet = Arc<dyn Fn() -> Tailnet + Send + Sync>;
+/// How long what Tailscale said about who owns which device is trusted: a poll missed, and its
+/// time limit, and a little more.
+const OWNERS_FOR: Duration = Duration::from_secs(TAILNET_EVERY.as_secs() + tailscale::TIMEOUT.as_secs() + 5);
+
+/// The least time between two asks for a device Tailscale didn't name, so a storm of
+/// connections starts one `tailscale status` at most this often.
+const ASK_AGAIN_AFTER: Duration = Duration::from_secs(5);
+
+/// How long a connection from a device Tailscale didn't name waits for its answer: well within
+/// the 5 seconds a phone gives the handshake.
+const ASK_WITHIN: Duration = Duration::from_secs(3);
+
+/// Asks Tailscale how it stands and who owns which device ([`crate::tailscale::ask`]); it may
+/// take seconds.
+pub type AskTailnet = Arc<dyn Fn() -> Answer + Send + Sync>;
 
 /// What to listen with.
 #[derive(Clone)]
@@ -84,7 +101,10 @@ pub struct Config {
     pub follow_network: bool,
     /// How to ask Tailscale how it stands, at start and every half minute: a code names this
     /// computer's tailnet addresses (and its MagicDNS name) only while Tailscale says it is
-    /// running. None: never asked, and no code names a tailnet route.
+    /// running, and a connection on a tailnet address is let in only from a device it names as
+    /// yours (asked again, at most every few seconds, for one it doesn't name). None: never
+    /// asked, no code names a tailnet route, and every connection on a tailnet address is
+    /// refused.
     pub tailnet: Option<AskTailnet>,
     /// Tests only: called at named points of a connection ("pair", "act") so a test can make
     /// something happen right there.
@@ -123,6 +143,8 @@ struct Live {
 struct Shared {
     /// What Tailscale said last.
     tailnet: Mutex<Tailnet>,
+    /// Who it said owns which tailnet device.
+    gate: Gate,
     key: MacKey,
     /// This computer's name, as the pairing code tells the phone.
     name: String,
@@ -176,12 +198,15 @@ impl Listener {
             },
             None => None,
         };
-        let tailnet = config.tailnet.as_ref().map_or(Tailnet::Missing, |ask| ask());
+        let answer = config.tailnet.as_ref().map_or(Answer { tailnet: Tailnet::Missing, owners: None }, |ask| ask());
+        let gate = Gate::new(config.tailnet.clone());
+        gate.learn(answer.owners);
         let key = config.store.mac_key()?;
         let phones = config.store.clone();
         let service = Service::new(config.root.clone(), env);
         let shared = Arc::new(Shared {
-            tailnet: Mutex::new(tailnet),
+            tailnet: Mutex::new(answer.tailnet),
+            gate,
             key,
             name: pairing::computer_name(),
             phones,
@@ -230,11 +255,6 @@ impl Listener {
     /// What Tailscale said last (asked at start and every half minute).
     pub fn tailnet(&self) -> Tailnet {
         self.shared.tailnet.lock().unwrap_or_else(|poison| poison.into_inner()).clone()
-    }
-
-    /// Tells it how Tailscale stands now (the phone helper asks Tailscale itself).
-    pub fn set_tailnet(&self, tailnet: Tailnet) {
-        *self.shared.tailnet.lock().unwrap_or_else(|poison| poison.into_inner()) = tailnet;
     }
 
     /// The routes a code shown now would name: addresses, then MagicDNS names (`name:port`).
@@ -441,6 +461,11 @@ impl Shared {
         true
     }
 
+    fn learn(&self, answer: Answer) {
+        self.gate.learn(answer.owners);
+        *self.tailnet.lock().unwrap_or_else(|poison| poison.into_inner()) = answer.tailnet;
+    }
+
     fn waiting(&self, ip: IpAddr) -> bool {
         self.backoff.lock().unwrap_or_else(|poison| poison.into_inner()).get(&ip).is_some_and(|(_, until)| Instant::now() < *until)
     }
@@ -520,8 +545,69 @@ fn ask_tailnet(shared: &Arc<Shared>, ask: &AskTailnet) {
         if asked.elapsed() >= TAILNET_EVERY {
             let now = ask();
             asked = Instant::now();
-            *shared.tailnet.lock().unwrap_or_else(|poison| poison.into_inner()) = now;
+            shared.learn(now);
         }
+    }
+}
+
+/// Who Tailscale said owns which tailnet device, and when; and the one ask that may run for a
+/// device it didn't name.
+struct Gate {
+    ask: Option<AskTailnet>,
+    owners: Mutex<Option<(Owners, Instant)>>,
+    /// When a connection last asked; held while it waits, so only one asks at a time.
+    asked: Mutex<Option<Instant>>,
+}
+
+impl Gate {
+    fn new(ask: Option<AskTailnet>) -> Self {
+        Self { ask, owners: Mutex::new(None), asked: Mutex::new(None) }
+    }
+
+    fn learn(&self, owners: Option<Owners>) {
+        *self.owners.lock().unwrap_or_else(|poison| poison.into_inner()) = owners.map(|owners| (owners, Instant::now()));
+    }
+
+    /// What the last answer says about `ip`, while it is fresh: None when it is old or missing
+    /// (Tailscale stopped, unknown, or never asked), or doesn't name `ip`.
+    fn yours(&self, ip: IpAddr) -> Option<bool> {
+        let owners = self.owners.lock().unwrap_or_else(|poison| poison.into_inner());
+        owners.as_ref().filter(|(_, at)| at.elapsed() <= OWNERS_FOR).and_then(|(owners, _)| owners.yours(ip))
+    }
+
+    /// Whether a connection from `peer` to `local` may go on to the upgrade. Off the tailnet
+    /// (both on the LAN) always; on it (either address in Tailscale's ranges) only from a device
+    /// Tailscale names as yours. A device it doesn't name (or an answer that is old or missing)
+    /// asks once more, unless one asked within [`ASK_AGAIN_AFTER`], and waits at most
+    /// [`ASK_WITHIN`]. Returns what was asked, for the listener to keep.
+    fn admits(&self, local: IpAddr, peer: IpAddr) -> (bool, Option<Answer>) {
+        let (local, peer) = (local.to_canonical(), peer.to_canonical());
+        if !is_tailscale(local) && !is_tailscale(peer) {
+            return (true, None);
+        }
+        if let Some(yours) = self.yours(peer) {
+            return (yours, None);
+        }
+        let Some(ask) = self.ask.clone() else { return (false, None) };
+        let answer = {
+            let mut asked = self.asked.lock().unwrap_or_else(|poison| poison.into_inner());
+            if asked.is_some_and(|at| at.elapsed() < ASK_AGAIN_AFTER) {
+                None
+            } else {
+                *asked = Some(Instant::now());
+                // On a thread of its own: a `tailscale` that hangs is cut off at its own time
+                // limit, and this connection gives up sooner.
+                let (sent, got) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = sent.send(ask());
+                });
+                got.recv_timeout(ASK_WITHIN).ok()
+            }
+        };
+        if let Some(answer) = &answer {
+            self.learn(answer.owners.clone());
+        }
+        (self.yours(peer) == Some(true), answer)
     }
 }
 
@@ -624,6 +710,15 @@ enum Who {
 }
 
 fn serve(shared: &Shared, stream: TcpStream, peer: SocketAddr, id: u64, proven: &mut bool) -> Result<(), String> {
+    // On the tailnet, only your own devices get as far as the upgrade.
+    let local = stream.local_addr().map_err(|error| error.to_string())?;
+    let (admitted, asked) = shared.gate.admits(local.ip(), peer.ip());
+    if let Some(answer) = asked {
+        *shared.tailnet.lock().unwrap_or_else(|poison| poison.into_inner()) = answer.tailnet;
+    }
+    if !admitted {
+        return Err("not one of your devices on the tailnet".into());
+    }
     // Accepted from a non-blocking listener, it is non-blocking itself on macOS.
     stream.set_nonblocking(false).map_err(|error| error.to_string())?;
     let _ = stream.set_nodelay(true);
@@ -884,6 +979,88 @@ mod tests {
         assert!(picked.iter().all(|ip| !ip.is_unspecified()));
     }
 
+    /// This computer (100.101.102.103), your phone (100.64.0.2) and a tagged server (100.64.0.4).
+    const TAILNET: &str = r#"{"BackendState":"Running","Self":{"UserID":7001,"TailscaleIPs":["100.101.102.103"]},"Peer":{
+        "nodekey:a":{"UserID":7001,"TailscaleIPs":["100.64.0.2"]},
+        "nodekey:b":{"UserID":9999,"Tags":["tag:server"],"TailscaleIPs":["100.64.0.4"]}}}"#;
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    /// A gate whose asks are counted, each answering `answer` after `delay`.
+    fn counted(answer: &'static str, delay: Duration) -> (Gate, Arc<AtomicUsize>) {
+        let asks = Arc::new(AtomicUsize::new(0));
+        let counting = asks.clone();
+        let ask: AskTailnet = Arc::new(move || {
+            counting.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(delay);
+            tailscale::read(answer.as_bytes())
+        });
+        (Gate::new(Some(ask)), asks)
+    }
+
+    #[test]
+    fn on_the_tailnet_only_your_own_devices_get_in() {
+        let me = ip("100.101.102.103");
+        let (gate, asks) = counted(TAILNET, Duration::ZERO);
+        gate.learn(tailscale::read(TAILNET.as_bytes()).owners);
+        assert!(gate.admits(me, ip("100.64.0.2")).0, "your phone");
+        assert!(!gate.admits(me, ip("100.64.0.4")).0, "a tagged server");
+        // Either end on the tailnet is enough: a server reaching the LAN address through this
+        // computer, or a LAN address arriving on the tailnet one.
+        assert!(!gate.admits(ip("192.168.1.4"), ip("100.64.0.4")).0);
+        assert!(!gate.admits(me, ip("10.0.0.9")).0);
+        assert!(gate.admits(ip("::ffff:100.101.102.103"), ip("::ffff:100.64.0.2")).0);
+        // The LAN as before, never asking.
+        assert!(gate.admits(ip("192.168.1.4"), ip("192.168.1.9")).0);
+        assert_eq!(asks.load(Ordering::SeqCst), 1, "only the unnamed 10.0.0.9 asked");
+    }
+
+    #[test]
+    fn unknown_stopped_or_never_asked_is_refused_on_the_tailnet_only() {
+        let me = ip("100.101.102.103");
+        let never = Gate::new(None);
+        assert!(!never.admits(me, ip("100.64.0.2")).0);
+        assert!(never.admits(ip("192.168.1.4"), ip("192.168.1.9")).0);
+        for off in [r#"{"BackendState":"Stopped"}"#, "garbage"] {
+            let (gate, _) = counted(off, Duration::ZERO);
+            assert!(!gate.admits(me, ip("100.64.0.2")).0, "{off}");
+            assert!(gate.admits(ip("192.168.1.4"), ip("192.168.1.9")).0, "{off}");
+        }
+        // A Tailscale that hangs costs a connection at most ASK_WITHIN, then refuses it.
+        let (gate, _) = counted(TAILNET, Duration::from_secs(30));
+        let started = Instant::now();
+        assert!(!gate.admits(me, ip("100.64.0.2")).0);
+        assert!(started.elapsed() < ASK_WITHIN + Duration::from_secs(1), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_storm_of_unknown_devices_asks_once() {
+        let (gate, asks) = counted(TAILNET, Duration::from_millis(200));
+        let gate = Arc::new(gate);
+        let threads: Vec<_> = (0..8)
+            .map(|n| {
+                let gate = gate.clone();
+                std::thread::spawn(move || gate.admits(ip("100.101.102.103"), IpAddr::from([100, 64, 1, n])).0)
+            })
+            .collect();
+        assert!(threads.into_iter().all(|thread| !thread.join().unwrap()));
+        assert_eq!(asks.load(Ordering::SeqCst), 1);
+        // What it learned is used: your phone gets in with no ask.
+        assert!(gate.admits(ip("100.101.102.103"), ip("100.64.0.2")).0);
+        assert_eq!(asks.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_old_answer_is_asked_again() {
+        let (gate, asks) = counted(TAILNET, Duration::ZERO);
+        let old = tailscale::read(TAILNET.as_bytes()).owners.unwrap();
+        *gate.owners.lock().unwrap() = Instant::now().checked_sub(OWNERS_FOR + Duration::from_secs(1)).map(|at| (old, at));
+        assert!(gate.admits(ip("100.101.102.103"), ip("100.64.0.2")).0);
+        assert_eq!(asks.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn a_code_names_tailnet_routes_only_while_tailscale_runs() {
         let bound: Vec<SocketAddr> = ["192.168.1.4:7468", "100.101.102.103:7468", "[fd7a:115c:a1e0::1]:7468"].map(|at| at.parse().unwrap()).to_vec();
@@ -891,11 +1068,11 @@ mod tests {
         for off in [Tailnet::Missing, Tailnet::Stopped { backend: "NeedsLogin".into() }, Tailnet::Unknown { why: "timed out".into() }] {
             assert_eq!(routes(&bound, &off), (lan.clone(), Vec::new()), "{off:?}");
         }
-        let running = Tailnet::Running { ips: vec!["100.101.102.103".parse().unwrap(), "fd7a:115c:a1e0::1".parse().unwrap()], name: Some("studio.tail1234.ts.net".into()) };
+        let running = Tailnet::Running { ips: vec!["100.101.102.103".parse().unwrap(), "fd7a:115c:a1e0::1".parse().unwrap()], name: Some("studio.tail1234.ts.net".into()), owner: None };
         assert_eq!(routes(&bound, &running), (bound.clone(), vec!["studio.tail1234.ts.net:7468".to_string()]));
         // An address Tailscale names but this computer hasn't bound is never a route; one bound
         // that Tailscale doesn't name as its own isn't either.
-        let other = Tailnet::Running { ips: vec!["100.64.0.9".parse().unwrap()], name: Some("studio.tail1234.ts.net".into()) };
+        let other = Tailnet::Running { ips: vec!["100.64.0.9".parse().unwrap()], name: Some("studio.tail1234.ts.net".into()), owner: None };
         assert_eq!(routes(&bound, &other), (lan, Vec::new()));
     }
 }
