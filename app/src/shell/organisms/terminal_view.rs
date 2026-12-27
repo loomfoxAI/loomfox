@@ -1373,6 +1373,7 @@ fn prepaint(
     let usable = size(bounds.size.width - px(PADDING_X * 2.0), bounds.size.height - px(PADDING_Y * 2.0));
     let cols = (f32::from(usable.width) / f32::from(cell_width)).floor().max(1.0) as u16;
     let rows = (f32::from(usable.height) / LINE_HEIGHT).floor().max(1.0) as u16;
+    let mut link_moved = false;
     let snapshot = view.update(cx, |view, _| {
         let terminal = view.terminal.as_mut()?;
         terminal.resize(GridSize {
@@ -1385,7 +1386,9 @@ fn prepaint(
         // The hovered link is looked up again on the new screen, so it follows the output.
         if view.link.is_some() {
             let cell = view.pointer.and_then(|position| view.cell_in_grid(position));
-            view.link = cell.and_then(|(col, row)| snapshot.link_at(row, col));
+            let link = cell.and_then(|(col, row)| snapshot.link_at(row, col));
+            link_moved = link != view.link;
+            view.link = link;
         }
         if let Some(link) = &view.link {
             for (row, cells) in snapshot.rows.iter_mut().enumerate() {
@@ -1396,6 +1399,12 @@ fn prepaint(
         }
         Some(snapshot)
     });
+    // The pointer shape comes from the link render saw: drawn again once this frame is done, as
+    // a notify while drawing schedules nothing (and nothing else may draw a cached tab).
+    if link_moved {
+        let view = view.clone();
+        cx.defer(move |cx| view.update(cx, |_, cx| cx.notify()));
+    }
     Frame { snapshot, font, cell_width }
 }
 
@@ -1593,6 +1602,37 @@ mod tests {
         assert!(!view.read_with(cx, |view, _| view.terminal.as_ref().unwrap().scrolled_back()));
         cx.simulate_keystrokes("b");
         assert_eq!(drawn.get(), 1, "at the end already: the echo redraws it");
+    }
+
+    /// Output scrolls a Command-hovered link out from under a still pointer: the view is drawn
+    /// again for its pointer shape, though only the screen was notified for the output.
+    #[gpui::test]
+    fn a_link_scrolled_away_under_the_pointer_redraws_the_view(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, point, px};
+        struct Mute;
+        impl loomfox_term::Backend for Mute {
+            fn input(&self, _: Vec<u8>) {}
+            fn resize(&self, _: GridSize) {}
+            fn kill(&self) {}
+        }
+        cx.update(crate::tokens::theme::init);
+        let (terminal, mut feed) = Terminal::remote(std::sync::Arc::new(Mute), 1, "sh", GridSize::default());
+        feed.output(b"https://example.com/docs\r\n");
+        let (view, cx) = cx.add_window_view(|_, cx| TerminalView::with_terminal(Ok(terminal), Launch::Shell, None, "sh".into(), "Menlo".into(), cx));
+        cx.run_until_parked();
+        cx.simulate_mouse_move(point(px(PADDING_X + 4.0), px(PADDING_Y + LINE_HEIGHT / 2.0)), None, Modifiers::command());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.link.is_some()), "the link under the pointer");
+        let drawn = Rc::new(std::cell::Cell::new(0));
+        let counter = drawn.clone();
+        cx.update(|_, cx| cx.observe(&view, move |_, _| counter.set(counter.get() + 1)).detach());
+        let lines: String = (1..=80).map(|n| format!("{n}\r\n")).collect();
+        feed.output(lines.as_bytes());
+        cx.run_until_parked();
+        cx.executor().advance_clock(std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.link.is_none()), "scrolled away");
+        assert_eq!(drawn.get(), 1, "drawn again with the text pointer");
     }
 
     /// A task merged with its session open: Loomfox ends the program as its folder goes, and the
