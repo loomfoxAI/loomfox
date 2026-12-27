@@ -740,7 +740,7 @@ fn copy_text(text: String, cx: &mut App) {
 
 impl Render for FilesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::render_stats::hit("FilesPanel");
+        crate::render_stats::count("FilesPanel");
         let theme = cx.theme().clone();
         let Some(root) = self.root() else { return div().into_any_element() };
         div()

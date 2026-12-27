@@ -207,7 +207,7 @@ impl PanelEdge {
 
 impl Render for PanelEdge {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::render_stats::hit("PanelEdge");
+        crate::render_stats::count("PanelEdge");
         let dragging = self.drag.is_some();
         let focused = self.focus.is_focused(window);
         let shown = self.lit || dragging || focused;

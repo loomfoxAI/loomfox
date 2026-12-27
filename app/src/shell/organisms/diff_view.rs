@@ -1107,7 +1107,7 @@ impl DiffView {
 
 impl Render for DiffView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::render_stats::hit("DiffView");
+        crate::render_stats::count("DiffView");
         let theme = cx.theme().clone();
         if self.mode == Mode::Merge {
             // A plain column the form scrolls: no bar, no focus of its own, so Enter, Tab and

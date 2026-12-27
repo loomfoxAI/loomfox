@@ -780,7 +780,7 @@ fn render_blocks(blocks: &[Block], prefix: &str, colors: &Colors, mono: &SharedS
 
 impl Render for MarkdownView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::render_stats::hit("MarkdownView");
+        crate::render_stats::count("MarkdownView");
         let theme = cx.theme().clone();
         let colors = Colors {
             fg: theme.foreground,

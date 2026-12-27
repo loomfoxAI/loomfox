@@ -2290,7 +2290,7 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::render_stats::hit("Shell");
+        crate::render_stats::count("Shell");
         self.drawn_at = std::time::Instant::now();
         let theme = cx.theme().clone();
         atoms::arrive::next_render();
