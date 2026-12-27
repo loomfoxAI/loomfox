@@ -118,9 +118,9 @@ fn main() {
     }
     // `loomfox-app phone-helper`: the phone listener while the window is closed, started by the
     // service Loomfox installs (loomfox_bridge::helper). It writes your phone's posts as you, as
-    // the window's listener does, so it vouches for them the same way.
+    // the window's listener does; `helper::run` vouches for them once it has checked it wasn't
+    // started from a bot's session, so a helper that refuses never vouches.
     if args.first().map(String::as_str) == Some(loomfox_bridge::helper::unit::ARG) {
-        loomfox_core::channel::vouch_for_own_posts();
         std::process::exit(loomfox_bridge::helper::run(&args[1..]));
     }
     // Only the window's process: `hook` and the shims answer on stdout.

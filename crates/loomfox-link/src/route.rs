@@ -5,6 +5,7 @@
 //! Noise handshake checks on every route alike.
 
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -18,6 +19,11 @@ pub const MAX_LAN: usize = 8;
 pub const MAX_TAILNET: usize = 4;
 /// At most this many MagicDNS names kept per computer.
 pub const MAX_HOSTS: usize = 4;
+
+/// How long a name gets to resolve, and how many of its addresses are dialled. The system's
+/// resolver has no timeout of its own, and a name can resolve to any number of addresses.
+const RESOLVE_WITHIN: Duration = Duration::from_secs(2);
+const MAX_RESOLVED: usize = 4;
 
 /// How long a LAN address gets to take the connection: one on the Wi-Fi you are on answers
 /// at once, and a phone away from it shouldn't wait long on each.
@@ -76,9 +82,27 @@ impl Route {
     pub(crate) fn resolve(&self) -> Vec<SocketAddr> {
         match self {
             Route::Addr(at) => vec![*at],
-            Route::Host(host) => host.to_socket_addrs().map(Iterator::collect).unwrap_or_default(),
+            Route::Host(host) => {
+                let host = host.clone();
+                resolve_with(move || host.to_socket_addrs().map(|addrs| addrs.take(MAX_RESOLVED).collect()).unwrap_or_default(), RESOLVE_WITHIN)
+            },
         }
     }
+}
+
+/// Runs `look` on a thread of its own and takes its first [`MAX_RESOLVED`] addresses, or none
+/// when it hasn't answered within `within` (the thread is left to finish by itself).
+fn resolve_with(look: impl FnOnce() -> Vec<SocketAddr> + Send + 'static, within: Duration) -> Vec<SocketAddr> {
+    let (send, receive) = mpsc::channel();
+    let started = std::thread::Builder::new().name("loomfox-resolve".into()).spawn(move || {
+        let _ = send.send(look());
+    });
+    if started.is_err() {
+        return Vec::new();
+    }
+    let mut addrs = receive.recv_timeout(within).unwrap_or_default();
+    addrs.truncate(MAX_RESOLVED);
+    addrs
 }
 
 impl From<SocketAddr> for Route {
@@ -346,5 +370,24 @@ mod tests {
         assert_eq!(paired.addrs, vec!["100.101.102.103:7468".parse().unwrap(), "192.168.1.20:7468".parse().unwrap()]);
         assert_eq!(paired.hosts, vec!["studio.tail1234.ts.net:7468".to_string()]);
         assert_eq!(paired.routes(), vec![route("100.101.102.103:7468"), route("192.168.1.20:7468"), route("studio.tail1234.ts.net:7468")]);
+    }
+
+    #[test]
+    fn a_name_resolves_to_a_few_addresses_in_time_or_none() {
+        let many: Vec<SocketAddr> = (1..=20).map(|n| SocketAddr::from(([192, 168, 1, n], 7468))).collect();
+        let given = many.clone();
+        assert_eq!(resolve_with(move || given, RESOLVE_WITHIN), many[..MAX_RESOLVED].to_vec());
+        let started = std::time::Instant::now();
+        let stuck = resolve_with(
+            || {
+                std::thread::sleep(Duration::from_secs(5));
+                vec![SocketAddr::from(([192, 168, 1, 1], 7468))]
+            },
+            Duration::from_millis(200),
+        );
+        assert!(stuck.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(!Route::Host("localhost:7468".into()).resolve().is_empty());
+        assert!(Route::Host("localhost:7468".into()).resolve().len() <= MAX_RESOLVED);
     }
 }
