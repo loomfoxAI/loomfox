@@ -1887,7 +1887,8 @@ what they drew last unless they were notified, their bounds changed or the windo
 So a terminal printing in one pane doesn't render the other panes or Files again. Anything that
 changes what a cached view shows must reach it as a notify on that view (or on a view it renders
 as a child); a model it only reads, a value pushed in without `cx.notify()`, or a rem size change
-that keeps its bounds leaves it stale. `app/src/shell/cached_views.rs` tests each of these paths.
+that keeps its bounds leaves it stale. A cached view is also laid out on its own in its bounds, so
+its root needs a full size. `app/src/shell/cached_views.rs` and the terminal view's tests cover these.
 
 ### Hot reload
 

@@ -757,6 +757,7 @@ impl Render for FilesPanel {
             .size_full()
             .flex_1()
             .min_h_0()
+            .debug_selector(|| "files-panel".into())
             .flex()
             .flex_col()
             .child(self.toolbar(&root, &theme, cx))

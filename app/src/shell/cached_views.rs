@@ -109,12 +109,25 @@ fn files_follows_the_row_in_the_same_frame(cx: &mut TestAppContext) {
     assert_eq!(drawn("FilesPanel") - files, 1, "Files drawn without the row's folder");
 }
 
-/// A zoom changes text sizes, not always a pane's bounds: the cached terminals are drawn again.
+/// A zoom changes text sizes, not always a pane's bounds: the cached terminals are drawn again
+/// even when nothing else about them changed.
 #[gpui::test]
 fn zooming_draws_the_cached_terminals_again(cx: &mut TestAppContext) {
-    let (_dir, _shell, cx, _folder, _printing, _idle) = open(cx);
+    let (_dir, shell, cx, _folder, _printing, _idle) = open(cx);
     let terminals = drawn("TerminalView");
-    cx.dispatch_action(crate::app_menu::ZoomIn);
+    // The zoom saved as it was: only the refresh can draw them.
+    shell.update_in(cx, |shell, window, cx| shell.zoom_to(|_| {}, window, cx));
     cx.run_until_parked();
     assert_eq!(drawn("TerminalView") - terminals, 2, "both panes");
+}
+
+/// Cached, Files is laid out on its own in its bounds: it still fills them.
+#[gpui::test]
+fn cached_files_fills_its_place(cx: &mut TestAppContext) {
+    let (_dir, shell, cx, _folder, _printing, _idle) = open(cx);
+    shell.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let slot = cx.debug_bounds("files-slot").expect("the place for Files");
+    let files = cx.debug_bounds("files-panel").expect("Files");
+    assert_eq!(files.size, slot.size);
 }

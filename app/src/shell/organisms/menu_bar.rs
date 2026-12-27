@@ -150,7 +150,7 @@ impl Shell {
 
     /// Saves a new zoom and draws every view again at it, cached ones (Code's terminals, Files)
     /// too: a zoom changes text sizes without always changing their bounds.
-    fn zoom_to(&mut self, change: impl FnOnce(&mut crate::ui_state::AppView), window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn zoom_to(&mut self, change: impl FnOnce(&mut crate::ui_state::AppView), window: &mut Window, cx: &mut Context<Self>) {
         self.save_view(change, cx);
         window.refresh();
     }

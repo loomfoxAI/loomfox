@@ -194,7 +194,7 @@ impl Shell {
                         .child(format!("{}.", loomfox_core::git::OLD_GIT_STATUS)),
                 )
             })
-            .child(div().flex_1().min_h_0().flex().flex_col().child(if synced {
+            .child(div().flex_1().min_h_0().flex().flex_col().debug_selector(|| "files-slot".into()).child(if synced {
                 // What it shows changed just now, mid-draw, where a notify comes too late for
                 // this frame: drawn afresh.
                 self.files.clone().into_any_element()
