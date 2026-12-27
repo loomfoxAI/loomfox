@@ -2729,8 +2729,7 @@ notice (`dx self-update` would break the match).
   and move a link over Tailscale to the Wi-Fi when a LAN address works (BRIDGE.md, Routes);
   that is checked against the real listener on 127.0.0.1 (`loomfox-bridge/tests/phone_client.rs`),
   with `localhost` standing in for a MagicDNS name, not yet on a real tailnet. A route's
-  handshake has one 5-second deadline, with a cap on bytes and Pings, so a slow or hostile
-  listener can't hold the phone; a request's answer has 15 seconds per piece, with a cap on
+  handshake has one 5-second deadline, with a cap on bytes and Pings; a request's answer has 15 seconds per piece, with a cap on
   Pings, and a name 2 seconds to resolve to at most 4 addresses (`loomfox_link::client` and
   `route` tests, against loopback listeners).
   The helper's listener stays up only while a phone is paired, a code is shown or a phone is
