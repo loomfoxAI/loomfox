@@ -168,7 +168,7 @@ impl Shell {
                 Suggestion::MakeTask { post } => {
                     let found = replies.iter().find(|reply| reply.id == post).map(|reply| (*reply).clone());
                     let channel = channel.to_string();
-                    ai::pill(name.clone(), t!("ch.make_task_pill").to_string(), false, false).on_click(cx.listener(move |this, _, window, cx| {
+                    ai::icon_pill(name.clone(), crate::tokens::icons::SQUARE_CHECK, t!("ch.make_task_pill").to_string(), false).on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         if let Some(post) = &found {
                             this.task_from_answer(&channel, post, window, cx);

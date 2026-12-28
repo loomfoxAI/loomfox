@@ -18,6 +18,7 @@ use crate::shell::organisms::selectable_text;
 use crate::shell::pages::channels::mention_ranges;
 use crate::shell::templates::companies::Page;
 use crate::tokens::brand;
+use crate::tokens::icons::SQUARE_CHECK;
 use crate::tokens::theme::Theme;
 
 /// Where a link in a message goes.
@@ -126,6 +127,39 @@ pub fn inline(spans: &[Span], names: &Names) -> Inline {
         out.marks.extend(marks.into_iter().map(|(range, mark)| (start + range.start..start + range.end, mark)));
     }
     out
+}
+
+/// A task id's glyph in a message's text.
+const TASK_ICON: f32 = 13.0;
+
+/// `inline` with [`selectable_text::ICON_ROOM`] before each task link, and where each room
+/// starts, for the task's glyph: every range after a room moves along by it.
+pub fn with_task_icon_room(inline: Inline) -> (Inline, Vec<usize>) {
+    let at: Vec<usize> = inline.marks.iter().filter(|(_, mark)| matches!(mark, Mark::Link(Target::Task(_)))).map(|(range, _)| range.start).collect();
+    if at.is_empty() {
+        return (inline, at);
+    }
+    let room = selectable_text::ICON_ROOM;
+    let before = |ix: usize, with: bool| ix + room.len() * at.iter().filter(|p| **p < ix || (with && **p == ix)).count();
+    let mut text = String::with_capacity(inline.text.len() + room.len() * at.len());
+    let mut from = 0;
+    for p in &at {
+        text.push_str(&inline.text[from..*p]);
+        text.push_str(room);
+        from = *p;
+    }
+    text.push_str(&inline.text[from..]);
+    let spans = inline.spans.into_iter().map(|(range, span)| (before(range.start, false)..before(range.end, false), span)).collect();
+    let marks = inline
+        .marks
+        .into_iter()
+        .map(|(range, mark)| {
+            let task = matches!(mark, Mark::Link(Target::Task(_)));
+            (before(range.start, task)..before(range.end, false), mark)
+        })
+        .collect();
+    let rooms = at.iter().map(|p| before(*p, false)).collect();
+    (Inline { text, spans, marks }, rooms)
 }
 
 /// A table cell's narrowest and widest: a cell keeps short words whole, and a long one wraps
@@ -277,9 +311,9 @@ impl Shell {
                     Block::Heading(level, spans) => div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .when_some(heading_size(*level).filter(|_| sized), |this, size| this.mt_1().text_size(px(size)).line_height(px(size * 1.3)))
-                        .child(self.chat_piece(key, spans, lookup, theme, cx))
+                        .child(self.chat_piece(key, spans, lookup, !sized, theme, cx))
                         .into_any_element(),
-                    Block::Paragraph(spans) => div().child(self.chat_piece(key, spans, lookup, theme, cx)).into_any_element(),
+                    Block::Paragraph(spans) => div().child(self.chat_piece(key, spans, lookup, !sized, theme, cx)).into_any_element(),
                     Block::Code { lang, text } => self.code_block(&key, Some(lang.as_str()).filter(|lang| !lang.is_empty()), text, theme, cx),
                     Block::Quote(inner) => div()
                         .pl_3()
@@ -320,7 +354,7 @@ impl Shell {
                                 .px_2()
                                 .py_1()
                                 .when(bold, |this| this.font_weight(FontWeight::SEMIBOLD))
-                                .child(self.chat_piece(key, spans, lookup, theme, cx))
+                                .child(self.chat_piece(key, spans, lookup, !sized, theme, cx))
                         };
                         let head = div().flex().bg(brand::panel_raised()).children(head.iter().enumerate().map(|(c, spans)| cell(spans, format!("{key}-h{c}"), true, cx)).collect::<Vec<_>>());
                         let rows: Vec<AnyElement> = rows
@@ -340,10 +374,13 @@ impl Shell {
     }
 
     /// One selectable piece of inline text, its links clickable.
-    fn chat_piece(&self, key: String, spans: &[Span], lookup: &Lookup, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// In chat (`task_icons`), a task's id has its square-check glyph before it.
+    fn chat_piece(&self, key: String, spans: &[Span], lookup: &Lookup, task_icons: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let bot = |word: &str| lookup.bot(word);
         let is_task = |id: &str| lookup.tasks.iter().any(|task| task == id);
         let inline = inline(spans, &Names { known: &lookup.known, bot: &bot, is_task: &is_task });
+        let (inline, rooms) = if task_icons { with_task_icon_room(inline) } else { (inline, Vec::new()) };
+        let glyphs = rooms.into_iter().map(|at| (at, SQUARE_CHECK, brand::apricot(), px(TASK_ICON))).collect();
         let (highlights, _) = styles(&inline, theme.muted_foreground);
         let links = inline.links();
         let underlines: Vec<(Range<usize>, Hsla)> = links
@@ -355,6 +392,7 @@ impl Shell {
         let shell = cx.entity().downgrade();
         let targets: Vec<Target> = links.into_iter().map(|(_, target)| target).collect();
         selectable_text::text(&self.ch.select, key, styled)
+            .glyphs(glyphs)
             .links(
                 underlines,
                 Rc::new(move |ix, window, cx| match targets.get(ix) {
@@ -422,6 +460,25 @@ mod tests {
         let marked: Vec<(&str, &Mark)> = got.marks.iter().map(|(range, mark)| (&got.text[range.clone()], mark)).collect();
         assert_eq!(marked, [("@Fern", &Mark::Mention(Some("fern".into()))), ("@you", &Mark::Mention(None)), ("@channel", &Mark::Mention(None))]);
         assert_eq!(got.links().iter().map(|(_, target)| target.clone()).collect::<Vec<_>>(), [Target::Bot("fern".into())]);
+    }
+
+    /// A task link gets room for its glyph before it; the other ranges move along, and copied
+    /// text has no trace of the room.
+    #[test]
+    fn a_task_link_has_room_for_its_glyph() {
+        let (known, bot, is_task) = fixture();
+        let names = names_for(&known, &bot, &is_task);
+        let (got, rooms) = with_task_icon_room(inline(&paragraph("see OPN-1 and **OPN-1** later"), &names));
+        let room = selectable_text::ICON_ROOM;
+        assert_eq!(got.text, format!("see {room}OPN-1 and {room}OPN-1 later"));
+        let links: Vec<&str> = got.links().iter().map(|(range, _)| &got.text[range.clone()]).collect();
+        assert_eq!(links, ["OPN-1", "OPN-1"]);
+        assert_eq!(rooms.iter().map(|at| &got.text[*at..*at + room.len()]).collect::<Vec<_>>(), [room, room]);
+        let bold = got.spans.iter().find(|(_, span)| span.bold).map(|(range, _)| &got.text[range.clone()]);
+        assert_eq!(bold, Some(format!("{room}OPN-1").as_str()), "the room takes its span's style");
+        assert_eq!(copied_text(&[got.text.as_str()], (0, 0), (0, got.text.len())), "see OPN-1 and OPN-1 later");
+        let (plain, none) = with_task_icon_room(inline(&paragraph("no tasks here"), &names));
+        assert_eq!((plain.text.as_str(), none.len()), ("no tasks here", 0));
     }
 
     #[test]

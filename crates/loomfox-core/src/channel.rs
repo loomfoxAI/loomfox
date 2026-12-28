@@ -711,9 +711,19 @@ pub fn vouch_for_own_posts() {
 
 static VOUCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+thread_local! {
+    static VOUCHING_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`vouch_for_own_posts`] for calls on this thread only: other crates' tests, which share one
+/// process and must not turn it on for each other.
+pub fn vouch_on_this_thread() {
+    VOUCHING_HERE.with(|here| here.set(true));
+}
+
 /// Whether this process vouches for what it writes as you or Loomfox ([`vouch_for_own_posts`]).
 pub fn vouching() -> bool {
-    VOUCHING.load(std::sync::atomic::Ordering::SeqCst)
+    VOUCHING.load(std::sync::atomic::Ordering::SeqCst) || VOUCHING_HERE.with(std::cell::Cell::get)
 }
 
 /// This crate's tests write as the app does; set before any test runs.

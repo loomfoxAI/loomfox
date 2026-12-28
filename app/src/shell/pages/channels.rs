@@ -29,7 +29,7 @@ use crate::shell::templates::companies::{Page, quiet};
 use crate::shell::pages::onboarding::probed;
 use crate::tokens::brand;
 use crate::data::{CompanyView, WorktreeRow};
-use crate::tokens::icons::{ARROW_DOWN, CHEVRON_DOWN, icon};
+use crate::tokens::icons::{ARROW_DOWN, CHEVRON_DOWN, SQUARE_CHECK, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::checkbox::Checkbox;
@@ -105,12 +105,11 @@ pub(in crate::shell) fn invited_line(members: usize, sessions: usize) -> Option<
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-/// The line under a task card's title: "Fern · started 12m ago · branch fern/gift-cards".
-/// `started` is when the task last moved to in progress.
-pub(in crate::shell) fn card_line(who: String, started: Option<String>, branch: Option<&str>) -> String {
+/// The line under a task card's title: "Fern · started 12m ago". `started` is when the task
+/// last moved to in progress.
+pub(in crate::shell) fn card_line(who: String, started: Option<String>) -> String {
     let mut line = vec![who];
     line.extend(started.map(|ago| t!("ch.started", ago = ago).into_owned()));
-    line.extend(branch.map(|branch| t!("ch.branch", branch = branch).into_owned()));
     line.join(" · ")
 }
 
@@ -127,19 +126,24 @@ pub(in crate::shell) fn started_at(events: &[loomfox_core::activity::Event], nam
     out
 }
 
-/// A finished task's work, as its card shows it: the files its branch changed (None when that
-/// can't be known) and what its runs cost (None when no run recorded a cost).
+/// A finished task's work, as its card shows it: the files its branch changed and their lines
+/// added and removed (None when that can't be known) and what its runs cost (None when no run
+/// recorded a cost).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(in crate::shell) struct Finished {
     pub files: Option<usize>,
+    pub lines: Option<(usize, usize)>,
     pub usd: Option<f64>,
 }
 
-/// A finished task's card line: "2 files changed · $0.90", None when neither is known.
+/// A finished task's card line: "2 files changed · +14 −3 · $0.90", None when nothing is known.
 pub(in crate::shell) fn finished_words(work: &Finished) -> Option<String> {
     let mut words: Vec<String> = Vec::new();
     if let Some(files) = work.files {
         words.push(crate::i18n::count(files, "ch.files"));
+    }
+    if let Some((added, removed)) = work.lines.filter(|(added, removed)| added + removed > 0) {
+        words.push(format!("+{added} −{removed}"));
     }
     if let Some(usd) = work.usd {
         words.push(crate::shell::templates::companies::dollars(usd));
@@ -817,14 +821,17 @@ impl Shell {
                 .filter(|(id, ..)| named.contains(id))
                 .map(|(id, path, project_id, key)| {
                     let project = loomfox_core::Project::open(path);
-                    let files = loomfox_core::task::get(&project, &foxes, &key)
+                    let diff = loomfox_core::task::get(&project, &foxes, &key)
                         .ok()
                         .filter(|task| task.base.is_some() && project.repo().is_some())
-                        .and_then(|task| loomfox_core::task::diff(&project, &task).ok())
-                        .map(|files| files.len());
+                        .and_then(|task| loomfox_core::task::diff(&project, &task).ok());
+                    let files = diff.as_ref().map(Vec::len);
+                    let lines = diff.as_ref().map(|files| {
+                        files.iter().map(|file| crate::shell::pages::task_page::line_counts(&file.text)).fold((0, 0), |(a, r), (added, removed)| (a + added, r + removed))
+                    });
                     let runs = loomfox_core::usage::task_runs(&company_path, &project_id, &key);
                     let usd = runs.iter().filter_map(|run| run.usd).reduce(|a, b| a + b);
-                    (id, Finished { files, usd })
+                    (id, Finished { files, lines, usd })
                 })
                 .collect();
             // The runs that worked here: those that posted, and those a mention here woke.
@@ -4201,7 +4208,7 @@ impl Shell {
         let started = self.ch.data.as_ref().and_then(|data| data.started.get(id)).map(|at| loomfox_core::time::ago(*at, now));
         // Started only while it is on: not once it is in review or done.
         let started = started.filter(|_| task.status == loomfox_core::task::TaskStatus::Doing);
-        let line = card_line(who, started, task.branch.as_deref());
+        let line = card_line(who, started);
         let open = id.to_string();
         let project = company.projects.get(row.project).map(|project| project.id.as_str());
         let run = company
@@ -4241,25 +4248,7 @@ impl Shell {
                 ))
         });
         let finished = self.ch.data.as_ref().and_then(|data| data.finished.get(id)).filter(|_| run.is_none());
-        // Diff only where its branch has changes to show.
-        let diff = finished.filter(|work| work.files.is_some_and(|files| files > 0)).map(|_| {
-            let open = id.to_string();
-            probed(
-                format!("ch-task-diff-{key}"),
-                Button::new(SharedString::from(format!("ch-task-diff-{key}")), t!("ch.diff").to_string())
-                    .variant(ButtonVariant::Outline)
-                    .size(ButtonSize::Xs)
-                    .rounded_full()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.open_task_id(&open, window, cx);
-                        this.set_task_panel(true, cx);
-                        this.tp.panel_tab = crate::shell::pages::task_page::PanelTab::Files;
-                        cx.notify();
-                    })),
-            )
-        });
-        // In review or done: what it changed and cost, in place of who and the branch.
+        // In review or done: what it changed and cost, in place of who.
         let line = finished.and_then(finished_words).unwrap_or(line);
         // Failed: what broke, in one line, under a red frame.
         let state = crate::shell::organisms::home_work::row_state(company, task, now);
@@ -4267,12 +4256,21 @@ impl Shell {
             loomfox_core::task_state::TaskState::Failed { why, .. } => Some(why.trim().to_string()),
             _ => None,
         };
-        let review = task.status == loomfox_core::task::TaskStatus::Review;
         let top = div()
             .flex()
             .items_center()
             .gap_3()
-            .child(crate::shell::atoms::task_key::task_key(id.to_string(), px(12.0)).text_color(theme.muted_foreground))
+            .child(probed(
+                format!("ch-task-id-{key}"),
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_color(theme.muted_foreground)
+                    .child(icon(SQUARE_CHECK).size(px(15.0)).text_color(theme.muted_foreground))
+                    .child(crate::shell::atoms::task_key::task_key(id.to_string(), px(13.5))),
+            ))
             .child(chat::card_text(
                 selectable_text::text(&self.ch.select, format!("card-{key}"), StyledText::new(SharedString::from(task.title.clone()))),
                 (!line.is_empty()).then(|| {
@@ -4283,7 +4281,7 @@ impl Shell {
             .child(task_badge(company, task, format!("ch-task-{key}"), theme, cx))
             .child(probed(
                 format!("ch-task-open-{key}"),
-                Button::new(SharedString::from(format!("ch-task-open-{key}")), if review { t!("ch.review").to_string() } else { t!("ch.open_task").to_string() })
+                Button::new(SharedString::from(format!("ch-task-open-{key}")), t!("ch.open_task").to_string())
                     .variant(ButtonVariant::Outline)
                     .size(ButtonSize::Xs)
                     .rounded_full()
@@ -4291,8 +4289,7 @@ impl Shell {
                         cx.stop_propagation();
                         this.open_task_id(&open, window, cx);
                     })),
-            ))
-            .children(diff);
+            ));
         let failed = broke.as_ref().map(|why| {
             div()
                 .flex()
@@ -5450,8 +5447,8 @@ mod tests {
 
     #[test]
     fn a_task_card_says_who_and_since_when_it_is_on() {
-        assert_eq!(card_line("Fern".into(), Some("12m ago".into()), Some("fern/gift-cards")), "Fern · started 12m ago · branch fern/gift-cards");
-        assert_eq!(card_line("no bot yet".into(), None, None), "no bot yet");
+        assert_eq!(card_line("Fern".into(), Some("12m ago".into())), "Fern · started 12m ago");
+        assert_eq!(card_line("no bot yet".into(), None), "no bot yet");
         use loomfox_core::activity::{Event, verb};
         let event = |verb: &str, task: &str, ts: &str| Event { ts: ts.into(), verb: verb.into(), task: Some(task.into()), ..Event::default() };
         // Newest first, as the activity reads.
@@ -5475,7 +5472,9 @@ mod tests {
 
     #[test]
     fn a_finished_card_says_what_changed_and_cost() {
-        assert_eq!(finished_words(&Finished { files: Some(2), usd: None }).as_deref(), Some("2 files changed"));
+        assert_eq!(finished_words(&Finished { files: Some(2), lines: None, usd: None }).as_deref(), Some("2 files changed"));
+        assert_eq!(finished_words(&Finished { files: Some(2), lines: Some((14, 3)), usd: Some(4.36) }).as_deref(), Some("2 files changed · +14 −3 · $4.36"));
+        assert_eq!(finished_words(&Finished { files: Some(0), lines: Some((0, 0)), usd: None }).as_deref(), Some("0 files changed"));
         assert_eq!(finished_words(&Finished::default()), None);
     }
 

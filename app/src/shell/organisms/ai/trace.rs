@@ -233,6 +233,16 @@ pub(in crate::shell) fn tip(id: String, words: impl Into<SharedString>, trigger:
 
 /// A pill button: 28 tall (24 for `small`), rounded, a hairline border; `primary` fills it orange.
 pub(in crate::shell) fn pill(id: String, label: impl Into<SharedString>, primary: bool, small: bool) -> gpui::Stateful<gpui::Div> {
+    pill_frame(id, primary, small).child(label.into())
+}
+
+/// [`pill`] with a glyph before its words.
+pub(in crate::shell) fn icon_pill(id: String, glyph: &'static [u8], label: impl Into<SharedString>, small: bool) -> gpui::Stateful<gpui::Div> {
+    let color = if small { gpui::rgb(0xAAA9AD) } else { gpui::rgb(0xF6F5F4) };
+    pill_frame(id, false, small).child(crate::tokens::icons::icon(glyph).size(px(if small { 13.0 } else { 14.0 })).text_color(color)).child(label.into())
+}
+
+fn pill_frame(id: String, primary: bool, small: bool) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(id))
         .flex_none()
@@ -251,7 +261,6 @@ pub(in crate::shell) fn pill(id: String, label: impl Into<SharedString>, primary
         .when(!primary, |this| {
             this.border_color(gpui::rgb(0x303032)).text_color(if small { gpui::rgb(0xAAA9AD) } else { gpui::rgb(0xF6F5F4) }).hover(|this| this.bg(muted_fill()))
         })
-        .child(label.into())
 }
 
 impl Shell {

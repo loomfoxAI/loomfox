@@ -361,7 +361,7 @@ mod tests {
         let lines = [&ask, &answer].map(|post| serde_json::to_string(post).unwrap()).join("\n");
         std::fs::write(general.messages_file(), format!("{lines}\n")).unwrap();
         // Kept as the app and Theo's session host keep them, so they read as yours and Theo's.
-        channel::vouch_for_own_posts();
+        channel::vouch_on_this_thread();
         for post in [&ask, &answer] {
             channel::keep_vouched(&general, post);
         }
@@ -481,6 +481,7 @@ mod tests {
         // The answer shows the task's card, in the channel and in its thread, and offers to make
         // it a task no more.
         assert!(shown(cx, ANSWER_CARD), "the task's card under Theo's answer");
+        assert!(shown(cx, "ch-task-id-20000-0"), "its id with the square-check before it");
         assert!(!shown(cx, "ch-chip-0"), "no Make this a task once it has its task");
         open_thread(&shell, cx);
         assert!(shown(cx, "ch-task-10001-0"), "the card under the answer in the thread");
