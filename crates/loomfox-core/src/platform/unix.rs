@@ -242,6 +242,124 @@ fn kinfo(pid: u32) -> Option<(u32, String)> {
     Some((u32::try_from(ppid).ok()?, String::from_utf8_lossy(comm).into_owned()))
 }
 
+/// The user `pid` runs as (its effective user): `kp_eproc.e_ucred.cr_uid`, at 420 in the
+/// `kinfo_proc` [`kinfo`] reads, any user's process.
+#[cfg(target_os = "macos")]
+pub fn uid_of(pid: u32) -> Option<u32> {
+    const SIZE: usize = 648;
+    const UID: usize = 420;
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, i32::try_from(pid).ok()?];
+    let mut buffer = [0u8; SIZE];
+    let mut size: libc::size_t = SIZE;
+    // SAFETY: as in `kinfo`.
+    unsafe {
+        if libc::sysctl(mib.as_mut_ptr(), 4, buffer.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) != 0 {
+            return None;
+        }
+    }
+    if size != SIZE {
+        return None;
+    }
+    Some(u32::from_ne_bytes(buffer[UID..UID + 4].try_into().ok()?))
+}
+
+/// The user `pid` runs as: the owner of `/proc/<pid>`.
+#[cfg(target_os = "linux")]
+pub fn uid_of(pid: u32) -> Option<u32> {
+    std::fs::metadata(format!("/proc/{pid}")).ok().map(|meta| meta.uid())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn uid_of(_pid: u32) -> Option<u32> {
+    None
+}
+
+/// `struct proc_regioninfo` and `struct proc_regionwithpathinfo` of `<sys/proc_info.h>`, which
+/// the libc crate this builds with doesn't have yet.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct RegionInfo {
+    pri_protection: u32,
+    pri_max_protection: u32,
+    pri_inheritance: u32,
+    pri_flags: u32,
+    pri_offset: u64,
+    pri_behavior: u32,
+    pri_user_wired_count: u32,
+    pri_user_tag: u32,
+    pri_pages_resident: u32,
+    pri_pages_shared_now_private: u32,
+    pri_pages_swapped_out: u32,
+    pri_pages_dirtied: u32,
+    pri_ref_count: u32,
+    pri_shadow_depth: u32,
+    pri_share_mode: u32,
+    pri_private_pages_resident: u32,
+    pri_shared_pages_resident: u32,
+    pri_obj_id: u32,
+    pri_depth: u32,
+    pri_address: u64,
+    pri_size: u64,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct RegionWithPath {
+    prp_prinfo: RegionInfo,
+    prp_vip: libc::vnode_info_path,
+}
+
+#[cfg(target_os = "macos")]
+const PROC_PIDREGIONPATHINFO: libc::c_int = 8;
+
+/// The file `pid` runs, as the kernel holds it (device and inode): the vnode of the region its
+/// program is mapped from (`PROC_PIDREGIONPATHINFO`), the one named as [`exe_of`] names it. It
+/// stays the same when the file is moved or another put at its path, and changes when the
+/// process runs another program. None for another user's process, or a file deleted since.
+#[cfg(target_os = "macos")]
+pub fn exe_identity(pid: u32) -> Option<(u64, u64)> {
+    let want = exe_of(pid)?;
+    let pid = i32::try_from(pid).ok()?;
+    let size = i32::try_from(size_of::<RegionWithPath>()).ok()?;
+    let mut address: u64 = 0;
+    for _ in 0..4096 {
+        let mut info = std::mem::MaybeUninit::<RegionWithPath>::zeroed();
+        // SAFETY: the kernel writes at most `size` bytes into `info`, which is that big; it is
+        // read only when all of it was written.
+        let info = unsafe {
+            if libc::proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, address, info.as_mut_ptr().cast(), size) != size {
+                return None;
+            }
+            info.assume_init()
+        };
+        // SAFETY: the kernel ends the path with a NUL within the array (zeroed above).
+        let path = unsafe { std::ffi::CStr::from_ptr(info.prp_vip.vip_path.as_ptr().cast()) };
+        if path.to_bytes() == want.as_os_str().as_bytes() {
+            let stat = info.prp_vip.vip_vi.vi_stat;
+            return Some((stat.vst_dev as u64, stat.vst_ino));
+        }
+        let next = info.prp_prinfo.pri_address.saturating_add(info.prp_prinfo.pri_size);
+        if next <= address {
+            return None;
+        }
+        address = next;
+    }
+    None
+}
+
+/// The file `pid` runs, as the kernel holds it: `/proc/<pid>/exe` itself (never the path it
+/// reads as), which stays the file the process runs when it is moved or replaced.
+#[cfg(target_os = "linux")]
+pub fn exe_identity(pid: u32) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn exe_identity(_pid: u32) -> Option<(u64, u64)> {
+    None
+}
+
 /// The process that started `pid`, as the kernel keeps it.
 #[cfg(target_os = "macos")]
 pub fn parent_of(pid: u32) -> Option<u32> {

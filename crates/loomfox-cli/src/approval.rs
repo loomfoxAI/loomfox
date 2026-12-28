@@ -119,10 +119,12 @@ pub fn session_id() -> Option<u64> {
 }
 
 /// Whether a session (described by `meta`, as the host keeps it) was started by another than
-/// its own bot, or by a caller the host couldn't name: lent, it is no bot's to act for.
+/// its own bot, by a caller the host couldn't name, or (as the host says, `lent`) by a session
+/// that was lent itself: lent, it is no bot's to act for.
 pub fn lent(meta: &Value) -> bool {
     let fox = meta["fox"].as_str().unwrap_or_default();
-    meta["spawned_by"]["unknown"] == true || meta.get("spawned_by").is_some_and(|by| by["fox"].as_str().unwrap_or_default() != fox)
+    let by = &meta["spawned_by"];
+    by["unknown"] == true || by["lent"] == true || meta.get("spawned_by").is_some_and(|by| by["fox"].as_str().unwrap_or_default() != fox)
 }
 
 /// Whether the session this command runs in is [`lent`].
@@ -844,5 +846,20 @@ pub fn access_words(level: &str) -> &'static str {
         "read" => "read only",
         "ask" => "asks before changing",
         _ => "read and write",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    /// A session the host says a lent one started is lent, whatever bot it names.
+    #[test]
+    fn a_session_started_by_a_lent_one_is_lent() {
+        assert!(super::lent(&json!({ "fox": "kit", "spawned_by": { "session": 5, "fox": "kit", "lent": true } })));
+        assert!(super::lent(&json!({ "fox": "kit", "spawned_by": { "session": 1, "fox": "ren" } })));
+        assert!(super::lent(&json!({ "fox": "kit", "spawned_by": { "unknown": true } })));
+        assert!(!super::lent(&json!({ "fox": "kit", "spawned_by": { "session": 3, "fox": "kit" } })));
+        assert!(!super::lent(&json!({ "fox": "kit" })));
     }
 }

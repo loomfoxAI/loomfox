@@ -44,24 +44,40 @@ pub fn system_home() -> Option<PathBuf> {
 /// alone ([`trusted_state_dir`]).
 pub const SYSTEM_STATE_FILE: &str = "/etc/loomfox-state-dir";
 
-/// The app's state folder for what a process's environment must not move: the records of who
-/// wrote what, trusted repositories, the folder a session host vouches for. Debug builds (tests)
-/// take `LOOMFOX_STATE_DIR`, else [`state_dir`]. Release builds take only the system's word:
-/// the folder root names in [`SYSTEM_STATE_FILE`], else the one in the user's home as the
-/// password database gives it (macOS and Linux), never `$HOME` or `LOOMFOX_STATE_DIR`, resolved
-/// once to its real path and kept for the life of the process.
+/// The app's state folder for the records of who wrote what, trusted repositories and the
+/// folder a session host serves: `LOOMFOX_STATE_DIR`, else [`state_dir`]. Release builds
+/// resolve it once to its real path and keep it for the life of the process, so what is checked
+/// is what is written. Only the folder the system names ([`is_system_state_dir`]) holds records
+/// that count in a release build.
 pub fn trusted_state_dir() -> Option<PathBuf> {
+    let named = || std::env::var_os("LOOMFOX_STATE_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from).or_else(state_dir);
     if cfg!(debug_assertions) {
-        return std::env::var_os("LOOMFOX_STATE_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from).or_else(state_dir);
+        return named();
     }
     static PINNED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     PINNED
         .get_or_init(|| {
-            let dir = sys::system_state_dir()?;
+            let dir = named()?;
             let _ = std::fs::create_dir_all(&dir);
             Some(std::fs::canonicalize(&dir).unwrap_or(dir))
         })
         .clone()
+}
+
+/// Whether the state folder ([`trusted_state_dir`]) is the one the system names: the folder root
+/// names in [`SYSTEM_STATE_FILE`], else the one in this user's home as the password database
+/// gives it (macOS and Linux), never `$HOME` or `LOOMFOX_STATE_DIR`. A release session host
+/// vouches only on it; elsewhere it serves (an isolated test run) and vouches for nothing.
+/// Always true in debug builds (tests).
+pub fn is_system_state_dir() -> bool {
+    if cfg!(debug_assertions) {
+        return true;
+    }
+    let real = |dir: PathBuf| std::fs::canonicalize(&dir).unwrap_or(dir);
+    match (trusted_state_dir(), sys::system_state_dir()) {
+        (Some(dir), Some(system)) => real(dir) == real(system),
+        _ => false,
+    }
 }
 
 /// Where desktop apps keep their settings for `home`: `~/Library/Application Support` on a Mac,
@@ -209,40 +225,14 @@ fn loomfox_named(name: &str) -> bool {
 /// of Loomfox's own programs ([`loomfox_programs`]), run as `session-host`. False when either
 /// can't be read.
 fn is_verified_host(pid: u32) -> bool {
-    (loomfox_programs().iter().any(|program| runs_file(pid, program)) || is_noted_host(pid)) && args_of(pid).is_some_and(|args| args.get(1).map(String::as_str) == Some("session-host"))
-}
-
-/// The file in the state folder naming the session host that vouches ([`note_vouching_host`]).
-const VOUCHING_HOST: &str = "vouching-host";
-
-/// Notes, in the state folder ([`trusted_state_dir`]), that this process is the session host
-/// that vouches: its pid and when it started ([`process_born`]), so the command line still
-/// tells it after an update moved or replaced the program file it runs (its file on disk is
-/// then none of [`loomfox_programs`]).
-pub fn note_vouching_host() {
-    let pid = std::process::id();
-    if let (Some(state), Some(born)) = (trusted_state_dir(), process_born(pid))
-        && std::fs::create_dir_all(&state).is_ok()
-    {
-        let _ = crate::write_atomic(&state.join(VOUCHING_HOST), format!("{pid} {born}\n").as_bytes());
-    }
-}
-
-/// Whether `pid` is the session host [`note_vouching_host`] noted, the same process (by when it
-/// started, as pids are used again).
-fn is_noted_host(pid: u32) -> bool {
-    let Some(text) = trusted_state_dir().and_then(|state| std::fs::read_to_string(state.join(VOUCHING_HOST)).ok()) else { return false };
-    let mut words = text.split_whitespace();
-    let (Some(noted), Some(born)) = (words.next().and_then(|pid| pid.parse::<u32>().ok()), words.next()) else { return false };
-    noted == pid && process_born(pid).is_some_and(|now| now == born)
+    loomfox_programs().iter().any(|program| runs_file(pid, program)) && args_of(pid).is_some_and(|args| args.get(1).map(String::as_str) == Some("session-host"))
 }
 
 /// The files Loomfox's own programs are, as this one finds them: itself; the command line and
 /// the app next to it; the app of the bundle it is in (the command line is
 /// `Contents/Resources/bin/loomfox`, the app `Contents/MacOS/loomfox-app`); on a Mac, the app
-/// installed in `/Applications`. Compared as files on disk ([`runs_file`]), so a copy a bot
-/// makes elsewhere, whatever its name, is none of them. A host whose file an update moved or
-/// replaced is told by the note it left instead ([`note_vouching_host`]).
+/// installed in `/Applications`. Compared as files on disk ([`runs_file`]), so a copy made
+/// elsewhere, whatever its name, is none of them.
 pub fn loomfox_programs() -> &'static [PathBuf] {
     static PROGRAMS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
     PROGRAMS.get_or_init(|| {
@@ -339,11 +329,125 @@ pub fn exe_of(pid: u32) -> Option<PathBuf> {
     if pid == 0 { None } else { sys::exe_of(pid) }
 }
 
-/// Whether the process `pid` runs the very file `program` is (the same file on disk, as the
-/// kernel resolved what it runs), never by its name or its arguments.
+/// Whether the process `pid` runs the very file `program` is: the file the kernel holds for it
+/// ([`exe_identity`]) against `program` on disk, never by a path, its name or its arguments.
 pub fn runs_file(pid: u32, program: &Path) -> bool {
-    let id = |path: &Path| std::fs::metadata(path).ok().map(|meta| file_key(&meta));
-    sys::exe_of(pid).is_some_and(|exe| id(&exe).is_some() && id(&exe) == id(program))
+    match (exe_identity(pid), std::fs::metadata(program)) {
+        (Some(running), Ok(meta)) => running == file_key(&meta),
+        _ => false,
+    }
+}
+
+/// The file the process `pid` runs, as the kernel holds it (device and inode on macOS and
+/// Linux): the same while the file is moved or replaced at its path, another once the process
+/// runs another program. None where it can't be read (Windows, another user's process, a file
+/// deleted since).
+pub fn exe_identity(pid: u32) -> Option<(u64, u64)> {
+    if pid == 0 { None } else { sys::exe_identity(pid) }
+}
+
+/// The app's own program files among [`loomfox_programs`] (`loomfox-app`).
+pub fn app_programs() -> Vec<&'static Path> {
+    let app = format!("loomfox-app{}", std::env::consts::EXE_SUFFIX);
+    loomfox_programs().iter().filter(|path| path.file_name().is_some_and(|name| *name == *app)).map(PathBuf::as_path).collect()
+}
+
+/// The `loomfox-app` subcommands an agent runs (its hooks and wrappers): a process running the
+/// app's file with one of these is no app.
+pub const HELPER_COMMANDS: [&str; 4] = ["hook", "shim", "which-real", "hook-settings"];
+
+/// Whether the process `pid` is the app: it runs one of the app's own files ([`app_programs`])
+/// and none of its helper subcommands ([`HELPER_COMMANDS`]), its arguments read.
+pub fn runs_the_app(pid: u32) -> bool {
+    let apps = app_programs();
+    apps.iter().any(|app| runs_file(pid, app)) && args_of(pid).is_some_and(|args| !args.get(1).is_some_and(|command| HELPER_COMMANDS.contains(&command.as_str())))
+}
+
+/// Programs that start a terminal or a login for you, by the kernel's short name for them: what
+/// runs below one of them (and no process cut loose on the way) was started from a terminal.
+/// Shells and terminal multiplexers aren't among them.
+const TERMINALS: [&str; 10] = ["login", "sshd", "sshd-session", "Terminal", "gnome-terminal-", "konsole", "xterm", "kgx", "ptyxis", "systemd"];
+
+/// Whether `pid` starts terminals or logins for you: another user's process (root's `login`,
+/// `sshd`), the app ([`runs_the_app`]), or a terminal program ([`TERMINALS`]) whose file is the
+/// system's own (in folders only root may change).
+fn is_anchor(pid: u32) -> bool {
+    if my_uid().is_some_and(|me| sys::uid_of(pid).is_some_and(|uid| uid != me)) || runs_the_app(pid) {
+        return true;
+    }
+    let terminal = sys::name_of(pid).is_some_and(|name| TERMINALS.contains(&name.as_str()));
+    terminal && sys::exe_of(pid).is_some_and(|exe| system_file(&exe) && runs_file(pid, &exe))
+}
+
+#[cfg(unix)]
+fn my_uid() -> Option<u32> {
+    // SAFETY: geteuid only reads this process's own user.
+    Some(unsafe { libc::geteuid() })
+}
+
+#[cfg(not(unix))]
+fn my_uid() -> Option<u32> {
+    None
+}
+
+/// Whether `path` and every folder above it are root's and writable by no one else.
+#[cfg(unix)]
+fn system_file(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    path.is_absolute() && path.ancestors().all(|at| std::fs::symlink_metadata(at).is_ok_and(|meta| meta.uid() == 0 && meta.mode() & 0o022 == 0))
+}
+
+#[cfg(not(unix))]
+fn system_file(_path: &Path) -> bool {
+    false
+}
+
+/// Whether the process `pid` may start a session host that vouches ([`crate::host_start`]): no
+/// session host is among its parents or its session leader's, and it is the app
+/// ([`runs_the_app`]) or was started from a terminal, a login or the app with nothing cut loose
+/// on the way, itself included ([`cut_loose`], [`anchored`]), every parent read. Debug builds
+/// (tests, run by a test rather than from a terminal) don't ask for the terminal.
+pub fn may_start_vouching(pid: u32) -> bool {
+    if under_a_session_host_of(pid) != Some(false) {
+        return false;
+    }
+    runs_the_app(pid) || (cut_loose(pid) == Some(false) && (cfg!(debug_assertions) || anchored(pid) == Some(true)))
+}
+
+/// Whether the process `pid` was started from a terminal, a login or the app, with nothing cut
+/// loose on the way ([`cut_loose`]): going up from it (and from its session leader), a process
+/// that starts terminals ([`is_anchor`]) comes before any whose parent is the system's first
+/// process. None when a parent can't be read before one or the other (it fails closed).
+pub fn anchored(pid: u32) -> Option<bool> {
+    anchored_with(pid, &|_| false)
+}
+
+/// [`anchored`], with `also` naming more processes that start terminals (tests name their own).
+pub fn anchored_with(pid: u32, also: &dyn Fn(u32) -> bool) -> Option<bool> {
+    let walk = |from: u32| -> Option<bool> {
+        let mut at = from;
+        for _ in 0..64 {
+            if also(at) || is_anchor(at) {
+                return Some(true);
+            }
+            let parent = sys::parent_of(at)?;
+            if parent <= 1 {
+                return Some(false);
+            }
+            at = parent;
+        }
+        None
+    };
+    if pid <= 1 {
+        return None;
+    }
+    if !walk(pid)? {
+        return Some(false);
+    }
+    match sys::session_of(pid) {
+        Some(leader) if leader > 1 && leader != pid => walk(leader),
+        _ => Some(true),
+    }
 }
 
 #[cfg(unix)]
@@ -870,21 +974,73 @@ mod tests {
         }
     }
 
-    /// A host whose program file an update moved or replaced is still told by the note it left:
-    /// the same process only, by when it started.
+    /// The file a process runs is the one the kernel holds: moved, or another put at its path,
+    /// it is still the file it runs (and not the new one); a process that runs another program
+    /// runs that one.
     #[cfg(unix)]
     #[test]
-    fn a_noted_host_is_told_by_its_pid_and_start() {
-        note_vouching_host();
-        assert!(is_noted_host(std::process::id()));
-        let mut other = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-        assert!(!is_noted_host(other.id()));
-        let _ = other.kill();
-        let _ = other.wait();
-        // A note naming this pid with another start: no.
-        let state = trusted_state_dir().unwrap();
-        crate::write_atomic(&state.join(VOUCHING_HOST), format!("{} 1.000000\n", std::process::id()).as_bytes()).unwrap();
-        assert!(!is_noted_host(std::process::id()));
+    fn a_process_runs_the_file_the_kernel_holds_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("prog");
+        std::fs::copy("/bin/sleep", &program).unwrap();
+        let mut child = Command::new(&program).arg("30").spawn().unwrap();
+        let seen = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            runs_file(child.id(), &program)
+        });
+        assert!(seen);
+        let moved = dir.path().join("moved");
+        std::fs::rename(&program, &moved).unwrap();
+        std::fs::copy("/bin/sleep", &program).unwrap();
+        assert!(runs_file(child.id(), &moved), "the file it runs, moved");
+        assert!(!runs_file(child.id(), &program), "another file put at its old path");
+        let _ = child.kill();
+        let _ = child.wait();
+        // A shell that runs another program in its place runs that one.
+        let mut execs = Command::new("/bin/bash").args(["-c", "sleep 0.5; exec /bin/sleep 30"]).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(runs_file(execs.id(), Path::new("/bin/bash")));
+        let ran = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            runs_file(execs.id(), Path::new("/bin/sleep"))
+        });
+        assert!(ran && !runs_file(execs.id(), Path::new("/bin/bash")));
+        let _ = execs.kill();
+        let _ = execs.wait();
+    }
+
+    /// A process whose chain reaches the system's first process before a terminal, a login or
+    /// the app is not anchored: one started by a process cut loose, and one cut loose itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_below_one_cut_loose_is_not_anchored() {
+        use std::os::unix::process::CommandExt;
+        // `sh` leads a session of its own (setsid) and its parent ends, so the first process
+        // takes it; then its child runs.
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let mut outer = Command::new("/bin/sh");
+        outer.arg("-c").arg(format!("/bin/sh -c 'sleep 30 & echo $! > {}; wait' & exit 0", pidfile.display()));
+        // Safety: setsid is async-signal-safe, called between fork and exec.
+        unsafe {
+            outer.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+        }
+        outer.status().unwrap();
+        let child = (0..200)
+            .find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                std::fs::read_to_string(&pidfile).ok().and_then(|text| text.trim().parse::<u32>().ok())
+            })
+            .unwrap();
+        // Its parent is the reparented shell, not the first process.
+        let parent = sys::parent_of(child).unwrap();
+        assert!(parent > 1);
+        assert_eq!(cut_loose(child), Some(false), "the child itself isn't cut loose");
+        assert_eq!(anchored(child), Some(false), "but one above it is");
+        unsafe {
+            libc::kill(child as i32, libc::SIGKILL);
+            libc::kill(parent as i32, libc::SIGKILL);
+        }
     }
 
     /// A state folder named in a file counts only while the file and its folder are root's alone.

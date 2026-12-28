@@ -548,6 +548,39 @@ fn start(dir: &Path) -> io::Result<()> {
 /// ([`loomfox_core::host_start`]), which it needs to vouch for what it keeps; debug builds
 /// (tests) never write one into a state folder unless told to keep the release rules
 /// ([`crate::release_rules`]).
+/// Whether this process may hand the host it starts a ticket to vouch
+/// ([`loomfox_core::platform::may_start_vouching`]), on the state folder the system names
+/// ([`loomfox_core::platform::is_system_state_dir`]); the command line only with no `LOOMFOX_`
+/// variable set (debug builds, whose tests set their own, don't ask).
+fn may_issue_ticket() -> bool {
+    let me = std::process::id();
+    if !loomfox_core::platform::is_system_state_dir() || !loomfox_core::platform::may_start_vouching(me) {
+        return false;
+    }
+    loomfox_core::platform::runs_the_app(me) || cfg!(debug_assertions) || !std::env::vars_os().any(|(key, _)| key.to_string_lossy().starts_with("LOOMFOX_"))
+}
+
+/// What a host the command line starts to vouch runs with: a cleared environment with only the
+/// system's home, a standard `PATH`, the user, the language and the temporary folder; debug
+/// builds keep the rest (tests) but drop what changes how programs load.
+fn clean_env(command: &mut std::process::Command, dir: &Path) {
+    let keep = ["USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR"];
+    if cfg!(debug_assertions) {
+        for (key, _) in std::env::vars_os() {
+            let key = key.to_string_lossy().into_owned();
+            if key.starts_with("DYLD_") || key.starts_with("LD_") || key == "SHELL" {
+                command.env_remove(key);
+            }
+        }
+        return;
+    }
+    let kept: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().filter(|(key, _)| keep.contains(&key.to_string_lossy().as_ref())).collect();
+    command.env_clear().envs(kept).env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").env("LOOMFOX_HOST_DIR", dir);
+    if let Some(home) = loomfox_core::platform::system_home() {
+        command.env("HOME", home);
+    }
+}
+
 pub fn start_host(dir: &Path, program: &Path) -> io::Result<()> {
     prepare_dir(dir)?;
     let paths = Paths::new(dir);
@@ -568,9 +601,12 @@ pub fn start_host(dir: &Path, program: &Path) -> io::Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log);
-    let ticket = if crate::release_rules() { loomfox_core::platform::trusted_state_dir().and_then(|state| loomfox_core::host_start::issue(&state)) } else { None };
+    let ticket = if crate::release_rules() && may_issue_ticket() { loomfox_core::platform::trusted_state_dir().and_then(|state| loomfox_core::host_start::issue(&state)) } else { None };
     command.env_remove(loomfox_core::host_start::VAR);
     if ticket.is_some() {
+        if !loomfox_core::platform::runs_the_app(std::process::id()) {
+            clean_env(&mut command, dir);
+        }
         command.env(loomfox_core::host_start::VAR, "1").stdin(Stdio::piped());
     }
     let mut child = transport::detach(&mut command).spawn()?;

@@ -262,7 +262,8 @@ fn hiring_dir(company: &Path) -> Option<PathBuf> {
 
 /// Keeps that bot `fox` of `company` is hired: you hired it in the app, or it was hired when
 /// these records began ([`migrate_hired`]). By its folder as it is on disk ([`hire_key`]), so
-/// a folder a bot makes (or one put in its place) has none and waits as a hire ([`hired`]). Only a process that vouches keeps one.
+/// a folder made outside the app (or one put in its place) has none and waits as a hire
+/// ([`hired`]). Only a process that vouches keeps one.
 pub(crate) fn note_hired(company: &Path, fox: &str) {
     if !crate::channel::vouching() || !plain(fox) {
         return;

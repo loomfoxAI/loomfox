@@ -5530,7 +5530,7 @@ fn a_bot_folder_made_outside_the_app_waits_as_a_hire() {
 /// Kept to the release rules (`LOOMFOX_RELEASE_RULES`, on this test's own state folder), a host
 /// vouches only when a Loomfox program started it with a ticket of its own: one the test starts
 /// itself serves but keeps nothing that counts, and says why in its log; one the command line
-/// starts as the app does vouches, and leaves its note for the command line.
+/// starts as the app does vouches.
 #[cfg(unix)]
 #[test]
 fn a_host_vouches_by_the_release_rules_only_when_loomfox_started_it() {
@@ -5539,7 +5539,6 @@ fn a_host_vouches_by_the_release_rules_only_when_loomfox_started_it() {
     let rules = |command: &mut Process| {
         command.env("LOOMFOX_RELEASE_RULES", "1").env("LOOMFOX_STATE_DIR", &env.host);
     };
-    let note = env.host.join("vouching-host");
     let stop = || {
         let pid: u32 = std::fs::read_to_string(env.host.join("host.pid")).unwrap().trim().parse().unwrap();
         assert!(Process::new("kill").args(["-TERM", &pid.to_string()]).status().unwrap().success());
@@ -5552,7 +5551,6 @@ fn a_host_vouches_by_the_release_rules_only_when_loomfox_started_it() {
     start.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::fs::File::create(&log).unwrap());
     let mut host = start.spawn().unwrap();
     wait_until("the session host", || loomfox_host::client::Host::connect(&env.host).is_ok());
-    assert!(!note.exists());
     assert!(std::fs::read_to_string(&log).unwrap().contains("keeps nothing that counts"));
     stop();
     let _ = host.wait();
@@ -5561,30 +5559,29 @@ fn a_host_vouches_by_the_release_rules_only_when_loomfox_started_it() {
     rules(&mut read);
     let out = read.output().unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("No session 999"), "{}", String::from_utf8_lossy(&out.stderr));
-    wait_until("the host's note", || note.exists());
-    let noted = std::fs::read_to_string(&note).unwrap();
-    let pid: u32 = std::fs::read_to_string(env.host.join("host.pid")).unwrap().trim().parse().unwrap();
-    assert!(noted.starts_with(&format!("{pid} ")), "{noted}");
+    wait_until("the session host", || env.host.join("host.pid").exists());
     assert!(!std::fs::read_to_string(env.host.join("host.log")).unwrap_or_default().contains("keeps nothing that counts"));
     // Its ticket was redeemed: none is left.
     assert!(loomfox_core::list_dir(&env.host.join("host-start")).is_empty());
     stop();
 }
 
-/// Only the host that holds the folder's lock notes itself as the one that vouches: a second
-/// one started on the same folder, which exits at once, leaves the first one's note.
+/// The command line run from inside a session issues no ticket for a host it would start, so
+/// that host could never vouch (and it doesn't start there at all).
 #[cfg(unix)]
 #[test]
-fn a_host_that_loses_the_lock_leaves_the_first_ones_note() {
+fn a_command_inside_a_session_issues_no_host_ticket() {
     let env = Env::new();
-    let _host = env.host();
-    let note = env.home.join("Library/Application Support/Loomfox/vouching-host");
-    wait_until("the host's note", || note.exists());
-    let first: u32 = std::fs::read_to_string(env.host.join("host.pid")).unwrap().trim().parse().unwrap();
-    let mut second = env.process(&["session-host"]);
-    second.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    let status = second.status().unwrap();
-    assert!(status.success());
-    assert!(std::fs::read_to_string(&note).unwrap().starts_with(&format!("{first} ")));
-    let _ = Process::new("kill").args(["-TERM", &first.to_string()]).status();
+    let state = env.home.join("state");
+    let other = env.home.join("other-host");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let file = env.home.join("kit.jsonl");
+    std::fs::write(&file, "").unwrap();
+    let out = env.in_session_with(Some("kit"), &file, &["agent", "read", "999"], &[("LOOMFOX_RELEASE_RULES", Path::new("1")), ("LOOMFOX_STATE_DIR", &state), ("LOOMFOX_HOST_DIR", &other)]);
+    assert!(!out.status.success());
+    let log = std::fs::read_to_string(other.join("host.log")).unwrap_or_default();
+    assert!(log.contains("refused inside a Loomfox session"), "{log}");
+    assert!(!log.contains("handed a start ticket"), "{log}");
+    assert!(!other.join("host.pid").exists());
 }
