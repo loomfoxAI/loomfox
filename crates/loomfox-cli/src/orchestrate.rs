@@ -63,10 +63,25 @@ fn wake(here: &Here, posted: &[(Mailbox, mail::Mail)], interrupt: bool) -> Vec<S
             if loomfox_host::summon::refusal(&here.company, worker).is_some() || !loomfox_host::recover::may_wait(&here.company, worker) {
                 continue;
             }
-            let resumed = loomfox_host::summon::host_in(&dir).and_then(|host| {
-                let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
-                loomfox_host::recover::resume_for_mail(&host, &claude_json, &here.company, worker)
-            });
+            let direct = || {
+                loomfox_host::summon::host_in(&dir).and_then(|host| {
+                    let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
+                    let resumed = loomfox_host::recover::resume_for_mail(&host, &claude_json, &here.company, worker);
+                    host.close();
+                    resumed
+                })
+            };
+            // From inside a session, the session host resumes it itself (one from before that,
+            // as before).
+            let resumed = if crate::approval::session_id().is_some() {
+                match loomfox_host::client::wake(&dir, &json!({ "op": "resume_for_mail", "worker": worker })) {
+                    Ok(answer) => Ok(answer["resumed"] == true),
+                    Err(not) if not.old_host => direct(),
+                    Err(not) => Err(not.why),
+                }
+            } else {
+                direct()
+            };
             match resumed {
                 Ok(true) => reached.push(mailbox.handle()),
                 Ok(false) => {},
@@ -173,8 +188,26 @@ pub fn done(global: &Global, report: Option<PathBuf>) -> Result<Out> {
         next_step = match &*next {
             loomfox_core::workflow_run::Next::Dispatch { worker, .. } => {
                 let dir = loomfox_host::dir().ok_or("Loomfox's host folder can't be found.")?;
-                match loomfox_host::summon::step(|| loomfox_host::summon::host_in(&dir), &here.globe, &here.company, flow, next) {
-                    Ok(_) => format!(" {} takes step {} of \"{}\".", worker, flow.step + 1, workflow.name),
+                let direct = |flow: &mut loomfox_core::workflow_run::Run| loomfox_host::summon::step(|| loomfox_host::summon::host_in(&dir), &here.globe, &here.company, flow, next).map(|_| ());
+                // From inside a session, the session host starts it itself (one from before
+                // that, as before). The host fails the run when the step can't start; when no
+                // answer came, the run fails only if the step still waits to start.
+                let started = if crate::approval::session_id().is_some() {
+                    match loomfox_host::client::wake(&dir, &json!({ "op": "step" })) {
+                        Ok(_) => Ok(()),
+                        Err(not) if not.old_host => direct(flow),
+                        Err(not) => {
+                            if let Some((_, mut waiting, _)) = loomfox_core::workflow_run::pending_after(&here.company, run.n) {
+                                let _ = loomfox_core::workflow_run::fail(&mut waiting, &not.why);
+                            }
+                            Err(not.why)
+                        },
+                    }
+                } else {
+                    direct(flow)
+                };
+                match started {
+                    Ok(()) => format!(" {} takes step {} of \"{}\".", worker, flow.step + 1, workflow.name),
                     Err(why) => format!(" The workflow stopped: {why}"),
                 }
             },

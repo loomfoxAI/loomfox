@@ -346,6 +346,12 @@ pub fn exe_identity(pid: u32) -> Option<(u64, u64)> {
     if pid == 0 { None } else { sys::exe_identity(pid) }
 }
 
+/// Whether the process `pid` runs in a sandbox: Seatbelt on macOS (the fence Loomfox puts
+/// around agents among them); false where none is told.
+pub fn is_sandboxed(pid: u32) -> bool {
+    pid != 0 && sys::is_sandboxed(pid)
+}
+
 /// The app's own program files among [`loomfox_programs`] (`loomfox-app`).
 pub fn app_programs() -> Vec<&'static Path> {
     let app = format!("loomfox-app{}", std::env::consts::EXE_SUFFIX);

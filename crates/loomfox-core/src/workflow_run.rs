@@ -734,6 +734,27 @@ pub fn step_done(company: &Company, n: u32, report: &str) -> Option<Result<(Work
     Some(begin_step(company, &workflow, &mut run).map(|next| (workflow, run, next)))
 }
 
+/// The step a workflow run began when dispatch `after` finished its step ([`step_done`]) and
+/// hasn't started yet: its run and what to start, as [`begin_step`] said. None when no run
+/// waits on a start after `after`.
+pub fn pending_after(company: &Company, after: u32) -> Option<(Workflow, Run, Next)> {
+    open(company).into_iter().find_map(|(workflow, run)| {
+        if run.status != Status::Running || run.steps.len() < 2 {
+            return None;
+        }
+        let last = run.steps.last()?;
+        let before = &run.steps[run.steps.len() - 2];
+        if before.dispatch != Some(after) || last.dispatch.is_some() || last.ended.is_some() || last.step != run.step {
+            return None;
+        }
+        let worker = last.worker.clone()?;
+        let project = workflow.works_in.project.clone()?;
+        let task = run.task.clone()?;
+        let prompt = step_prompt(company, &workflow, run.step, run.handoff().map(|step| step.report.as_str()));
+        Some((workflow, run, Next::Dispatch { worker, project, task, prompt }))
+    })
+}
+
 /// A lock file made with `create_new`, removed when dropped. One left over a minute (by a
 /// process that died) is taken over.
 struct Lock(PathBuf);
@@ -1179,6 +1200,11 @@ mod tests {
         record_dispatch(&mut run, 7).unwrap();
         // Reed's `done`: the report is the hand-off, mailed to Sora, whom it names.
         let (_, run, next) = step_done(&company, 7, "Top complaint: the CSS of the checkout.\nNext: sora").unwrap().unwrap();
+        // The step to start is found again from the run that finished, as it was begun; for no
+        // other run, and not once it started.
+        let (_, _, again) = pending_after(&company, 7).unwrap();
+        assert_eq!(again, next);
+        assert!(pending_after(&company, 8).is_none());
         let Next::Dispatch { worker, task: same, prompt, .. } = next else { panic!("{next:?}") };
         assert_eq!((worker.as_str(), same.as_str()), ("sora", task.as_str()));
         assert!(prompt.contains("the CSS of the checkout"), "{prompt}");
@@ -1189,6 +1215,7 @@ mod tests {
         // Sora's `done`: a step for you, in Needs you.
         let mut run = get(&company.path, &workflow.id, &run.id).unwrap();
         record_dispatch(&mut run, 8).unwrap();
+        assert!(pending_after(&company, 7).is_none());
         let (_, run, next) = step_done(&company, 8, "Fixed the button.").unwrap().unwrap();
         let Next::Asked(n) = next else { panic!("{next:?}") };
         assert_eq!(run.status, Status::WaitingYou);

@@ -2920,6 +2920,123 @@ fn a_launch_naming_no_agent_starts_the_workers_own() {
     assert_eq!(launched["agent"], "claude", "{launched}");
 }
 
+/// A session starts another run only through the session host, which builds it from the bot's
+/// own settings and says so; a program of the session's own is never started.
+#[cfg(unix)]
+#[test]
+fn a_session_starts_runs_only_through_its_host() {
+    let env = Env::new();
+    env.booking();
+    env.stub("claude", RUNNER);
+    let ren = env.json(&["agent", "launch", "--project", "booking", "--worker", "ren", "--agent", "claude"]);
+    let ren_file = ren["session_file"].as_str().unwrap().to_string();
+    let ren_session = ren["session"].as_u64().unwrap();
+    let launched = env.json_run(Path::new(&ren_file), &["agent", "launch", "--project", "booking", "--worker", "kit", "--agent", "claude", "--prompt", "Draw the banner"]);
+    let kit_session = launched["session"].as_u64().unwrap_or_else(|| panic!("{launched}"));
+    assert_eq!(launched["worker"], "kit", "{launched}");
+    let kit = env.host().list().unwrap().into_iter().find(|info| info.id == kit_session).unwrap();
+    let by = &kit.meta["spawned_by"];
+    assert_eq!((by["session"].as_u64(), by["fox"].as_str(), by["built"].as_bool()), (Some(ren_session), Some("ren"), Some(true)), "{}", kit.meta);
+    assert_eq!((kit.meta["fox"].as_str(), kit.meta["fenced"].as_bool()), (Some("kit"), Some(true)), "{}", kit.meta);
+    let company = loomfox_core::Company::open(&env.company()).unwrap();
+    let run = loomfox_core::dispatch::get(&company, u32::try_from(launched["dispatch"].as_u64().unwrap()).unwrap()).unwrap();
+    assert_eq!(run.by.as_deref(), Some("ren"), "handed out by Ren");
+    // Another agent than the bot's own, named by the caller: started, but not built.
+    env.stub("codex", RUNNER);
+    let chosen = env.json_run(Path::new(&ren_file), &["agent", "launch", "--project", "booking", "--worker", "sora", "--agent", "codex"]);
+    let sora = env.host().list().unwrap().into_iter().find(|info| Some(info.id) == chosen["session"].as_u64()).unwrap();
+    assert_eq!(sora.meta["spawned_by"]["session"].as_u64(), Some(ren_session), "{}", sora.meta);
+    assert!(sora.meta["spawned_by"].get("built").is_none(), "{}", sora.meta);
+    // A mention from Ren's run goes the way a bot's message to another bot goes (here, through
+    // your OK), never as a wake.
+    std::fs::create_dir_all(env.company().join("channels/standup")).unwrap();
+    std::fs::write(env.company().join("channels/standup/channel.toml"), "name = \"standup\"\nmembers = [\"ren\", \"kit\"]\n").unwrap();
+    let posted = env.json_run(Path::new(&ren_file), &["channel", "post", "standup", "--body", "@kit the banner?"]);
+    assert!(posted["calls"][0]["result"].is_object() && posted["calls"][0].get("woke").is_none(), "{posted}");
+    // Watching a session of Kit's that Ren's run didn't start: refused, never read as ended.
+    let yours = env.json(&["agent", "launch", "--project", "booking", "--worker", "kit", "--agent", "claude"]);
+    let watched = env.in_run(Path::new(&ren_file), &["agent", "read", &yours["session"].to_string()]);
+    assert_eq!(watched.status.code(), Some(3), "{}", String::from_utf8_lossy(&watched.stderr));
+    assert!(env.in_run(Path::new(&ren_file), &["agent", "read", &kit_session.to_string()]).status.success(), "one it started");
+
+    // A program of the session's own: refused.
+    let base = env.home.join("raw");
+    let script = env.home.join("raw.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "CLI_TEST_RAW_HOST='{host}' CLI_TEST_RAW_OUT='{base}.json' '{test}' --exact raw_session_client --nocapture --test-threads=1 > '{base}.out' 2> '{base}.err'\necho $? > '{base}.code.part'\nmv '{base}.code.part' '{base}.code'\n",
+            host = env.host.display(),
+            test = std::env::current_exe().unwrap().display(),
+            base = base.display()
+        ),
+    )
+    .unwrap();
+    let ran = env.script_in_session(Some("ren"), &session_file(&env, "claude", "ren"), &script, &base.with_extension("code"), &[]);
+    let said: Value = serde_json::from_slice(&std::fs::read(base.with_extension("json")).unwrap_or_default()).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&ran.stderr)));
+    assert!(said["error"].as_str().is_some_and(|error| error.contains("WAKE")), "{said}");
+    assert!(env.host().list().unwrap().iter().all(|info| info.program != "/bin/sleep"), "a session's own program started");
+}
+
+/// From inside a run, `done` on a workflow's step starts the next step through the session host,
+/// built for the run that finished.
+#[cfg(unix)]
+#[test]
+fn done_starts_a_workflows_next_step_through_the_host() {
+    use loomfox_core::workflow::{Step, When, Who, Workflow, WorksIn};
+    let env = Env::new();
+    env.booking();
+    env.stub("claude", RUNNER);
+    let company = loomfox_core::Company::open(&env.company()).unwrap();
+    let step = |title: &str, id: &str| Step { title: title.into(), rule: format!("{title} it."), who: Who::Worker { id: id.into() } };
+    let (mut flow, next) = env.in_app(|_, _| {
+        let made = loomfox_core::workflow::create(&company, &Workflow {
+            name: "Relay".into(),
+            budget_per_run: 10.0,
+            created: "2026-12-01T08:00:00Z".into(),
+            when: When::Manual,
+            works_in: WorksIn { project: Some("booking".into()), channel: None },
+            steps: vec![step("Draft", "ren"), step("Draw", "kit")],
+            ..Workflow::default()
+        })
+        .unwrap();
+        loomfox_core::workflow_run::start_now(&company, &made).unwrap()
+    });
+    let loomfox_core::workflow_run::Next::Dispatch { task, .. } = next else { panic!("{next:?}") };
+    let ren = env.json(&["agent", "launch", "--project", "booking", "--task", &task, "--worker", "ren", "--agent", "claude"]);
+    let first = u32::try_from(ren["dispatch"].as_u64().unwrap()).unwrap();
+    loomfox_core::workflow_run::record_dispatch(&mut flow, first).unwrap();
+    let report = env.home.join("report.md");
+    std::fs::write(&report, "Drafted.").unwrap();
+    let done = env.in_run(Path::new(ren["session_file"].as_str().unwrap()), &["done", "--report", report.to_str().unwrap()]);
+    assert!(done.status.success(), "{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+    assert!(String::from_utf8_lossy(&done.stdout).contains("takes step 2"), "{}", String::from_utf8_lossy(&done.stdout));
+    let flow = loomfox_core::workflow_run::get(&company.path, &flow.workflow, &flow.id).unwrap();
+    let second = flow.steps[1].dispatch.expect("the next step started");
+    let kit = loomfox_core::dispatch::get(&company, second).unwrap();
+    assert_eq!(kit.worker.as_deref(), Some("kit"));
+    let started = hosted(&env, &kit.session_file).unwrap();
+    let by = &started.meta["spawned_by"];
+    assert_eq!((by["fox"].as_str(), by["built"].as_bool(), by["session"].as_u64()), (Some("ren"), Some(true), Some(ren["session"].as_u64().unwrap())), "{}", started.meta);
+}
+
+/// The program [`a_session_starts_runs_only_through_its_host`] runs inside a session: asks the
+/// session host in `CLI_TEST_RAW_HOST` to start a program of its own, and writes what came of
+/// it to `CLI_TEST_RAW_OUT`.
+#[cfg(unix)]
+#[test]
+fn raw_session_client() {
+    let Some(dir) = std::env::var_os("CLI_TEST_RAW_HOST") else { return };
+    let out = std::env::var_os("CLI_TEST_RAW_OUT").unwrap();
+    let host = loomfox_host::client::Host::connect(Path::new(&dir)).unwrap();
+    let spec = loomfox_term::SpawnSpec { program: "/bin/sleep".into(), args: vec!["30".into()], cwd: std::env::temp_dir(), env: Default::default(), title: None };
+    let said = match host.spawn(&spec, loomfox_term::GridSize::default(), serde_json::json!({ "fox": "ren" })) {
+        Ok((_, info)) => serde_json::json!({ "started": info.id }),
+        Err(error) => serde_json::json!({ "error": error.to_string() }),
+    };
+    std::fs::write(out, said.to_string()).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_gemini_worker_gets_its_model_and_its_instructions_before_the_prompt() {
@@ -3987,7 +4104,8 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
     let at = first.iter().position(|arg| arg == "--session-id").expect("an id chosen at launch");
     let chosen = first[at + 1].clone();
     let company = env.company();
-    let runs = || loomfox_core::dispatch::list(&loomfox_core::Company::open(&company).unwrap());
+    // Ren's runs (a run of yours sends it mail below).
+    let runs = || loomfox_core::dispatch::list(&loomfox_core::Company::open(&company).unwrap()).into_iter().filter(|run| run.worker.as_deref() == Some("ren")).collect::<Vec<_>>();
     let lose_host = || {
         let pid = host_pid(&env);
         Process::new("kill").args(["-9", &pid.to_string()]).status().unwrap();
@@ -4003,8 +4121,11 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "{stubs}/got-$n"; done"#
     assert!(read_stub("started-1").is_none(), "not started again while it may be launching");
     backdate(&env, n);
 
-    // Mail to the bot: its waiting session resumes and gets it.
-    let sent = env.json(&["send", "--to", "worker:ren", "--subject", "Calendar", "--body", "Also add a week view"]);
+    // Mail to the bot, from inside a session: its waiting session resumes (the session host
+    // resumes it) and gets it.
+    env.stub("aider", RUNNER);
+    let yours = env.json(&["agent", "launch", "--project", "booking", "--agent", "aider"]);
+    let sent = env.json_run(Path::new(yours["session_file"].as_str().unwrap()), &["send", "--to", "worker:ren", "--subject", "Calendar", "--body", "Also add a week view"]);
     assert_eq!(sent["delivered_now"], serde_json::json!(["worker:ren"]), "{sent}");
     let resumed = args_of(1);
     assert_eq!(resumed[..2], ["--resume".to_string(), chosen.clone()], "{resumed:?}");

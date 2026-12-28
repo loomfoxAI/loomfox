@@ -219,6 +219,11 @@ pub fn uid_of(_pid: u32) -> Option<u32> {
     None
 }
 
+/// Not told on Windows, as [`exe_of`].
+pub fn is_sandboxed(_pid: u32) -> bool {
+    false
+}
+
 pub fn args_of(_pid: u32) -> Option<Vec<String>> {
     None
 }

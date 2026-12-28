@@ -2,19 +2,16 @@
 //! and show up in the app as tabs in their task. `read` renders a session's screen through the
 //! same terminal (alacritty) the app draws, so it is the text a person would see.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use loomfox_agents::SessionStatus;
 use loomfox_agents::catalog;
-use loomfox_agents::session::{self, SessionFile};
-use loomfox_core::dispatch;
-use loomfox_core::project::ProjectKind;
-use loomfox_core::task::{self, TaskStatus};
+use loomfox_agents::session;
 use loomfox_host::client::Host;
-use loomfox_host::{Info, launch};
-use loomfox_term::{GridSize, Terminal};
+use loomfox_host::Info;
+use loomfox_host::agent_launch as launch_ask;
+use loomfox_term::Terminal;
 use serde_json::{Value, json};
 
 use crate::cli::{AgentCommand, UntilArg};
@@ -307,6 +304,7 @@ pub fn agent(global: &Global, command: AgentCommand) -> Result<Out> {
         AgentCommand::Read { session, lines, follow } => {
             let host = host()?;
             let info = find(&host, session)?;
+            may_touch(&info, "watch")?;
             let mut terminal = host.attach(&info).map_err(|error| Fail::from(error.to_string()))?;
             settle(&mut terminal, Duration::from_millis(250), Duration::from_secs(3));
             let screen = screen_lines(&terminal);
@@ -422,222 +420,55 @@ pub fn launch_agent(
     fox: Option<String>,
     prompt: Option<String>,
 ) -> Result<Out> {
-    let project = here.project(project_id)?;
-    let mut task = match &task_key {
-        Some(key) => Some(find_task(here, Some(&project.id), key)?.1),
-        None => None,
+    // A task named by its key in any project: its own project's.
+    let project = match &task_key {
+        Some(key) => find_task(here, Some(project_id), key)?.0.id,
+        None => here.project(project_id)?.id,
     };
-    if let Some(item) = &task {
-        if matches!(item.status, TaskStatus::Done | TaskStatus::Discarded) {
-            return Err(format!("Task {} is {}; there's nothing to work on.", item.key, item.status.label()).into());
-        }
-        // The task's own folder, made now if it has none; folder projects run in the project.
-        if !item.started() || item.status == TaskStatus::Todo {
-            task = Some(task::start(&project, item)?);
-        }
-    }
-    let folder = match &task {
-        Some(item) => item.dir.clone(),
-        None if project.kind == ProjectKind::Code => project.repo().ok_or("The project has no repository.")?,
-        None => project.work_dir(),
+    let ask = launch_ask::Ask { project, task: task_key, agent, fox, prompt };
+    let direct = || {
+        let by = crate::orchestrate::sender(here).ok().and_then(|sender| match sender {
+            loomfox_core::orchestrate::Sender::Run(run) => run.worker,
+            loomfox_core::orchestrate::Sender::Unregistered | loomfox_core::orchestrate::Sender::You => None,
+        });
+        launch_ask::launch(|| host().map_err(|error| error.message), &here.globe, &here.company, &ask, by)
     };
-    let fox = fox.or_else(|| task.as_ref().and_then(|item| item.fox.clone()));
-    let found = fox.as_deref().map(|fox| here.assignable(fox)).transpose()?;
-    // Not named: the task's agent, then the worker's own (a Codex worker runs Codex), then the
-    // default installed agent (catalog::default_agent).
-    let agents = here.agents();
-    let named = agent
-        .or_else(|| task.as_ref().and_then(|item| item.agent.clone()))
-        .or_else(|| found.as_ref().map(|found| found.agent.trim().to_string()).filter(|agent| !agent.is_empty()));
-    let mut spec = match named {
-        Some(agent_id) => agents
-            .iter()
-            .find(|spec| spec.id == agent_id)
-            .cloned()
-            .ok_or_else(|| Fail::from(format!("No agent \"{agent_id}\"; see `loomfox agent installed`.")))?,
-        None => catalog::default_agent(&agents, &catalog::detect(&agents, &catalog::agent_path()), None)
-            .ok_or_else(|| Fail::from(catalog::no_agent_message(&agents)))?,
-    };
-    if let Some(found) = &found {
-        if let Some(refusal) = loomfox_core::usage::launch_refusal(&here.company.path, &found.id) {
-            return Err(refusal.into());
+    let launched = if crate::approval::session_id().is_some() {
+        // From inside a session, the session host builds and starts it itself (one from before
+        // that, as before).
+        let dir = loomfox_host::dir().ok_or("No session host folder: set LOOMFOX_HOST_DIR or HOME.")?;
+        match loomfox_host::client::wake(&dir, &json!({ "op": "launch", "ask": ask.to_json() })) {
+            Ok(answer) => launch_ask::Launched::from_json(&answer).ok_or("The session host's answer can't be read.")?,
+            Err(not) if not.old_host => direct()?,
+            Err(not) => return Err(not.why.into()),
         }
-        if found.paused_reason.as_deref() == Some("budget") {
-            return Err(format!(
-                "{} is paused at its monthly budget; raise the budget in Loomfox (or `loomfox worker set {} --monthly-usd N`) first.",
-                found.name, found.id
-            )
-            .into());
-        }
-    }
-    let prompt = prompt.or_else(|| {
-        task.as_ref().map(|item| {
-            let ask = if item.body.trim().is_empty() {
-                item.title.clone()
-            } else {
-                format!("{}\n\n{}", item.title, item.body.trim())
-            };
-            // In a project that lands on main, the bot leaves merging to your approval.
-            let ask = match loomfox_core::land::bot_note(&project) {
-                Some(note) => format!("{ask}\n\n{note}"),
-                None => ask,
-            };
-            // Said with the task itself: a worker that only answers in its terminal wakes nobody.
-            format!("{ask}\n\n{}", loomfox_core::dispatch::FINISH)
-        })
-    });
-    // A bot's run in a folder its agent hasn't been told to trust is held, never started into
-    // the agent's question: it waits for you in Needs you and starts when you allow it.
-    let trusted = match &found {
-        Some(found) => {
-            let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
-            match loomfox_host::summon::project_trust(&claude_json, &here.company, &project, &folder, &found.id, &spec) {
-                Ok(args) => {
-                    loomfox_host::summon::closed(loomfox_core::approval::project_allowed(&here.company.path, &found.id, &project.id));
-                    args
-                },
-                Err(loomfox_host::summon::Why::NeedsOk) => {
-                    let ask = loomfox_core::approval::AccessRequest {
-                        fox: found.id.clone(),
-                        agent: spec.name.clone(),
-                        target: folder.to_string_lossy().into_owned(),
-                        place: project.name.clone(),
-                        project: Some(project.id.clone()),
-                        task: task.as_ref().map(|item| item.key.clone()),
-                        prompt: prompt.clone(),
-                        ..loomfox_core::approval::AccessRequest::default()
-                    };
-                    let new = loomfox_core::approval::NewAccessRequest { ask, name: found.name.clone(), channel: None };
-                    loomfox_core::approval::ask_folder(&here.company.path, &new)?;
-                    return Err(format!("{} {}.", found.name, loomfox_host::summon::HELD).into());
-                },
-                Err(why) => return Err(loomfox_host::summon::Refusal { name: found.name.clone(), why }.line().into()),
-            }
-        },
-        None => loomfox_core::worker::trust_args(spec.caps, &project, &folder),
+    } else {
+        direct()?
     };
-    let file =
-        SessionFile::new(&project.sessions_dir()).map_err(|error| format!("Could not make a session file: {error}"))?;
-    // The worker's model, instructions, connectors and skills come first, before the prompt;
-    // for an agent with no flag for instructions, they go before its first prompt.
-    let mut setup = loomfox_core::worker::SessionSetup::default();
-    if let Some(fox) = &fox {
-        let skills = loomfox_host::dir().map(|dir| loomfox_core::session_skills::scratch(&dir));
-        let session = skills.as_deref().map(|scratch| (scratch, file.id.as_str()));
-        setup = loomfox_core::worker::session_args(&here.company.path, fox, &spec.id, spec.caps, &project.sessions_dir(), session)?;
-        setup.put_on(&mut spec.args, &mut spec.env);
-    }
-    spec.args.splice(0..0, trusted);
-    // An agent that takes the first prompt as an argument gets it there; others get it typed in.
-    let mut typed = None;
-    let mut prompt_arg = false;
-    if let Some(prompt) = setup.prompt(prompt) {
-        if loomfox_agents::catalog::takes_prompt(&spec) {
-            spec.args.push(prompt);
-            prompt_arg = true;
-        } else {
-            typed = Some(prompt);
-        }
-    }
-
-    // Every launched agent is a dispatch: a number other sessions can mail, and (with a worker)
-    // a private copy of the worker's memory, merged back at `done`.
-    let by = crate::orchestrate::sender(here).ok().and_then(|sender| match sender {
-        loomfox_core::orchestrate::Sender::Run(run) => run.worker,
-        loomfox_core::orchestrate::Sender::Unregistered | loomfox_core::orchestrate::Sender::You => None,
-    });
-    let run = dispatch::start(
-        &here.company.path,
-        dispatch::NewRun {
-            project: &project,
-            task: task.as_ref().map(|item| item.id.clone().unwrap_or_else(|| item.key.clone())),
-            worker: fox.clone(),
-            by: Some(by.unwrap_or_else(|| loomfox_core::fox::GOD.to_string())),
-            goal: task.as_ref().and_then(|item| item.goal),
-            channel: None,
-            agent: spec.id.clone(),
-            session_id: file.id.clone(),
-            session_file: file.path.clone(),
-        },
-    )?;
-    let mut env = HashMap::new();
-    env.insert("LOOMFOX_DISPATCH".to_string(), run.n.to_string());
-    if let Some(memory) = &run.memory {
-        env.insert("LOOMFOX_MEMORY".to_string(), memory.to_string_lossy().into_owned());
-    }
-    env.insert("LOOMFOX_COMPANY".to_string(), here.company.name.clone());
-    env.insert("LOOMFOX_PROJECT".to_string(), project.id.clone());
-    if let Some(fox) = &fox {
-        env.insert("LOOMFOX_FOX".to_string(), fox.clone());
-    }
-    if let Some(item) = &task {
-        env.insert("LOOMFOX_TASK".to_string(), item.key.clone());
-    }
-    let plan = launch::plan(Some(&spec), folder.clone(), env, Some(&file.path));
-    let context = launch::Context {
-        session_id: file.id.clone(),
-        session_path: Some(file.path.clone()),
-        fox: fox.clone(),
-        company: Some(here.company.name.clone()),
-        project: Some(project.id.clone()),
-        task: task.as_ref().map(|item| item.key.clone()),
-        prompt_arg,
-    };
-    launch::record_start(&plan, &context)
-        .map_err(|error| format!("Could not write {}: {error}", file.path.display()))?;
-    let meta = launch::meta(&plan, &context);
-    let host = host()?;
-    // Before it launches: from then on its bot changes the task too, and a write of ours could
-    // undo what it just wrote.
-    if let Some(item) = &task
-        && item.agent.as_deref() != Some(spec.id.as_str())
-        && let Err(error) = task::set_agent(&project, item, Some(&spec.id))
-    {
-        eprintln!("loomfox: the task still names its earlier agent: {error}");
-    }
-    let spawned = host.spawn(&plan.spec, GridSize::default(), meta);
-    let (_terminal, info) = match spawned {
-        Ok(spawned) => spawned,
-        Err(error) => {
-            loomfox_core::run_end::end(&here.company.path, run, loomfox_core::run_end::How::SpawnFailed);
-            return Err(format!("Could not start {}: {error}", spec.name).into());
-        },
-    };
-    if let Some(text) = typed {
-        std::thread::sleep(Duration::from_millis(1500));
-        let mut bytes = loomfox_term::sanitize_paste(&text).into_bytes();
-        bytes.push(b'\r');
-        // Loomfox's typing, not yours: held at a trust prompt, never typed into it.
-        if !loomfox_host::summon::at_trust(&host, info.id) {
-            let _ = host.inject(info.id, &bytes);
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    host.close();
-    let where_ = match &task {
-        Some(item) => format!("task {} ({})", item.key, item.title),
-        None => project.name.clone(),
+    let where_ = match &launched.task {
+        Some((key, title)) => format!("task {key} ({title})"),
+        None => launched.project_name.clone(),
     };
     Ok(Out::new(
         format!(
             "Started {} in {where_}: session {} (pid {}), dispatch:{}.\nFolder: {}",
-            spec.name,
-            info.id,
-            info.pid,
-            run.n,
-            folder.display()
+            launched.agent_name,
+            launched.session,
+            launched.pid,
+            launched.dispatch,
+            launched.folder.display()
         ),
         json!({
-            "dispatch": run.n,
-            "session": info.id,
-            "pid": info.pid,
-            "agent": spec.id,
-            "fox": fox,
-            "worker": fox,
-            "project": project.id,
-            "task": task.as_ref().map(|item| item.key.clone()),
-            "folder": folder,
-            "session_file": file.path,
+            "dispatch": launched.dispatch,
+            "session": launched.session,
+            "pid": launched.pid,
+            "agent": launched.agent,
+            "fox": launched.fox,
+            "worker": launched.fox,
+            "project": launched.project,
+            "task": launched.task.as_ref().map(|(key, _)| key.clone()),
+            "folder": launched.folder,
+            "session_file": launched.session_file,
         }),
     ))
 }
@@ -691,7 +522,10 @@ fn wait(session: u64, until: UntilArg, timeout: Duration) -> Result<Out> {
                     None => {
                         let term = match terminal.as_mut() {
                             Some(term) => term,
-                            None => terminal.insert(host.attach(&info).map_err(|error| Fail::from(error.to_string()))?),
+                            None => {
+                                may_touch(&info, "watch")?;
+                                terminal.insert(host.attach(&info).map_err(|error| Fail::from(error.to_string()))?)
+                            },
                         };
                         if term.poll() > 0 {
                             last_output = Instant::now();

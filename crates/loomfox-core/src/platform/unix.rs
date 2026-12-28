@@ -274,6 +274,27 @@ pub fn uid_of(_pid: u32) -> Option<u32> {
     None
 }
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    /// `<sandbox.h>`'s check (libSystem): nonzero when the process runs in a sandbox. With no
+    /// operation and `SANDBOX_FILTER_NONE`, whether it is sandboxed at all.
+    fn sandbox_check(pid: libc::pid_t, operation: *const libc::c_char, filter: libc::c_int, ...) -> libc::c_int;
+}
+
+/// Whether `pid` runs in a sandbox (Seatbelt): `sandbox_check` with no operation.
+#[cfg(target_os = "macos")]
+pub fn is_sandboxed(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
+    // SAFETY: no operation and no filter argument: the call reads nothing of ours.
+    unsafe { sandbox_check(pid, std::ptr::null(), 0) != 0 }
+}
+
+/// Not told here: no sandbox the kernel names per process.
+#[cfg(not(target_os = "macos"))]
+pub fn is_sandboxed(_pid: u32) -> bool {
+    false
+}
+
 /// `struct proc_regioninfo` and `struct proc_regionwithpathinfo` of `<sys/proc_info.h>`, which
 /// the libc crate this builds with doesn't have yet.
 #[cfg(target_os = "macos")]
