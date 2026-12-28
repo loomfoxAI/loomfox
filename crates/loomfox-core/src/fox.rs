@@ -478,7 +478,7 @@ pub fn is_pending(company: &Path, id: &str) -> Result<bool, String> {
 pub(crate) struct Hires {
     company: PathBuf,
     hiring: std::collections::HashSet<String>,
-    hired: Option<std::collections::HashSet<String>>,
+    hired: Option<std::collections::HashMap<String, String>>,
 }
 
 impl Hires {
@@ -494,7 +494,11 @@ impl Hires {
         let dir = self.company.join("foxes").join(id);
         crate::read_toml_str(&dir.join("fox.toml"), "status").as_deref() == Some("pending")
             || self.hiring.contains(id)
-            || self.hired.as_ref().is_some_and(|hired| !crate::kept::hire_key(&dir).is_some_and(|key| hired.contains(&key)))
+            || self.hired.as_ref().is_some_and(|hired| {
+                // Only a plain folder in `foxes/`, kept as hired under this very id.
+                let key = fox_dir(&self.company, id).ok().and_then(|dir| crate::kept::hire_key(&dir));
+                !key.is_some_and(|key| hired.get(&key).map(String::as_str) == Some(id))
+            })
     }
 }
 
