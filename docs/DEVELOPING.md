@@ -2063,12 +2063,27 @@ notice (`dx self-update` would break the match).
   or unknown session starts another, the host writes `lent: true` into the child's `spawned_by`
   (`server::as_started_by`), and `server::lent` and the command line's `approval::lent` honour
   it. A spawn whose description is missing or isn't one gets an empty one, so who started it is
-  always said. A
-  session started from inside another (`SPAWN`) is marked `spawned_by` with that session, and
-  starts with its parent's `SHELL` and `LOOMFOX_AGENT_PATH`, not the caller's; one started by a
-  caller the host can't place is marked `spawned_by = { unknown = true }` and is no one's, nor
-  any bot's it names. A mention or an untagged post wakes every bot it calls
-  (`summon::answer_all`, from the posting bot's session). A session host from before this change keeps no bot posts, so they show as
+  always said. From
+  inside a session, or from a caller the host can't place, `SPAWN` is refused: a session starts
+  a run with `WAKE` (`client::wake`, `summon::run_wake`), and the host builds it from the
+  company's own settings (`resume_for_mail` for mail to a bot whose session waits, `step` for
+  the next workflow step after the caller's run, `launch` for `agent launch`, through
+  `agent_launch::launch`, which the command line also calls outside every session). Such a run
+  is marked `spawned_by` with the calling session and `built = true` (not `built` when the
+  caller named another agent than the bot's own, `chosen_agent`), starts with its parent's
+  `SHELL` and `LOOMFOX_AGENT_PATH`, and is `fenced` (`server::fenced_for`: every run a session
+  asks for, and every one from a sandboxed process, `platform::is_sandboxed`). A lent session
+  counts as its bot (`keep::own_author`, `approval::placed`) only when the host built it
+  (`server::as_its_bot`); for what it may touch it stays lent, and a built run of another bot
+  takes no typing (`TAKE`, `INPUT`, `INJECT`) from the session that asked for it
+  (`server::built_for_another`). `ATTACH` (watching a session) is
+  gated as typing is (`server::may_watch`): a session watches what it may type into, a caller
+  the host can't place nothing; `agent read` and `agent wait` say so first (exit code 3). A
+  session host from before `WAKE` says so in its welcome (`wake`), and the command line then
+  starts runs the way it did before. Old sessions marked `spawned_by = { unknown = true }` stay no
+  one's, nor any bot's they name. Your mention or untagged post wakes every bot it calls
+  (`summon::answer_all`); a bot's mention is a message to the bot it calls, under the same
+  rules as `send`, and mail to a bot whose session waits resumes it (`resume_for_mail`). A session host from before this change keeps no bot posts, so they show as
   unverified until it is replaced. The CLI's tests run
   their commands inside a test session host (`Env::in_session`, `Env::in_run`) and your
   decisions in a process standing in for the app (`Env::as_app`), so the suite fails when run

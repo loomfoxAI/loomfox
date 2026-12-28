@@ -1411,6 +1411,93 @@ pub fn live_files(host: &Arc<Host>) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Carries out a `WAKE` the session host was asked for ([`crate::client::wake`]), by the
+/// session `meta` describes (Null: the app or a terminal of yours): what is started is built
+/// here, from the company's own settings, never from the caller's. `{"ok": true, …}` with what
+/// came of it, else `{"ok": false, "why": …}`.
+/// - `resume_for_mail` (`worker`): the bot's waiting session resumes for its mail
+///   ([`crate::recover::resume_for_mail`]).
+/// - `step`: the workflow step that began when the caller's run finished its own starts
+///   ([`step`]).
+/// - `launch` (`ask`): an agent starts on a project or task ([`crate::agent_launch::launch`]).
+pub fn run_wake(dir: &Path, meta: &serde_json::Value, request: &serde_json::Value) -> serde_json::Value {
+    match wake_for(dir, meta, request) {
+        Ok(mut answer) => {
+            answer["ok"] = serde_json::json!(true);
+            answer
+        },
+        Err(why) => serde_json::json!({ "ok": false, "why": why }),
+    }
+}
+
+fn wake_for(dir: &Path, meta: &serde_json::Value, request: &serde_json::Value) -> Result<serde_json::Value, String> {
+    // A session's company is the one its session file is in; the app names one.
+    let (company, file) = if meta.is_null() {
+        let path = request["company"].as_str().ok_or("No company named.")?;
+        (Company::open(Path::new(path)).ok_or("There is no such company.")?, None)
+    } else {
+        let file = PathBuf::from(meta["session"].as_str().filter(|file| !file.is_empty()).ok_or("This session belongs to no company.")?);
+        let path = loomfox_core::provenance::session_company(&file).ok_or("This session belongs to no company.")?;
+        (Company::open(&path).ok_or("This session belongs to no company.")?, Some(file))
+    };
+    let own_run = || file.as_deref().and_then(|file| dispatch::for_session(&company, file));
+    let globe = loomfox_core::worker::globe_of(&company.path).ok_or("The company's globe can't be found.")?;
+    // This host's own connection to itself, closed once the run is started.
+    let opened: std::cell::RefCell<Option<Arc<Host>>> = std::cell::RefCell::default();
+    let host = || {
+        let host = host_in(dir)?;
+        *opened.borrow_mut() = Some(host.clone());
+        Ok(host)
+    };
+    let answer = woken(request, &company, &globe, meta, file.is_some(), &own_run, host);
+    if let Some(host) = opened.borrow_mut().take() {
+        host.close();
+    }
+    answer
+}
+
+fn woken(
+    request: &serde_json::Value,
+    company: &Company,
+    globe: &Path,
+    meta: &serde_json::Value,
+    in_session: bool,
+    own_run: &dyn Fn() -> Option<dispatch::Run>,
+    host: impl Fn() -> Result<Arc<Host>, String>,
+) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    match request["op"].as_str() {
+        Some("resume_for_mail") => {
+            let worker = request["worker"].as_str().ok_or("No bot named.")?;
+            if refusal(company, worker).is_some() || !crate::recover::may_wait(company, worker) {
+                return Ok(json!({ "resumed": false }));
+            }
+            let claude_json = folder_trust::user_claude_json().unwrap_or_default();
+            let resumed = crate::recover::resume_for_mail(&host()?, &claude_json, company, worker)?;
+            Ok(json!({ "resumed": resumed }))
+        },
+        Some("step") => {
+            let after = if in_session {
+                own_run().map(|run| run.n).ok_or("This session is no run's.")?
+            } else {
+                request["after"].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("No run named.")?
+            };
+            let (_, mut run, next) = loomfox_core::workflow_run::pending_after(company, after).ok_or("No workflow step waits to start.")?;
+            let n = step(host, globe, company, &mut run, &next)?;
+            Ok(json!({ "n": n }))
+        },
+        Some("launch") => {
+            let ask = crate::agent_launch::Ask::from_json(&request["ask"]).ok_or("Nothing to start.")?;
+            // Handed out by the caller's bot, when its run is one and the session is its bot's.
+            let bot = meta["fox"].as_str().filter(|fox| !fox.is_empty() && *fox != loomfox_core::fox::GOD && crate::server::as_its_bot(meta));
+            let by = own_run().and(bot.map(str::to_string));
+            let launched = crate::agent_launch::launch(host, globe, company, &ask, by)?;
+            Ok(launched.to_json())
+        },
+        _ => Err("The session host doesn't know that.".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// Socket paths are limited to about 100 bytes: `/tmp` on Unix, the temp folder on Windows.

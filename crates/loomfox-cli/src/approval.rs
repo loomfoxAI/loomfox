@@ -83,6 +83,11 @@ fn placed() -> Option<usage::Session> {
     if (fox.is_none() && meta.get("spawned_by").is_some()) || meta["spawned_by"]["unknown"] == true {
         return None;
     }
+    // Started by another bot's session with a program of its own: no bot's. One the session
+    // host built from the bot's own settings is its bot's.
+    if lent(meta) && meta["spawned_by"]["built"] != true {
+        return None;
+    }
     let file = std::path::PathBuf::from(meta["session"].as_str().filter(|file| !file.is_empty())?);
     let mut session = usage::read_session(&file, "").unwrap_or_else(|| usage::Session { file: file.clone(), ..usage::Session::default() });
     session.file = file;

@@ -20,6 +20,7 @@ pub mod browser;
 pub mod simulator;
 pub mod client;
 pub mod actions;
+pub mod agent_launch;
 pub mod decided;
 pub mod launch;
 mod keep;
@@ -93,6 +94,10 @@ pub mod kind {
     /// Keep a record the caller wrote (`{"channel": dir, "post": {...}}`), when it is the
     /// caller's own: answered with `KEPT` (`{"ok": bool, "why": …}`).
     pub const KEEP: u8 = 11;
+    /// Start (or resume) a bot's run for the caller's session (`{"op": "start", …}` or
+    /// `{"op": "resume_for_mail", …}`, [`crate::summon::run_wake`]): the host builds the run
+    /// from the bot's own settings; the caller says only what it is for. Answered with `WOKEN`.
+    pub const WAKE: u8 = 12;
 
     pub const WELCOME: u8 = 101;
     pub const SESSIONS: u8 = 102;
@@ -102,6 +107,7 @@ pub mod kind {
     pub const EXITED: u8 = 106;
     pub const IDENTITY: u8 = 107;
     pub const KEPT: u8 = 108;
+    pub const WOKEN: u8 = 109;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

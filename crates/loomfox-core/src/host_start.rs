@@ -27,12 +27,17 @@ fn digest(ticket: &str) -> String {
     sha2::Sha256::digest(ticket.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// 32 random bytes from the system, as hex: a secret no other process can guess.
+pub fn secret() -> Option<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 /// A new ticket for a host to be started, its digest kept in `state`: None when no randomness
 /// or the folder can't be written.
 pub fn issue(state: &Path) -> Option<String> {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).ok()?;
-    let ticket: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let ticket = secret()?;
     let dir = tickets(state);
     std::fs::create_dir_all(&dir).ok()?;
     // Tickets no host redeemed (one that never started) go once they are stale.

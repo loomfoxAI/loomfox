@@ -480,8 +480,75 @@ fn serve(stream: Stream, state: Shared, peer: Option<u32>) {
             // one can name is no one's.
             kind::SPAWN => {
                 let mut request = frame.value();
-                as_started_by(&caller(&state, peer), &mut request);
-                spawn(&state, client, &sender, frame.id, &request);
+                let built = (peer == Some(std::process::id())).then(|| taken_wake(&request)).flatten();
+                let mut chosen = false;
+                if let Some(meta) = request.get_mut("meta").and_then(Value::as_object_mut) {
+                    meta.remove("wake");
+                    // Said by this host alone.
+                    meta.remove("fenced");
+                    chosen = meta.remove("chosen_agent").is_some_and(|chosen| chosen == true);
+                }
+                let who = caller(&state, peer);
+                match built {
+                    // A run this host builds for a `WAKE` ([`wake`]).
+                    Some((mut spawned_by, fenced)) => {
+                        // An agent the caller chose over the bot's own: not built from its settings.
+                        if chosen && let Some(by) = spawned_by.as_object_mut() {
+                            by.remove("built");
+                        }
+                        as_started_by(&who, &mut request);
+                        if let Some(meta) = request.get_mut("meta").and_then(Value::as_object_mut) {
+                            // For the app or a terminal of yours: as any start of theirs.
+                            if !spawned_by.is_null() {
+                                meta.insert("spawned_by".into(), spawned_by);
+                            }
+                            if fenced {
+                                meta.insert("fenced".into(), json!(true));
+                            }
+                        }
+                        spawn(&state, client, &sender, frame.id, &request);
+                    },
+                    // From inside a session, or from a caller no one can name: never a program
+                    // of the caller's choosing. A session starts a bot's run with `WAKE`.
+                    None if matches!(who, Caller::Session(..)) => {
+                        let _ = sender.send(Frame::json(kind::SPAWNED, frame.id, &json!({ "error": "a session starts runs through the session host (WAKE), never a program of its own" })));
+                    },
+                    None if matches!(who, Caller::Unknown) => {
+                        let _ = sender.send(Frame::json(kind::SPAWNED, frame.id, &json!({ "error": "this command's caller can't be told; run it from Terminal or start it in the Loomfox app" })));
+                    },
+                    None => {
+                        let fenced = fenced_for(&who, peer);
+                        as_started_by(&who, &mut request);
+                        if let Some(meta) = request.get_mut("meta").and_then(Value::as_object_mut)
+                            && fenced
+                        {
+                            meta.insert("fenced".into(), json!(true));
+                        }
+                        spawn(&state, client, &sender, frame.id, &request);
+                    },
+                }
+            },
+            kind::WAKE => {
+                let who = caller(&state, peer);
+                let fenced = fenced_for(&who, peer);
+                let answer = match who {
+                    Caller::Session(id, meta) => wake(&state, id, &meta, fenced, &frame.value()),
+                    Caller::Outside { .. } => wake(&state, 0, &Value::Null, fenced, &frame.value()),
+                    Caller::Unknown => json!({ "ok": false, "why": "Not in a session Loomfox started." }),
+                };
+                let _ = sender.send(Frame::json(kind::WOKEN, frame.id, &answer));
+            },
+            // Watching a session's screen: as typing into it ([`may_touch`]); a caller no one
+            // can name, none.
+            kind::ATTACH => {
+                let who = caller(&state, peer);
+                let target = lock(&state).sessions.get(&frame.id).map(|target| target.info.meta.clone());
+                if may_watch(&who, frame.id, target.as_ref()) {
+                    handle(&state, client, &sender, frame);
+                } else {
+                    eprintln!("loomfox host: watching session {} refused: not a session of the caller's", frame.id);
+                    let _ = sender.send(Frame::json(kind::EXITED, frame.id, &json!({ "code": null, "gone": true })));
+                }
             },
             _ => handle(&state, client, &sender, frame),
         }
@@ -684,12 +751,86 @@ fn may_touch(own: u64, meta: &Value, target: u64, target_meta: &Value) -> bool {
     yours(meta) && yours(target_meta)
 }
 
+/// Whether the session `target_meta` describes is a run this host built ([`wake`]) as another
+/// bot than the one of the session `meta` describes.
+fn built_for_another(meta: &Value, target_meta: &Value) -> bool {
+    target_meta["spawned_by"]["built"] == true && target_meta["fox"].as_str().unwrap_or_default() != meta["fox"].as_str().unwrap_or_default()
+}
+
+/// Whether caller `who` may watch session `target` (described by `target_meta`; None: no such
+/// session, which every caller is told): the app and a terminal of yours any, a session those
+/// it may type into ([`may_touch`]), a caller no one can name none.
+fn may_watch(who: &Caller, target: u64, target_meta: Option<&Value>) -> bool {
+    match (who, target_meta) {
+        (Caller::Unknown, _) => false,
+        (Caller::Outside { .. }, _) | (_, None) => true,
+        (Caller::Session(own, meta), Some(target_meta)) => may_touch(*own, meta, target, target_meta),
+    }
+}
+
 /// Whether the session `meta` describes is lent: started by another than its own bot, by a
 /// caller no one can name, or (said by this host, `lent`) by a session that was lent itself,
 /// however many steps down.
-fn lent(meta: &Value) -> bool {
+pub(crate) fn lent(meta: &Value) -> bool {
     let by = &meta["spawned_by"];
     by["unknown"] == true || by["lent"] == true || (meta.get("spawned_by").is_some() && by["fox"].as_str().unwrap_or_default() != meta["fox"].as_str().unwrap_or_default())
+}
+
+/// The runs this host is building for a session's `WAKE` ([`wake`]), by a secret it adds to
+/// their `SPAWN` ([`crate::client::WAKE_SECRET`]): what each one's `spawned_by` is to say.
+/// And whether the run is fenced ([`fenced_for`]).
+type Wakes = HashMap<String, (Value, bool)>;
+
+fn wakes() -> &'static Mutex<Wakes> {
+    static WAKES: std::sync::OnceLock<Mutex<Wakes>> = std::sync::OnceLock::new();
+    WAKES.get_or_init(Default::default)
+}
+
+/// The `spawned_by` (and whether it is fenced) a `SPAWN` from this host's own process carries
+/// for a run it builds for a `WAKE`, by its secret; None for any other.
+fn taken_wake(request: &Value) -> Option<(Value, bool)> {
+    let secret = request["meta"]["wake"].as_str()?.to_string();
+    wakes().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&secret).cloned()
+}
+
+/// Carries out a `WAKE` from session `own` (described by `meta`; Null for the app or a terminal
+/// of yours): the run is built here from the bot's own settings ([`crate::summon::run_wake`]),
+/// and says it was (`spawned_by.built`), who it was for, whether that session was lent, and
+/// whether it is `fenced`.
+fn wake(state: &Shared, own: u64, meta: &Value, fenced: bool, request: &Value) -> Value {
+    let dir = lock(state).dir.clone();
+    let Some(secret) = loomfox_core::host_start::secret() else { return json!({ "ok": false, "why": "No randomness for the run's secret." }) };
+    let spawned_by = if meta.is_null() {
+        Value::Null
+    } else {
+        let mut by = json!({ "session": own, "fox": meta["fox"], "file": meta["session"], "built": true });
+        if lent(meta) {
+            by["lent"] = json!(true);
+        }
+        by
+    };
+    wakes().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(secret.clone(), (spawned_by, fenced));
+    let answer = crate::client::WAKE_SECRET.with(|cell| {
+        *cell.borrow_mut() = Some(secret.clone());
+        let answer = crate::summon::run_wake(&dir, meta, request);
+        *cell.borrow_mut() = None;
+        answer
+    });
+    wakes().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&secret);
+    answer
+}
+
+/// Whether the session `meta` describes counts as its bot's: not [`lent`], or lent but built by
+/// this host from the bot's own settings (`spawned_by.built`, [`wake`]).
+pub(crate) fn as_its_bot(meta: &Value) -> bool {
+    !lent(meta) || meta["spawned_by"]["built"] == true
+}
+
+/// Whether a run started for caller `who` (process `peer`) is one Loomfox's fence closes in
+/// (`fenced` in its description): every run a session or a caller no one can name asks for,
+/// and every one a sandboxed process asks for ([`loomfox_core::platform::is_sandboxed`]).
+fn fenced_for(who: &Caller, peer: Option<u32>) -> bool {
+    matches!(who, Caller::Session(..) | Caller::Unknown) || peer.is_some_and(|pid| pid != std::process::id() && loomfox_core::platform::is_sandboxed(pid))
 }
 
 /// Says in a `SPAWN` `request` who started it (`spawned_by`, the caller's word for it dropped):
@@ -761,6 +902,11 @@ fn gate(state: &Shared, client: u64, who: &Caller, kind: u8, id: u64) -> Gate {
     if !meta.is_null() && !may_touch(own, meta, id, &target.info.meta) {
         return Gate::Refused("not a session of the caller's");
     }
+    // A run built for another bot is that bot's: the session that asked for it may end it, not
+    // type into it.
+    if !meta.is_null() && matches!(kind, kind::TAKE | kind::INPUT | kind::INJECT) && built_for_another(meta, &target.info.meta) {
+        return Gate::Refused("a run built for another bot takes no typing from the session that asked for it");
+    }
     match kind {
         // A terminal of yours types as you do; only into a trust prompt it can't (below).
         kind::TAKE if meta.is_null() => Gate::Pass,
@@ -805,8 +951,8 @@ pub(crate) fn nearest<'a>(lineage: &[u32], leader: Option<u32>, live: impl Itera
 fn handle(state: &Shared, client: u64, sender: &Sender<Frame>, frame: Frame) {
     match frame.kind {
         kind::HELLO => {
-            // `identity`: this host answers WHOAMI and KEEP.
-            let mut welcome = json!({ "version": VERSION, "pid": std::process::id(), "identity": true });
+            // `identity`: this host answers WHOAMI and KEEP; `wake`: WAKE.
+            let mut welcome = json!({ "version": VERSION, "pid": std::process::id(), "identity": true, "wake": true });
             if let Some(build) = crate::host_build() {
                 welcome["build"] = build.into();
             }
@@ -1725,7 +1871,7 @@ mod choice_tests {
 
 #[cfg(all(test, unix))]
 mod placed_tests {
-    use super::{Caller, Gate, Info, Session, State, as_started_by, gate, kind, lent, may_touch};
+    use super::{Caller, Gate, Info, Session, State, as_its_bot, as_started_by, fenced_for, gate, kind, lent, may_touch, may_watch};
     use serde_json::{Value, json};
 
     fn session(id: u64, pid: u32, meta: Value) -> Session {
@@ -1864,6 +2010,81 @@ mod placed_tests {
         let mut unknown = json!({ "meta": { "fox": "kit" } });
         as_started_by(&Caller::Session(7, json!({ "fox": "kit", "spawned_by": { "unknown": true } })), &mut unknown);
         assert!(lent(&unknown["meta"]));
+    }
+
+    /// A session watches only the sessions it may type into; a caller no one can name, none.
+    #[test]
+    fn a_session_watches_only_what_it_may_type_into() {
+        let ren = Caller::Session(1, json!({ "fox": "ren", "launch": "claude", "session": "/s/ren.jsonl" }));
+        let rens = json!({ "fox": "ren", "launch": "claude" });
+        let kits = json!({ "fox": "kit", "launch": "claude" });
+        let started = json!({ "fox": "kit", "spawned_by": { "session": 1, "fox": "ren" } });
+        assert!(may_watch(&ren, 1, Some(&rens)) && may_watch(&ren, 2, Some(&rens)) && may_watch(&ren, 4, Some(&started)));
+        assert!(!may_watch(&ren, 3, Some(&kits)));
+        assert!(!may_watch(&Caller::Unknown, 2, Some(&rens)) && !may_watch(&Caller::Unknown, 9, None));
+        assert!(may_watch(&Caller::Outside { app: false }, 3, Some(&kits)) && may_watch(&Caller::Outside { app: true }, 3, Some(&kits)));
+        // A lent session, built by the host for Ren: Kit's, but not Kit's other sessions'.
+        let lent_kit = Caller::Session(4, started.clone());
+        assert!(!may_watch(&lent_kit, 3, Some(&kits)));
+    }
+
+    /// A session the host built for another bot's session counts as its bot's; one that session
+    /// started with a program of its own doesn't, nor does one started by a caller no one names.
+    #[test]
+    fn only_a_built_lent_session_counts_as_its_bot() {
+        let own = json!({ "fox": "kit" });
+        let built = json!({ "fox": "kit", "spawned_by": { "session": 1, "fox": "ren", "built": true } });
+        let unbuilt = json!({ "fox": "kit", "spawned_by": { "session": 1, "fox": "ren" } });
+        let chained = json!({ "fox": "kit", "spawned_by": { "session": 4, "fox": "kit", "lent": true, "built": true } });
+        assert!(as_its_bot(&own) && as_its_bot(&built) && as_its_bot(&chained));
+        assert!(!as_its_bot(&unbuilt));
+        assert!(lent(&built) && lent(&chained), "built, it is still lent for what it may touch");
+    }
+
+    /// A run the host built as another bot for a session: that session ends it and watches it,
+    /// but types nothing into it. One built as its own bot, it types into.
+    #[test]
+    fn a_run_built_for_another_bot_takes_no_typing_from_its_starter() {
+        let ren = json!({ "fox": "ren", "launch": "claude", "session": "/s/ren.jsonl" });
+        let built_kit = json!({ "fox": "kit", "launch": "claude", "spawned_by": { "session": 1, "fox": "ren", "built": true } });
+        let built_ren = json!({ "fox": "ren", "launch": "claude", "spawned_by": { "session": 1, "fox": "ren", "built": true } });
+        let state = std::sync::Arc::new(std::sync::Mutex::new(State::default()));
+        {
+            let mut guard = state.lock().unwrap();
+            for (id, meta) in [(1, ren.clone()), (4, built_kit), (5, built_ren)] {
+                guard.sessions.insert(id, session(id, 999_990 + id as u32, meta));
+            }
+        }
+        let who = Caller::Session(1, ren);
+        for what in [kind::TAKE, kind::INPUT, kind::INJECT] {
+            assert!(matches!(gate(&state, 9, &who, what, 4), Gate::Refused(_)), "{what} into Kit's built run");
+            assert_ne!(gate(&state, 9, &who, what, 5), Gate::Refused("a run built for another bot takes no typing from the session that asked for it"));
+        }
+        assert_eq!(gate(&state, 9, &who, kind::KILL, 4), Gate::Pass);
+        assert_eq!(gate(&state, 9, &Caller::Outside { app: true }, kind::INPUT, 4), Gate::Pass);
+    }
+
+    /// Runs a session asks for are fenced; the app's and yours aren't.
+    #[test]
+    fn runs_a_session_asks_for_are_fenced() {
+        assert!(fenced_for(&Caller::Session(1, json!({ "fox": "ren" })), None));
+        assert!(fenced_for(&Caller::Unknown, None));
+        assert!(!fenced_for(&Caller::Outside { app: true }, Some(std::process::id())));
+        assert!(!fenced_for(&Caller::Outside { app: false }, None));
+        // A sandboxed process's runs are fenced too, wherever it runs.
+        #[cfg(target_os = "macos")]
+        {
+            let mut boxed = std::process::Command::new("/usr/bin/sandbox-exec").args(["-p", "(version 1)(allow default)", "/bin/sleep", "5"]).spawn().unwrap();
+            let pid = boxed.id();
+            let seen = (0..50).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                loomfox_core::platform::is_sandboxed(pid)
+            });
+            let _ = boxed.kill();
+            let _ = boxed.wait();
+            assert!(seen && fenced_for(&Caller::Outside { app: false }, Some(pid)));
+            assert!(!loomfox_core::platform::is_sandboxed(std::process::id()));
+        }
     }
 
     /// A spawn with no description, an empty one or one that isn't one still says who started

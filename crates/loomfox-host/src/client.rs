@@ -213,6 +213,13 @@ impl Host {
             routes.spawning.insert(token, (start_lane(feed, lane), id, sender));
             (terminal, answer, token)
         };
+        let mut meta = meta;
+        // A run the session host builds for a session's `WAKE`, in its own process: said so.
+        if let Some(secret) = WAKE_SECRET.with(|cell| cell.borrow().clone())
+            && meta.is_object()
+        {
+            meta["wake"] = json!(secret);
+        }
         let request = json!({
             "program": spec.program,
             "args": spec.args,
@@ -496,8 +503,69 @@ fn ask_once(dir: &Path, ask: u8, body: &Value, reply: u8) -> io::Result<Value> {
     ask_on(dir, ask, body, reply, true)
 }
 
+std::thread_local! {
+    /// While the session host builds a run for a session's `WAKE` on this thread
+    /// ([`crate::server`]): the secret its `SPAWN` carries, so the host knows the run is its own.
+    pub(crate) static WAKE_SECRET: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// How long a `WAKE` may take: a run's start waits for its agent before typing the prompt.
+const WAKE_REPLY: Duration = Duration::from_secs(120);
+
+/// A session host from before `WAKE` ([`wake`]).
+#[derive(Debug)]
+struct OldHost;
+
+impl std::fmt::Display for OldHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this session host is from before an update")
+    }
+}
+
+impl std::error::Error for OldHost {}
+
+/// Why a [`wake`] started nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotWoken {
+    pub why: String,
+    /// The session host is from before `WAKE`: it starts runs the way it did before.
+    pub old_host: bool,
+}
+
+impl std::fmt::Display for NotWoken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl From<NotWoken> for String {
+    fn from(not: NotWoken) -> String {
+        not.why
+    }
+}
+
+/// Asks the session host this process was started under to start (or resume) a bot's run for
+/// this session (`WAKE`, [`crate::summon::run_wake`]): it builds the run from the bot's own
+/// settings. Its answer (`{"ok": true, …}`), else why not.
+pub fn wake(dir: &Path, request: &Value) -> Result<Value, NotWoken> {
+    let answer = ask_for(dir, kind::WAKE, request, kind::WOKEN, true, WAKE_REPLY).map_err(|error| NotWoken {
+        why: format!("The session host didn't start it ({error})"),
+        old_host: error.get_ref().is_some_and(|inner| inner.is::<OldHost>()),
+    })?;
+    if answer["ok"] == true {
+        Ok(answer)
+    } else {
+        Err(NotWoken { why: answer["why"].as_str().unwrap_or("The session host didn't start it.").to_string(), old_host: false })
+    }
+}
+
 /// [`ask_once`]; `placed`: only of a host this process was started under.
 fn ask_on(dir: &Path, ask: u8, body: &Value, reply: u8, placed: bool) -> io::Result<Value> {
+    ask_for(dir, ask, body, reply, placed, REPLY)
+}
+
+/// [`ask_on`], waiting at most `wait` for the answer.
+fn ask_for(dir: &Path, ask: u8, body: &Value, reply: u8, placed: bool, wait: Duration) -> io::Result<Value> {
     let mut stream = transport::connect(&Paths::new(dir).socket)?;
     // Any program can listen at a folder the caller names: only the host this process was
     // started under (its parents, or its session's) can say which session it is in.
@@ -510,7 +578,11 @@ fn ask_on(dir: &Path, ask: u8, body: &Value, reply: u8, placed: bool) -> io::Res
     if welcome["version"].as_u64() != Some(VERSION) || welcome["identity"].as_bool() != Some(true) {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "this session host can't tell who is calling"));
     }
+    if ask == kind::WAKE && welcome["wake"].as_bool() != Some(true) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, OldHost));
+    }
     Frame::json(ask, 0, body).write(&mut stream)?;
+    stream.set_read_timeout(Some(wait))?;
     while let Some(frame) = Frame::read(&mut stream)? {
         if frame.kind == reply {
             let _ = stream.shutdown(std::net::Shutdown::Both);
