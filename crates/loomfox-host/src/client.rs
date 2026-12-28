@@ -96,7 +96,11 @@ impl Host {
 
     /// Connects to a running host in `dir` and checks it speaks [`VERSION`].
     pub fn connect(dir: &Path) -> io::Result<Arc<Self>> {
-        let mut stream = transport::connect(&Paths::new(dir).socket)?;
+        Self::over(transport::connect(&Paths::new(dir).socket)?, dir)
+    }
+
+    /// [`connect`](Self::connect) over `stream`, already open (and checked) to the host in `dir`.
+    fn over(mut stream: transport::Stream, dir: &Path) -> io::Result<Arc<Self>> {
         stream.set_read_timeout(Some(REPLY))?;
         Frame::json(kind::HELLO, 0, &json!({ "version": VERSION, "build": crate::BUILD })).write(&mut stream)?;
         let welcome = Frame::read(&mut stream)?
@@ -457,8 +461,12 @@ pub fn whoami(dir: &Path) -> Option<(u64, Value)> {
             if !started_under(&probe) {
                 return None;
             }
-            drop(probe);
-            let listed = Host::connect(dir).ok()?.list().ok()?;
+            // The list comes over the very connection just checked: one opened again could reach
+            // another listener at the folder by then.
+            let host = Host::over(probe, dir).ok()?;
+            let listed = host.list();
+            host.close();
+            let listed = listed.ok()?;
             let me = std::process::id();
             let lineage = loomfox_core::platform::lineage(me);
             let leader = loomfox_core::platform::session_of(me);
@@ -691,4 +699,66 @@ pub fn start_host(dir: &Path, program: &Path) -> io::Result<()> {
         let _ = child.wait();
     });
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A stand-in host at `listener` that welcomes every client and lists one session, `id`.
+    fn fake_host(listener: transport::Listener, id: u64) {
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                std::thread::spawn(move || {
+                    while let Ok(Some(frame)) = Frame::read(&mut stream) {
+                        let answer = match frame.kind {
+                            kind::HELLO => Frame::json(kind::WELCOME, 0, &json!({ "version": VERSION })),
+                            kind::LIST => {
+                                let info = Info {
+                                    id,
+                                    pid: 1,
+                                    program: "zsh".into(),
+                                    size: GridSize { cols: 80, rows: 24, cell_width: 8, cell_height: 16 },
+                                    exited: None,
+                                    meta: json!({}),
+                                    input_idle_ms: None,
+                                    last_input_ms: None,
+                                    draft: None,
+                                    sent_ms: None,
+                                    at_trust: false,
+                                };
+                                Frame::json(kind::SESSIONS, 0, &json!([info.to_json()]))
+                            },
+                            _ => continue,
+                        };
+                        if answer.write(&mut stream).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// The host a stream was checked against is the one that answers on it: another listener
+    /// put at the folder's socket after the check is never asked.
+    #[test]
+    fn a_checked_stream_is_the_one_asked() {
+        let dir = tempfile::Builder::new().prefix("lfh").tempdir_in("/tmp").unwrap();
+        let socket = Paths::new(dir.path()).socket;
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        fake_host(transport::Listener::bind(&socket).unwrap(), 1);
+        let checked = transport::connect(&socket).unwrap();
+        // Someone else takes the socket's place between the check and the ask.
+        std::fs::remove_file(&socket).unwrap();
+        fake_host(transport::Listener::bind(&socket).unwrap(), 2);
+        let host = Host::over(checked, dir.path()).unwrap();
+        assert_eq!(host.list().unwrap().iter().map(|info| info.id).collect::<Vec<_>>(), [1]);
+        host.close();
+        // A connection opened again reaches the newcomer, which is why it is not used.
+        let again = Host::connect(dir.path()).unwrap();
+        assert_eq!(again.list().unwrap().iter().map(|info| info.id).collect::<Vec<_>>(), [2]);
+        again.close();
+    }
 }
