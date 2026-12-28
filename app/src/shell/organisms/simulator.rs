@@ -35,6 +35,8 @@ use crate::ui::input::{InputEvent, TextInput};
 
 /// Time between screen captures. Each capture also waits for the previous one to finish.
 const FRAME_INTERVAL: Duration = Duration::from_millis(250);
+/// How often the steps' times ("now", "2m") are checked; they read in whole minutes.
+const STEP_TICK: Duration = Duration::from_secs(15);
 
 /// Takes away a passing status (one that ends in "…"), as a frame does: whether there was one.
 fn clear_passing(status: &mut Option<String>) -> bool {
@@ -225,6 +227,10 @@ pub struct SimulatorView {
     steps: Vec<BotStep>,
     /// The bot's last touch, in device points, and what it touched.
     touch: Option<((f32, f32), String)>,
+    /// How long ago each shown step was, as last drawn ("now", "2m").
+    times_drawn: Vec<String>,
+    /// Draws the steps again when their times move on.
+    _tick: Option<Task<()>>,
     /// Hands the input back to you when the bot has been quiet a while.
     _release: Option<Task<()>>,
     focus: FocusHandle,
@@ -317,6 +323,8 @@ impl SimulatorView {
             asking: None,
             steps: Vec::new(),
             touch: None,
+            times_drawn: Vec::new(),
+            _tick: None,
             _release: None,
             focus: cx.focus_handle(),
             stage: cx.focus_handle(),
@@ -426,6 +434,16 @@ impl SimulatorView {
     /// Adds a step to the bot's list, running; returns its place.
     pub fn push_step(&mut self, text: String, detail: Option<String>, cx: &mut Context<Self>) -> usize {
         self.steps.push(BotStep { text, detail, at: loomfox_core::time::now_secs(), state: StepState::Running });
+        if self._tick.is_none() {
+            self._tick = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(STEP_TICK).await;
+                    if this.update(cx, |this, cx| this.tick(loomfox_core::time::now_secs(), cx)).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
         cx.notify();
         self.steps.len() - 1
     }
@@ -506,6 +524,35 @@ impl SimulatorView {
         self.log.drain(..extra);
     }
 
+    /// Shows a new screen picture (or why there is none). A cached tab is drawn only when it
+    /// notifies, so each new frame does.
+    pub(crate) fn land_shot(&mut self, shot: Result<Vec<u8>, String>, cx: &mut Context<Self>) {
+        match (shot.as_ref().ok().and_then(|png| decode(png)), shot) {
+            (Some(frame), _) => {
+                if let Some(old) = self.frame.replace(frame) {
+                    self.stale.push(old);
+                }
+                clear_passing(&mut self.status);
+            },
+            (None, Err(error)) => self.status = Some(format!("No screen yet: {error}")),
+            (None, Ok(_)) => self.status = Some("Couldn't read the screen image.".into()),
+        }
+        cx.notify();
+    }
+
+    /// How long ago each step shown was, at `now`.
+    fn step_times(&self, now: u64) -> Vec<String> {
+        self.steps.iter().rev().take(STEP_ROWS).rev().map(|step| ago(now, step.at)).collect()
+    }
+
+    /// Draws the steps again if their times read differently at `now` than when last drawn:
+    /// nothing else notifies as time passes.
+    pub(crate) fn tick(&mut self, now: u64, cx: &mut Context<Self>) {
+        if self.step_times(now) != self.times_drawn {
+            cx.notify();
+        }
+    }
+
     /// Boots `device` if needed, then shows its screen.
     pub fn choose(&mut self, device: Device, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else { return };
@@ -557,20 +604,7 @@ impl SimulatorView {
                     cx.background_executor().timer(FRAME_INTERVAL).await;
                     continue;
                 }
-                let frame = shot.as_ref().ok().and_then(|png| decode(png));
-                let alive = this.update(cx, |this, cx| {
-                    match (frame, shot) {
-                        (Some(frame), _) => {
-                            if let Some(old) = this.frame.replace(frame) {
-                                this.stale.push(old);
-                            }
-                            clear_passing(&mut this.status);
-                        },
-                        (None, Err(error)) => this.status = Some(format!("No screen yet: {error}")),
-                        (None, Ok(_)) => this.status = Some("Couldn't read the screen image.".into()),
-                    }
-                    cx.notify();
-                });
+                let alive = this.update(cx, |this, cx| this.land_shot(shot, cx));
                 if alive.is_err() {
                     break;
                 }
@@ -1455,9 +1489,8 @@ impl SimulatorView {
     }
 
     /// "Fern’s steps": what the bot did in this tab, newest last, and who has the input.
-    fn render_steps(&self, name: &str, theme: &crate::tokens::theme::Theme) -> gpui::Div {
+    fn render_steps(&self, name: &str, now: u64, theme: &crate::tokens::theme::Theme) -> gpui::Div {
         let muted = theme.muted_foreground;
-        let now = loomfox_core::time::now_secs();
         let row = |glyph: Option<&'static [u8]>, color: gpui::Hsla, text: String, detail: Option<String>, at: u64| {
             div()
                 .flex()
@@ -1667,6 +1700,8 @@ fn pill_button(id: &'static str, label: &'static str, theme: &crate::tokens::the
 impl Render for SimulatorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::render_stats::count("SimulatorView");
+        let now = loomfox_core::time::now_secs();
+        self.times_drawn = self.step_times(now);
         for old in self.stale.drain(..) {
             cx.drop_image(old, Some(window));
         }
@@ -1674,8 +1709,11 @@ impl Render for SimulatorView {
         let muted = theme.muted_foreground;
         let root = div()
             .track_focus(&self.focus)
+            .debug_selector(|| "simulator-view".into())
             .on_key_down(cx.listener(Self::tab_key))
             .relative()
+            // Full size: a cached tab is laid out on its own in its bounds.
+            .size_full()
             .flex_1()
             .min_h_0()
             .min_w_0()
@@ -1974,7 +2012,7 @@ impl Render for SimulatorView {
         let bot = self.driver.as_ref().filter(|driver| driver.fox.is_some()).map(|driver| driver.name.clone());
         let side = match &bot {
             Some(name) if self.asking.is_some() || !self.steps.is_empty() || self.control != Control::You => {
-                self.render_steps(name, &theme).into_any_element()
+                self.render_steps(name, now, &theme).into_any_element()
             },
             _ => side.into_any_element(),
         };

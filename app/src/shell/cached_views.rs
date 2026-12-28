@@ -1,5 +1,5 @@
-//! Code mode's cached views: terminal, file, Markdown and diff tabs and the Files panel are
-//! drawn again only when they change, not on every frame another part of the window asks for (a
+//! Code mode's cached views: terminal, file, Markdown, diff, Browser and Mobile tabs and the
+//! Files panel are drawn again only when they change, not on every frame another part of the window asks for (a
 //! terminal printing in another pane, say), and never left showing something stale.
 
 use super::*;
@@ -335,4 +335,217 @@ fn a_hidden_markdown_tab_asks_for_one_frame_when_a_link_changes(cx: &mut TestApp
     shell.update(cx, |shell, cx| shell.refresh_quiet(cx));
     cx.run_until_parked();
     assert_eq!(drawn("Shell"), frames, "nothing changed since");
+}
+
+/// A plain screen picture `shade` of grey, as the simulator sends it.
+fn screen_png(shade: u8) -> Vec<u8> {
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(39, 85, image::Rgba([shade, shade, shade, 0xff]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    png
+}
+
+/// Code mode with a printing terminal tab, and a Browser tab on a page and a Mobile tab on a
+/// running device each in a pane of its own beside it (the terminal's pane focused): the
+/// terminal's feed, the row's folder, and the two views.
+#[allow(clippy::type_complexity)]
+fn open_web(
+    cx: &mut TestAppContext,
+) -> (tempfile::TempDir, Entity<Shell>, &mut VisualTestContext, PathBuf, Feed, Entity<BrowserView>, Entity<SimulatorView>) {
+    use loomfox_core::simulator::{Device, Fake, Screen};
+    crate::render_stats::enable();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("loomfox");
+    let company = root.join("globes/demo/companies/opn");
+    std::fs::create_dir_all(&company).unwrap();
+    std::fs::write(root.join("globes/demo/globe.toml"), "name = \"demo\"\n").unwrap();
+    std::fs::write(company.join("company.toml"), "name = \"Opensource\"\nprefix = \"OPN\"\n").unwrap();
+    let new = loomfox_core::project::NewProject {
+        name: "forge".into(),
+        kind: loomfox_core::project::ProjectKind::Code,
+        source: loomfox_core::project::Source::Init,
+        lead: None,
+        trust_hooks: false,
+    };
+    loomfox_core::project::create_project(&company, &new, &mut |_| {}).unwrap();
+    cx.update(crate::tokens::theme::init);
+    let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+    let (terminal, feed) = Terminal::remote(std::sync::Arc::new(Mute), 1, "sh", GridSize::default());
+    let device = Device { udid: "A".into(), name: "iPhone 16 Pro".into(), runtime: "iOS 18.6".into(), booted: true };
+    let backend: std::sync::Arc<dyn loomfox_core::simulator::Backend> = std::sync::Arc::new(Fake {
+        devices: vec![device.clone()],
+        screen: Some(Screen { width: 393.0, height: 852.0, scale: 1.0 }),
+        frame: Some(screen_png(0xf0)),
+        ..Fake::default()
+    });
+    let (folder, browser, simulator) = shell.update_in(cx, |shell, window, cx| {
+        shell.set_mode(CODE_MODE, window, cx);
+        let folder = shell.rows().first().expect("the project's row").path.clone();
+        shell.select_worktree(Some(folder.clone()), window, cx);
+        let view = cx.new(|cx| TerminalView::fed(terminal, cx));
+        shell.add_terminal_tab(&folder, view, None, cx);
+        let browser = cx.new(|cx| BrowserView::new(Some("https://example.com/".into()), window, cx));
+        shell.open_view_tab(Tab::Browser(browser.clone()), window, cx);
+        let simulator = cx.new(|cx| SimulatorView::with_backend(Default::default(), Some(backend), window, cx));
+        shell.open_view_tab(Tab::Simulator(simulator.clone()), window, cx);
+        let set = shell.tab_sets.get_mut(&folder).unwrap();
+        for edge in [crate::panes::Edge::Right, crate::panes::Edge::Bottom] {
+            assert!(set.move_tab(0, 1, 0, edge, None));
+        }
+        set.focused = 0;
+        cx.notify();
+        (folder, browser, simulator)
+    });
+    cx.run_until_parked();
+    simulator.update(cx, |view, cx| view.choose(device, cx));
+    cx.run_until_parked();
+    settle(&shell, cx);
+    // The page's first news (here, that it can't be embedded) comes on the next poll.
+    cx.executor().advance_clock(std::time::Duration::from_millis(400));
+    settle(&shell, cx);
+    (dir, shell, cx, folder, feed, browser, simulator)
+}
+
+#[gpui::test]
+fn browser_and_mobile_tabs_draw_nothing_while_a_terminal_prints(cx: &mut TestAppContext) {
+    let (_dir, _shell, cx, _folder, mut printing, _browser, _simulator) = open_web(cx);
+    let (browsers, simulators) = (drawn("BrowserView"), drawn("SimulatorView"));
+    assert!(browsers > 0 && simulators > 0, "both show");
+    let terminals = drawn("TerminalView");
+    for n in 0..20 {
+        print(&mut printing, &format!("line {n}"), cx);
+    }
+    eprintln!(
+        "renders over 20 lines: TerminalView={} BrowserView={} SimulatorView={}",
+        drawn("TerminalView") - terminals,
+        drawn("BrowserView") - browsers,
+        drawn("SimulatorView") - simulators
+    );
+    assert_eq!(drawn("TerminalView") - terminals, 20);
+    assert_eq!(drawn("BrowserView"), browsers, "the Browser tab didn't change");
+    assert_eq!(drawn("SimulatorView"), simulators, "the Mobile tab didn't change");
+}
+
+/// Cached, the Browser and Mobile tabs are laid out on their own in their bounds: they still
+/// fill them (the native page is placed in the Browser tab's).
+#[gpui::test]
+fn cached_browser_and_mobile_tabs_fill_their_place(cx: &mut TestAppContext) {
+    let (_dir, shell, cx, folder, _printing, _browser, _simulator) = open_web(cx);
+    let kinds: [(&str, TabKind); 2] =
+        [("browser-view", |tab| matches!(tab, Tab::Browser(_))), ("simulator-view", |tab| matches!(tab, Tab::Simulator(_)))];
+    for (selector, kind) in kinds {
+        let pane = pane_of(&shell, &folder, kind, cx);
+        let slot = cx.debug_bounds(Box::leak(format!("tab-body-{pane}").into_boxed_str())).expect("the tab's place");
+        let view = cx.debug_bounds(selector).expect("the tab");
+        assert_eq!(view.size, slot.size, "{selector}");
+    }
+}
+
+/// The frames a Browser tab's page has been placed in so far.
+fn placed() -> Vec<Bounds<Pixels>> {
+    crate::shell::organisms::browser::PLACED.with_borrow(Clone::clone)
+}
+
+/// A menu or dialog hides the native page; the Shell lets it show again while it draws, too
+/// late for a notify: the tab is drawn afresh in that frame, which places the page again.
+#[gpui::test]
+fn a_browser_page_shows_again_when_a_menu_closes(cx: &mut TestAppContext) {
+    let (_dir, shell, cx, _folder, _printing, browser, _simulator) = open_web(cx);
+    browser.read_with(cx, |browser, _| browser.set_suppressed(true));
+    let before = placed().len();
+    let browsers = drawn("BrowserView");
+    shell.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(!browser.read_with(cx, |browser, _| browser.is_suppressed()));
+    assert_eq!(drawn("BrowserView") - browsers, 1, "drawn afresh");
+    assert!(placed().len() > before, "the page placed again, so it shows");
+    settle(&shell, cx);
+    let browsers = drawn("BrowserView");
+    shell.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(drawn("BrowserView"), browsers, "cached again once nothing changed");
+}
+
+/// The native page follows its pane when the pane changes size.
+#[gpui::test]
+fn a_resized_browser_tab_places_its_page_again(cx: &mut TestAppContext) {
+    let (_dir, shell, cx, folder, _printing, _browser, _simulator) = open_web(cx);
+    let was = *placed().last().expect("placed");
+    shell.update(cx, |shell, cx| {
+        shell.tab_sets.get_mut(&folder).unwrap().set_ratio(&[], 0.3);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let now = *placed().last().expect("placed");
+    assert_ne!(now, was, "placed in its new bounds");
+    let view = cx.debug_bounds("browser-view").expect("the tab");
+    assert_eq!(now.size.width, view.size.width, "as wide as the tab");
+}
+
+/// Code mode's chrome (and the driving company's name in it) is handed over while the Shell
+/// draws: the tab is drawn with it in that same frame.
+#[gpui::test]
+fn a_browser_tabs_chrome_shows_in_the_same_frame(cx: &mut TestAppContext) {
+    let (_dir, shell, cx, _folder, _printing, browser, _simulator) = open_web(cx);
+    browser.read_with(cx, |browser, _| browser.set_code_chrome(Some("Elsewhere".into())));
+    let browsers = drawn("BrowserView");
+    shell.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(drawn("BrowserView") - browsers, 1, "drawn with Code mode's chrome back");
+}
+
+/// A page that can't be embedded is found out while painting: the message shows.
+#[gpui::test]
+fn a_browser_tabs_embed_failure_shows(cx: &mut TestAppContext) {
+    let (_dir, _shell, cx, _folder, _printing, browser, _simulator) = open_web(cx);
+    assert!(browser.read_with(cx, |browser, _| browser.embed_error()).is_some(), "tests have no native window");
+    assert!(cx.debug_bounds("web-failure").is_some(), "the failure shows");
+}
+
+/// A blank Browser tab lists recent addresses, which another tab adds to without telling it.
+#[gpui::test]
+fn a_blank_browser_tab_shows_new_recent_addresses(cx: &mut TestAppContext) {
+    let (_dir, shell, cx, _folder, _printing, _browser, _simulator) = open_web(cx);
+    shell.update_in(cx, |shell, window, cx| shell.open_new_tab_kind(NewTabKind::Browser, window, cx));
+    settle(&shell, cx);
+    let browsers = drawn("BrowserView");
+    shell.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(drawn("BrowserView"), browsers, "nothing new");
+    // Another tab, not shown, goes somewhere.
+    shell.update_in(cx, |_, window, cx| {
+        let other = cx.new(|cx| BrowserView::new(None, window, cx));
+        other.update(cx, |other, cx| other.navigate("https://example.org/".into(), window, cx));
+    });
+    shell.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(drawn("BrowserView") - browsers, 1, "the blank tab lists it");
+}
+
+/// Each new screen picture draws the Mobile tab again, and nothing else.
+#[gpui::test]
+fn a_new_screen_picture_draws_the_mobile_tab(cx: &mut TestAppContext) {
+    let (_dir, _shell, cx, _folder, _printing, _browser, simulator) = open_web(cx);
+    let (browsers, simulators, terminals) = (drawn("BrowserView"), drawn("SimulatorView"), drawn("TerminalView"));
+    simulator.update(cx, |view, cx| view.land_shot(Ok(screen_png(0x20)), cx));
+    cx.run_until_parked();
+    assert_eq!(drawn("SimulatorView") - simulators, 1, "the new picture");
+    assert_eq!((drawn("BrowserView"), drawn("TerminalView")), (browsers, terminals));
+}
+
+/// A bot's steps say how long ago each was; nothing notifies as time passes, so the tab checks.
+#[gpui::test]
+fn a_mobile_tabs_step_times_move_on(cx: &mut TestAppContext) {
+    let (_dir, shell, cx, _folder, _printing, _browser, simulator) = open_web(cx);
+    simulator.update(cx, |view, cx| view.push_step("Tap Sign in".into(), None, cx));
+    settle(&shell, cx);
+    let now = loomfox_core::time::now_secs();
+    let simulators = drawn("SimulatorView");
+    simulator.update(cx, |view, cx| view.tick(now, cx));
+    cx.run_until_parked();
+    assert_eq!(drawn("SimulatorView"), simulators, "still \u{201c}now\u{201d}");
+    simulator.update(cx, |view, cx| view.tick(now + 180, cx));
+    cx.run_until_parked();
+    assert_eq!(drawn("SimulatorView") - simulators, 1, "\u{201c}3m\u{201d} now");
 }
