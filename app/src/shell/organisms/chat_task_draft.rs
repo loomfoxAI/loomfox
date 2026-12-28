@@ -19,8 +19,9 @@ use crate::ui::input::{InputEvent, TextInput};
 pub(in crate::shell) enum DraftFrom {
     /// A note in your notes (or a skill's answer there): Loomfox notes the task under it.
     Note { root: String },
-    /// A bot's answer in a channel's thread: Loomfox notes the task in that thread.
-    Answer { channel: String, root: String },
+    /// A bot's answer (post `answer`) in a channel's thread: Loomfox notes the task in that
+    /// thread, linked to the answer, which then shows the task's card.
+    Answer { channel: String, root: String, answer: String },
     /// The lead's DM, making what you asked a task instead of a workflow: the workflow draft goes.
     Dm { lead: String },
     /// + › New task in a box.
@@ -170,9 +171,9 @@ impl Shell {
                 DraftFrom::Note { root } => {
                     loomfox_core::channel::note(&loomfox_core::channel::notes(&notes_at), root, &t!("ch.made_from_note", id = id))?;
                 },
-                DraftFrom::Answer { root, .. } => {
+                DraftFrom::Answer { root, answer, .. } => {
                     if let Some(channel) = &channel {
-                        loomfox_core::channel::note(channel, root, &t!("ch.made_from_answer", id = id))?;
+                        loomfox_core::channel::note_made_from(channel, root, &t!("ch.made_from_answer", id = id), answer)?;
                     }
                 },
                 DraftFrom::Dm { .. } | DraftFrom::Blank => {},
@@ -359,6 +360,11 @@ mod tests {
         };
         let lines = [&ask, &answer].map(|post| serde_json::to_string(post).unwrap()).join("\n");
         std::fs::write(general.messages_file(), format!("{lines}\n")).unwrap();
+        // Kept as the app and Theo's session host keep them, so they read as yours and Theo's.
+        channel::vouch_on_this_thread();
+        for post in [&ask, &answer] {
+            channel::keep_vouched(&general, post);
+        }
         (dir, root, company)
     }
 
@@ -472,6 +478,77 @@ mod tests {
         assert!(!shown(cx, "chat-draft"), "the draft goes");
         assert!(!shown(cx, "chat-task"), "no task panel takes its place");
         assert_eq!(shell.read_with(cx, |shell, _| shell.co.page.clone()), Page::Channel("general".into()), "the chat stays");
+        // The answer shows the task's card, in the channel and in its thread, and offers to make
+        // it a task no more.
+        assert!(shown(cx, ANSWER_CARD), "the task's card under Theo's answer");
+        assert!(shown(cx, "ch-task-id-20000-0"), "its id with the square-check before it");
+        assert!(!shown(cx, "ch-chip-0"), "no Make this a task once it has its task");
+        open_thread(&shell, cx);
+        assert!(shown(cx, "ch-task-10001-0"), "the card under the answer in the thread");
+        assert!(!shown(cx, "ch-chip-0"), "nor in the thread");
+    }
+
+    /// Theo's answer, the first under your post in the channel: its first task card.
+    const ANSWER_CARD: &str = "ch-task-20000-0";
+
+    fn open_thread(shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext) {
+        shell.update_in(cx, |shell, _, cx| {
+            shell.ch.thread = Some("p1".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    /// A task made from an answer: its card follows the task file as the app reads the folder
+    /// again on its own (the timer's quiet refresh), with nothing else asking for a redraw.
+    #[gpui::test]
+    fn the_card_follows_its_task_as_it_moves(cx: &mut TestAppContext) {
+        let (_dir, root, company) = root();
+        let (shell, cx) = open(cx, root);
+        assert!(shown(cx, "ch-chip-0"), "Make this a task under Theo's answer");
+        let post = answer(&company);
+        shell.update_in(cx, |shell, window, cx| shell.task_from_answer("general", &post, window, cx));
+        click(cx, "chat-draft-create");
+        assert!(shown(cx, ANSWER_CARD));
+        let badge = |state: &str| format!("badge-{ANSWER_CARD}-{state}").leak() as &'static str;
+        assert!(!shown(cx, badge("review")) && !shown(cx, badge("done")));
+        let project = loomfox_core::Project::open(company.join("projects/forge"));
+        for (status, state) in [(loomfox_core::task::TaskStatus::Review, "review"), (loomfox_core::task::TaskStatus::Done, "done")] {
+            loomfox_core::task::set_status(&project, &tasks(&company)[0], status).unwrap();
+            shell.update(cx, |shell, cx| shell.refresh_quiet(cx));
+            assert!(shown(cx, badge(state)), "the card says {state}");
+        }
+        // And in the thread, drawn from the same read.
+        open_thread(&shell, cx);
+        assert!(shown(cx, "badge-ch-task-10001-0-done"));
+        assert!(!shown(cx, "ch-chip-0"));
+    }
+
+    /// A bot's answer that names a task already under way has its task: no Make this a task.
+    #[gpui::test]
+    fn an_answer_naming_a_task_under_way_offers_no_make_this_a_task(cx: &mut TestAppContext) {
+        let (_dir, root, company) = root();
+        let project = loomfox_core::Project::open(company.join("projects/forge"));
+        let made = loomfox_core::task::create(&project, &loomfox_core::task::NewTask { title: "Research forge".into(), ..Default::default() }).unwrap();
+        let id = made.id.clone().unwrap();
+        let general = channel::get(&company, "general").unwrap();
+        let said = Post {
+            id: "p3".into(),
+            ts: "2026-12-21T09:10:00Z".into(),
+            by: "theo".into(),
+            by_name: "Theo".into(),
+            text: format!("{id} has what I found."),
+            thread: Some("p1".into()),
+            ..Post::default()
+        };
+        std::fs::OpenOptions::new().append(true).open(general.messages_file()).and_then(|mut file| std::io::Write::write_all(&mut file, format!("{}\n", serde_json::to_string(&said).unwrap()).as_bytes())).unwrap();
+        channel::keep_vouched(&general, &said);
+        let (shell, cx) = open(cx, root);
+        open_thread(&shell, cx);
+        assert!(shown(cx, "ch-chip-0"), "a task still to do: it may still be made one");
+        loomfox_core::task::set_status(&project, &made, loomfox_core::task::TaskStatus::Done).unwrap();
+        shell.update(cx, |shell, cx| shell.refresh_quiet(cx));
+        assert!(!shown(cx, "ch-chip-0"), "its task is done: nothing to make");
     }
 
     /// A draft opened in one company is never made in another: switching companies closes it,

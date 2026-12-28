@@ -12,6 +12,9 @@
 //! A piece may have links ([`SelectableText::links`]): ranges that show a pointer and an
 //! underline on hover and act on a click. A click is a press and release on the same link with
 //! nothing selected, so a drag that starts on a link still selects.
+//!
+//! A piece may also draw glyphs in its text ([`SelectableText::glyphs`]), each over an
+//! [`ICON_ROOM`] the text holds for it: copied text leaves that room out.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -26,6 +29,10 @@ use gpui::{
 };
 
 use crate::tokens::theme::ActiveTheme;
+
+/// The room a glyph drawn in a piece's text takes: two figure spaces and a narrow one, none of
+/// which a line breaks at, so the glyph stays with the word after it. Left out of copied text.
+pub const ICON_ROOM: &str = "\u{2007}\u{2007}\u{202F}";
 
 /// Where a selection end sits: a byte offset in one piece of one scope.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,7 +155,7 @@ pub fn copied_text(texts: &[&str], start: (usize, usize), end: (usize, usize)) -
         let to = if ix == end.0 { clamp(text, end.1) } else { text.len() };
         out.push(&text[from..to.max(from)]);
     }
-    out.join("\n")
+    out.join("\n").replace(ICON_ROOM, "")
 }
 
 /// The part of piece `ix` (of `len` bytes) between `start` and `end`.
@@ -232,7 +239,7 @@ pub fn area(selection: &TextSelection, scope: impl Into<SharedString>, child: im
 /// A piece of selectable text in the nearest [`area`]. `key` names it among the area's pieces,
 /// so a selection survives redraws.
 pub fn text(selection: &TextSelection, key: impl Into<SharedString>, text: StyledText) -> SelectableText {
-    SelectableText { key: key.into(), selection: selection.clone(), text, links: Vec::new(), on_link: None }
+    SelectableText { key: key.into(), selection: selection.clone(), text, links: Vec::new(), on_link: None, glyphs: Vec::new() }
 }
 
 /// What a click on link `ix` of a piece does.
@@ -362,6 +369,9 @@ pub struct SelectableText {
     /// Byte ranges that act on a click, and the colour of their hover underline.
     links: Vec<(Range<usize>, Hsla)>,
     on_link: Option<OnLink>,
+    /// Glyphs drawn at byte offsets of the text (each over an [`ICON_ROOM`] there): the offset,
+    /// the SVG, its colour and size.
+    glyphs: Vec<(usize, &'static [u8], Hsla, Pixels)>,
 }
 
 impl SelectableText {
@@ -372,6 +382,36 @@ impl SelectableText {
             self.on_link = Some(on_click);
         }
         self
+    }
+
+    /// Draws each glyph (offset, SVG, colour, size) at its offset, centred on its line.
+    pub fn glyphs(mut self, glyphs: Vec<(usize, &'static [u8], Hsla, Pixels)>) -> Self {
+        self.glyphs = glyphs;
+        self
+    }
+}
+
+/// Where an SVG is cached by the renderer: by its bytes, as `svg().data(..)` keys it.
+fn glyph_path(data: &[u8]) -> SharedString {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut hasher);
+    SharedString::from(format!("__binary_svg__{}", hasher.finish()))
+}
+
+/// The space between a glyph and the word after it.
+const GLYPH_GAP: f32 = 4.0;
+
+/// Each glyph at its offset of `layout`, centred on its line and [`GLYPH_GAP`] before the end
+/// of its room, so the gap to its word is the same whatever the room's width in the font.
+fn paint_glyphs(glyphs: &[(usize, &'static [u8], Hsla, Pixels)], layout: &TextLayout, window: &mut Window, cx: &App) {
+    let line = layout.line_height();
+    for (ix, data, color, size) in glyphs {
+        let Some(at) = layout.position_for_index(*ix) else { continue };
+        let end = layout.position_for_index(*ix + ICON_ROOM.len()).filter(|end| end.y == at.y);
+        let x = end.map_or(at.x, |end| (end.x - px(GLYPH_GAP) - *size).max(at.x));
+        let spot = Bounds::new(point(x, at.y + (line - *size) / 2.0), gpui::size(*size, *size));
+        let _ = window.paint_svg(spot, glyph_path(data), Some(data), gpui::TransformationMatrix::unit(), *color, cx);
     }
 }
 
@@ -427,6 +467,7 @@ impl Element for SelectableText {
     ) {
         let Some((scope, hitbox)) = prepaint.take() else {
             self.text.paint(id, inspector_id, bounds, state, &mut (), window, cx);
+            paint_glyphs(&self.glyphs, &self.text.layout().clone(), window, cx);
             return;
         };
         let layout = self.text.layout().clone();
@@ -441,6 +482,7 @@ impl Element for SelectableText {
             }
         }
         self.text.paint(id, inspector_id, bounds, state, &mut (), window, cx);
+        paint_glyphs(&self.glyphs, &layout, window, cx);
         let hovered = if hitbox.is_hovered(window) { link_at(&layout, &links, window.mouse_position()) } else { None };
         if let Some((range, color)) = hovered.and_then(|ix| links.get(ix)) {
             for rect in selection_rects(&layout, bounds, range) {

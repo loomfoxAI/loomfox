@@ -370,7 +370,7 @@ pub(in crate::shell) fn tokens(n: u64) -> String {
 }
 
 /// Lines added and removed in one file's unified diff.
-fn line_counts(diff: &str) -> (usize, usize) {
+pub(in crate::shell) fn line_counts(diff: &str) -> (usize, usize) {
     let mut added = 0;
     let mut removed = 0;
     let mut hunks = false;

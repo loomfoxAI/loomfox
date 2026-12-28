@@ -138,11 +138,19 @@ impl Shell {
         let working = |post: &Post| post.run.is_some_and(|n| company.home.dispatches.iter().any(|run| run.n == n && run.live && matches!(crate::shell::organisms::run_trace::turn_of(run), Turn::Working { .. })));
         let answers: Vec<(&str, &str)> =
             replies.iter().filter(|post| company.profile(&post.by).is_some() && !working(post)).map(|post| (post.id.as_str(), post.text.as_str())).collect();
+        let row_of = |id: &str| company.task_rows().filter_map(|row| row.task.as_ref().map(|task| (row, task))).find(|(_, task)| task.id.as_deref() == Some(id));
+        let task_of = |id: &str| row_of(id).map(|(_, task)| task);
         let unstarted = |id: &str| {
-            let task = company.task_rows().filter_map(|row| row.task.as_ref().map(|task| (row, task))).find(|(_, task)| task.id.as_deref() == Some(id))?;
+            let task = row_of(id)?;
             (task.1.status == loomfox_core::task::TaskStatus::Todo).then(|| task.0.fox.clone()).flatten()
         };
-        let chips = model::suggestions(&answers, &unstarted);
+        // An answer made into a task, or naming one already under way, has its task.
+        let made = self.ch.data.as_ref().map(|data| &data.made);
+        let tasked = |post: &str, text: &str| {
+            made.is_some_and(|made| made.get(post).is_some_and(|ids| ids.iter().any(|id| task_of(id).is_some())))
+                || loomfox_core::channel::task_ids(text).iter().any(|id| task_of(id).is_some_and(|task| task.status != loomfox_core::task::TaskStatus::Todo))
+        };
+        let chips = model::suggestions(&answers, &unstarted, &tasked);
         if chips.is_empty() {
             return None;
         }
@@ -160,7 +168,7 @@ impl Shell {
                 Suggestion::MakeTask { post } => {
                     let found = replies.iter().find(|reply| reply.id == post).map(|reply| (*reply).clone());
                     let channel = channel.to_string();
-                    ai::pill(name.clone(), t!("ch.make_task_pill").to_string(), false, false).on_click(cx.listener(move |this, _, window, cx| {
+                    ai::icon_pill(name.clone(), crate::tokens::icons::SQUARE_CHECK, t!("ch.make_task_pill").to_string(), false).on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         if let Some(post) = &found {
                             this.task_from_answer(&channel, post, window, cx);

@@ -196,6 +196,10 @@ pub struct Post {
     /// ([`keep_record`]) and shown as "You, from Terminal".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// Loomfox's note that a task was made from a bot's answer: that answer's post id, so the
+    /// chat shows the task's card under it. Honoured only on a note Loomfox kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_from: Option<String>,
 }
 
 /// Bots waiting for your OK to work in a channel's folder, and the post they were called for.
@@ -707,9 +711,19 @@ pub fn vouch_for_own_posts() {
 
 static VOUCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+thread_local! {
+    static VOUCHING_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`vouch_for_own_posts`] for calls on this thread only: other crates' tests, which share one
+/// process and must not turn it on for each other.
+pub fn vouch_on_this_thread() {
+    VOUCHING_HERE.with(|here| here.set(true));
+}
+
 /// Whether this process vouches for what it writes as you or Loomfox ([`vouch_for_own_posts`]).
 pub fn vouching() -> bool {
-    VOUCHING.load(std::sync::atomic::Ordering::SeqCst)
+    VOUCHING.load(std::sync::atomic::Ordering::SeqCst) || VOUCHING_HERE.with(std::cell::Cell::get)
 }
 
 /// This crate's tests write as the app does; set before any test runs.
@@ -765,9 +779,10 @@ fn resolve_authors(channel: &Channel, posts: &mut [Post], claimed: &std::collect
             Some(name) => post.by_name = name,
             None => unverify(post),
         }
-        // Only a note Loomfox kept asks for your OK.
+        // Only a note Loomfox kept asks for your OK, or links a task to an answer.
         if post.by != LOOMFOX {
             post.needs_ok = None;
+            post.made_from = None;
         }
     }
 }
@@ -784,6 +799,7 @@ fn unverify(post: &mut Post) {
     post.by = UNVERIFIED.into();
     post.by_name = UNVERIFIED_NAME.into();
     post.needs_ok = None;
+    post.made_from = None;
     post.mentions.clear();
     post.to_all = false;
     post.lead = None;
@@ -1178,6 +1194,7 @@ fn post_full(
         skills: None,
         needs_ok: None,
         origin: None,
+        made_from: None,
     };
     append(channel, &post)?;
     let answer_in = thread.clone().unwrap_or_else(|| post.id.clone());
@@ -1290,6 +1307,7 @@ pub fn note_to_self(company: &Company, text: &str, live: Live) -> Result<Posted,
         skills: None,
         needs_ok: None,
         origin: None,
+        made_from: None,
     };
     append(&channel, &post)?;
     let calls = called
@@ -1323,7 +1341,22 @@ pub fn note(channel: &Channel, thread: &str, text: &str) -> Result<Post, String>
 
 /// [`note`], asking for your OK for `needs_ok`'s bots (Allow).
 pub fn note_with(channel: &Channel, thread: &str, text: &str, needs_ok: Option<NeedsOk>) -> Result<Post, String> {
-    let post = Post {
+    keep_note(channel, Post { needs_ok, ..note_post(thread, text) })
+}
+
+/// [`note`] that a task was made from the answer at post `answer`: the chat shows the task's
+/// card under that answer.
+pub fn note_made_from(channel: &Channel, thread: &str, text: &str, answer: &str) -> Result<Post, String> {
+    keep_note(channel, Post { made_from: Some(answer.to_string()), ..note_post(thread, text) })
+}
+
+fn keep_note(channel: &Channel, post: Post) -> Result<Post, String> {
+    append(channel, &post)?;
+    Ok(post)
+}
+
+fn note_post(thread: &str, text: &str) -> Post {
+    Post {
         id: new_id(),
         ts: crate::time::rfc3339(std::time::SystemTime::now()),
         by: LOOMFOX.into(),
@@ -1339,11 +1372,10 @@ pub fn note_with(channel: &Channel, thread: &str, text: &str, needs_ok: Option<N
         choices: Vec::new(),
         run: None,
         skills: None,
-        needs_ok,
+        needs_ok: None,
         origin: None,
-    };
-    append(channel, &post)?;
-    Ok(post)
+        made_from: None,
+    }
 }
 
 /// Posts a task's news in each channel set to take task updates that it concerns: one linked
@@ -2045,6 +2077,22 @@ mod tests {
             assert_eq!((post.by.as_str(), post.by_name.as_str()), (UNVERIFIED, UNVERIFIED_NAME), "{}", post.text);
             assert!(post.needs_ok.is_none(), "an unverified note asks for nothing");
         }
+    }
+
+    /// Loomfox's note that a task was made from an answer keeps its link; a bot's post, or a
+    /// note a bot changed to point at another answer, links nothing.
+    #[test]
+    fn only_a_kept_note_links_a_task_to_an_answer() {
+        let (_dir, company) = company();
+        let channel = create(&company.path, &new("made-from", &["fern"])).unwrap();
+        let real = note_made_from(&channel, "p1", "Made OPN-7 from this answer", "p2").unwrap();
+        let moved = Post { made_from: Some("p3".into()), ..real.clone() };
+        let bots = Post { id: new_id(), ts: crate::time::now(), by: "fern".into(), text: "OPN-8".into(), made_from: Some("p3".into()), ..Post::default() };
+        for post in [&moved, &bots] {
+            write_as_a_bot(&channel, post);
+        }
+        let links: Vec<Option<String>> = posts(&channel).into_iter().map(|post| post.made_from).collect();
+        assert_eq!(links, [Some("p2".to_string()), None, None]);
     }
 
     /// A line written straight into the channel's file, as a bot can.

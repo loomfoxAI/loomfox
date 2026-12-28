@@ -542,9 +542,10 @@ pub(in crate::shell) enum Suggestion {
 
 /// The chips under a thread's answers (`(post id, text)` of each bot answer, oldest first):
 /// "Start OPN-1 with Theo" for each task they name that `unstarted` knows (its bot, while it
-/// hasn't started), first named first, at most two; then "Make this a task" for the newest.
-/// Nothing when there are no answers.
-pub(in crate::shell) fn suggestions(answers: &[(&str, &str)], unstarted: &dyn Fn(&str) -> Option<String>) -> Vec<Suggestion> {
+/// hasn't started), first named first, at most two; then "Make this a task" for the newest,
+/// unless `tasked` says it already has its task (made from it, or one it names that is under
+/// way). Nothing when there are no answers.
+pub(in crate::shell) fn suggestions(answers: &[(&str, &str)], unstarted: &dyn Fn(&str) -> Option<String>, tasked: &dyn Fn(&str, &str) -> bool) -> Vec<Suggestion> {
     let mut out: Vec<Suggestion> = Vec::new();
     for (_, text) in answers {
         for id in loomfox_core::channel::task_ids(text) {
@@ -556,7 +557,7 @@ pub(in crate::shell) fn suggestions(answers: &[(&str, &str)], unstarted: &dyn Fn
             }
         }
     }
-    if let Some((post, _)) = answers.last() {
+    if let Some((post, _)) = answers.last().filter(|(post, text)| !tasked(post, text)) {
         out.push(Suggestion::MakeTask { post: post.to_string() });
     }
     out
@@ -899,13 +900,24 @@ mod tests {
     #[test]
     fn chips_come_only_from_what_the_bots_said() {
         let unstarted = |id: &str| (id == "OPN-1").then(|| "theo".to_string());
-        assert_eq!(suggestions(&[], &unstarted), []);
+        let untasked = |_: &str, _: &str| false;
+        assert_eq!(suggestions(&[], &unstarted, &untasked), []);
         let answers = [("p2", "OPN-1 first, then OPN-2."), ("p3", "I can start OPN-1 now.")];
         assert_eq!(
-            suggestions(&answers, &unstarted),
+            suggestions(&answers, &unstarted, &untasked),
             [Suggestion::Start { id: "OPN-1".into(), fox: "theo".into() }, Suggestion::MakeTask { post: "p3".into() }]
         );
-        assert_eq!(suggestions(&[("p2", "Nothing to start.")], &unstarted), [Suggestion::MakeTask { post: "p2".into() }]);
+        assert_eq!(suggestions(&[("p2", "Nothing to start.")], &unstarted, &untasked), [Suggestion::MakeTask { post: "p2".into() }]);
+    }
+
+    /// The newest answer already has its task: no "Make this a task" under it, and none moves
+    /// up to an older answer.
+    #[test]
+    fn an_answer_with_its_task_offers_no_make_this_a_task() {
+        let unstarted = |_: &str| None;
+        let tasked = |post: &str, _: &str| post == "p3";
+        assert_eq!(suggestions(&[("p2", "First look."), ("p3", "Done: OPN-6.")], &unstarted, &tasked), []);
+        assert_eq!(suggestions(&[("p3", "Done: OPN-6."), ("p4", "One more thing.")], &unstarted, &tasked), [Suggestion::MakeTask { post: "p4".into() }]);
     }
 
     #[test]
