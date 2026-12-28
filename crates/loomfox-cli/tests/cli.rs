@@ -5623,11 +5623,19 @@ fn a_bot_folder_made_outside_the_app_waits_as_a_hire() {
     };
     // Ren was hired when records began; Mira's folder is made afterwards, as hired.
     let company = env.company();
+    // As the app's `hire_key`: the real path, then the inode and birth time (birth time alone
+    // off Unix).
     let key = |dir: &Path| {
-        use std::os::unix::fs::MetadataExt;
         let real = std::fs::canonicalize(dir).unwrap();
         let meta = std::fs::metadata(&real).unwrap();
-        let text = format!("{}\n{}:{:?}", real.display(), meta.ino(), meta.created().ok());
+        #[cfg(unix)]
+        let which = {
+            use std::os::unix::fs::MetadataExt;
+            format!("{}:{:?}", meta.ino(), meta.created().ok())
+        };
+        #[cfg(not(unix))]
+        let which = format!("{:?}", meta.created().unwrap());
+        let text = format!("{}\n{which}", real.display());
         let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
         format!("{hash:016x}")
     };
