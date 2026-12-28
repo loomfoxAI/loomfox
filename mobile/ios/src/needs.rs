@@ -523,11 +523,11 @@ impl NeedDetail {
     }
 
     /// The bar under the page: its buttons, the composer, or what you decided.
-    pub fn footer(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn footer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let decided = self.hub.read(cx).decided(&self.computer, &self.need).cloned();
         let on = self.computer_name(cx);
         let (bot, _) = asker(&self.need);
-        let bar = div().flex_none().flex().flex_col().gap(px(10.0)).px(px(16.0)).pt(px(12.0)).pb(px(34.0)).bg(rgb(PAGE));
+        let bar = div().flex_none().flex().flex_col().gap(px(10.0)).px(px(16.0)).pt(px(12.0)).pb(style::above_keyboard(34.0, 8.0, window, cx)).bg(rgb(PAGE));
         let foot = |text: String| div().text_size(px(13.0)).line_height(px(18.0)).text_color(rgb(FAINT)).child(crate::probe::noted(text));
         let error = self.error.clone().map(|error| div().text_size(px(14.0)).text_color(rgb(style::BAD)).child(crate::probe::noted(error)));
         if let Some(decision) = decided {

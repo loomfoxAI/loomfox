@@ -7,6 +7,8 @@ pub mod action_sheet;
 pub mod activity_indicator;
 pub mod alert;
 pub mod button;
+#[cfg(target_os = "ios")]
+pub mod haptics;
 pub mod kit;
 pub mod list;
 pub mod nav_stack;

@@ -10,8 +10,9 @@ GPUI version its platform needs. Neither is part of the desktop workspace.
 
 Both draw with hyuskui's iOS and Android components, copied in at hyuskui v0.0.18 with
 `cargo hyuskui add` (`src/ios`, `src/android`, `src/ui`, `touch.rs`). Loomfox's edits on top of
-them are marked `Loomfox:`; carry them over when copying in a newer release. Haptics calls do
-nothing until a backend is installed.
+them are marked `Loomfox:`; carry them over when copying in a newer release. Each app installs its
+haptics backend at launch: UIKit's feedback generators on iOS (`src/ios/haptics.rs`, through objc2
+rather than hyuskui's Swift file), and hyuskui's `HyuskuiHaptics` Java class on Android.
 
 Both only show a launch screen for now. The phone link they will use is in
 [docs/BRIDGE.md](../docs/BRIDGE.md).
