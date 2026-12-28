@@ -190,6 +190,7 @@ pub fn run(company: &Path, globe: &Path, note: &Post, agent: &Agent, scratch: &P
         skills: None,
         needs_ok: None,
         origin: None,
+        made_from: None,
     };
     channel::append_to(&channel::notes(company), &answer)?;
     Ok(answer)

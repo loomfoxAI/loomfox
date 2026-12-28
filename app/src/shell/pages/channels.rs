@@ -46,8 +46,11 @@ pub(in crate::shell) struct ChannelData {
     stamp: Option<(u64, SystemTime)>,
     /// What each finished task (in review or done) the posts name changed and cost, by short id.
     pub finished: std::collections::HashMap<String, Finished>,
-    /// The company's finished tasks when this was read: read again once that changes.
-    done: Vec<String>,
+    /// Each of the company's tasks when this was read (short id, status, last change): read
+    /// again once any changes, so a card's started time, files and cost follow its task.
+    tasks: Vec<(String, loomfox_core::task::TaskStatus, String)>,
+    /// The tasks made from each bot answer, by the answer's post id ([`made_from_answers`]).
+    pub made: std::collections::HashMap<String, Vec<String>>,
     /// The runs that worked here, by dispatch number: those that posted here and those a
     /// mention here woke, each with its bot. "session N" on a post is its run's place here.
     pub sessions: Vec<(u32, String)>,
@@ -157,6 +160,52 @@ fn finished_tasks(company: &CompanyView) -> Vec<(String, std::path::PathBuf, Str
         .collect();
     out.sort();
     out
+}
+
+/// Each of the company's tasks with a short id: (id, status, last change), sorted.
+fn task_marks(company: &CompanyView) -> Vec<(String, loomfox_core::task::TaskStatus, String)> {
+    let mut out: Vec<_> = company.task_rows().filter_map(|row| row.task.as_ref()).filter_map(|task| Some((task.id.clone()?, task.status, task.updated.clone()))).collect();
+    out.sort_by(|a, b| (&a.0, &a.2).cmp(&(&b.0, &b.2)));
+    out
+}
+
+/// The tasks made from bot answers among `posts`, by the answer's post id: each of Loomfox's
+/// "Made OPN-7 from this answer" notes names its answer (`made_from`). A note from before it
+/// did is for the newest bot answer above it in its thread.
+pub(in crate::shell) fn made_from_answers(posts: &[Post]) -> std::collections::HashMap<String, Vec<String>> {
+    let mut out: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    for (ix, note) in posts.iter().enumerate() {
+        let (Some(thread), true) = (note.thread.as_deref(), note.by == channel::LOOMFOX) else { continue };
+        let ids = channel::task_ids(&note.text);
+        let answer = match &note.made_from {
+            Some(answer) => Some(answer.clone()),
+            None if ids.iter().any(|id| made_from_answer_text(&note.text, id)) => posts[..ix]
+                .iter()
+                .rev()
+                .find(|post| post.thread.as_deref() == Some(thread) && is_bot_answer(post))
+                .map(|post| post.id.clone()),
+            None => None,
+        };
+        if let Some(answer) = answer {
+            let made = out.entry(answer).or_default();
+            for id in ids {
+                if !made.contains(&id) {
+                    made.push(id);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `text` is Loomfox's "Made `id` from this answer" note, in any of the app's languages.
+fn made_from_answer_text(text: &str, id: &str) -> bool {
+    rust_i18n::available_locales!().iter().any(|locale| text == t!("ch.made_from_answer", id = id, locale = locale))
+}
+
+/// A post by a bot: not yours, Loomfox's, a skill's or an unverified one.
+fn is_bot_answer(post: &Post) -> bool {
+    post.by != GOD && post.by != channel::LOOMFOX && post.by != channel::UNVERIFIED && !post.by.starts_with(loomfox_core::notes_skill::BY)
 }
 
 /// The thread panel's left edge being dragged.
@@ -468,15 +517,31 @@ fn task_badge(company: &CompanyView, task: &crate::data::TaskRow, id: String, th
 }
 
 /// Which post shows each task's card in a view, by task id: the first post (in the order
-/// shown) that names it. A later post naming it again ("depends on ALX-11") shows no second card.
-pub(in crate::shell) fn card_owners<'a>(posts: impl IntoIterator<Item = &'a Post>) -> std::collections::HashMap<String, String> {
+/// shown) that names it, or that it was made from (`made`, [`made_from_answers`]). A later post
+/// naming it again ("depends on ALX-11") shows no second card. Loomfox's notes draw no card, so
+/// they own none.
+pub(in crate::shell) fn card_owners<'a>(
+    posts: impl IntoIterator<Item = &'a Post>,
+    made: &std::collections::HashMap<String, Vec<String>>,
+) -> std::collections::HashMap<String, String> {
     let mut owners = std::collections::HashMap::new();
-    for post in posts {
-        for id in channel::task_ids(&post.text) {
+    for post in posts.into_iter().filter(|post| post.by != channel::LOOMFOX) {
+        for id in post_task_ids(post, made) {
             owners.entry(id).or_insert_with(|| post.id.clone());
         }
     }
     owners
+}
+
+/// The tasks `post` shows a card for if it owns them: those it names, then those made from it.
+fn post_task_ids(post: &Post, made: &std::collections::HashMap<String, Vec<String>>) -> Vec<String> {
+    let mut ids = channel::task_ids(&post.text);
+    for id in made.get(&post.id).into_iter().flatten() {
+        if !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    ids
 }
 
 /// "─── Today ───" between days.
@@ -691,19 +756,18 @@ impl Shell {
         let now = stamp(&channel);
         let reading: Vec<Reading> = self.ch.reading.iter().filter(|item| item.channel == key).cloned().collect();
         let finished = finished_tasks(company);
-        let done: Vec<String> = finished.iter().map(|(id, ..)| id.clone()).collect();
+        let tasks = task_marks(company);
         let foxes: Vec<String> = company.profiles.iter().map(|fox| fox.id.clone()).collect();
         // Where a file a post names is looked for: the channel's folder, then its project's.
         let mut places = vec![channel.dir.clone()];
         places.extend(
             channel.project.as_deref().and_then(|id| company.projects.iter().find(|project| project.id == id)).map(|project| project.path.clone()),
         );
-        let same = self.ch.data.as_ref().is_some_and(|data| data.name == key && data.stamp == now && data.done == done);
+        let same = self.ch.data.as_ref().is_some_and(|data| data.name == key && data.stamp == now && data.tasks == tasks);
         if (same && reading.is_empty()) || self.ch.loading {
             return;
         }
         self.ch.loading = true;
-        let finished_ids = done;
         let job = cx.background_executor().spawn(async move {
             // Screenshot runs hold the read back this many ms, to show the loading rows.
             #[cfg(feature = "screenshot")]
@@ -793,7 +857,8 @@ impl Shell {
                 .filter_map(|post| Some((post.id.clone(), crate::shell::organisms::chat_actions::channel_acted(&company_path, &post.by, &loomfox_core::chat_actions::split(&post.text).1?))))
                 .collect();
             let ledger = crate::shell::organisms::chat_actions::Place::channel(company_path.clone(), "", &key).ledger();
-            (ChannelData { name: key, posts, stamp: now, finished, done: finished_ids, sessions, files, started: started_tasks, acted, ledger }, done, runs)
+            let made = made_from_answers(&posts);
+            (ChannelData { name: key, posts, stamp: now, finished, tasks, made, sessions, files, started: started_tasks, acted, ledger }, done, runs)
         });
         cx.spawn(async move |this, cx| {
             let (data, done, runs) = job.await;
@@ -2253,10 +2318,15 @@ impl Shell {
         let mut last_day = String::new();
         // A task's card once, at its first mention as the column shows them: each post, then the
         // answers under it; later mentions keep only the task's link.
-        let owners = card_owners(posts.iter().filter(|post| post.in_channel()).flat_map(|post| {
-            let thread = replies(&post.id);
-            std::iter::once(post).chain(inline_answers(company, name, &thread).0)
-        }));
+        let no_made = std::collections::HashMap::new();
+        let made = self.ch.data.as_ref().filter(|data| data.name == name).map_or(&no_made, |data| &data.made);
+        let owners = card_owners(
+            posts.iter().filter(|post| post.in_channel()).flat_map(|post| {
+                let thread = replies(&post.id);
+                std::iter::once(post).chain(inline_answers(company, name, &thread, made).0)
+            }),
+            made,
+        );
         // A run's skill changes: one card, where its first change was recorded.
         let (skill_cards, skill_folded) = crate::shell::organisms::chat_cards::skill_groups(posts);
         // Approvals filed here sit among the posts at their own times.
@@ -2313,7 +2383,7 @@ impl Shell {
             let thread = if post.thread.is_some() { Vec::new() } else { replies(&post.id) };
             // Under the post, as the board draws it: each bot's first answer, and a bot held for
             // your OK with its Allow; the rest sits behind "N more in thread".
-            let (inline, rest) = inline_answers(company, name, &thread);
+            let (inline, rest) = inline_answers(company, name, &thread, made);
             let open = self.ch.thread.as_deref() == Some(root.as_str());
             // Under a post asking the lead for something that reads like a workflow.
             let draft_chip = crate::shell::organisms::workflow_chat::asks_for_a_workflow(company, post).then(|| {
@@ -3078,7 +3148,7 @@ impl Shell {
         // Pinned answers lead the notes, with no heading of their own.
         body.extend(pins);
         let mut last_day = String::new();
-        let owners = card_owners(posts.iter().filter(|post| post.thread.is_none()));
+        let owners = card_owners(posts.iter().filter(|post| post.thread.is_none()), &std::collections::HashMap::new());
         for (ix, post) in posts.iter().enumerate().filter(|(_, post)| post.thread.is_none() && !self.ch.pinned_only) {
             let when = loomfox_core::time::parse_rfc3339(&post.ts).unwrap_or(0);
             let day = crate::shell::organisms::home_work::day_word(when, now);
@@ -3312,7 +3382,7 @@ impl Shell {
         let Some(item) = company.channels.iter().find(|item| item.name == channel) else { return };
         let project = item.project.clone().filter(|id| company.projects.iter().any(|project| &project.id == id));
         let root = answer.thread.clone().unwrap_or_else(|| answer.id.clone());
-        let from = crate::shell::organisms::chat_task_draft::DraftFrom::Answer { channel: channel.to_string(), root };
+        let from = crate::shell::organisms::chat_task_draft::DraftFrom::Answer { channel: channel.to_string(), root, answer: answer.id.clone() };
         self.open_task_draft(from, &answer.text, project, None, window, cx);
     }
 
@@ -3848,7 +3918,9 @@ impl Shell {
         // A bot's face and name open its page; the rest of the row opens the thread.
         let face = self.bot_link(format!("ch-face-{ix}"), &post.by, crate::shell::molecules::foxes::LinkLook::Face, face, cx);
         let arrived = changes::arrived(&self.post_scope(company), &post.id, changes::paced(motion::ENTER * 2)).is_some();
-        let mut cards: Vec<AnyElement> = channel::task_ids(&post.text)
+        let no_made = std::collections::HashMap::new();
+        let made = self.ch.data.as_ref().map_or(&no_made, |data| &data.made);
+        let mut cards: Vec<AnyElement> = post_task_ids(post, made)
             .into_iter()
             .filter(|id| owners.get(id).is_none_or(|owner| *owner == post.id))
             .filter_map(|id| task_row(company, &id).map(|row| (id, row)))
@@ -4354,7 +4426,9 @@ impl Shell {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let owners = card_owners(std::iter::once(first).chain(replies.iter().copied()));
+        let no_made = std::collections::HashMap::new();
+        let made = self.ch.data.as_ref().map_or(&no_made, |data| &data.made);
+        let owners = card_owners(std::iter::once(first).chain(replies.iter().copied()), made);
         let shown: Vec<&Post> = std::iter::once(first).chain(replies.iter().copied()).collect();
         let scroll = &self.ch.thread_scroll;
         let frame = self.list_frame(scroll, &format!("{}/{}", item.name, first.id), &shown, &item.name, Some(&first.id), 0, cx);
@@ -4882,15 +4956,23 @@ pub(in crate::shell) fn who_answers(company: &CompanyView, channel: &channel::Ch
 }
 
 /// A thread's replies split for the main column: those shown under its post (each bot's first
-/// answer, and Loomfox's ask for your OK while a bot waits on it) and the rest, in thread order.
-fn inline_answers<'a>(company: &CompanyView, channel: &str, thread: &[&'a Post]) -> (Vec<&'a Post>, Vec<&'a Post>) {
+/// answer, an answer made into a task (`made`), and Loomfox's ask for your OK while a bot waits
+/// on it) and the rest, in thread order.
+fn inline_answers<'a>(
+    company: &CompanyView,
+    channel: &str,
+    thread: &[&'a Post],
+    made: &std::collections::HashMap<String, Vec<String>>,
+) -> (Vec<&'a Post>, Vec<&'a Post>) {
     let mut answered: BTreeSet<&str> = BTreeSet::new();
     let (mut inline, mut rest) = (Vec::new(), Vec::new());
     for post in thread {
         let first = company.profile(&post.by).is_some() && answered.insert(post.by.as_str());
         let held = post.by == channel::LOOMFOX
             && post.needs_ok.as_ref().is_some_and(|ask| !ask.bots.iter().all(|bot| company.allows_in(bot, channel)));
-        if first || held { inline.push(*post) } else { rest.push(*post) }
+        // An answer made into a task stays in sight, with the task's card.
+        let tasked = company.profile(&post.by).is_some() && made.contains_key(&post.id);
+        if first || held || tasked { inline.push(*post) } else { rest.push(*post) }
     }
     (inline, rest)
 }
@@ -5068,10 +5150,15 @@ mod tests {
         let held = Post { needs_ok: Some(channel::NeedsOk { post: "p0".into(), bots: vec!["wren".into()] }), ..post("p3", channel::LOOMFOX) };
         let (a, b, you, c, d) = (post("p1", "morgan"), post("p2", "piper"), post("p4", GOD), post("p5", "morgan"), post("p6", "piper"));
         let thread = vec![&a, &b, &held, &you, &c, &d];
-        let (inline, rest) = inline_answers(&company, "contribution", &thread);
+        let (inline, rest) = inline_answers(&company, "contribution", &thread, &std::collections::HashMap::new());
         let ids = |posts: Vec<&Post>| posts.iter().map(|post| post.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(inline), ["p1", "p2", "p3"]);
         assert_eq!(ids(rest), ["p4", "p5", "p6"], "follow-ups wait behind \"3 more in thread\"");
+        // Morgan's second answer made into a task stays in sight with its card.
+        let made = std::collections::HashMap::from([("p5".to_string(), vec!["OPN-7".to_string()])]);
+        let (inline, rest) = inline_answers(&company, "contribution", &thread, &made);
+        assert_eq!(ids(inline), ["p1", "p2", "p3", "p5"]);
+        assert_eq!(ids(rest), ["p4", "p6"]);
     }
 
     fn studio() -> CompanyView {
@@ -5218,6 +5305,40 @@ mod tests {
         assert_eq!(picks(&many, "b", true).len(), 6);
     }
 
+    /// A task made from an answer is that answer's: by the note's link, or, for a note from
+    /// before notes kept one, the newest bot answer above it in its thread.
+    #[test]
+    fn a_made_note_gives_its_task_to_the_answer_it_came_from() {
+        let post = |id: &str, by: &str, text: &str| Post { id: id.into(), by: by.into(), text: text.into(), thread: Some("p0".into()), ..Post::default() };
+        let linked = Post { made_from: Some("p1".into()), ..post("n1", channel::LOOMFOX, "Made OPN-7 from this answer") };
+        let posts = [
+            post("p1", "theo", "Write the checklist."),
+            post("p2", "nadia", "And the changelog."),
+            linked,
+            post("p3", GOD, "Thanks"),
+            post("n2", channel::LOOMFOX, &t!("ch.made_from_answer", id = "OPN-8")),
+            // Another note naming a task is no "made from" note.
+            post("n3", channel::LOOMFOX, "OPN-9 is done: Ship it"),
+        ];
+        let made = made_from_answers(&posts);
+        assert_eq!(made.get("p1"), Some(&vec!["OPN-7".to_string()]));
+        assert_eq!(made.get("p2"), Some(&vec!["OPN-8".to_string()]), "the newest bot answer above the old note");
+        assert_eq!(made.len(), 2);
+        // The answer owns the card, never the note.
+        let owners = card_owners(posts.iter(), &made);
+        assert_eq!(owners.get("OPN-7").map(String::as_str), Some("p1"));
+        assert_eq!(owners.get("OPN-8").map(String::as_str), Some("p2"));
+        assert_eq!(owners.get("OPN-9"), None, "Loomfox's notes draw no card, so they own none");
+    }
+
+    /// A Loomfox note naming a task first leaves the card to the bot post naming it after.
+    #[test]
+    fn a_note_naming_a_task_first_leaves_its_card_to_the_next_post() {
+        let post = |id: &str, by: &str, text: &str| Post { id: id.into(), by: by.into(), text: text.into(), ..Post::default() };
+        let posts = [post("n1", channel::LOOMFOX, "OPN-6 is in review: Research forge"), post("p1", "mira", "OPN-6 is ready for you.")];
+        assert_eq!(card_owners(posts.iter(), &std::collections::HashMap::new()).get("OPN-6").map(String::as_str), Some("p1"));
+    }
+
     #[test]
     fn a_task_card_shows_once_under_the_first_post_naming_it() {
         let post = |id: &str, text: &str| Post { id: id.into(), text: text.into(), ..Post::default() };
@@ -5226,12 +5347,13 @@ mod tests {
             post("p2", "ALX-12 created, depends on ALX-11."),
             post("p3", "ALX-11 and ALX-12 both in review."),
         ];
-        let owners = card_owners(posts.iter());
+        let none = std::collections::HashMap::new();
+        let owners = card_owners(posts.iter(), &none);
         assert_eq!(owners.get("ALX-11").map(String::as_str), Some("p1"));
         assert_eq!(owners.get("ALX-12").map(String::as_str), Some("p2"));
         assert_eq!(owners.len(), 2, "p3 names nothing new, so it shows no card");
         // A view without the first post (a thread) gives the card to its own first naming.
-        assert_eq!(card_owners(posts[1..].iter()).get("ALX-11").map(String::as_str), Some("p2"));
+        assert_eq!(card_owners(posts[1..].iter(), &none).get("ALX-11").map(String::as_str), Some("p2"));
     }
 
     #[test]
