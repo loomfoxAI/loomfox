@@ -1208,6 +1208,8 @@ fn carry_out(company: &Path, item: &Approval, trash: Option<&Path>) -> Result<()
                 if crate::fox::waits_as_hire(company, &hire.fox) {
                     let _ = crate::fox::set_pending(company, &hire.fox, true);
                 }
+                // Its record goes first, while its folder is in place to name it, and stays gone.
+                crate::kept::forget_hired(company, &hire.fox);
                 crate::fox::trash_pending(company, &hire.fox, trash).map_err(Stop::Nothing)?;
                 crate::kept::clear_hiring(company, &hire.fox);
             }

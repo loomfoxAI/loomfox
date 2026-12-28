@@ -279,14 +279,11 @@ pub fn run_in(dir: &Path, root: Option<PathBuf>) -> io::Result<()> {
     if let Some(starter) = starter() {
         runs_the_app(starter, app_files());
     }
+    started_under();
     prepare_dir(dir)?;
     loomfox_core::record_lock::prepare();
     let paths = Paths::new(dir);
     let Some(_lock) = transport::try_lock(&paths.lock)? else { return Ok(()) };
-    // The one host that serves here, now it holds the lock (one that lost it leaves no note).
-    if loomfox_core::channel::vouching() {
-        loomfox_core::platform::note_vouching_host();
-    }
     // No session runs yet: what a crashed host left of their skill plugins goes, before the
     // socket appears, so nothing can connect (and no launch can count on the host) mid-sweep.
     let skills = loomfox_core::session_skills::scratch(dir);
@@ -537,7 +534,7 @@ enum Caller {
 }
 
 /// [`Caller`] for the process `peer`. Windows keeps no chain of parents to read: every caller
-/// there is outside, as before (a known gap).
+/// there is outside, as before.
 ///
 /// One cut loose from what started it ([`loomfox_core::platform::cut_loose`]: its parent gone,
 /// or a session of its own) may be what a session's program left running, so it is unknown,
@@ -557,9 +554,25 @@ fn caller_with(state: &Shared, peer: Option<u32>, apps: &[std::path::PathBuf]) -
     let Some(peer) = peer else { return Caller::Unknown };
     let app = is_the_app(peer, apps);
     match loomfox_core::platform::under_a_session_host_of(peer) {
-        Some(false) if app || loomfox_core::platform::cut_loose(peer) == Some(false) => Caller::Outside { app },
+        Some(false) if app || (loomfox_core::platform::cut_loose(peer) == Some(false) && anchored(peer)) => Caller::Outside { app },
         _ => Caller::Unknown,
     }
+}
+
+/// Whether `peer` was started from a terminal, a login or the app with nothing cut loose on the
+/// way ([`loomfox_core::platform::anchored`]). Debug builds (tests) count this host's own
+/// parents, now and when it started, as a terminal: the test that runs both, with or without
+/// a terminal above it.
+fn anchored(peer: u32) -> bool {
+    let own = if cfg!(debug_assertions) { loomfox_core::platform::lineage(std::process::id()) } else { Vec::new() };
+    let then = if cfg!(debug_assertions) { started_under() } else { &[] };
+    loomfox_core::platform::anchored_with(peer, &|pid| (own.contains(&pid) || then.contains(&pid)) && pid != std::process::id()) == Some(true)
+}
+
+/// This host's parents when it started (itself first), kept from its start on.
+fn started_under() -> &'static [u32] {
+    static UNDER: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    UNDER.get_or_init(|| loomfox_core::platform::lineage(std::process::id()))
 }
 
 /// The process that started this host, as it was when it started.
@@ -612,24 +625,39 @@ fn app_files() -> &'static [std::path::PathBuf] {
 }
 
 /// The processes seen running one of the app's files ([`is_the_app`]), by pid and when each
-/// started (pids are used again): each stays the app after an update moves or replaces its file,
-/// which the kernel then names elsewhere or not at all.
-fn known_apps() -> &'static Mutex<std::collections::HashSet<(u32, String)>> {
-    static KNOWN: std::sync::OnceLock<Mutex<std::collections::HashSet<(u32, String)>>> = std::sync::OnceLock::new();
+/// started (pids are used again), with the file each ran as the kernel holds it
+/// ([`loomfox_core::platform::exe_identity`]): each stays the app while it runs that file, after
+/// an update moves or replaces it on disk, and no longer once it runs another program.
+type KnownApps = std::collections::HashMap<(u32, String), (u64, u64)>;
+
+fn known_apps() -> &'static Mutex<KnownApps> {
+    static KNOWN: std::sync::OnceLock<Mutex<KnownApps>> = std::sync::OnceLock::new();
     KNOWN.get_or_init(Default::default)
 }
 
-/// Whether `peer` runs one of the app's files (`apps`) now, or did when it was seen before
-/// ([`known_apps`]); a match is kept.
+/// Whether `peer` runs one of the app's files (`apps`) now, or ran the file it still runs when
+/// it was seen before ([`known_apps`]); a match is kept. A process running one of the app's
+/// helper subcommands ([`loomfox_core::platform::HELPER_COMMANDS`]), or whose arguments can't be
+/// read, is never the app.
 fn runs_the_app(peer: u32, apps: &[std::path::PathBuf]) -> bool {
-    let born = loomfox_core::platform::process_born(peer);
+    let helper = loomfox_core::platform::args_of(peer).is_none_or(|args| args.get(1).is_some_and(|command| loomfox_core::platform::HELPER_COMMANDS.contains(&command.as_str())));
+    let (Some(born), Some(image)) = (loomfox_core::platform::process_born(peer), loomfox_core::platform::exe_identity(peer)) else { return false };
     let mut known = known_apps().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if born.as_ref().is_some_and(|born| known.contains(&(peer, born.clone()))) {
-        return true;
+    let key = (peer, born);
+    if helper {
+        known.remove(&key);
+        return false;
+    }
+    match known.get(&key) {
+        Some(seen) if *seen == image => return true,
+        Some(_) => {
+            known.remove(&key);
+        },
+        None => {},
     }
     let runs = apps.iter().any(|app| loomfox_core::platform::runs_file(peer, app));
-    if runs && let Some(born) = born {
-        known.insert((peer, born));
+    if runs {
+        known.insert(key, image);
     }
     runs
 }
@@ -646,7 +674,6 @@ fn may_touch(own: u64, meta: &Value, target: u64, target_meta: &Value) -> bool {
     }
     // Started by another than its own bot (a bot's session waking another bot), or by a caller
     // no one can name: its own and those it started only, and no one else's as its bot's.
-    let lent = |meta: &Value| meta["spawned_by"]["unknown"] == true || meta.get("spawned_by").is_some_and(|by| by["fox"].as_str().unwrap_or_default() != fox(meta));
     if meta["launch"] == "shell" || lent(meta) {
         return false;
     }
@@ -655,6 +682,14 @@ fn may_touch(own: u64, meta: &Value, target: u64, target_meta: &Value) -> bool {
         return bot != loomfox_core::fox::GOD && fox(target_meta) == bot && !lent(target_meta);
     }
     yours(meta) && yours(target_meta)
+}
+
+/// Whether the session `meta` describes is lent: started by another than its own bot, by a
+/// caller no one can name, or (said by this host, `lent`) by a session that was lent itself,
+/// however many steps down.
+fn lent(meta: &Value) -> bool {
+    let by = &meta["spawned_by"];
+    by["unknown"] == true || by["lent"] == true || (meta.get("spawned_by").is_some() && by["fox"].as_str().unwrap_or_default() != meta["fox"].as_str().unwrap_or_default())
 }
 
 /// Says in a `SPAWN` `request` who started it (`spawned_by`, the caller's word for it dropped):
@@ -673,7 +708,11 @@ fn as_started_by(who: &Caller, request: &mut Value) {
         meta.remove("spawned_by");
         match who {
             Caller::Session(id, by) => {
-                meta.insert("spawned_by".into(), json!({ "session": id, "fox": by["fox"], "file": by["session"] }));
+                let mut spawned_by = json!({ "session": id, "fox": by["fox"], "file": by["session"] });
+                if lent(by) {
+                    spawned_by["lent"] = json!(true);
+                }
+                meta.insert("spawned_by".into(), spawned_by);
             },
             Caller::Unknown => {
                 meta.insert("spawned_by".into(), json!({ "unknown": true }));
@@ -1686,7 +1725,7 @@ mod choice_tests {
 
 #[cfg(all(test, unix))]
 mod placed_tests {
-    use super::{Caller, Gate, Info, Session, State, as_started_by, gate, kind, may_touch};
+    use super::{Caller, Gate, Info, Session, State, as_started_by, gate, kind, lent, may_touch};
     use serde_json::{Value, json};
 
     fn session(id: u64, pid: u32, meta: Value) -> Session {
@@ -1794,6 +1833,37 @@ mod placed_tests {
         }
         loomfox_agents::session::append(&file, loomfox_agents::session::SessionEvent::Status { status: loomfox_agents::SessionStatus::Working, detail: None }).unwrap();
         assert_eq!(gate(&state, 9, &terminal, kind::INPUT, 3), Gate::Pass, "answered");
+    }
+
+    /// A session a lent one starts is lent too, however many steps down, even when it names
+    /// the bot the lent one runs as: Ren wakes Kit (L), L starts L2 as Kit, L2 starts L3.
+    #[test]
+    fn a_session_started_by_a_lent_one_is_lent_too() {
+        let ren = Caller::Session(1, json!({ "fox": "ren", "session": "/s/ren.jsonl" }));
+        let mut first = json!({ "meta": { "fox": "kit" } });
+        as_started_by(&ren, &mut first);
+        let l = first["meta"].clone();
+        assert!(lent(&l));
+        let mut second = json!({ "meta": { "fox": "kit" } });
+        as_started_by(&Caller::Session(5, l.clone()), &mut second);
+        let l2 = second["meta"].clone();
+        assert_eq!(l2["spawned_by"]["lent"], true, "{l2}");
+        assert!(lent(&l2));
+        let mut third = json!({ "meta": { "fox": "kit" } });
+        as_started_by(&Caller::Session(6, l2.clone()), &mut third);
+        assert!(lent(&third["meta"]));
+        let kit = json!({ "fox": "kit", "launch": "claude" });
+        let mut l2_touching = l2.clone();
+        l2_touching["launch"] = json!("claude");
+        assert!(!may_touch(6, &l2_touching, 3, &kit), "Kit's own session");
+        assert!(!may_touch(3, &kit, 6, &l2_touching), "nor is it Kit's");
+        // Kit's own session starting another as Kit: not lent. A caller can't say `lent` away.
+        let mut own = json!({ "meta": { "fox": "kit", "spawned_by": { "lent": false } } });
+        as_started_by(&Caller::Session(3, kit.clone()), &mut own);
+        assert!(!lent(&own["meta"]));
+        let mut unknown = json!({ "meta": { "fox": "kit" } });
+        as_started_by(&Caller::Session(7, json!({ "fox": "kit", "spawned_by": { "unknown": true } })), &mut unknown);
+        assert!(lent(&unknown["meta"]));
     }
 
     /// A spawn with no description, an empty one or one that isn't one still says who started
@@ -1926,6 +1996,64 @@ mod app_tests {
         for child in [&mut running, &mut other] {
             let _ = child.kill();
             let _ = child.wait();
+        }
+    }
+
+    /// A process seen as the app is no longer one once it runs another program; one running a
+    /// helper subcommand of the app's file never is.
+    #[test]
+    fn the_app_is_no_longer_the_app_once_it_runs_another_program() {
+        // The app's file here is the system's `bash` (a copy of it wouldn't run).
+        let dir = tempfile::tempdir().unwrap();
+        let app = std::path::PathBuf::from("/bin/bash");
+        let apps = [app.clone()];
+        let mut execs = std::process::Command::new(&app).args(["-c", "sleep 0.6; exec /bin/sleep 30"]).spawn().unwrap();
+        let seen = (0..20).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            runs_the_app(execs.id(), &apps)
+        });
+        assert!(seen);
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        assert!(!runs_the_app(execs.id(), &apps), "it runs another program now");
+        std::fs::write(dir.path().join("hook"), "sleep 30\ntrue\n").unwrap();
+        let mut helper = std::process::Command::new(&app).arg("hook").current_dir(dir.path()).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(loomfox_core::platform::runs_file(helper.id(), &app));
+        assert!(!runs_the_app(helper.id(), &apps), "a helper subcommand");
+        for child in [&mut execs, &mut helper] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// A process started by a shell that left its session (`setsid`, its parent gone, the first
+    /// process its parent now) is unknown, not a terminal of yours.
+    #[test]
+    fn a_child_of_a_process_cut_loose_is_unknown() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let mut outer = std::process::Command::new("/bin/sh");
+        outer.arg("-c").arg(format!("/bin/sh -c 'sleep 30 & echo $! > {}; wait' & exit 0", pidfile.display()));
+        // Safety: setsid is async-signal-safe, called between fork and exec.
+        unsafe {
+            outer.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+        }
+        outer.status().unwrap();
+        let child = (0..200)
+            .find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                std::fs::read_to_string(&pidfile).ok().and_then(|text| text.trim().parse::<u32>().ok())
+            })
+            .unwrap();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(super::State::default()));
+        assert!(matches!(super::caller_with(&state, Some(child), &[]), super::Caller::Unknown));
+        let parent = loomfox_core::platform::lineage(child).get(1).copied();
+        unsafe {
+            libc::kill(child as i32, libc::SIGKILL);
+            if let Some(parent) = parent.filter(|parent| *parent > 1) {
+                libc::kill(parent as i32, libc::SIGKILL);
+            }
         }
     }
 }

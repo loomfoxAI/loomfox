@@ -250,11 +250,10 @@ pub fn dir() -> Option<PathBuf> {
 /// A release build vouches only when a Loomfox program started it on purpose ([`proven`]: the
 /// one-time ticket its starter issued, [`loomfox_core::host_start`], and a starter still running
 /// that runs this very program), and only for the app's own state folder
-/// ([`loomfox_core::platform::trusted_state_dir`]), so a host a bot starts, on a folder of its
-/// choosing or left running apart from every session, keeps nothing that counts. Debug builds
-/// (tests, which run hosts on folders of their own) always vouch, unless told to keep the
-/// release rules ([`release_rules`]). On Windows, where no parents
-/// are read, the folder alone decides (a known gap).
+/// ([`loomfox_core::platform::trusted_state_dir`]) when it is the one the system names
+/// ([`loomfox_core::platform::is_system_state_dir`]). Debug builds (tests, which run hosts on
+/// folders of their own) always vouch, unless told to keep the release rules
+/// ([`release_rules`]). On Windows, where no parents are read, the folder decides.
 pub fn may_serve(dir: &std::path::Path) -> Result<bool, &'static str> {
     // First, while what started it still runs.
     let release = release_rules();
@@ -279,12 +278,19 @@ pub fn may_serve(dir: &std::path::Path) -> Result<bool, &'static str> {
     if !release {
         return Ok(true);
     }
-    let vouching = vouches(dir, loomfox_core::platform::trusted_state_dir().as_deref(), proven);
+    let system = loomfox_core::platform::is_system_state_dir();
+    let vouching = system && vouches(dir, loomfox_core::platform::trusted_state_dir().as_deref(), proven);
     if !vouching {
         // In `host.log`: why what it keeps counts for nothing.
         eprintln!(
             "loomfox session-host: keeps nothing that counts: {}",
-            if proven { "this is not the app's own state folder" } else { "no Loomfox program started it with a ticket of its own" }
+            if !proven {
+                "no Loomfox program started it with a ticket of its own"
+            } else if !system {
+                "its state folder is not the one the system names"
+            } else {
+                "this is not the app's own state folder"
+            }
         );
     }
     Ok(vouching)
@@ -319,10 +325,15 @@ fn proven() -> bool {
     if std::io::stdin().lock().take(loomfox_core::host_start::MAX_LEN).read_to_string(&mut ticket).is_err() {
         return false;
     }
+    // In `host.log`: it was handed one.
+    eprintln!("loomfox session-host: handed a start ticket");
     // SAFETY: getppid has no preconditions.
     let parent = unsafe { libc::getppid() } as u32;
-    let starter = parent > 1 && std::env::current_exe().is_ok_and(|exe| loomfox_core::platform::runs_file(parent, &exe));
-    loomfox_core::host_start::redeem(&state, &ticket) && starter
+    // The ticket is spent either way; it counts only from a starter that runs this very file
+    // and may start a host that vouches, as it checked itself.
+    let redeemed = loomfox_core::host_start::redeem(&state, &ticket);
+    let starter = parent > 1 && std::env::current_exe().is_ok_and(|exe| loomfox_core::platform::runs_file(parent, &exe)) && loomfox_core::platform::may_start_vouching(parent);
+    redeemed && starter
 }
 
 #[cfg(not(unix))]

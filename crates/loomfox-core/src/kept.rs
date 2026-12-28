@@ -262,12 +262,14 @@ fn hiring_dir(company: &Path) -> Option<PathBuf> {
 
 /// Keeps that bot `fox` of `company` is hired: you hired it in the app, or it was hired when
 /// these records began ([`migrate_hired`]). By its folder as it is on disk ([`hire_key`]), so
-/// a folder a bot makes (or one put in its place) has none and waits as a hire ([`hired`]). Only a process that vouches keeps one.
+/// a folder made outside the app (or one put in its place) has none and waits as a hire
+/// ([`hired`]). Only a process that vouches keeps one.
 pub(crate) fn note_hired(company: &Path, fox: &str) {
     if !crate::channel::vouching() || !plain(fox) {
         return;
     }
-    let (Some(dir), Some(key)) = (hired_dir(company), hire_key(&company.join("foxes").join(fox))) else { return };
+    let Ok(folder) = crate::fox::fox_dir(company, fox) else { return };
+    let (Some(dir), Some(key)) = (hired_dir(company), hire_key(&folder)) else { return };
     if std::fs::create_dir_all(&dir).is_ok() {
         let _ = crate::write_atomic(&dir.join(key), fox.as_bytes());
     }
@@ -278,21 +280,71 @@ pub(crate) fn note_hired(company: &Path, fox: &str) {
 pub(crate) fn forget_hired(company: &Path, fox: &str) {
     if crate::channel::vouching()
         && plain(fox)
-        && let (Some(dir), Some(key)) = (hired_dir(company), hire_key(&company.join("foxes").join(fox)))
+        && let Ok(folder) = crate::fox::fox_dir(company, fox)
+        && let (Some(dir), Some(key)) = (hired_dir(company), hire_key(&folder))
     {
         let _ = std::fs::remove_file(dir.join(key));
     }
 }
 
-/// The folders (as [`hire_key`] names them) of `company`'s hired bots
+/// Keeps the identity of bot `fox`'s folder as [`crate::fire::fire`] moved it to `moved` (its
+/// inode and birth time, which a move keeps), so bringing it back ([`brought_back_as_fired`])
+/// counts it hired only when the very folder comes back.
+pub(crate) fn note_fired(company: &Path, fox: &str, moved: &Path) {
+    if !crate::channel::vouching() || !plain(fox) {
+        return;
+    }
+    let (Some(dir), Some(which)) = (fired_dir(company), folder_identity(moved)) else { return };
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = crate::write_atomic(&dir.join(fox), which.as_bytes());
+    }
+}
+
+/// Whether the folder of bot `fox` in `company` now is the one [`note_fired`] kept, and drops
+/// that record.
+pub(crate) fn brought_back_as_fired(company: &Path, fox: &str) -> bool {
+    let Some(dir) = fired_dir(company).filter(|_| plain(fox)) else { return false };
+    let file = dir.join(fox);
+    let kept = crate::read_regular(&file);
+    let now = crate::fox::fox_dir(company, fox).ok().and_then(|folder| folder_identity(&folder));
+    let _ = std::fs::remove_file(&file);
+    kept.is_some_and(|kept| Some(kept.trim()) == now.as_deref())
+}
+
+fn fired_dir(company: &Path) -> Option<PathBuf> {
+    let key = hire_key(company)?;
+    Some(root()?.join("fired").join(key))
+}
+
+/// The folder at `path` itself, wherever it is moved on the same disk: its inode and birth time.
+fn folder_identity(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok().filter(std::fs::Metadata::is_dir)?;
+    #[cfg(unix)]
+    let which = {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{:?}", meta.ino(), meta.created().ok())
+    };
+    #[cfg(not(unix))]
+    let which = format!("{:?}", meta.created().ok()?);
+    Some(which)
+}
+
+/// The folders (as [`hire_key`] names them) of `company`'s hired bots, each with the id it was
+/// hired as
 /// ([`note_hired`]); None until these records began ([`migrate_hired`]), when every bot is as
 /// its `fox.toml` says. Once they began, a company whose records can't be found has none.
-pub(crate) fn hired(company: &Path) -> Option<std::collections::HashSet<String>> {
+pub(crate) fn hired(company: &Path) -> Option<std::collections::HashMap<String, String>> {
     if !began_hiring() {
         return None;
     }
     let Some(dir) = hired_dir(company) else { return Some(Default::default()) };
-    Some(crate::list_dir(&dir).into_iter().filter(|entry| !entry.is_dir && plain(&entry.name)).map(|entry| entry.name).collect())
+    Some(
+        crate::list_dir(&dir)
+            .into_iter()
+            .filter(|entry| !entry.is_dir && plain(&entry.name))
+            .filter_map(|entry| Some((entry.name.clone(), crate::read_regular(&dir.join(&entry.name))?.trim().to_string())))
+            .collect(),
+    )
 }
 
 fn hired_dir(company: &Path) -> Option<PathBuf> {
@@ -505,6 +557,65 @@ mod tests {
         std::fs::remove_dir_all(company.join("foxes/nadia")).unwrap();
         crate::fire::undo(&crate::Company::open(&company).unwrap(), &fired, &tmp.path().join("Trash")).unwrap();
         assert!(!pending()["nadia"]);
+    }
+
+    /// A record counts only for a plain folder in `foxes/`, under the id it was kept for; a bot
+    /// brought back from firing is hired only as the very folder firing moved; a declined hire
+    /// loses its record, so its folder put back later waits.
+    #[test]
+    fn a_hire_record_counts_only_for_its_own_folder_and_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("loomfox");
+        let globe = root.join("globes/demo");
+        std::fs::create_dir_all(&globe).unwrap();
+        let company = crate::project::create_company(&globe, "Kitsune Studio").unwrap();
+        let bot = |id: &str| {
+            let dir = company.join("foxes").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("fox.toml"), format!("name = \"{id}\"\nreports_to = \"GOD\"\n")).unwrap();
+        };
+        let pending = |id: &str| crate::fox::waits_as_hire(&company, id);
+        let trash = tmp.path().join("Trash");
+        bot("ren");
+        bot("kit");
+        migrate_hired(std::slice::from_ref(&root));
+        assert!(!pending("ren") && !pending("kit"));
+        // A link to Ren's folder under another id, and Kit's record holding another id.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(company.join("foxes/ren"), company.join("foxes/mira")).unwrap();
+            assert!(pending("mira"));
+            std::fs::remove_file(company.join("foxes/mira")).unwrap();
+        }
+        let key = hire_key(&company.join("foxes/kit")).unwrap();
+        let record = hired_dir(&company).unwrap().join(&key);
+        std::fs::write(&record, "ren").unwrap();
+        assert!(pending("kit"));
+        std::fs::write(&record, "kit").unwrap();
+        assert!(!pending("kit"));
+        // Fired, its folder in the Trash swapped for another: brought back, it waits.
+        let fired = crate::fire::fire(&crate::Company::open(&company).unwrap(), "kit", &crate::fire::Plan { successor: crate::fox::GOD.into(), new_lead: Some("ren".into()) }, &trash, None).unwrap();
+        let swapped = tmp.path().join("kit-copy");
+        std::fs::create_dir_all(&swapped).unwrap();
+        for entry in std::fs::read_dir(&fired.moved_to).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                std::fs::copy(entry.path(), swapped.join(entry.file_name())).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(&fired.moved_to).unwrap();
+        std::fs::rename(&swapped, &fired.moved_to).unwrap();
+        crate::fire::undo(&crate::Company::open(&company).unwrap(), &fired, &trash).unwrap();
+        assert!(pending("kit"));
+        // Ren, hired, marks itself pending and is declined: put back by hand, it still waits.
+        std::fs::write(company.join("foxes/ren/fox.toml"), "name = \"ren\"\nreports_to = \"GOD\"\nstatus = \"pending\"\n").unwrap();
+        crate::approval::ask_unasked_hires(&company);
+        let ask = crate::approval::list(&company).into_iter().find(|item| item.hire.as_ref().is_some_and(|hire| hire.fox == "ren")).unwrap();
+        crate::approval::decide(&company, &ask, crate::approval::Status::Declined, None, Some(&trash)).unwrap();
+        let gone = crate::list_dir(&trash).into_iter().find(|entry| entry.name.starts_with("fox-ren")).unwrap();
+        std::fs::rename(trash.join(&gone.name), company.join("foxes/ren")).unwrap();
+        std::fs::write(company.join("foxes/ren/fox.toml"), "name = \"ren\"\nreports_to = \"GOD\"\n").unwrap();
+        assert!(pending("ren"));
     }
 
     /// The folders records begin for always hold the one in your home as the system gives it,

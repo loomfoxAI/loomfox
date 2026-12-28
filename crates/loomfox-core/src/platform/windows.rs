@@ -30,12 +30,12 @@ pub fn state_dir() -> Option<PathBuf> {
     Some(local.join("Loomfox"))
 }
 
-/// The home folder, from the environment on Windows (a known gap).
+/// The home folder, from the environment on Windows.
 pub fn passwd_home() -> Option<PathBuf> {
     home().filter(|home| !home.is_empty()).map(PathBuf::from)
 }
 
-/// [`state_dir`]: on Windows from the environment as well (a known gap).
+/// [`state_dir`]: on Windows from the environment as well.
 pub fn system_state_dir() -> Option<PathBuf> {
     state_dir()
 }
@@ -206,6 +206,16 @@ pub fn session_of(_pid: u32) -> Option<u32> {
 
 /// Not read on Windows: [`super::under_a_session_host`] can't tell there.
 pub fn exe_of(_pid: u32) -> Option<PathBuf> {
+    None
+}
+
+/// Not read on Windows, as [`exe_of`].
+pub fn exe_identity(_pid: u32) -> Option<(u64, u64)> {
+    None
+}
+
+/// Not read on Windows, as [`exe_of`].
+pub fn uid_of(_pid: u32) -> Option<u32> {
     None
 }
 

@@ -332,6 +332,7 @@ pub fn fire(company: &Company, id: &str, plan: &Plan, trash: &Path, claude_json:
         hand_back(company, &fired);
         return Err(format!("Could not move {} to the Trash, so {} wasn't fired.", dir.display(), fired.name));
     }
+    crate::kept::note_fired(&company.path, id, &target);
     fired.moved_to = target;
     // Its grants go with it. What couldn't be taken back is kept in the record and said.
     fired.revoke_failed = revoke_all(&company.path, id, &fired.grants, claude_json);
@@ -493,9 +494,11 @@ pub fn undo(company: &Company, fired: &Fired, trash: &Path) -> Result<BroughtBac
     }
     std::fs::rename(&fired.moved_to, &home).map_err(|error| format!("Could not bring {} back: {error}", fired.name))?;
     // Its folder comes back as the one it was on disk: nothing Loomfox kept for it counts again,
-    // but you brought it back, so it is hired.
+    // but you brought it back, so it is hired, if it is the very folder firing moved.
     crate::folder_trust::forget_bot(&company.path, &fired.id);
-    crate::kept::note_hired(&company.path, &fired.id);
+    if crate::kept::brought_back_as_fired(&company.path, &fired.id) {
+        crate::kept::note_hired(&company.path, &fired.id);
+    }
     let foxes = company.foxes();
     // Its own manager may have left since: then it reports to you.
     if let Some(fox) = foxes.iter().find(|fox| fox.id == fired.id)
