@@ -105,7 +105,10 @@ class Phone(android.Phone):
         part, command = self.dir / ".test-command", self.dir / "test-command"
         part.write_text("".join(line + "\n" for line in lines))
         part.rename(command)
-        deadline = time.monotonic() + 5.0
+        # The app reads commands on its main thread, which iOS holds while it brings up the first
+        # keyboard of a fresh simulator: a fraction of a second on a Mac, past 5 s on a CI runner.
+        # A hung app still fails here.
+        deadline = time.monotonic() + WAIT
         while command.exists():
             if time.monotonic() > deadline:
                 raise Failed(f"the app never took “{lines[0]}”")
