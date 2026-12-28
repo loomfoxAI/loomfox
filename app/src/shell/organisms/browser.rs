@@ -20,6 +20,12 @@ use crate::ui::input::{InputEvent, TextInput};
 
 const MAX_RECENT: usize = 12;
 
+#[cfg(test)]
+thread_local! {
+    /// Every frame a page was placed in, for tests (they have no native window to embed in).
+    pub(crate) static PLACED: RefCell<Vec<Bounds<Pixels>>> = const { RefCell::new(Vec::new()) };
+}
+
 thread_local! {
     /// URLs opened this run, newest first. Kept in memory only.
     static RECENT: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -231,6 +237,11 @@ pub struct BrowserView {
     /// Drawn as a tab in Code mode (its own chrome), with the driving company's name; the
     /// Companies task page keeps the plain look.
     code: Rc<RefCell<Option<String>>>,
+    /// Something the Shell handed over while it drew changed what this tab shows: drawn
+    /// uncached until it next renders (see [`Self::stale`]).
+    redraw: Cell<bool>,
+    /// The recent addresses the blank page last showed.
+    recent_drawn: RefCell<Vec<String>>,
     focus: FocusHandle,
     _submit: Subscription,
     _poll: Task<()>,
@@ -296,6 +307,8 @@ impl BrowserView {
             guard: Rc::default(),
             asking: Vec::new(),
             code: Rc::default(),
+            redraw: Cell::new(false),
+            recent_drawn: RefCell::default(),
             focus: cx.focus_handle(),
             _submit: submit,
             _poll: poll,
@@ -332,7 +345,17 @@ impl BrowserView {
 
     /// Code mode's chrome (`Some(company name)`) or the plain look (`None`).
     pub fn set_code_chrome(&self, company: Option<String>) {
-        *self.code.borrow_mut() = company;
+        if *self.code.borrow() != company {
+            *self.code.borrow_mut() = company;
+            self.redraw.set(true);
+        }
+    }
+
+    /// Whether a cached tab would show something stale: the Shell handed it a new look or let
+    /// its page show again while drawing (where a notify comes too late for the frame), or the
+    /// blank page's recent addresses changed in another tab.
+    pub fn stale(&self) -> bool {
+        self.redraw.get() || (self.url.is_none() && *self.recent_drawn.borrow() != recent_urls())
     }
 
     pub fn driver(&self) -> Option<Driver> {
@@ -494,7 +517,10 @@ impl BrowserView {
     }
 
     pub fn set_suppressed(&self, suppressed: bool) {
-        self.suppressed.set(suppressed);
+        // Only the canvas's paint shows the page again.
+        if self.suppressed.replace(suppressed) && !suppressed {
+            self.redraw.set(true);
+        }
         if suppressed {
             self.hide();
         }
@@ -514,6 +540,8 @@ impl BrowserView {
         guard: &Rc<RefCell<Guard>>,
         window: &mut Window,
     ) {
+        #[cfg(test)]
+        PLACED.with_borrow_mut(|placed| placed.push(bounds));
         let rect = wry::Rect {
             position: wry::dpi::LogicalPosition::new(f64::from(bounds.origin.x), f64::from(bounds.origin.y)).into(),
             size: wry::dpi::LogicalSize::new(f64::from(bounds.size.width), f64::from(bounds.size.height)).into(),
@@ -563,6 +591,8 @@ impl BrowserView {
                     eprintln!("loomfox: {message}");
                 }
                 *error.borrow_mut() = Some(message);
+                // Found while painting: the page's poll draws the tab again with it.
+                page.borrow_mut().changed = true;
             },
         }
     }
@@ -721,6 +751,7 @@ impl BrowserView {
             None => {
                 self.hide();
                 let recent = recent_urls();
+                *self.recent_drawn.borrow_mut() = recent.clone();
                 div()
                     .id("web-blank")
                     .flex_1()
@@ -785,6 +816,7 @@ impl BrowserView {
                     .when_some(failure, |this, failure| {
                         this.child(
                             div()
+                                .debug_selector(|| "web-failure".into())
                                 .absolute()
                                 .inset_0()
                                 .p_8()
@@ -879,6 +911,9 @@ impl BrowserView {
         let body = self.page_body(theme, cx);
         div()
             .track_focus(&self.focus)
+            .debug_selector(|| "browser-view".into())
+            // Full size: a cached tab is laid out on its own in its bounds.
+            .size_full()
             .flex_1()
             .min_h_0()
             .min_w_0()
@@ -908,6 +943,7 @@ impl Focusable for BrowserView {
 impl Render for BrowserView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::render_stats::count("BrowserView");
+        self.redraw.set(false);
         let theme = cx.theme().clone();
         let nav = |id: &'static str, label: &'static str| {
             Button::new(id, label).variant(ButtonVariant::Ghost).size(ButtonSize::Sm)
@@ -943,6 +979,9 @@ impl Render for BrowserView {
         let strip = self.guard.borrow().driver.clone().map(|driver| self.strip(&driver, &theme, cx));
         div()
             .track_focus(&self.focus)
+            .debug_selector(|| "browser-view".into())
+            // Full size: a cached tab is laid out on its own in its bounds.
+            .size_full()
             .flex_1()
             .min_h_0()
             .min_w_0()

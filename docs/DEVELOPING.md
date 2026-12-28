@@ -1887,10 +1887,15 @@ while something draws. The Shell is never cached, so every frame renders it: its
 frame count. Use it to find input that redraws the window without changing anything on screen.
 Off, it costs one atomic load per render.
 
-Code mode's terminal, file, Markdown and diff tabs and the Files panel are cached views
-(`AnyView::cached`): a frame reuses what they drew last unless they were notified, their bounds
-changed or the window was refreshed. So a terminal printing in one pane doesn't render the other
-panes or Files again. Browser and Mobile tabs are not cached. Anything that changes what a cached
+Code mode's tabs (terminal, file, Markdown, diff, Browser and Mobile) and the Files panel are
+cached views (`AnyView::cached`): a frame reuses what they drew last unless they were notified,
+their bounds changed or the window was refreshed. So a terminal printing in one pane doesn't
+render the other panes or Files again. A Browser tab's native page is placed from its canvas's
+paint, which runs again whenever the tab's bounds change; a page the Shell lets show again after
+a menu or dialog, a new Code chrome, or new recent addresses on a blank page draw the tab uncached
+for that frame, and an embed failure found while painting comes back through the page's poll. A
+Mobile tab notifies on each new screen picture, and checks its steps' times ("now", "2m") on a
+timer. Anything that changes what a cached
 view shows must reach it as a notify on that view (or on a view it renders as a child); a model it
 only reads, a value pushed in without `cx.notify()`, a file it checks while drawing, or a rem size
 change that keeps its bounds leaves it stale. A notify sent while the window draws (from a prepaint
