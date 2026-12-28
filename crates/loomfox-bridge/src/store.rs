@@ -21,8 +21,7 @@ use serde::{Deserialize, Serialize};
 /// and `seen.json`.
 /// `LOOMFOX_STATE_DIR` counts only in debug builds and tests.
 pub fn dir() -> Option<PathBuf> {
-    let from_env = cfg!(debug_assertions).then(|| std::env::var_os("LOOMFOX_STATE_DIR")).flatten().filter(|dir| !dir.is_empty()).map(PathBuf::from);
-    Some(from_env.or_else(loomfox_core::platform::state_dir)?.join("bridge"))
+    Some(loomfox_core::platform::trusted_state_dir()?.join("bridge"))
 }
 
 /// What Settings › Phones says when the key or the phone list can't be trusted.

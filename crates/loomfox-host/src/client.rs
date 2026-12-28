@@ -544,7 +544,10 @@ fn start(dir: &Path) -> io::Result<()> {
 }
 
 /// Starts `program session-host` for `dir`, in its own session so it outlives this app, with
-/// its errors in `host.log`.
+/// its errors in `host.log`. A release build hands it a one-time ticket on its standard input
+/// ([`loomfox_core::host_start`]), which it needs to vouch for what it keeps; debug builds
+/// (tests) never write one into a state folder unless told to keep the release rules
+/// ([`crate::release_rules`]).
 pub fn start_host(dir: &Path, program: &Path) -> io::Result<()> {
     prepare_dir(dir)?;
     let paths = Paths::new(dir);
@@ -565,7 +568,16 @@ pub fn start_host(dir: &Path, program: &Path) -> io::Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log);
+    let ticket = if crate::release_rules() { loomfox_core::platform::trusted_state_dir().and_then(|state| loomfox_core::host_start::issue(&state)) } else { None };
+    command.env_remove(loomfox_core::host_start::VAR);
+    if ticket.is_some() {
+        command.env(loomfox_core::host_start::VAR, "1").stdin(Stdio::piped());
+    }
     let mut child = transport::detach(&mut command).spawn()?;
+    if let (Some(ticket), Some(mut stdin)) = (ticket, child.stdin.take()) {
+        // Closed as it goes: the host reads to its end.
+        let _ = io::Write::write_all(&mut stdin, ticket.as_bytes());
+    }
     // Reap it if it exits at once (another host won the lock); otherwise it lives on alone.
     std::thread::spawn(move || {
         let _ = child.wait();

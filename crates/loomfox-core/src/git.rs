@@ -1071,8 +1071,8 @@ pub fn use_trust_file_on_this_thread(file: PathBuf) {
     TRUST_FILE_HERE.with(|here| *here.borrow_mut() = Some(file));
 }
 
-/// `trusted-repos.toml` in `LOOMFOX_STATE_DIR`, else `~/Library/Application Support/Loomfox`
-/// (the app's own folder, shared by the CLI).
+/// `trusted-repos.toml` in the app's own state folder, shared by the CLI
+/// ([`crate::platform::trusted_state_dir`]: `LOOMFOX_STATE_DIR` counts only in debug builds).
 fn trust_file() -> Option<PathBuf> {
     if let Some(file) = TRUST_FILE_HERE.with(|file| file.borrow().clone()) {
         return Some(file);
@@ -1082,10 +1082,7 @@ fn trust_file() -> Option<PathBuf> {
         return Some(tests::TRUST_FILE.with(Clone::clone));
     }
     #[allow(unreachable_code)]
-    let dir = std::env::var_os("LOOMFOX_STATE_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .or_else(crate::platform::state_dir)?;
+    let dir = crate::platform::trusted_state_dir()?;
     Some(dir.join("trusted-repos.toml"))
 }
 

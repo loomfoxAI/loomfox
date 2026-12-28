@@ -2,6 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -19,7 +20,52 @@ pub fn app_support(home: &Path) -> PathBuf {
 }
 
 pub fn state_dir() -> Option<PathBuf> {
-    home().filter(|home| !home.is_empty()).map(|home| PathBuf::from(home).join("Library/Application Support/Loomfox"))
+    home().filter(|home| !home.is_empty()).map(|home| state_in(Path::new(&home)))
+}
+
+fn state_in(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/Loomfox")
+}
+
+/// The state folder a supervisor running as root names (a Cloud computer:
+/// [`super::SYSTEM_STATE_FILE`]), else [`state_dir`] in the home the password database gives this
+/// process's user, never `$HOME`.
+pub fn system_state_dir() -> Option<PathBuf> {
+    named_by_root(Path::new(super::SYSTEM_STATE_FILE)).or_else(passwd_state_dir)
+}
+
+/// The folder `file` names, while it and its folder are root's alone (owned by root, writable by
+/// no one else, never a link); else None.
+pub fn named_by_root(file: &Path) -> Option<PathBuf> {
+    let alone = |path: &Path, dir: bool| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| (if dir { meta.is_dir() } else { meta.is_file() }) && meta.uid() == 0 && meta.mode() & 0o022 == 0)
+    };
+    if !alone(file.parent()?, true) || !alone(file, false) {
+        return None;
+    }
+    let named = PathBuf::from(std::fs::read_to_string(file).ok()?.trim());
+    named.is_absolute().then_some(named)
+}
+
+fn passwd_state_dir() -> Option<PathBuf> {
+    passwd_home().map(|home| state_in(&home))
+}
+
+/// The home the password database gives this process's user, never `$HOME`.
+pub fn passwd_home() -> Option<PathBuf> {
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    let mut buffer = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: getpwuid_r writes the entry into `entry`, its strings into `buffer` (of the length
+    // given), and `found` points at `entry` or is null; nothing is kept past this call.
+    let failed = unsafe { libc::getpwuid_r(libc::getuid(), &mut entry, buffer.as_mut_ptr(), buffer.len(), &mut found) };
+    if failed != 0 || found.is_null() || entry.pw_dir.is_null() {
+        return None;
+    }
+    // SAFETY: pw_dir points at a NUL-terminated string inside `buffer`, still alive here.
+    let home = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
+    let home = Path::new(OsStr::from_bytes(home.to_bytes()));
+    home.is_absolute().then(|| home.to_path_buf())
 }
 
 pub fn catch_stop() {

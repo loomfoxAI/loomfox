@@ -117,6 +117,9 @@ jobs:
           test "$(docker exec "$id" stat -c '%U %a' /data/loomfox/machine/token)" = "root 600"
           test "$(docker exec "$id" stat -c '%U %a' /data/loomfox/machine)" = "root 700"
           test "$(docker exec "$id" stat -c '%U %a' /etc/loomfox)" = "root 700"
+          # The state folder root names for Loomfox's release builds, root's alone.
+          test "$(docker exec "$id" stat -c '%U %a' /etc/loomfox-state-dir)" = "root 644"
+          test "$(docker exec "$id" cat /etc/loomfox-state-dir)" = "/data/loomfox/state"
           test "$(docker exec "$id" stat -c '%U' /data/home)" = "loomfox"
           test "$(docker exec "$id" stat -c '%U' /data/home/loomfox)" = "loomfox"
           docker stop -t 30 "$id"

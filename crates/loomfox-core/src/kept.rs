@@ -51,7 +51,7 @@ fn root() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("LOOMFOX_KEPT_DIR").filter(|dir| !dir.is_empty()) {
         return Some(PathBuf::from(dir));
     }
-    let state = std::env::var_os("LOOMFOX_STATE_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from).or_else(crate::platform::state_dir)?;
+    let state = crate::platform::trusted_state_dir()?;
     Some(state.join("kept"))
 }
 
@@ -342,10 +342,19 @@ thread_local! {
 }
 
 /// The Loomfox folders a process's state folder serves, for [`migrate_hired`]: `root` (where it
-/// runs now) and the default `~/loomfox`, once each.
+/// runs now), `~/loomfox` in `$HOME`, and `loomfox` in your home as the system gives it, which
+/// the state folder of a release build is in whatever `$HOME` says.
 pub fn roots_served(root: Option<PathBuf>) -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = root.into_iter().chain(crate::Loomfox::default_root()).collect();
-    roots.dedup();
+    roots_of(root, crate::Loomfox::default_root(), crate::platform::system_home().map(|home| home.join("loomfox")))
+}
+
+fn roots_of(root: Option<PathBuf>, home: Option<PathBuf>, system: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for root in [root, home, system].into_iter().flatten() {
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
     roots
 }
 
@@ -496,6 +505,16 @@ mod tests {
         std::fs::remove_dir_all(company.join("foxes/nadia")).unwrap();
         crate::fire::undo(&crate::Company::open(&company).unwrap(), &fired, &tmp.path().join("Trash")).unwrap();
         assert!(!pending()["nadia"]);
+    }
+
+    /// The folders records begin for always hold the one in your home as the system gives it,
+    /// whatever `LOOMFOX_ROOT` and `$HOME` say.
+    #[test]
+    fn records_begin_in_your_own_loomfox_folder_too() {
+        let (fixture, home, yours) = (PathBuf::from("/tmp/fixture"), PathBuf::from("/tmp/home/loomfox"), PathBuf::from("/Users/ren/loomfox"));
+        assert_eq!(roots_of(Some(fixture.clone()), Some(home.clone()), Some(yours.clone())), [fixture.clone(), home, yours.clone()]);
+        assert_eq!(roots_of(Some(yours.clone()), Some(yours.clone()), Some(yours.clone())), std::slice::from_ref(&yours));
+        assert!(roots_of(None, None, Some(yours.clone())).contains(&yours));
     }
 
     /// Records begin for every Loomfox folder the state folder serves at once, so the bots of

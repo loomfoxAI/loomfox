@@ -33,6 +33,37 @@ pub fn state_dir() -> Option<PathBuf> {
     sys::state_dir()
 }
 
+/// This user's home as the system gives it (the password database on macOS and Linux), never
+/// `$HOME`; from the environment on Windows.
+pub fn system_home() -> Option<PathBuf> {
+    sys::passwd_home()
+}
+
+/// Where a supervisor running as root (`loomfox-machine` on a Cloud computer) names the state
+/// folder of the user it runs Loomfox as; it counts only while it and its folder are root's
+/// alone ([`trusted_state_dir`]).
+pub const SYSTEM_STATE_FILE: &str = "/etc/loomfox-state-dir";
+
+/// The app's state folder for what a process's environment must not move: the records of who
+/// wrote what, trusted repositories, the folder a session host vouches for. Debug builds (tests)
+/// take `LOOMFOX_STATE_DIR`, else [`state_dir`]. Release builds take only the system's word:
+/// the folder root names in [`SYSTEM_STATE_FILE`], else the one in the user's home as the
+/// password database gives it (macOS and Linux), never `$HOME` or `LOOMFOX_STATE_DIR`, resolved
+/// once to its real path and kept for the life of the process.
+pub fn trusted_state_dir() -> Option<PathBuf> {
+    if cfg!(debug_assertions) {
+        return std::env::var_os("LOOMFOX_STATE_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from).or_else(state_dir);
+    }
+    static PINNED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    PINNED
+        .get_or_init(|| {
+            let dir = sys::system_state_dir()?;
+            let _ = std::fs::create_dir_all(&dir);
+            Some(std::fs::canonicalize(&dir).unwrap_or(dir))
+        })
+        .clone()
+}
+
 /// Where desktop apps keep their settings for `home`: `~/Library/Application Support` on a Mac,
 /// `%APPDATA%` on Windows, `$XDG_CONFIG_HOME` or `~/.config` elsewhere.
 pub fn app_support(home: &Path) -> PathBuf {
@@ -174,10 +205,68 @@ fn loomfox_named(name: &str) -> bool {
 }
 
 /// Whether `pid` is a Loomfox session host that may say who a process is ([`vouching_host_of`]):
-/// the file it runs, as the kernel resolved it (never its first argument), is a Loomfox
-/// program's, run as `session-host`. False when either can't be read.
+/// the file it runs, as the kernel resolved it (never its first argument or its name), is one
+/// of Loomfox's own programs ([`loomfox_programs`]), run as `session-host`. False when either
+/// can't be read.
 fn is_verified_host(pid: u32) -> bool {
-    sys::exe_of(pid).is_some_and(|exe| a_host_name(&exe)) && args_of(pid).is_some_and(|args| args.get(1).map(String::as_str) == Some("session-host"))
+    (loomfox_programs().iter().any(|program| runs_file(pid, program)) || is_noted_host(pid)) && args_of(pid).is_some_and(|args| args.get(1).map(String::as_str) == Some("session-host"))
+}
+
+/// The file in the state folder naming the session host that vouches ([`note_vouching_host`]).
+const VOUCHING_HOST: &str = "vouching-host";
+
+/// Notes, in the state folder ([`trusted_state_dir`]), that this process is the session host
+/// that vouches: its pid and when it started ([`process_born`]), so the command line still
+/// tells it after an update moved or replaced the program file it runs (its file on disk is
+/// then none of [`loomfox_programs`]).
+pub fn note_vouching_host() {
+    let pid = std::process::id();
+    if let (Some(state), Some(born)) = (trusted_state_dir(), process_born(pid))
+        && std::fs::create_dir_all(&state).is_ok()
+    {
+        let _ = crate::write_atomic(&state.join(VOUCHING_HOST), format!("{pid} {born}\n").as_bytes());
+    }
+}
+
+/// Whether `pid` is the session host [`note_vouching_host`] noted, the same process (by when it
+/// started, as pids are used again).
+fn is_noted_host(pid: u32) -> bool {
+    let Some(text) = trusted_state_dir().and_then(|state| std::fs::read_to_string(state.join(VOUCHING_HOST)).ok()) else { return false };
+    let mut words = text.split_whitespace();
+    let (Some(noted), Some(born)) = (words.next().and_then(|pid| pid.parse::<u32>().ok()), words.next()) else { return false };
+    noted == pid && process_born(pid).is_some_and(|now| now == born)
+}
+
+/// The files Loomfox's own programs are, as this one finds them: itself; the command line and
+/// the app next to it; the app of the bundle it is in (the command line is
+/// `Contents/Resources/bin/loomfox`, the app `Contents/MacOS/loomfox-app`); on a Mac, the app
+/// installed in `/Applications`. Compared as files on disk ([`runs_file`]), so a copy a bot
+/// makes elsewhere, whatever its name, is none of them. A host whose file an update moved or
+/// replaced is told by the note it left instead ([`note_vouching_host`]).
+pub fn loomfox_programs() -> &'static [PathBuf] {
+    static PROGRAMS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    PROGRAMS.get_or_init(|| {
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let (cli, app) = (format!("loomfox{suffix}"), format!("loomfox-app{suffix}"));
+        let mut programs = Vec::new();
+        if let Some(exe) = std::env::current_exe().ok().and_then(|exe| std::fs::canonicalize(exe).ok()) {
+            if let Some(dir) = exe.parent() {
+                programs.push(dir.join(&cli));
+                programs.push(dir.join(&app));
+                if let Some(contents) = dir.parent().and_then(Path::parent).filter(|contents| contents.ends_with("Contents")) {
+                    programs.push(contents.join("MacOS").join(&app));
+                    programs.push(contents.join("Resources/bin").join(&cli));
+                }
+            }
+            programs.insert(0, exe);
+        }
+        if cfg!(target_os = "macos") {
+            programs.push(PathBuf::from("/Applications/Loomfox.app/Contents/MacOS").join(&app));
+        }
+        programs.retain(|path| path.is_file());
+        programs.dedup();
+        programs
+    })
 }
 
 /// The session host that may say which session the process `me` is in: the outermost one among
@@ -779,6 +868,56 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the group outlived kill_group");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    /// A host whose program file an update moved or replaced is still told by the note it left:
+    /// the same process only, by when it started.
+    #[cfg(unix)]
+    #[test]
+    fn a_noted_host_is_told_by_its_pid_and_start() {
+        note_vouching_host();
+        assert!(is_noted_host(std::process::id()));
+        let mut other = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        assert!(!is_noted_host(other.id()));
+        let _ = other.kill();
+        let _ = other.wait();
+        // A note naming this pid with another start: no.
+        let state = trusted_state_dir().unwrap();
+        crate::write_atomic(&state.join(VOUCHING_HOST), format!("{} 1.000000\n", std::process::id()).as_bytes()).unwrap();
+        assert!(!is_noted_host(std::process::id()));
+    }
+
+    /// A state folder named in a file counts only while the file and its folder are root's alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_state_folder_named_by_anyone_but_root_is_not_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state-dir");
+        std::fs::write(&file, "/somewhere/else\n").unwrap();
+        assert_eq!(sys::named_by_root(&file), None);
+        assert_eq!(sys::named_by_root(Path::new("/nonexistent/loomfox/state-dir")), None);
+    }
+
+    /// A host is told by the file it runs on disk, never its name: a program copied to a file
+    /// named `loomfox` is none of Loomfox's, while this very program is.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_named_loomfox_is_no_loomfox_program() {
+        let me = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        assert_eq!(loomfox_programs().first(), Some(&me));
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("loomfox");
+        std::fs::copy("/bin/sleep", &copy).unwrap();
+        let mut child = Command::new(&copy).arg("30").spawn().unwrap();
+        let named = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            exe_of(child.id()).is_some_and(|exe| a_host_name(&exe))
+        });
+        assert!(named, "its file is named as a Loomfox program's");
+        assert!(!loomfox_programs().iter().any(|program| runs_file(child.id(), program)));
+        assert!(!is_verified_host(child.id()));
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]
