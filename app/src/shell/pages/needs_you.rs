@@ -304,7 +304,7 @@ fn recipient_words(company: &CompanyView, to: &str) -> String {
 pub(in crate::shell) fn plain_ask(company: &CompanyView, item: &Approval) -> String {
     let who = name_of(company, &item.requested_by);
     if let Some(ask) = item.access.as_ref().filter(|_| item.kind == Kind::Access) {
-        let who = company.profile(&ask.fox).map(|fox| fox.name.clone()).unwrap_or(who);
+        let who = name_of(company, &ask.fox);
         let place = if ask.place.is_empty() { ask.target.clone() } else { ask.place.clone() };
         return match ask.kind {
             // One request for the folder, naming every bot that waits on it.
@@ -329,7 +329,7 @@ pub(in crate::shell) fn plain_ask(company: &CompanyView, item: &Approval) -> Str
             None => format!("“{}”", short(&loomfox_core::decided::task_title(item), 60)),
         };
         return match worker_of(company, item) {
-            Some(fox) => t!("needs.let_start", who = fox.name, what = what).into_owned(),
+            Some(fox) => t!("needs.let_start", who = company.fox_name(&fox.id), what = what).into_owned(),
             None => t!("needs.let_start", who = who, what = what).into_owned(),
         };
     }
@@ -408,10 +408,8 @@ fn waiting_names(company: &CompanyView, ask: &loomfox_core::approval::AccessRequ
 fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u64) -> Row {
     let access = item.access.as_ref().filter(|_| item.kind == Kind::Access);
     let who_id = access.map(|ask| ask.fox.clone()).unwrap_or_else(|| item.requested_by.clone());
-    let who = match access.filter(|ask| !ask.also.is_empty()) {
-        Some(_) => parts.who.clone(),
-        None => company.profile(&who_id).map(|fox| fox.name.clone()).unwrap_or_else(|| parts.who.clone()),
-    };
+    // `need_parts` names them by the shared rule (`fox_name`), never by a bot's own profile.
+    let who = parts.who.clone();
     let portrait = company.profile(&who_id).and_then(|fox| fox.portrait.clone()).or(parts.portrait.clone());
     let asked_at = loomfox_core::time::parse_rfc3339(&item.created);
     let ask = plain_ask(company, item);
@@ -432,7 +430,7 @@ fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u
     let task = linked.as_ref().map(|(_, task)| *task).or(doing);
     // Several bots wait on one folder request: their words are plural.
     let many = access.is_some_and(|ask| !ask.also.is_empty());
-    let assignee = worker_of(company, item).map(|fox| fox.name.clone());
+    let assignee = worker_of(company, item).map(|fox| company.fox_name(&fox.id));
     let (kind, detail, held) = match access {
         Some(ask) => (
             t!("needs.access").into_owned(),
@@ -504,10 +502,11 @@ fn approval_row(company: &CompanyView, item: &Approval, parts: NeedParts, now: u
         Some(ask) => Card::Access {
             what: access_title(ask),
             who: format!(
-                "{}{} · {}",
+                "{}{} · {}{}",
                 who,
                 company.profile(&ask.fox).and_then(|fox| fox.role.clone()).map(|role| format!(" · {}", crate::shell::organisms::workflow_chat::role_label(&role))).unwrap_or_default(),
-                ask.agent
+                ask.agent,
+                filed_by(company, item, ask).map(|filer| format!(" · {filer}")).unwrap_or_default()
             ),
             who_id: ask.fox.clone(),
             scope: match ask.kind {
@@ -835,14 +834,22 @@ fn who_words(company: &CompanyView, id: &str) -> String {
         GOD => t!("common.you").into_owned(),
         loomfox_core::approval::YOU_FROM_TERMINAL => t!("common.you_from_terminal").into_owned(),
         "" => t!("needs.ask_no_one").into_owned(),
-        id => company.profile(id).map(|profile| shown(&profile.name)).unwrap_or_else(|| loomfox_core::fox::UNKNOWN_NAME.to_string()),
+        id => shown(&company.fox_name(id)),
     }
+}
+
+/// "filed by Mira": who filed an access request, when that is not the bot it lets in (another
+/// bot's post may have called it). None when the bot asked for itself.
+pub(in crate::shell) fn filed_by(company: &CompanyView, item: &Approval, ask: &loomfox_core::approval::AccessRequest) -> Option<String> {
+    (item.requested_by != ask.fox).then(|| t!("co.filed_by", who = name_of(company, &item.requested_by)).into_owned())
 }
 
 impl AskWords {
     fn of(company: &CompanyView, ask: &loomfox_core::activity::AskShown) -> Self {
         let shown = loomfox_core::visible::escaped;
         let target = shown(&ask.target);
+        // A bot act names the bot by its id, as Loomfox recorded it, never by its own words.
+        let bot = shown(&company.fox_name(&ask.id));
         let n = shown(&ask.id);
         let money = |cents: &str| cents.parse::<u64>().map(|cents| format!("${}.{:02}", cents / 100, cents % 100)).unwrap_or_else(|_| t!("needs.ask_no_budget").into_owned());
         let after = ask.after.as_deref().unwrap_or_default();
@@ -858,11 +865,11 @@ impl AskWords {
             "trust_repo" => t!("needs.ask_trust_repo", project = target),
             "land_on_main" if after == "true" => t!("needs.ask_land_on", project = target),
             "land_on_main" => t!("needs.ask_land_off", project = target),
-            "reports_to" => t!("needs.ask_reports_to", bot = target, to = who_words(company, after)),
-            "budget" => t!("needs.ask_budget", bot = target, usd = money(after)),
-            "soul" if ask.body.trim().is_empty() => t!("needs.ask_soul_remove", bot = target),
-            "soul" => t!("needs.ask_soul", bot = target),
-            _ => t!("needs.ask_grant_folders", bot = target),
+            "reports_to" => t!("needs.ask_reports_to", bot = bot, to = who_words(company, after)),
+            "budget" => t!("needs.ask_budget", bot = bot, usd = money(after)),
+            "soul" if ask.body.trim().is_empty() => t!("needs.ask_soul_remove", bot = bot),
+            "soul" => t!("needs.ask_soul", bot = bot),
+            _ => t!("needs.ask_grant_folders", bot = bot),
         }
         .into_owned();
         let mut facts = Vec::new();
@@ -915,10 +922,7 @@ impl TerminalMove {
         }
         let (row, task) = terminal_task(company, event)?;
         let shown = loomfox_core::visible::escaped;
-        let bot = row.fox.as_deref().map(|fox| match company.profile(fox) {
-            Some(profile) => (shown(&profile.name), profile.portrait.clone()),
-            None => (shown(fox), None),
-        });
+        let bot = row.fox.as_deref().map(|fox| (shown(&company.fox_name(fox)), company.profile(fox).and_then(|profile| profile.portrait.clone())));
         Some(Self {
             event: event.clone(),
             id: shown(task.id.as_deref().unwrap_or_default()),
@@ -1902,8 +1906,9 @@ impl Shell {
                                 .when_some(id.clone(), |this, id| this.child(crate::shell::atoms::task_key::task_key(id, px(12.0))))
                                 .child(div().flex_1())
                                 .when_some(fox, |this, fox| {
-                                    this.child(fox_badge(&fox.name, fox.portrait.as_ref(), 18.0))
-                                        .child(fox.name.clone())
+                                    let name = company.fox_name(&fox.id);
+                                    this.child(fox_badge(&name, fox.portrait.as_ref(), 18.0))
+                                        .child(name)
                                         .when_some(agent, |this, agent| this.child("·").child(agent))
                                 }),
                         )
@@ -1951,7 +1956,7 @@ impl Shell {
                                         .flex()
                                         .items_center()
                                         .gap(px(8.0))
-                                        .children(fox.map(|fox| fox_badge(&fox.name, fox.portrait.as_ref(), 18.0)))
+                                        .children(fox.map(|fox| fox_badge(&company.fox_name(&fox.id), fox.portrait.as_ref(), 18.0)))
                                         .child(who.clone())
                                         .into_any_element(),
                                 ))
@@ -2590,6 +2595,48 @@ mod tests {
         assert!(!needs.iter().any(|need| matches!(need, Need::Question(_))));
     }
 
+    /// A bot named like another, or like someone Loomfox shows for others, is never named by
+    /// its own profile on a card: every name goes through the shared rule, and a bot act names
+    /// the bot Loomfox recorded, whatever its free text says.
+    #[test]
+    fn a_card_names_bots_by_the_shared_rule_not_their_profiles() {
+        let (root, co) = company();
+        for (id, name) in [("copycat", "Theo"), ("posing", "Loomfox"), ("hidden", "Mi\u{200B}ra")] {
+            write(co.join(format!("foxes/{id}/fox.toml")), &format!("name = \"{name}\"\nreports_to = \"GOD\"\n"));
+        }
+        let company = load(root.path());
+        let unverified = loomfox_core::channel::UNVERIFIED_NAME;
+        assert_eq!(who_words(&company, "reed"), "Reed");
+        assert_eq!(who_words(&company, "copycat"), unverified, "copies Theo's name");
+        assert_eq!(who_words(&company, "theo"), unverified, "shares its name with a copy");
+        assert_eq!(who_words(&company, "posing"), unverified, "a reserved name");
+        assert_eq!(who_words(&company, "nobody"), loomfox_core::fox::UNKNOWN_NAME);
+        assert!(!who_words(&company, "hidden").contains('\u{200B}'), "escaped by the shared rule");
+        for (act, after) in [("reports_to", Some("reed".to_string())), ("budget", Some("500".to_string())), ("soul", None), ("grant_folders", None)] {
+            let ask = loomfox_core::activity::AskShown { act, target: "Reed".into(), id: "posing".into(), after: after.clone(), body: "Be kind.".into(), ..Default::default() };
+            let question = AskWords::of(&company, &ask).question;
+            assert!(question.contains(unverified) && !question.starts_with("Make Reed") && !question.contains("Reed's"), "{act}: {question}");
+        }
+        let model = company.home.approvals.iter().find(|item| item.waiting(NOW * 2)).unwrap().clone();
+        let mut item = loomfox_core::approval::Approval {
+            n: 901,
+            kind: Kind::Access,
+            requested_by: "reed".into(),
+            access: Some(loomfox_core::approval::AccessRequest {
+                kind: loomfox_core::approval::AccessKind::Command,
+                fox: "copycat".into(),
+                target: "date -u".into(),
+                ..Default::default()
+            }),
+            ..model
+        };
+        assert_eq!(plain_ask(&company, &item), format!("{unverified} wants to run date -u"));
+        let ask = item.access.clone().unwrap();
+        assert_eq!(filed_by(&company, &item, &ask).as_deref(), Some("filed by Reed"), "filed by one bot for another: both are said");
+        item.requested_by = "copycat".into();
+        assert_eq!(filed_by(&company, &item, &ask), None, "a bot asking for itself is said once");
+    }
+
     #[test]
     fn a_start_step_and_a_held_message_read_in_plain_words() {
         let (root, _) = company();
@@ -2944,14 +2991,20 @@ mod tests {
     }
 
     /// What is shown comes from the records and through the shared escape: a bot's name that
-    /// hides characters shows them; a task whose own title hides them isn't asked about.
+    /// hides characters shows them, one with bidi controls is said as unverified (`fox_name`);
+    /// a task whose own title hides them isn't asked about.
     #[test]
     fn what_a_move_shows_prints_as_itself() {
+        let (_dir, root, _) = terminal_root_with("Mi\u{200b}ra", &|id| vec![cli_move(id, MV, loomfox_core::activity::verb::DONE, "todo")]);
+        let company = load(&root);
+        let event = company.home.terminal_moves.first().expect("asked about").clone();
+        let shown = TerminalMove::of(&company, &event).unwrap();
+        assert_eq!(shown.bot.as_ref().map(|(name, _)| name.as_str()), Some("Mi\\u{200b}ra"));
         let (_dir, root, _) = terminal_root_with("Mi\u{200b}ra\u{202e}", &|id| vec![cli_move(id, MV, loomfox_core::activity::verb::DONE, "todo")]);
         let company = load(&root);
         let event = company.home.terminal_moves.first().expect("asked about").clone();
         let shown = TerminalMove::of(&company, &event).unwrap();
-        assert_eq!(shown.bot.as_ref().map(|(name, _)| name.as_str()), Some("Mi\\u{200b}ra\\u{202e}"));
+        assert_eq!(shown.bot.as_ref().map(|(name, _)| name.as_str()), Some(loomfox_core::channel::UNVERIFIED_NAME));
         assert_eq!((shown.id.as_str(), shown.title.as_str(), shown.moved.as_str()), ("OPN-1", "Ship it", "To do → Done"));
         // The line says another bot than the task's record: not asked about.
         let (_dir, root, co) = terminal_root_with("Mira", &|id| vec![loomfox_core::activity::Event { fox: Some("reed".into()), ..cli_move(id, MV, loomfox_core::activity::verb::DONE, "todo") }]);

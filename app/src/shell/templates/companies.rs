@@ -1104,9 +1104,8 @@ impl Shell {
     /// Inbox and Code's Messages all show it this way.
     pub(in crate::shell) fn need_parts(&self, company: &CompanyView, need: &Need, now: u64) -> NeedParts {
         // An id no bot of the company has is said as unknown, never as if it were a name.
-        let name_of = |id: &str| {
-            loomfox_core::approval::requester_words(id).or_else(|| company.profile(id).map(|fox| fox.name.clone())).unwrap_or_else(|| loomfox_core::fox::UNKNOWN_NAME.to_string())
-        };
+        // `fox_name` reads requester handles first, then flags reserved, shared and lookalike names.
+        let name_of = |id: &str| company.fox_name(id);
         let portrait_of = |id: &str| company.profile(id).and_then(|fox| fox.portrait.clone());
         let (who, portrait, title, line, action): (String, _, String, String, SharedString) = match need {
             Need::Approval(item) => {
@@ -1117,6 +1116,7 @@ impl Shell {
                 // An access request: "Access · folder trust · Your message to Mira is waiting · 3m".
                 if let Some(ask) = item.access.as_ref().filter(|_| item.kind == Kind::Access) {
                     line = vec![t!("co.access_kind", kind = ask.kind.words()).into_owned()];
+                    line.extend(crate::shell::pages::needs_you::filed_by(company, item, ask));
                     if !ask.why.is_empty() {
                         line.push(ask.why.clone());
                     }
