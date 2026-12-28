@@ -279,6 +279,7 @@ pub fn run_in(dir: &Path, root: Option<PathBuf>) -> io::Result<()> {
     if let Some(starter) = starter() {
         runs_the_app(starter, app_files());
     }
+    started_under();
     prepare_dir(dir)?;
     loomfox_core::record_lock::prepare();
     let paths = Paths::new(dir);
@@ -560,10 +561,18 @@ fn caller_with(state: &Shared, peer: Option<u32>, apps: &[std::path::PathBuf]) -
 
 /// Whether `peer` was started from a terminal, a login or the app with nothing cut loose on the
 /// way ([`loomfox_core::platform::anchored`]). Debug builds (tests) count this host's own
-/// parents as a terminal: the test that runs both.
+/// parents, now and when it started, as a terminal: the test that runs both, with or without
+/// a terminal above it.
 fn anchored(peer: u32) -> bool {
     let own = if cfg!(debug_assertions) { loomfox_core::platform::lineage(std::process::id()) } else { Vec::new() };
-    loomfox_core::platform::anchored_with(peer, &|pid| own.contains(&pid) && pid != std::process::id()) == Some(true)
+    let then = if cfg!(debug_assertions) { started_under() } else { &[] };
+    loomfox_core::platform::anchored_with(peer, &|pid| (own.contains(&pid) || then.contains(&pid)) && pid != std::process::id()) == Some(true)
+}
+
+/// This host's parents when it started (itself first), kept from its start on.
+fn started_under() -> &'static [u32] {
+    static UNDER: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    UNDER.get_or_init(|| loomfox_core::platform::lineage(std::process::id()))
 }
 
 /// The process that started this host, as it was when it started.
