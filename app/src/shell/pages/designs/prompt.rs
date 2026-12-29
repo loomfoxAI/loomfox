@@ -140,7 +140,12 @@ pub(in crate::shell) fn ask_note(company: &CompanyView, ask: &Ask, state: &State
         State::Sending => (t!("ds.sending", bot = bot).into(), false),
         State::Drawing { done, wanted } => (t!("ds.drawing_so_far", bot = bot, done = done, wanted = wanted).into(), false),
         State::Held => (t!("ds.held", bot = bot).into(), false),
+        // The counts are this ask's only: versions already on the page aren't among them.
+        State::Stopped { done: 0, wanted: 1, why: Stop::Ended } => (t!("ds.stopped_none_one", bot = bot).into(), true),
+        State::Stopped { done: 0, wanted, why: Stop::Ended } => (t!("ds.stopped_none", bot = bot, wanted = wanted).into(), true),
         State::Stopped { done, wanted, why: Stop::Ended } => (t!("ds.stopped", bot = bot, done = done, wanted = wanted).into(), true),
+        State::Stopped { done: 0, wanted: 1, why: Stop::Quiet } => (t!("ds.went_quiet_none_one", bot = bot).into(), true),
+        State::Stopped { done: 0, wanted, why: Stop::Quiet } => (t!("ds.went_quiet_none", bot = bot, wanted = wanted).into(), true),
         State::Stopped { done, wanted, why: Stop::Quiet } => (t!("ds.went_quiet", bot = bot, done = done, wanted = wanted).into(), true),
         State::Stopped { why: Stop::SetAside, .. } => (t!("ds.set_aside", bot = bot).into(), true),
         State::NotStarted(why) => (t!("ds.not_started", bot = bot, why = why).into(), true),

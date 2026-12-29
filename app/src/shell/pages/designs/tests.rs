@@ -266,6 +266,14 @@ fn a_bot_that_stopped_short_can_be_asked_again(cx: &mut TestAppContext) {
     shell.update_in(cx, |shell, _, cx| shell.reload(cx));
     cx.run_until_parked();
     assert!(shown(cx, "ds-ask-note") && shown(cx, "ds-retry") && !shown(cx, "ds-waiting-0"), "run 99 is gone: stopped with one of three");
+    // The count is this ask's: A and B were there before it.
+    let note = shell.read_with(cx, |shell, _| {
+        let company = shell.current_company().unwrap();
+        let view = company.designs.iter().find(|view| view.design.id == "booking-form").unwrap();
+        let (ask, state) = &view.asks[0];
+        super::prompt::ask_note(company, ask, state).unwrap()
+    });
+    assert_eq!(note, ("Fern stopped with 1 of the 3 new versions saved.".to_string(), true));
     click(cx, "ds-retry");
     let asked = asks(&company, "booking-form");
     assert_eq!(asked.len(), 2);
@@ -530,4 +538,23 @@ fn a_retry_that_brings_everything_is_done(cx: &mut TestAppContext) {
     });
     assert_eq!(line, "5 versions");
     assert!(!shown(cx, "ds-retry") && !shown(cx, "ds-ask-note"), "done");
+}
+
+/// A stop before any new version says so, not "0 of 3" beside the versions already there.
+#[gpui::test]
+fn a_stop_before_any_new_version_says_so(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    deliver_as(|_| Sent::Run { run: 99, message: None });
+    let (shell, cx) = open(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    send(&shell, cx, "Bigger slots");
+    let note = shell.read_with(cx, |shell, _| {
+        let company = shell.current_company().unwrap();
+        let view = company.designs.iter().find(|view| view.design.id == "booking-form").unwrap();
+        let (ask, state) = &view.asks[0];
+        super::prompt::ask_note(company, ask, state).unwrap()
+    });
+    assert_eq!(note, ("Fern stopped before drawing the 3 new versions you asked for.".to_string(), true));
 }
