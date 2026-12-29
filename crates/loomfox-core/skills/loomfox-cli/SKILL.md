@@ -259,7 +259,7 @@ loomfox design draw booking-form --page checkout --title "Calmer, two columns"  
 loomfox design save booking-form --page checkout --version a --file a.html
 loomfox design layers booking-form --page checkout --version a
 loomfox design mark booking-form --page checkout --version a --state failed --note "No brief for the confirm step"
-loomfox design rename untitled-design --name "Studio pricing"
+loomfox design rename booking-form --name "Table booking"
 ```
 
 - Asked from the app's Designs page, your direct message names the design, its pages and how
