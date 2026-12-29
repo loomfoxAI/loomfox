@@ -5,7 +5,7 @@ use loomfox_core::design::records::{self, NewComment};
 use loomfox_core::design::{self, Author, Draft, Target, VersionState};
 
 use super::{card_facts, card_when, drawn_by};
-use crate::data::{CompanyView, DesignView};
+use crate::data::CompanyView;
 use crate::shell::Shell;
 use crate::shell::templates::companies::Page;
 
@@ -240,17 +240,19 @@ fn designs_stay_hidden_while_off(cx: &mut TestAppContext) {
     assert!(crate::shell::organisms::company_find::pages(&[], &[]).iter().any(|hit| hit.page == Page::Designs));
 }
 
-/// A version's file names who drew it, so the name is marked unverified and a person is
-/// never "You"; the card counts what there is.
+/// A version's file names who drew it, so the name is shown plainly with a tooltip and a person
+/// is never "You"; the card counts what there is.
 #[test]
 fn who_drew_a_version_is_never_you() {
     let mut company = CompanyView::default();
     company.profiles.push(crate::data::FoxView { id: "fern".into(), name: "Fern".into(), ..Default::default() });
-    assert_eq!(drawn_by(&company, &Author::Bot("fern".into())).as_deref(), Some("Fern (unverified)"));
-    assert_eq!(drawn_by(&company, &Author::Person(loomfox_core::fox::GOD.into())).as_deref(), Some("Terminal (unverified)"));
-    assert_eq!(drawn_by(&company, &Author::Bot("ghost".into())).as_deref(), Some("ghost (unverified)"));
-    assert_eq!(drawn_by(&company, &Author::Imported).as_deref(), Some("Imported"));
-    assert_eq!(drawn_by(&company, &Author::Unknown), None);
+    let who = |author: Author| drawn_by(&company, &author);
+    assert_eq!(who(Author::Bot("fern".into())), Some(("Fern".into(), true)));
+    assert_eq!(who(Author::Person(loomfox_core::fox::GOD.into())), Some(("Someone in Terminal".into(), true)));
+    assert_eq!(who(Author::Person("someone-else".into())), Some(("Someone in Terminal".into(), true)));
+    assert_eq!(who(Author::Bot("ghost".into())), Some(("ghost".into(), true)));
+    assert_eq!(who(Author::Imported), Some(("Imported".into(), false)));
+    assert_eq!(who(Author::Unknown), None);
 
     let dir = tempfile::tempdir().unwrap();
     loomfox_core::git::use_trust_file_on_this_thread(dir.path().join("trusted-repos.toml"));
@@ -259,6 +261,39 @@ fn who_drew_a_version_is_never_you() {
     booking(&company_path);
     let view = crate::data::DesignView::read(&company_path, design::open(&company_path, "booking-form").unwrap());
     assert_eq!(card_facts(&company, &view), "booking · 3 pages · 5 versions · 1 comment");
-    assert!(card_when(&company, &view).starts_with("Drawn by Fern (unverified) · "), "{}", card_when(&company, &view));
-    let _: &DesignView = &view;
+    let (before, name, after) = card_when(&company, &view);
+    assert_eq!((before.as_str(), name), ("Drawn by ", Some(("Fern".into(), true))));
+    assert!(after.starts_with(" · "), "{after}");
+}
+
+/// A design file that says you drew it shows "Someone in Terminal" on its card and its version,
+/// with the tooltip, and nowhere "You".
+#[gpui::test]
+fn a_file_naming_you_never_shows_you(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    let new = design::NewDesign { name: "Pricing".into(), project: "booking".into(), created_from: None, first_page: Some("Prices".into()) };
+    design::create(&company, new).unwrap();
+    let you = Author::Person(loomfox_core::fox::GOD.into());
+    let draft = Draft { target: Target::Next, html: "<h1>Prices</h1>", assets: None, title: Some("Hand drawn".into()), author: you.clone() };
+    design::save_version(&company, "pricing", "prices", draft).unwrap();
+    let (shell, cx) = open(cx, root);
+    let read = |shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |shell, _| {
+            let company = shell.current_company().unwrap();
+            let view = &company.designs[0];
+            assert_eq!(view.design.pages[0].versions[0].author, you);
+            let (before, name, after) = card_when(company, view);
+            let version = drawn_by(company, &view.design.pages[0].versions[0].author);
+            (format!("{before}{}{after}", name.as_ref().map_or("", |(name, _)| name.as_str())), name, version)
+        })
+    };
+    let (line, name, version) = read(&shell, cx);
+    assert!(line.starts_with("Drawn by Someone in Terminal · "), "{line}");
+    assert_eq!(name, Some(("Someone in Terminal".into(), true)));
+    assert_eq!(version, Some(("Someone in Terminal".into(), true)));
+    assert!(!line.contains("You"), "{line}");
+    assert!(shown(cx, "ds-card-who-0"), "the card names who drew it");
+    click(cx, "ds-card-0");
+    assert!(shown(cx, "ds-version-who-0"), "the version names who drew it");
+    assert!(shown(cx, "ds-no-comments"), "no comment, so nothing on the page may say You");
 }
