@@ -19,7 +19,7 @@ use crate::shell::molecules::composer::picker_pill;
 use crate::shell::molecules::foxes::fox_badge;
 use crate::shell::organisms::prompt_input::{PromptActions, PromptInput, prompt_input};
 use crate::shell::pages::onboarding::probed;
-use crate::shell::templates::companies::{PAGE_X, Page};
+use crate::shell::templates::companies::{PAGE_X, Page, probed_wide};
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::dropdown_menu::{DropdownMenu, MenuItem};
@@ -104,9 +104,10 @@ pub(in crate::shell) fn hired(company: &CompanyView) -> Vec<&FoxView> {
 }
 
 /// Who draws unless you choose: the bot last asked to draw in this company, else one whose role
-/// says design, else the project's lead, else the first hired bot.
+/// says design, else the project's lead, else the first hired bot; never a paused one (it can't
+/// start), which you can still choose and be told so.
 pub(in crate::shell) fn default_bot(company: &CompanyView, project: Option<&str>) -> Option<String> {
-    let hired = hired(company);
+    let hired: Vec<&FoxView> = hired(company).into_iter().filter(|fox| fox.paused_reason.is_none()).collect();
     let has = |id: &String| hired.iter().any(|fox| fox.id == *id);
     let last = company.designs.iter().flat_map(|view| view.asks.iter().map(|(ask, _)| ask)).max_by(|a, b| a.at.cmp(&b.at)).map(|ask| ask.bot.clone());
     last.filter(has)
@@ -290,10 +291,10 @@ impl Shell {
             note: None,
         };
         let line = match (&ask.error, &bot) {
-            (Some(error), _) => probed("ds-ask-error", div().text_size(px(13.0)).text_color(theme.destructive).child(error.clone())),
-            (None, None) => probed("ds-ask-line", div().text_size(px(13.0)).text_color(hex(MUTED)).child(t!("ds.no_bots").to_string())),
+            (Some(error), _) => probed_wide("ds-ask-error", div().w_full().text_size(px(13.0)).text_color(theme.destructive).child(error.clone())),
+            (None, None) => probed_wide("ds-ask-line", div().w_full().text_size(px(13.0)).text_color(hex(MUTED)).child(t!("ds.no_bots").to_string())),
             (None, Some(_)) if view.is_none() && company.projects.iter().all(|each| each.hidden) => {
-                probed("ds-ask-line", div().text_size(px(13.0)).text_color(hex(MUTED)).child(t!("ds.no_projects").to_string()))
+                probed_wide("ds-ask-line", div().w_full().text_size(px(13.0)).text_color(hex(MUTED)).child(t!("ds.no_projects").to_string()))
             },
             (None, Some(bot)) => {
                 let asked = view.map(|view| scope_pages(&ask.scope, view, shown).len()).unwrap_or(1);
@@ -303,7 +304,7 @@ impl Shell {
                 } else {
                     t!("ds.ask_line", bot = bot_name(company, bot), versions = versions).to_string()
                 };
-                probed("ds-ask-line", div().text_size(px(13.0)).line_height(px(19.0)).text_color(hex(MUTED)).child(line))
+                probed_wide("ds-ask-line", div().w_full().text_size(px(13.0)).line_height(px(19.0)).text_color(hex(MUTED)).child(line))
             },
         };
         div()
@@ -418,7 +419,7 @@ impl Shell {
     }
 
     /// Asks again for what ask `ask` on design `id` is missing: the same words, to the same bot,
-    /// for the pages short of versions and as many as the shortest page lacks.
+    /// one ask for each shortfall (pages missing the same number of versions go together).
     pub(in crate::shell) fn ds_retry(&mut self, id: &str, ask: &str, cx: &mut Context<Self>) {
         let Some(company) = self.current_company() else { return };
         let path = company.path.clone();
@@ -430,12 +431,16 @@ impl Shell {
             .map(|asked| (asked.page.clone(), old.count - asking::came(&view.design, old, &asked.page) as u32))
             .filter(|(page, missing)| *missing > 0 && view.design.page(page).is_some())
             .collect();
-        let Some(count) = short.iter().map(|(_, missing)| *missing).max() else { return };
-        let new = NewAsk { bot: old.bot.clone(), text: old.text.clone(), pages: short.into_iter().map(|(page, _)| page).collect(), count };
-        let made = view.design.clone();
-        match records::ask(&path, &made, new) {
-            Ok(ask) => self.send_ask(path, made, ask, cx),
-            Err(error) => self.ds.ask.error = Some(error),
+        let mut counts: Vec<u32> = short.iter().map(|(_, missing)| *missing).collect();
+        counts.sort_unstable();
+        counts.dedup();
+        let (bot, text, made) = (old.bot.clone(), old.text.clone(), view.design.clone());
+        for count in counts {
+            let pages = short.iter().filter(|(_, missing)| *missing == count).map(|(page, _)| page.clone()).collect();
+            match records::ask(&path, &made, NewAsk { bot: bot.clone(), text: text.clone(), pages, count }) {
+                Ok(ask) => self.send_ask(path.clone(), made.clone(), ask, cx),
+                Err(error) => self.ds.ask.error = Some(error),
+            }
         }
         self.reload(cx);
         cx.notify();

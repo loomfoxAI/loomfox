@@ -464,3 +464,70 @@ fn a_file_naming_you_never_shows_you(cx: &mut TestAppContext) {
     assert!(shown(cx, "ds-version-who-0"), "the version names who drew it");
     assert!(shown(cx, "ds-no-comments"), "no comment, so nothing on the page may say You");
 }
+
+#[cfg(feature = "screenshot")]
+fn click_probe(cx: &mut VisualTestContext, name: &str) {
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let bounds = crate::probe::get(name).unwrap_or_else(|| panic!("{name} is shown"));
+    cx.simulate_click(bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+}
+
+/// The chips' menus work by clicking: one version, Fern, and Choose pages with Done ticked.
+/// Menu rows are found by where they were drawn, recorded only with the `screenshot` feature.
+#[cfg(feature = "screenshot")]
+#[gpui::test]
+fn the_chips_choose_count_bot_and_pages(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    deliver_as(|_| Sent::Run { run: 99, message: None });
+    let (shell, cx) = open(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    click(cx, "ds-count");
+    click_probe(cx, "dropdown-item-0");
+    click(cx, "ds-bot");
+    click_probe(cx, "dropdown-item-0");
+    click(cx, "ds-scope");
+    click_probe(cx, "dropdown-item-2");
+    // Choose pages… keeps the menu open, now with the pages to tick (This page's ticked).
+    click_probe(cx, "dropdown-item-6");
+    shell.update_in(cx, |shell, window, cx| shell.ds_compose("A bigger tick", window, cx));
+    click(cx, "ds-send");
+    let asked = asks(&company, "booking-form");
+    assert_eq!(asked.len(), 1, "sent by its button");
+    let pages: Vec<&str> = asked[0].pages.iter().map(|asked| asked.page.as_str()).collect();
+    assert_eq!((asked[0].count, asked[0].bot.as_str(), pages), (1, "fern", vec!["pick-a-time", "done"]));
+}
+
+/// After a stop that left a version drawing, a Retry that brings every version is done: the
+/// page row no longer says drawing, and the left version says it stopped.
+#[gpui::test]
+fn a_retry_that_brings_everything_is_done(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    deliver_as(|_| Sent::Run { run: 99, message: None });
+    let (shell, cx) = open(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    shell.update_in(cx, |shell, _, cx| shell.ds_scope(super::prompt::Scope::Chosen(vec!["your-details".into()]), cx));
+    send(&shell, cx, "Shorter form");
+    design::start_version(&company, "booking-form", "your-details", None, Author::Bot("fern".into())).unwrap();
+    shell.update_in(cx, |shell, _, _| shell.ds.page = Some("your-details".into()));
+    shell.update_in(cx, |shell, _, cx| shell.reload(cx));
+    cx.run_until_parked();
+    click(cx, "ds-retry");
+    for title in ["C", "D", "E"] {
+        save(&company, "booking-form", "your-details", "<h2>Short</h2>", title);
+    }
+    shell.update_in(cx, |shell, _, cx| shell.reload(cx));
+    cx.run_until_parked();
+    let line = shell.read_with(cx, |shell, _| {
+        let company = shell.current_company().unwrap();
+        let view = company.designs.iter().find(|view| view.design.id == "booking-form").unwrap();
+        super::page_line(company, view, view.design.page("your-details").unwrap())
+    });
+    assert_eq!(line, "5 versions");
+    assert!(!shown(cx, "ds-retry") && !shown(cx, "ds-ask-note"), "done");
+}

@@ -562,16 +562,7 @@ impl Shell {
             .enumerate()
             .map(|(ix, page)| {
                 let on = shown.is_some_and(|shown| shown.id == page.id);
-                let drawing = page.versions.iter().find(|version| version.state == VersionState::Drawing);
-                let latest = view.asks.iter().rev().find(|(ask, _)| ask.pages.iter().any(|asked| asked.page == page.id));
-                let line = match (latest, drawing) {
-                    (Some((ask, State::Drawing { .. } | State::Sending)), _) => t!("ds.bot_drawing", bot = prompt::bot_name(company, &ask.bot)).into(),
-                    (Some((_, State::Held)), _) => t!("ds.waiting_for_ok").into(),
-                    (Some((_, State::Stopped { .. } | State::NotStarted(_))), _) => t!("ds.stopped_short").into(),
-                    (_, Some(_)) => t!("ds.drawing_now").into(),
-                    _ if page.versions.is_empty() => t!("ds.no_versions").into(),
-                    _ => crate::i18n::count(page.versions.len(), "ds.versions"),
-                };
+                let line = page_line(company, view, page);
                 let open = comments.iter().filter(|comment| comment.page == page.id).count();
                 let id = page.id.clone();
                 probed(
@@ -627,7 +618,7 @@ impl Shell {
     /// The shown page's versions side by side, each as an outline of its layers; above them what
     /// the latest ask on the page came to, and a waiting column for each version still to come.
     fn design_versions(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>, cx: &mut Context<Self>) -> AnyElement {
-        let area = div().id("ds-versions").flex_1().min_h_0().w_full().overflow_x_scroll();
+        let area = div().id("ds-versions").flex_1().min_h_0().w_full().overflow_scroll();
         let Some(page) = page else { return area.into_any_element() };
         let latest = view.asks.iter().rev().find(|(ask, _)| ask.pages.iter().any(|asked| asked.page == page.id));
         let note = latest.and_then(|(ask, state)| {
@@ -657,15 +648,6 @@ impl Shell {
             let more = (ask.count as usize).saturating_sub(asking::came(&view.design, ask, &page.id) + drawing.len());
             waiting.extend(std::iter::repeat_n(ask.bot.as_str(), more));
         }
-        // Versions left drawing by asks that stopped: their bot won't finish them.
-        let left: Vec<&str> = view
-            .asks
-            .iter()
-            .filter(|(_, state)| !state.live())
-            .flat_map(|(ask, _)| asking::new_versions(&view.design, ask, &page.id))
-            .filter(|version| version.state == VersionState::Drawing)
-            .map(|version| version.id.as_str())
-            .collect();
         if page.versions.is_empty() && waiting.is_empty() {
             return area
                 .children(note)
@@ -684,11 +666,7 @@ impl Shell {
                     Some(title) => format!("{} · {title}", version.label),
                     None => version.label.clone(),
                 };
-                // A version left drawing with no ask on it going, by an ask that stopped or
-                // untouched for a while: its bot stopped without saving it.
-                let stalled = version.state == VersionState::Drawing
-                    && !drawing_by.contains_key(version.id.as_str())
-                    && (left.contains(&version.id.as_str()) || loomfox_core::time::parse_rfc3339(&version.created).is_some_and(|at| now.saturating_sub(at) > asking::QUIET_SECS));
+                let stalled = stalled(view, &page.id, version, now);
                 let tag = if picked == Some(&version.id) {
                     Some((t!("ds.picked").to_string(), BLUE))
                 } else if stale == Some(&version.id) {
@@ -857,7 +835,7 @@ impl Shell {
         let list: Vec<AnyElement> = if comments.is_empty() && !asks.is_empty() {
             Vec::new()
         } else if comments.is_empty() {
-            vec![probed("ds-no-comments", div().text_size(px(13.0)).line_height(px(19.0)).text_color(hex(MUTED)).child(t!("ds.no_comments").to_string()))]
+            vec![probed_wide("ds-no-comments", div().w_full().text_size(px(13.0)).line_height(px(19.0)).text_color(hex(MUTED)).child(t!("ds.no_comments").to_string()))]
         } else {
             comments
                 .iter()
@@ -935,6 +913,39 @@ impl Shell {
             .child(div().id("ds-comments").flex_1().min_h_0().overflow_y_scroll().p(px(12.0)).flex().flex_col().gap(px(10.0)).children(asks).children(list))
             .into_any_element()
     }
+}
+
+/// A page's row line: who is drawing it, waiting for your OK, stopped short, or its versions.
+pub(in crate::shell) fn page_line(company: &CompanyView, view: &DesignView, page: &design::Page) -> String {
+    let now = loomfox_core::time::now_secs();
+    let drawing = page.versions.iter().any(|version| version.state == VersionState::Drawing && !stalled(view, &page.id, version, now));
+    let latest = view.asks.iter().rev().find(|(ask, _)| ask.pages.iter().any(|asked| asked.page == page.id));
+    match latest {
+        Some((ask, State::Drawing { .. } | State::Sending)) => t!("ds.bot_drawing", bot = prompt::bot_name(company, &ask.bot)).into(),
+        Some((_, State::Held)) => t!("ds.waiting_for_ok").into(),
+        Some((_, State::Stopped { .. } | State::NotStarted(_))) => t!("ds.stopped_short").into(),
+        _ if drawing => t!("ds.drawing_now").into(),
+        _ if page.versions.is_empty() => t!("ds.no_versions").into(),
+        _ => crate::i18n::count(page.versions.len(), "ds.versions"),
+    }
+}
+
+/// Whether `version` on `page` was left drawing: no ask going is drawing it, and an ask that
+/// ended (stopped, or done counting others) left it, or it has sat untouched for a while. Its bot won't finish it.
+fn stalled(view: &DesignView, page: &str, version: &Version, now: u64) -> bool {
+    if version.state != VersionState::Drawing {
+        return false;
+    }
+    let of = |live: bool| {
+        view.asks
+            .iter()
+            .filter(move |(_, state)| state.live() == live)
+            .any(|(ask, _)| asking::new_versions(&view.design, ask, page).iter().any(|each| each.id == version.id))
+    };
+    if of(true) {
+        return false;
+    }
+    of(false) || loomfox_core::time::parse_rfc3339(&version.created).is_some_and(|at| now.saturating_sub(at) > asking::QUIET_SECS)
 }
 
 /// Designs ›, back to the library.

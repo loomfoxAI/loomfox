@@ -100,6 +100,10 @@ pub fn state(company: &Company, design: &Design, ask: &Ask, now: u64) -> State {
             }
         },
     };
+    // A run that started after the ask (one Allow started later) counts from its start.
+    if let Some(started) = crate::dispatch::get(company, run).and_then(|found| crate::time::parse_rfc3339(&found.started)) {
+        newest = newest.max(started);
+    }
     let over = match crate::dispatch::get(company, run) {
         None => true,
         Some(found) if found.ended.is_some() => true,
@@ -241,6 +245,28 @@ mod tests {
         let ask = records::read(&company.path, &design).asks.pop().unwrap();
         let later = crate::time::now_secs() + QUIET_SECS + 1;
         assert_eq!(state(&company, &design, &ask, later), State::Stopped { done: 0, wanted: 1, why: Stop::Quiet });
+    }
+
+    /// Held for your OK, then allowed long after it was asked: the run Allow started is drawing
+    /// (counted from its start, not the ask), and once it ends short, stopped.
+    #[test]
+    fn a_held_ask_draws_once_allowed_even_much_later() {
+        let (_dir, company, made) = company();
+        let asked = ask(&company, &made, 1);
+        records::sent(&company.path, &made, &asked.id, Sent::Held { message: Some("t#1".into()) }).unwrap();
+        // Nothing open in Needs you and no run allowed: what held it is gone.
+        assert_eq!(state_now(&company, &made.id), State::Stopped { done: 0, wanted: 1, why: Stop::Ended });
+        let run = run(&company, "t#1");
+        crate::workflow_chat::note_allowed_run(&company.path, "fern", run.n).unwrap();
+        let design = design::open(&company.path, &made.id).unwrap();
+        let mut ask = records::read(&company.path, &design).asks.pop().unwrap();
+        // Asked an hour before the run started.
+        ask.at = crate::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(crate::time::now_secs() - 3600));
+        assert_eq!(state(&company, &design, &ask, crate::time::now_secs()), State::Drawing { done: 0, wanted: 1 });
+        let mut ended = run;
+        ended.ended = Some(crate::time::now());
+        crate::dispatch::save(&ended).unwrap();
+        assert_eq!(state(&company, &design, &ask, crate::time::now_secs()), State::Stopped { done: 0, wanted: 1, why: Stop::Ended });
     }
 
     /// One that never got to the bot says why; one left unsent says it wasn't sent.

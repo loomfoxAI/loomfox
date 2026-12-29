@@ -2015,11 +2015,15 @@ notice (`dx self-update` would break the match).
   came of each ask shows from `design::asking`: "Fern is drawing" on the page row, a line above
   the versions, versions being drawn as a dashed skeleton with an orange bar, a waiting column
   per version still to come, versions as they are saved (the normal reload; no restart), and a
-  stopped or not-started line with Retry, which asks again for the missing versions only. A
-  version left drawing by an ask that stopped shows "Stopped without saving". Asks show in
-  Comments as yours. Known gaps: two asks going on one page at once both count the versions
-  saved since each was made; the 15 minute quiet cap is fixed; the bot gets only your words and
-  the ids (no brand colours or type); there is no @-naming a bot in the box.
+  stopped or not-started line with Retry, which asks again for what is missing (one ask per
+  shortfall, pages short by the same number together). A version left drawing by an ask that
+  ended shows "Stopped without saving". Asks show in Comments as yours. The default bot skips
+  paused ones; choosing one says it couldn't start. Known gaps: two asks going on one page at
+  once both count the versions saved since each was made, so the later one can read as done
+  early, with no Retry; the 15 minute quiet cap is fixed; the bot gets only your words and the
+  ids (no brand colours or type); there is no @-naming a bot in the box. The chip menus' click
+  test needs the `screenshot` feature (menu rows are found by where they were drawn), so CI
+  doesn't run it.
   An open design lists its pages on the left, the selected page's versions side by side and
   its open comments on the right. Versions are drawn as a read-only outline of their layers
   (`design::layers`), not the HTML itself, and cards show a placeholder strip, not a

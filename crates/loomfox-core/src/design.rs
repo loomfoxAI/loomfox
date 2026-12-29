@@ -381,7 +381,7 @@ pub fn ask_message(design: &Design, ask: &records::Ask) -> String {
     if design.name == UNTITLED {
         out.push_str(&format!(" It has no name yet: name it with `loomfox design rename {id} --name \"…\"`."));
     }
-    out.push_str(" Reply here when you're done.");
+    out.push_str(" Draw it yourself in this conversation; don't make a task for it. Reply here when you're done.");
     out
 }
 
