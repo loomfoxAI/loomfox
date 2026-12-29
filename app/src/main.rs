@@ -172,7 +172,7 @@ fn main() {
             status_item::install(ui_state::UiState::load().view.menu_bar_icon, |cx| open_main_window(cx).into(), cx);
         }
         let window = open_main_window(cx);
-        if !screenshot_run() {
+        if !screenshot_run() && !scripted_run() {
             cx.activate(true);
             // A banner's click or button (Approve, Open log…) reaches the window's shell.
             cx.on_system_notification_response(|response, cx| {
@@ -236,7 +236,7 @@ fn open_main_window(cx: &mut App) -> gpui::WindowHandle<shell::Shell> {
             window_min_size: Some(size(px(1000.0), px(600.0))),
             // The screenshot check draws offscreen; its window never shows on screen.
             show: !screenshot_run(),
-            focus: !screenshot_run(),
+            focus: !screenshot_run() && !scripted_run(),
             ..Default::default()
         },
         |window, cx| {
@@ -269,6 +269,12 @@ fn open_main_window(cx: &mut App) -> gpui::WindowHandle<shell::Shell> {
         },
     )
     .expect("failed to open the Loomfox window")
+}
+
+/// A debug run driven by a script (`LOOMFOX_DEV_DESIGN_STEPS`): its window shows but never takes
+/// focus from what the user is doing.
+fn scripted_run() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("LOOMFOX_DEV_DESIGN_STEPS").is_some()
 }
 
 /// A `screenshot` build asked to draw offscreen and quit.

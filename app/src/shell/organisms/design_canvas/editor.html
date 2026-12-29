@@ -8,6 +8,8 @@
 <body>
 <div id="canvas" class="canvas">
   <div id="frames" class="frames"></div>
+  <!-- Frame names: on the screen layer so they keep their size at any zoom. -->
+  <div id="labels" class="labels"></div>
   <!-- Selection chrome: drawn unscaled over the frames, positioned from the selected layer. -->
   <div id="sel" class="sel" hidden>
     <div id="sel-box" class="sel-box">
@@ -44,6 +46,19 @@
     </form>
   </div>
   <div id="toast" class="toast" hidden></div>
+  <div id="zoom" class="zc">
+    <button type="button" id="z-out" class="zb" title="Zoom out (⌘−)" aria-label="Zoom out">−</button>
+    <button type="button" id="z-val" class="zv" aria-haspopup="menu" aria-expanded="false" title="Zoom">100%</button>
+    <button type="button" id="z-in" class="zb" title="Zoom in (⌘+)" aria-label="Zoom in">+</button>
+    <div id="z-menu" class="pop zmenu" role="menu" hidden>
+      <button type="button" data-zoom="fit" role="menuitem">Zoom to fit<span>⇧1</span></button>
+      <button type="button" id="z-sel" data-zoom="selection" role="menuitem">Zoom to selection<span>⇧2</span></button>
+      <span class="zsep"></span>
+      <button type="button" data-zoom="0.5" role="menuitem">50%</button>
+      <button type="button" data-zoom="1" role="menuitem">100%<span>⌘0</span></button>
+      <button type="button" data-zoom="2" role="menuitem">200%</button>
+    </div>
+  </div>
 </div>
 
 <aside id="props" class="po" aria-hidden="true">

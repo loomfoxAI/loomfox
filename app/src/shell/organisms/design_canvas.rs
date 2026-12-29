@@ -30,6 +30,31 @@ const SCHEME: &str = "loomfox-design";
 const MAX_MESSAGE: usize = 16 * 1024;
 /// The longest prompt or comment.
 const MAX_TEXT: usize = 4000;
+/// The design pages shown (one for now), whose views are remembered.
+const PAGES: [&str; 1] = ["booking"];
+const MIN_ZOOM: f64 = 0.1;
+const MAX_ZOOM: f64 = 8.0;
+/// How far a view may be panned, in screen pixels.
+const MAX_PAN: f64 = 1_000_000.0;
+
+thread_local! {
+    /// Each design page's last view (pan and zoom), for this run: a canvas opened again starts there.
+    static VIEWS: RefCell<HashMap<String, View>> = RefCell::new(HashMap::new());
+}
+
+/// Where a design page's canvas is panned and zoomed: screen = board × zoom + (x, y).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct View {
+    pub x: f64,
+    pub y: f64,
+    pub zoom: f64,
+}
+
+/// The views remembered so far, as the script that hands them to the editor page.
+fn views_script() -> String {
+    let views = VIEWS.with_borrow(|views| serde_json::to_string(views).unwrap_or_else(|_| "{}".into()));
+    format!("window.__lfViews = {views};")
+}
 
 const EDITOR_HTML: &str = include_str!("design_canvas/editor.html");
 const EDITOR_CSS: &str = include_str!("design_canvas/editor.css");
@@ -230,6 +255,8 @@ pub enum DesignMessage {
     Edit { frame: String, layer: String, property: Property, value: String },
     /// The Properties card opened or closed.
     Properties { open: bool },
+    /// The canvas was panned or zoomed.
+    View { page: String, x: f64, y: f64, zoom: f64 },
 }
 
 /// Why a message from the editor page was refused.
@@ -244,6 +271,8 @@ pub enum Rejected {
     UnknownLayer,
     BadValue,
     BadText,
+    UnknownPage,
+    BadView,
 }
 
 /// Checks one IPC message: from the editor page, small, well-formed, naming only frames and
@@ -274,6 +303,15 @@ pub fn parse_message(from: &str, body: &str, known: &Known) -> Result<DesignMess
             known.layer(frame, layer)?;
             if !property.allows(value) {
                 return Err(Rejected::BadValue);
+            }
+        },
+        DesignMessage::View { page, x, y, zoom } => {
+            if !PAGES.contains(&page.as_str()) {
+                return Err(Rejected::UnknownPage);
+            }
+            let pan_ok = |v: &f64| v.is_finite() && v.abs() <= MAX_PAN;
+            if !pan_ok(x) || !pan_ok(y) || !zoom.is_finite() || !(MIN_ZOOM..=MAX_ZOOM).contains(zoom) {
+                return Err(Rejected::BadView);
             }
         },
         DesignMessage::Deselect | DesignMessage::Properties { .. } => {},
@@ -359,6 +397,7 @@ impl DesignCanvasView {
             .with_url(editor_url())
             .with_bounds(rect)
             .with_background_color((14, 14, 16, 255))
+            .with_initialization_script(views_script())
             .with_custom_protocol(SCHEME.into(), |_, request: Request<Vec<u8>>| serve(request.uri().path()))
             .with_navigation_handler(|url| {
                 let allowed = may_load(&url);
@@ -373,6 +412,9 @@ impl DesignCanvasView {
                 match parse_message(&from, request.body(), &known) {
                     Ok(message) => {
                         eprintln!("loomfox: design {message:?}");
+                        if let DesignMessage::View { page, x, y, zoom } = &message {
+                            VIEWS.with_borrow_mut(|views| views.insert(page.clone(), View { x: *x, y: *y, zoom: *zoom }));
+                        }
                         inbox.borrow_mut().push(message);
                     },
                     Err(why) => eprintln!("loomfox: design message refused ({why:?})"),
@@ -522,6 +564,18 @@ mod tests {
         let from_frame = format!("{}/doc/a.html", origin());
         assert_eq!(parse_message(&from_frame, r#"{"kind":"deselect"}"#, &Known::fixtures()), Err(Rejected::Origin));
         assert_eq!(parse_message("https://example.com/editor.html", r#"{"kind":"deselect"}"#, &Known::fixtures()), Err(Rejected::Origin));
+    }
+
+    #[test]
+    fn checks_views_and_remembers_them_per_page() {
+        assert!(parse(r#"{"kind":"view","page":"booking","x":-120.5,"y":40,"zoom":3}"#).is_ok());
+        assert_eq!(parse(r#"{"kind":"view","page":"other","x":0,"y":0,"zoom":1}"#), Err(Rejected::UnknownPage));
+        for bad in [r#""x":0,"y":0,"zoom":0.05"#, r#""x":0,"y":0,"zoom":9"#, r#""x":2e6,"y":0,"zoom":1"#] {
+            assert_eq!(parse(&format!(r#"{{"kind":"view","page":"booking",{bad}}}"#)), Err(Rejected::BadView), "{bad}");
+        }
+        assert!(matches!(parse(r#"{"kind":"view","page":"booking","x":"NaN","y":0,"zoom":1}"#), Err(Rejected::Malformed(_))));
+        VIEWS.with_borrow_mut(|views| views.insert("booking".into(), View { x: 10.0, y: 20.0, zoom: 2.5 }));
+        assert_eq!(views_script(), r#"window.__lfViews = {"booking":{"x":10.0,"y":20.0,"zoom":2.5}};"#);
     }
 
     #[test]

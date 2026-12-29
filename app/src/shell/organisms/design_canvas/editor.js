@@ -16,13 +16,18 @@
   const SWATCHES = ['#1d1b19', '#5b5650', '#ffffff', '#2f7d6d', '#2563eb', '#7c3aed', '#c2410c', '#ff9a4b'];
   const ALIGN_ICONS = { left: 'M4 6h16M4 12h10M4 18h14', center: 'M4 6h16M7 12h10M5 18h14', right: 'M4 6h16M10 12h10M6 18h14' };
   const KIND_WORDS = { button: 'button', heading: 'heading', text: 'text', field: 'field', image: 'image', group: 'group', frame: 'frame' };
+  // The design page this canvas shows; its view (pan and zoom) is remembered per page.
+  const PAGE = 'booking';
   const PAD = 40;
   const GAP = 56;
   const LABEL = 24;
+  const MIN_ZOOM = 0.1;
+  const MAX_ZOOM = 8;
 
   const $ = (id) => document.getElementById(id);
   const canvas = $('canvas');
   const framesEl = $('frames');
+  const labelsEl = $('labels');
   const selEl = $('sel');
   const box = $('sel-box');
   const toolbar = $('toolbar');
@@ -38,8 +43,20 @@
     }
   };
 
-  // Per frame: { def, wrap, body, iframe, doc, w, h, scale, x, y }
+  // Per frame: { def, wrap, label, body, iframe, doc, w, h, x } with x its place on the board in
+  // design pixels. The board is drawn at `view`: screen = board * zoom + (x, y).
   const frames = [];
+  const view = { x: 0, y: 0, zoom: 1 };
+  // Whether a view has been set (remembered or fitted) since the frames first loaded.
+  let viewed = false;
+  let tool = 'select';
+  let spaceDown = false;
+  // A pan in progress: { x, y, moved }.
+  let drag = null;
+  let suppressClick = false;
+  // The last pointer position over the canvas, where keyboard zoom zooms toward.
+  let pointer = null;
+  let saveTimer = 0;
   // The selected layer: { frame, el } or null.
   let sel = null;
   let propsOpen = false;
@@ -76,9 +93,11 @@
     const hit = document.createElement('div');
     hit.className = 'hit';
     body.append(iframe, hit);
-    wrap.append(label, body);
+    wrap.append(body);
     framesEl.append(wrap);
-    const frame = { def, wrap, body, iframe, doc: null, w: 360, h: 640, scale: 1, x: 0, y: 0 };
+    // Names stay the same size at any zoom: drawn on the screen layer, over their frame.
+    labelsEl.append(label);
+    const frame = { def, wrap, label, body, iframe, doc: null, w: 360, h: 640, x: 0 };
     frames.push(frame);
     iframe.addEventListener('load', () => loaded(frame));
     hit.addEventListener('mousedown', (event) => event.preventDefault());
@@ -98,6 +117,12 @@
     measure(frame);
     layout();
     if (frames.every((f) => f.doc)) {
+      if (!viewed) {
+        const saved = (window.__lfViews || {})[PAGE];
+        if (saved) setView(saved.x, saved.y, saved.zoom);
+        else fit();
+        viewed = true;
+      }
       send({
         kind: 'ready',
         frames: frames.map((f) => ({
@@ -122,33 +147,94 @@
     frame.iframe.style.width = frame.w + 'px';
   }
 
-  // Lays the frames out side by side, scaled so all of them fit with room for the prompt box.
+  // Lays the frames out side by side on the board, at their own size.
   function layout() {
-    const width = canvas.clientWidth;
-    const height = canvas.clientHeight;
-    const total = frames.reduce((sum, f) => sum + f.w, 0);
-    const tallest = Math.max(...frames.map((f) => f.h));
-    const across = (width - PAD * 2 - GAP * (frames.length - 1)) / total;
-    const down = (height - PAD - LABEL - 120) / tallest;
-    const scale = Math.max(0.2, Math.min(1, across, down));
-    const used = total * scale + GAP * (frames.length - 1);
-    let x = Math.max(PAD, (width - used) / 2);
+    let x = 0;
     for (const f of frames) {
-      f.scale = scale;
       f.x = x;
-      f.y = PAD;
       f.wrap.style.left = x + 'px';
-      f.wrap.style.top = PAD + 'px';
-      f.body.style.width = f.w * scale + 'px';
-      f.body.style.height = f.h * scale + 'px';
+      f.wrap.style.top = '0px';
+      f.body.style.width = f.w + 'px';
+      f.body.style.height = f.h + 'px';
       f.iframe.style.height = f.h + 'px';
-      f.iframe.style.transform = 'scale(' + scale + ')';
-      x += f.w * scale + GAP;
+      x += f.w + GAP;
     }
-    draw();
+    applyView();
   }
 
-  window.addEventListener('resize', layout);
+  // View: pan and zoom
+
+  function clampZoom(zoom) {
+    return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
+  }
+
+  function setView(x, y, zoom) {
+    view.zoom = clampZoom(zoom);
+    view.x = x;
+    view.y = y;
+    applyView();
+  }
+
+  // Zooms to `zoom`, keeping the board point under (sx, sy) where it is on the screen.
+  function zoomAt(zoom, sx, sy) {
+    const next = clampZoom(zoom);
+    const bx = (sx - view.x) / view.zoom;
+    const by = (sy - view.y) / view.zoom;
+    setView(sx - bx * next, sy - by * next, next);
+  }
+
+  function zoomBy(factor) {
+    const at = pointer || { x: canvas.clientWidth / 2, y: canvas.clientHeight / 2 };
+    zoomAt(view.zoom * factor, at.x, at.y);
+  }
+
+  function zoomTo(zoom) {
+    zoomAt(zoom, canvas.clientWidth / 2, canvas.clientHeight / 2);
+  }
+
+  function pan(dx, dy) {
+    setView(view.x + dx, view.y + dy, view.zoom);
+  }
+
+  // Fits the board rectangle (x, y, w, h) into the canvas, leaving `top` above and `bottom` below.
+  function frameRect(x, y, w, h, top, bottom, side) {
+    const right = propsOpen ? 354 : 0;
+    const width = canvas.clientWidth - right - side * 2;
+    const height = canvas.clientHeight - top - bottom;
+    const zoom = clampZoom(Math.min(width / w, height / h));
+    setView(side + (width - w * zoom) / 2 - x * zoom, top + (height - h * zoom) / 2 - y * zoom, zoom);
+  }
+
+  function fit() {
+    if (!frames.length) return;
+    const last = frames[frames.length - 1];
+    frameRect(0, 0, last.x + last.w, Math.max(...frames.map((f) => f.h)), PAD + LABEL, 96, PAD);
+  }
+
+  function zoomToSelection() {
+    if (!sel) return;
+    const r = sel.el.getBoundingClientRect();
+    frameRect(sel.frame.x + r.left, r.top, Math.max(r.width, 1), Math.max(r.height, 1), 120, 120, 120);
+  }
+
+  function applyView() {
+    framesEl.style.transform = 'translate(' + view.x + 'px,' + view.y + 'px) scale(' + view.zoom + ')';
+    canvas.style.backgroundPosition = view.x + 'px ' + view.y + 'px';
+    for (const f of frames) {
+      const left = view.x + f.x * view.zoom;
+      f.label.style.left = left + 'px';
+      f.label.style.top = view.y - LABEL + 'px';
+      f.label.style.maxWidth = Math.max(0, f.w * view.zoom) + 'px';
+    }
+    $('z-val').textContent = Math.round(view.zoom * 100) + '%';
+    draw();
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      send({ kind: 'view', page: PAGE, x: Math.round(view.x * 100) / 100, y: Math.round(view.y * 100) / 100, zoom: Math.round(view.zoom * 10000) / 10000 });
+    }, 400);
+  }
+
+  window.addEventListener('resize', applyView);
 
   // Selection
 
@@ -156,8 +242,9 @@
     if (!frame.doc) return;
     closePops();
     const rect = frame.body.getBoundingClientRect();
-    const x = (clientX - rect.left) / frame.scale;
-    const y = (clientY - rect.top) / frame.scale;
+    const scale = rect.width / frame.w;
+    const x = (clientX - rect.left) / scale;
+    const y = (clientY - rect.top) / scale;
     const hit = frame.doc.elementFromPoint(x, y);
     const layer = hit && hit.closest('[data-lf-id]');
     if (layer) select(frame, layer);
@@ -212,10 +299,15 @@
     if (!sel) return;
     const f = sel.frame;
     const r = sel.el.getBoundingClientRect();
-    const left = f.x + r.left * f.scale;
-    const top = f.y + LABEL + r.top * f.scale;
-    const w = r.width * f.scale;
-    const h = r.height * f.scale;
+    const body = f.body.getBoundingClientRect();
+    const scale = body.width / f.w;
+    const left = body.left + r.left * scale;
+    const top = body.top + r.top * scale;
+    const w = r.width * scale;
+    const h = r.height * scale;
+    // The chrome follows its layer at a fixed screen size, and steps aside when the layer is panned away.
+    const away = left > canvas.clientWidth || top > canvas.clientHeight || left + w < 0 || top + h < 0;
+    selEl.style.visibility = away ? 'hidden' : '';
     Object.assign(box.style, { left: left + 'px', top: top + 'px', width: w + 'px', height: h + 'px' });
     $('sel-size').textContent = Math.round(r.width) + ' × ' + Math.round(r.height);
     const right = canvas.clientWidth - (propsOpen ? 354 : 8);
@@ -235,7 +327,11 @@
   }
 
   function fade() {
-    for (const f of frames) f.wrap.classList.toggle('faded', propsOpen && !!sel && f !== sel.frame);
+    for (const f of frames) {
+      const faded = propsOpen && !!sel && f !== sel.frame;
+      f.wrap.classList.toggle('faded', faded);
+      f.label.classList.toggle('faded', faded);
+    }
   }
 
   // Edits
@@ -437,6 +533,7 @@
   function setProps(open) {
     if (open === propsOpen || (open && !sel)) return;
     propsOpen = open;
+    canvas.classList.toggle('props-open', open);
     props.setAttribute('aria-hidden', String(!open));
     if (open) {
       props.classList.remove('leaving');
@@ -577,8 +674,136 @@
 
   // Keys and clicks outside
 
+  // Pan: two-finger scroll, space or middle-button drag, or a drag with the hand tool (H).
+  // Zoom: pinch, ⌘/Ctrl+scroll, ⌘+ ⌘− ⌘0, ⇧1 to fit, ⇧2 to the selection.
+  canvas.addEventListener('wheel', (event) => {
+    if (toolbar.contains(event.target)) return;
+    event.preventDefault();
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1;
+    const rect = canvas.getBoundingClientRect();
+    if (event.ctrlKey || event.metaKey) {
+      // A trackpad pinch arrives as Ctrl+wheel with small steps; ⌘+wheel from a mouse with large ones.
+      zoomAt(view.zoom * Math.exp(-event.deltaY * unit * 0.01), event.clientX - rect.left, event.clientY - rect.top);
+    } else {
+      pan(-event.deltaX * unit, -event.deltaY * unit);
+    }
+  }, { passive: false });
+
+  // WebKit reports a trackpad pinch as gesture events.
+  let pinchFrom = 1;
+  canvas.addEventListener('gesturestart', (event) => {
+    event.preventDefault();
+    pinchFrom = view.zoom;
+  });
+  canvas.addEventListener('gesturechange', (event) => {
+    event.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    zoomAt(pinchFrom * event.scale, event.clientX - rect.left, event.clientY - rect.top);
+  });
+
+  canvas.addEventListener('mousemove', (event) => {
+    const rect = canvas.getBoundingClientRect();
+    pointer = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+  });
+  canvas.addEventListener('mouseleave', () => { pointer = null; });
+
+  function chrome(target) {
+    return toolbar.contains(target) || ask.contains(target) || $('zoom').contains(target);
+  }
+
+  canvas.addEventListener('mousedown', (event) => {
+    if (chrome(event.target)) return;
+    if (!(event.button === 1 || (event.button === 0 && (spaceDown || tool === 'hand')))) return;
+    event.preventDefault();
+    event.stopPropagation();
+    drag = { x: event.clientX, y: event.clientY, moved: false };
+    canvas.classList.add('panning');
+  }, true);
+  window.addEventListener('mousemove', (event) => {
+    if (!drag) return;
+    const dx = event.clientX - drag.x;
+    const dy = event.clientY - drag.y;
+    if (Math.abs(dx) + Math.abs(dy) > 2) drag.moved = true;
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    pan(dx, dy);
+  });
+  window.addEventListener('mouseup', () => {
+    if (!drag) return;
+    suppressClick = drag.moved;
+    drag = null;
+    canvas.classList.remove('panning');
+  });
+  // A drag that panned, or any click with the hand tool, selects nothing.
+  canvas.addEventListener('click', (event) => {
+    if (chrome(event.target)) return;
+    if (suppressClick || tool === 'hand' || spaceDown) {
+      event.stopPropagation();
+      suppressClick = false;
+    }
+  }, true);
+  canvas.addEventListener('auxclick', (event) => event.preventDefault());
+
+  function setTool(next) {
+    tool = next;
+    canvas.classList.toggle('hand', tool === 'hand');
+  }
+
+  function typing(target) {
+    return target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
+  }
+
+  document.addEventListener('keydown', (event) => {
+    if (event.isComposing) return;
+    const command = event.metaKey || event.ctrlKey;
+    if (command && (event.key === '=' || event.key === '+')) zoomBy(2);
+    else if (command && (event.key === '-' || event.key === '_')) zoomBy(0.5);
+    else if (command && event.key === '0') zoomTo(1);
+    else if (typing(event.target) || command || event.altKey) return;
+    else if (event.shiftKey && event.code === 'Digit1') fit();
+    else if (event.shiftKey && event.code === 'Digit2') zoomToSelection();
+    else if (event.key === 'h' || event.key === 'H') setTool('hand');
+    else if (event.key === 'v' || event.key === 'V') setTool('select');
+    else if (event.key === ' ') {
+      spaceDown = true;
+      canvas.classList.add('hand');
+    } else return;
+    event.preventDefault();
+  });
+  document.addEventListener('keyup', (event) => {
+    if (event.key !== ' ' || !spaceDown) return;
+    spaceDown = false;
+    canvas.classList.toggle('hand', tool === 'hand');
+  });
+
+  // The zoom control: −, the percentage (a menu), +.
+  $('z-out').addEventListener('click', () => zoomTo(view.zoom / 2));
+  $('z-in').addEventListener('click', () => zoomTo(view.zoom * 2));
+  $('z-val').addEventListener('click', () => {
+    const menu = $('z-menu');
+    menu.hidden = !menu.hidden;
+    $('z-val').setAttribute('aria-expanded', String(!menu.hidden));
+    $('z-sel').disabled = !sel;
+  });
+  for (const item of $('z-menu').querySelectorAll('button')) {
+    item.addEventListener('click', () => {
+      $('z-menu').hidden = true;
+      $('z-val').setAttribute('aria-expanded', 'false');
+      const to = item.dataset.zoom;
+      if (to === 'fit') fit();
+      else if (to === 'selection') zoomToSelection();
+      else zoomTo(Number(to));
+    });
+  }
+
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape' || event.isComposing) return;
+    if (!$('z-menu').hidden) {
+      $('z-menu').hidden = true;
+      $('z-val').setAttribute('aria-expanded', 'false');
+      event.preventDefault();
+      return;
+    }
     const pops = ['pop-size', 'pop-color', 'pop-link'].some((id) => !$(id).hidden);
     if (pops) closePops();
     else if (propsOpen) setProps(false);
@@ -587,8 +812,9 @@
   });
 
   canvas.addEventListener('click', (event) => {
-    if (toolbar.contains(event.target) || ask.contains(event.target)) return;
+    if (chrome(event.target)) return;
     closePops();
+    $('z-menu').hidden = true;
     deselect();
   });
 })();

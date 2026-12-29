@@ -1415,27 +1415,26 @@ impl Shell {
     /// Opens the design canvas prototype in the selected row (`LOOMFOX_DEV_DESIGN`, debug builds
     /// only), switching to Code mode and its first row if none is selected.
     pub fn open_design_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mode != CODE_MODE {
-            self.set_mode(CODE_MODE, window, cx);
-        }
-        if self.selected.is_none() {
-            self.selected = self.rows().first().map(|row| row.path.clone());
-        }
-        let view = cx.new(crate::shell::organisms::design_canvas::DesignCanvasView::new);
-        self.open_view_tab(Tab::Design(view.clone()), window, cx);
+        self.open_design_tab(window, cx);
         // Dev checks drive it without real input: each time the file named by
         // `LOOMFOX_DEV_DESIGN_STEPS` appears it is read and removed. `@overlay on|off` opens or
-        // closes the shortcuts sheet over it; any other text runs in the editor page.
+        // closes the shortcuts sheet over it, `@open` opens another canvas; any other text runs in
+        // the showing canvas's editor page.
         let Some(steps) = std::env::var_os("LOOMFOX_DEV_DESIGN_STEPS").map(PathBuf::from) else { return };
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
                 let Ok(text) = std::fs::read_to_string(&steps) else { continue };
                 let _ = std::fs::remove_file(&steps);
-                let alive = this.update_in(cx, |this, _, cx| match text.trim() {
+                let alive = this.update_in(cx, |this, window, cx| match text.trim() {
                     "@overlay on" => this.bar.shortcuts = true,
                     "@overlay off" => this.bar.shortcuts = false,
-                    js => view.read(cx).eval(js),
+                    "@open" => this.open_design_tab(window, cx),
+                    js => {
+                        if let Some(view) = this.active_tab().and_then(OpenTab::design) {
+                            view.read(cx).eval(js);
+                        }
+                    },
                 });
                 if alive.is_err() {
                     break;
@@ -1444,6 +1443,17 @@ impl Shell {
             }
         })
         .detach();
+    }
+
+    fn open_design_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != CODE_MODE {
+            self.set_mode(CODE_MODE, window, cx);
+        }
+        if self.selected.is_none() {
+            self.selected = self.rows().first().map(|row| row.path.clone());
+        }
+        let view = cx.new(crate::shell::organisms::design_canvas::DesignCanvasView::new);
+        self.open_view_tab(Tab::Design(view), window, cx);
     }
 
     /// Opens a file from the Files panel: Markdown as a Markdown tab, anything else read-only.

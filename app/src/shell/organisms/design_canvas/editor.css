@@ -16,8 +16,13 @@ svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-l
 
 .canvas{position:absolute;inset:0;background:var(--bg);
   background-image:radial-gradient(var(--dot) 1px,transparent 1px);background-size:20px 20px;overflow:hidden}
-.frames{position:absolute;inset:0}
-.fr{position:absolute;display:flex;flex-direction:column;gap:8px;transition:opacity 200ms ease-out}
+.frames{position:absolute;left:0;top:0;width:0;height:0;transform-origin:0 0}
+.fr{position:absolute;transition:opacity 200ms ease-out}
+.labels{position:absolute;inset:0;pointer-events:none;overflow:hidden}
+.labels .fn{position:absolute;pointer-events:auto;overflow:hidden;text-overflow:ellipsis;transition:opacity 200ms ease-out}
+.labels .fn.faded{opacity:.32}
+.canvas.hand,.canvas.hand .hit{cursor:grab}
+.canvas.panning,.canvas.panning .hit{cursor:grabbing}
 .fr.faded{opacity:.32}
 .canvas.closing .fr{transition-duration:150ms}
 .fn{font:500 12px/16px Inter,sans-serif;color:var(--soft);display:flex;align-items:center;gap:6px;white-space:nowrap;
@@ -106,3 +111,15 @@ svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-l
 .sg button{flex:1;border:0;background:none;border-radius:5px;color:var(--muted);font-size:12px}
 .sg button.on{background:#3a3a3e;color:var(--fg)}
 .sg button:disabled{cursor:default}
+.zc{position:absolute;right:12px;bottom:12px;display:flex;align-items:center;gap:2px;height:32px;padding:0 3px;border-radius:9px;
+  background:var(--raised);border:1px solid var(--edge);box-shadow:0 8px 24px rgba(0,0,0,.45);transition:right 200ms ease-out;z-index:5}
+.canvas.props-open .zc{right:354px}
+.zb,.zv{height:26px;border:0;background:none;border-radius:6px;color:#D6D5D8;font:500 13px Inter,sans-serif}
+.zb{width:26px;font-size:15px}
+.zv{min-width:52px;padding:0 6px}
+.zb:hover,.zv:hover,.zv[aria-expanded="true"]{background:#2a2a2e;color:#fff}
+.zmenu{top:auto;bottom:36px;left:auto;right:0;min-width:190px}
+.zmenu button{display:flex;justify-content:space-between;gap:16px}
+.zmenu button span{color:var(--muted)}
+.zmenu button:disabled{color:#55545a;cursor:default;background:none}
+.zsep{height:1px;background:var(--edge);margin:3px 4px}
