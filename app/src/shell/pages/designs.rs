@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::SystemTime;
 
-use gpui::{AnyElement, Context, Div, Entity, FontWeight, Hsla, Subscription, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, Entity, FontWeight, Hsla, Subscription, Window, div, prelude::*, px, relative};
 use loomfox_core::design::records::{Anchor, Comment};
 use loomfox_core::design::{self, Author, Layer, Status, Version, VersionState};
 
@@ -53,7 +53,7 @@ const CREAM: u32 = 0xFFF5DF;
 /// How many layers a version's outline shows.
 const OUTLINE_ROWS: usize = 14;
 /// A version column's width on a design's page.
-const VERSION_W: f32 = 300.0;
+const VERSION_W: f32 = 260.0;
 
 fn hex(value: u32) -> Hsla {
     gpui::rgb(value).into()
@@ -295,7 +295,7 @@ impl Shell {
                 body = body.child(probed("ds-no-match", div().text_size(px(14.0)).text_color(hex(MUTED)).child(t!("ds.no_match").to_string())));
             } else {
                 let cards: Vec<AnyElement> = shown.into_iter().enumerate().map(|(ix, view)| self.design_card(ix, company, view, cx)).collect();
-                body = body.child(div().w_full().flex().flex_wrap().gap(px(16.0)).children(cards));
+                body = body.child(div().w_full().grid().grid_cols(3).gap(px(16.0)).children(cards));
             }
         }
         div()
@@ -384,13 +384,12 @@ impl Shell {
             Some(status) => status_pill(status).into_any_element(),
             None => div().flex_none().text_size(px(12.0)).text_color(hex(DIM)).child(t!("ds.unreadable").to_string()).into_any_element(),
         };
-        probed(
+        probed_wide(
             format!("ds-card-{ix}"),
             div()
                 .id(("ds-card", ix))
-                .w(px(320.0))
-                .flex_grow(1.0)
-                .max_w(px(420.0))
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .rounded(px(12.0))
@@ -636,7 +635,7 @@ impl Shell {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(self.design_pages(company, view, page, cx))
+                    .child(self.design_pages(view, page, cx))
                     .child(self.design_versions(company, view, page))
                     .child(self.design_comments(company, view, page, theme)),
             )
@@ -644,7 +643,7 @@ impl Shell {
     }
 
     /// The design's pages, in order: a picture, the name and its versions; the shown one lit.
-    fn design_pages(&self, company: &CompanyView, view: &DesignView, shown: Option<&design::Page>, cx: &mut Context<Self>) -> AnyElement {
+    fn design_pages(&self, view: &DesignView, shown: Option<&design::Page>, cx: &mut Context<Self>) -> AnyElement {
         let comments = view.comments();
         let rows: Vec<AnyElement> = view
             .design
@@ -654,8 +653,8 @@ impl Shell {
             .map(|(ix, page)| {
                 let on = shown.is_some_and(|shown| shown.id == page.id);
                 let drawing = page.versions.iter().find(|version| version.state == VersionState::Drawing);
-                let line = match drawing.and_then(|version| drawn_by(company, &version.author)) {
-                    Some(who) => t!("ds.drawing_by", who = who).into(),
+                let line = match drawing {
+                    Some(_) => t!("ds.drawing_now").into(),
                     None if page.versions.is_empty() => t!("ds.no_versions").into(),
                     None => crate::i18n::count(page.versions.len(), "ds.versions"),
                 };
@@ -814,7 +813,7 @@ impl Shell {
         let comments: Vec<&Comment> = view.comments().into_iter().filter(|comment| page.is_some_and(|page| comment.page == page.id)).collect();
         let tab = div()
             .flex_none()
-            .px(px(16.0))
+            .px(px(12.0))
             .pt(px(12.0))
             .border_b_1()
             .border_color(hex(LINE))
@@ -959,8 +958,9 @@ fn outline_row(layer: &Layer) -> Option<AnyElement> {
 fn thumbnail(versions: usize) -> AnyElement {
     let sheet = || {
         div()
-            .flex_none()
-            .w(px(96.0))
+            .flex_1()
+            .min_w_0()
+            .max_w(px(110.0))
             .h(px(112.0))
             .rounded(px(4.0))
             .bg(hex(PAPER))
@@ -968,8 +968,8 @@ fn thumbnail(versions: usize) -> AnyElement {
             .flex()
             .flex_col()
             .gap(px(5.0))
-            .child(div().w(px(52.0)).h(px(6.0)).rounded(px(2.0)).bg(hex(INK)))
-            .child(div().w(px(70.0)).h(px(4.0)).rounded(px(2.0)).bg(hex(PAPER_LINE)))
+            .child(div().w(relative(0.55)).h(px(6.0)).rounded(px(2.0)).bg(hex(INK)))
+            .child(div().w(relative(0.75)).h(px(4.0)).rounded(px(2.0)).bg(hex(PAPER_LINE)))
             .child(div().w_full().h(px(12.0)).rounded(px(2.0)).border_1().border_color(hex(PAPER_LINE)))
             .child(div().w_full().h(px(12.0)).rounded(px(2.0)).border_1().border_color(hex(PAPER_LINE)))
             .child(div().mt_auto().w_full().h(px(12.0)).rounded(px(2.0)).bg(hex(GREEN)))
@@ -979,7 +979,7 @@ fn thumbnail(versions: usize) -> AnyElement {
         .flex()
         .items_center()
         .gap(px(8.0))
-        .px(px(14.0))
+        .px(px(16.0))
         .bg(hex(FIELD))
         .overflow_hidden()
         .children((0..versions.clamp(1, 3)).map(|_| sheet()))
