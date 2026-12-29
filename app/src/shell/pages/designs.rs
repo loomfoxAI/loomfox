@@ -657,6 +657,15 @@ impl Shell {
             let more = (ask.count as usize).saturating_sub(asking::came(&view.design, ask, &page.id) + drawing.len());
             waiting.extend(std::iter::repeat_n(ask.bot.as_str(), more));
         }
+        // Versions left drawing by asks that stopped: their bot won't finish them.
+        let left: Vec<&str> = view
+            .asks
+            .iter()
+            .filter(|(_, state)| !state.live())
+            .flat_map(|(ask, _)| asking::new_versions(&view.design, ask, &page.id))
+            .filter(|version| version.state == VersionState::Drawing)
+            .map(|version| version.id.as_str())
+            .collect();
         if page.versions.is_empty() && waiting.is_empty() {
             return area
                 .children(note)
@@ -675,11 +684,11 @@ impl Shell {
                     Some(title) => format!("{} · {title}", version.label),
                     None => version.label.clone(),
                 };
-                // A version left drawing with no ask on it going, untouched for a while: its bot
-                // stopped without saving it.
+                // A version left drawing with no ask on it going, by an ask that stopped or
+                // untouched for a while: its bot stopped without saving it.
                 let stalled = version.state == VersionState::Drawing
                     && !drawing_by.contains_key(version.id.as_str())
-                    && loomfox_core::time::parse_rfc3339(&version.created).is_some_and(|at| now.saturating_sub(at) > asking::QUIET_SECS);
+                    && (left.contains(&version.id.as_str()) || loomfox_core::time::parse_rfc3339(&version.created).is_some_and(|at| now.saturating_sub(at) > asking::QUIET_SECS));
                 let tag = if picked == Some(&version.id) {
                     Some((t!("ds.picked").to_string(), BLUE))
                 } else if stale == Some(&version.id) {

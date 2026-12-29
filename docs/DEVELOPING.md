@@ -580,6 +580,15 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
   and folders, or folders too deep): changed since, it is no longer current; a picked
   version can't be saved over or marked again. The design's status (Exploring, Picked while a
   pick is current, Built) comes from them. Version authors are shown marked unverified.
+  Asks to draw are kept there too (`records::ask`, `records::sent`): the bot, your words, the
+  pages with the versions each had before, how many versions, and how it was sent (a run and
+  the DM message's key, held for your OK, or why it failed). `design::asking::state` works out
+  what came of one each time it is read, never writing: done once every version asked for came
+  (saved, or failed with a reason); drawing while its run is going and the turn on its message
+  hasn't ended; stopped when the run or that turn ended short, or after 15 minutes with no new
+  version; held while the bot's folder waits for your OK (stopped once set aside); not started
+  with why. `design::ask_message` is what the bot gets: your words, then the design and page ids,
+  the count, `loomfox design draw/save` and, for an untitled design, `rename`.
 
 ### Session records (loomfox-agents)
 
@@ -1829,7 +1838,10 @@ The screenshot run also understands these variables:
 - `LOOMFOX_SCREENSHOT_OPEN=<path>` opens a file as Files does.
 - `LOOMFOX_SCREENSHOT_PAGE=<page>` opens a Companies page: `inbox` (Needs you; `inbox:<row>` selects the nth row, 0 first, `inbox:history` opens History, and `LOOMFOX_SCREENSHOT_COMPOSE` types into the selected question's answer box), `approval:<n>` (approval n’s page), `workers`, `org`, `workflows`,
   `designs` (needs `LOOMFOX_DESIGNS=1`), `design:<id>[:<page>]` (that design, on that page),
-  `new-design` (Designs with the New design dialog open),
+  `new-design` (New design, prompt first), with `LOOMFOX_SCREENSHOT_COMPOSE` typed into the
+  prompt box and `LOOMFOX_SCREENSHOT_DS=scope|count|bot|project` opening that menu or `send`
+  sending it (with `LOOMFOX_HOST_DIR` named, it really goes to the bot: point
+  `LOOMFOX_AGENT_PATH` at a stub agent that runs `loomfox design draw` and `save`),
   `skills`, `connectors`, `spend`, `storefront`, `discovery`, `activity`, `archived`, `tasks[:<spec>]` (the Tasks page; the spec is comma-separated `list`, `bot`, `project`, `goal`, `mine`, `needs`, `hidden`, `done`, `project=<id>`, `bot=<id>`, `pick=<id>`, `focus=<id>`), `task:<id>`, `task-activity:<id>`, `task-related:<id>`, `task-browser:<id>` (that tab), or `project:<n>` (the
   nth shown project's page, 0 first; `project:<n>:bots` opens its Bots tab, likewise `tasks`,
   `runs` and `spend`), `channel:<name>`, `notes`, `direct:<worker id>`, `new-channel` (Home
@@ -1986,23 +1998,38 @@ notice (`dx self-update` would break the match).
 ## Stubbed and known gaps
 
 - **Designs**: the Designs page is hidden unless `LOOMFOX_DESIGNS=1` is set (no sidebar row,
-  no ⌘K entry, nothing read, a saved Designs page opens Home), until prompting a bot to draw
-  works end to end. With it on, Designs (after Workflows) is a grid of the company's designs
+  no ⌘K entry, nothing read, a saved Designs page opens Home) until it has been tried. With it on, Designs (after Workflows) is a grid of the company's designs
   read through `DesignView` (`app/src/data.rs`): status, pages, versions, open comments, who
   drew it (from `version.toml`: the plain name, a person as "Someone in Terminal" and never
   "You", with a tooltip saying Loomfox can't confirm it; the CLI and JSON still say
   "(unverified)" and `verified: false`), search, project
-  and status filters, and New design (a name and a project; `design::create`, then it opens).
+  and status filters, and New design: prompt first ("What should we design?", the box with a
+  project, versions and bot chip). Send makes an "Untitled design" for that project (the bot
+  names it with `loomfox design rename`) and opens it. An open design has the same box under
+  its versions, with a scope chip on a design with pages (This page, All N pages, Choose
+  pages). The bot chip lists hired bots and defaults to the one last asked in the company,
+  else one whose role says design, else the project's lead, else the first. Sending keeps the
+  ask in the design's records and sends it as your DM to the bot through
+  `actions::dm_keyed` (the same keep-then-`dm_wake` path as any DM), off the UI thread. What
+  came of each ask shows from `design::asking`: "Fern is drawing" on the page row, a line above
+  the versions, versions being drawn as a dashed skeleton with an orange bar, a waiting column
+  per version still to come, versions as they are saved (the normal reload; no restart), and a
+  stopped or not-started line with Retry, which asks again for the missing versions only. A
+  version left drawing by an ask that stopped shows "Stopped without saving". Asks show in
+  Comments as yours. Known gaps: two asks going on one page at once both count the versions
+  saved since each was made; the 15 minute quiet cap is fixed; the bot gets only your words and
+  the ids (no brand colours or type); there is no @-naming a bot in the box.
   An open design lists its pages on the left, the selected page's versions side by side and
   its open comments on the right. Versions are drawn as a read-only outline of their layers
   (`design::layers`), not the HTML itself, and cards show a placeholder strip, not a
-  thumbnail. Not built yet: prompting, the canvas that shows the real page, adding pages,
+  thumbnail. Not built yet: the canvas that shows the real page, adding pages,
   writing or answering comments, Use/Pick, Compare, Import and Export; comments, picking a
   version and marking a page built are still only `design::records` calls. Probes: `ds-new`,
   `ds-empty`, `ds-search`, `ds-project-N`, `ds-status-N`, `ds-no-match`, `ds-card-N`,
-  `ds-new-name`, `ds-new-project-N`, `ds-new-no-project`, `ds-new-error`, `ds-new-create`,
-  `ds-new-cancel`, `ds-back`, `ds-gone`, `ds-name`, `ds-page-N`, `ds-versions`, `ds-version-N`,
-  `ds-page-empty`, `ds-no-comments`, `ds-comment-N`.
+  `ds-back`, `ds-gone`, `ds-name`, `ds-page-N`, `ds-versions`, `ds-version-N`,
+  `ds-page-empty`, `ds-no-comments`, `ds-comment-N`, `ds-asked-N`, `ds-ask`, `ds-ask-title`,
+  `ds-ask-line`, `ds-ask-error`, `ds-send`, `ds-project`, `ds-scope`, `ds-count`, `ds-bot`,
+  `ds-ask-note`, `ds-retry`, `ds-waiting-N`. Tests swap the wake for `prompt::DELIVER`.
 - **Who started the session host**: on macOS and Linux a release host vouches only with its
   starter's one-time ticket (`loomfox_core::host_start`, `client::start_host`) and a living parent
   that runs the same file. A ticket is issued only when the starter may start a vouching host
@@ -2979,6 +3006,7 @@ loomfox setup cli [--target PATH]                # link ~/.local/bin/loomfox
 loomfox setup status                             # the link, the login shell's PATH, the skills
 loomfox design list | show ID                    # designs; show lists pages, versions, open comments
 loomfox design create --name N --project P [--page N] [--from channel:ID|dm:BOT|task:N [--post ID]]
+loomfox design rename ID --name N                # the id stays
 loomfox design page add ID --name N
 loomfox design draw ID [--page P] [--title T]    # the next letter, marked drawing
 loomfox design save ID [--page P] --file F [--version V | --original] [--assets DIR] [--title T]

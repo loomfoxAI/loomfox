@@ -147,10 +147,14 @@ pub(in crate::shell) fn ask_note(company: &CompanyView, ask: &Ask, state: &State
     })
 }
 
+/// Tests: sends an ask's message (company, bot, message) and says how it went.
+#[cfg(test)]
+pub(in crate::shell) type Deliver = std::rc::Rc<dyn Fn(&Path, &str, &str) -> Sent>;
+
 thread_local! {
     /// Tests: what sending an ask does instead of waking the bot (there is no host in tests).
     #[cfg(test)]
-    pub(in crate::shell) static DELIVER: std::cell::RefCell<Option<std::rc::Rc<dyn Fn(&Path, &str, &str) -> Sent>>> = Default::default();
+    pub(in crate::shell) static DELIVER: std::cell::RefCell<Option<Deliver>> = Default::default();
 }
 
 /// Sends `message` to `bot` as your direct message, keeping it in the DM first, and says how it
@@ -209,7 +213,7 @@ impl Shell {
             let mut menu = self.ask_menu(Menu::Scope, None, value, theme, cx);
             let here = shown.map(|page| page.name.clone()).unwrap_or_default();
             menu = menu
-                .item(MenuItem::new(t!("ds.this_page").to_string()).shortcut(here).radio(ask.scope == Scope::This).on_select(cx.listener(|this, _, _, cx| this.ds_scope(Scope::This, cx))))
+                .item(MenuItem::new(t!("ds.this_page_named", page = here).to_string()).radio(ask.scope == Scope::This).on_select(cx.listener(|this, _, _, cx| this.ds_scope(Scope::This, cx))))
                 .item(MenuItem::new(t!("ds.all_pages", count = pages).to_string()).radio(ask.scope == Scope::All).on_select(cx.listener(|this, _, _, cx| this.ds_scope(Scope::All, cx))));
             let shown_id = shown.map(|page| page.id.clone());
             menu = menu.item(MenuItem::new(t!("ds.choose_pages").to_string()).radio(matches!(ask.scope, Scope::Chosen(_))).close_on_select(false).on_select(cx.listener(move |this, _, _, cx| {
@@ -337,7 +341,7 @@ impl Shell {
 
     /// Opens the box's menu named `name` (scope, count, bot or project): for screenshots and
     /// tests.
-    #[cfg_attr(not(any(test, feature = "screenshot")), allow(dead_code))]
+    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
     pub(in crate::shell) fn ds_open_menu(&mut self, name: &str, cx: &mut Context<Self>) {
         self.ds.ask.menu = [Menu::Bot, Menu::Count, Menu::Scope, Menu::Project].into_iter().find(|menu| menu.name() == name);
         cx.notify();
