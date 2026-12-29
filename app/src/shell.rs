@@ -106,6 +106,17 @@ fn launch_mode(last: Option<&str>, path: Option<pages::onboarding::SetupPath>) -
 }
 const MARKET_MODE: usize = 2;
 const RAIL: f32 = 72.0;
+/// Where macOS draws the window's close, minimise and zoom buttons over the app (its title bar
+/// is transparent). The top bar leaves that corner empty; anything else drawn at the window's
+/// top edge (a flow over the whole window) starts its content at [`WINDOW_BUTTONS_END`] or
+/// below the buttons.
+pub(crate) const WINDOW_BUTTONS_AT: f32 = 14.0;
+/// Where the window's buttons end, with room after them.
+#[cfg(target_os = "macos")]
+pub(crate) const WINDOW_BUTTONS_END: f32 = 88.0;
+/// No buttons over the app here: the usual edge inset.
+#[cfg(not(target_os = "macos"))]
+pub(crate) const WINDOW_BUTTONS_END: f32 = 24.0;
 const SIDEBAR: f32 = 260.0;
 pub(in crate::shell) const RIGHT_PANEL: f32 = 300.0;
 const FOOTER: f32 = 32.0;
@@ -2730,3 +2741,49 @@ mod launch_tests {
 
 #[cfg(test)]
 mod cached_views;
+
+#[cfg(test)]
+mod window_buttons {
+    use super::*;
+    use gpui::TestAppContext;
+
+    /// The setup flow is drawn over the whole window, top bar included, so its wordmark starts
+    /// right of the window's buttons instead of under them.
+    #[gpui::test]
+    fn the_setup_bar_starts_right_of_the_window_buttons(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loomfox");
+        std::fs::create_dir_all(&root).unwrap();
+        cx.update(crate::tokens::theme::init);
+        let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+        shell.update_in(cx, |shell, _, cx| {
+            shell.onboarding.open = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let mark = cx.debug_bounds("setup-wordmark").expect("the setup bar's wordmark");
+        assert!(mark.left() >= px(WINDOW_BUTTONS_END), "under the window's buttons: {mark:?}");
+    }
+
+    /// Hire is drawn over the whole window too: in the smallest window its card still starts
+    /// below the top bar's height, clear of the window's buttons.
+    #[gpui::test]
+    fn the_hire_card_starts_below_the_window_buttons(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loomfox");
+        let company = root.join("globes/demo/companies/kitsune");
+        std::fs::create_dir_all(&company).unwrap();
+        std::fs::write(root.join("globes/demo/globe.toml"), "name = \"demo\"\n").unwrap();
+        std::fs::write(company.join("company.toml"), "name = \"Kitsune Studio\"\n").unwrap();
+        cx.update(crate::tokens::theme::init);
+        let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+        cx.simulate_resize(gpui::size(px(1000.0), px(600.0)));
+        shell.update_in(cx, |shell, window, cx| {
+            shell.set_mode(COMPANIES_MODE, window, cx);
+            shell.open_hire(None, window, cx);
+        });
+        cx.run_until_parked();
+        let card = cx.debug_bounds("onboard-card").expect("the Hire card");
+        assert!(card.top() >= px(templates::code_mode::CODE_TOP_BAR), "under the window's buttons: {card:?}");
+    }
+}

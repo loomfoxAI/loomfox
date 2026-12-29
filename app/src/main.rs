@@ -227,7 +227,7 @@ fn open_main_window(cx: &mut App) -> gpui::WindowHandle<shell::Shell> {
             titlebar: Some(TitlebarOptions {
                 title: Some("Loomfox".into()),
                 appears_transparent: true,
-                traffic_light_position: Some(point(px(14.0), px(14.0))),
+                traffic_light_position: Some(point(px(shell::WINDOW_BUTTONS_AT), px(shell::WINDOW_BUTTONS_AT))),
             }),
             window_min_size: Some(size(px(1000.0), px(600.0))),
             // The screenshot check draws offscreen; its window never shows on screen.
