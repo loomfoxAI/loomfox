@@ -82,6 +82,10 @@ const EDITOR_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self
 const DOCUMENT_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; \
      font-src 'self'; base-uri 'none'; form-action 'none'; sandbox allow-same-origin";
 
+/// Every design document is served as UTF-8 HTML whatever it declares: the transport's charset
+/// wins over a `<meta charset>` in the document, so the viewer doesn't depend on what it says.
+const DOCUMENT_TYPE: &str = "text/html; charset=utf-8";
+
 /// Where the editor page is. WebView2 (and Android) serve a custom scheme as
 /// `http://<scheme>.<host>`; WebKit keeps `<scheme>://<host>`.
 fn origin() -> String {
@@ -105,6 +109,18 @@ fn may_load(url: &str) -> bool {
 /// One fixture document as served: the shared styles put in.
 fn document(frame: &str) -> Option<String> {
     FIXTURES.iter().find(|(id, _)| *id == frame).map(|(_, html)| html.replace("/*BASE*/", BASE_CSS))
+}
+
+/// A design document's response: UTF-8 HTML under the documents' policy, whatever it declares.
+fn document_response(html: String) -> Response<Cow<'static, [u8]>> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, DOCUMENT_TYPE)
+        .header("Content-Security-Policy", DOCUMENT_CSP)
+        .header("X-Content-Type-Options", "nosniff")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Cow::Owned(html.into_bytes()))
+        .unwrap_or_else(|_| not_found())
 }
 
 /// Answers the custom protocol: the editor page, its assets, the version documents and their
@@ -135,7 +151,7 @@ fn serve(path: &str) -> Response<Cow<'static, [u8]>> {
             if let Some(frame) = path.strip_prefix("/doc/").and_then(|file| file.strip_suffix(".html"))
                 && let Some(html) = document(frame)
             {
-                return respond("text/html; charset=utf-8", Some(DOCUMENT_CSP), Cow::Owned(html.into_bytes()));
+                return document_response(html);
             }
             not_found()
         },
@@ -592,6 +608,19 @@ mod tests {
         for missing in ["/", "/doc/c.html", "/doc/../editor.html", "/fonts/JetBrainsMono-400.ttf", "/etc/passwd"] {
             assert_eq!(serve(missing).status(), StatusCode::NOT_FOUND, "{missing}");
         }
+    }
+
+    #[test]
+    fn serves_every_document_as_utf8_whatever_it_declares() {
+        for frame in ["original", "a", "b"] {
+            let doc = serve(&format!("/doc/{frame}.html"));
+            assert_eq!(doc.headers()[header::CONTENT_TYPE], "text/html; charset=utf-8", "{frame}");
+        }
+        let latin = r#"<!doctype html><meta charset="windows-1252"><meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1"><p>café</p>"#;
+        let doc = document_response(latin.to_string());
+        assert_eq!(doc.headers()[header::CONTENT_TYPE], "text/html; charset=utf-8");
+        assert_eq!(doc.headers()["X-Content-Type-Options"], "nosniff");
+        assert_eq!(doc.body().as_ref(), latin.as_bytes(), "the bytes are served as they are");
     }
 
     #[test]
