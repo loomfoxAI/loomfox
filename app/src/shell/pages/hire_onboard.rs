@@ -852,6 +852,7 @@ impl Shell {
         // edges, and the steps wrap and scroll inside whatever size is left.
         let card = div()
             .id("onboard-card")
+            .debug_selector(|| "onboard-card".into())
             .relative()
             .w_full()
             .max_w(px(1040.0))
@@ -884,12 +885,14 @@ impl Shell {
             let lift = if leaving { motion::slide(rise / 2.0, 1.0 - t, reduced) } else { motion::slide(rise, t, reduced) };
             this.opacity(shown).top(px(lift))
         });
+        // It covers the top bar: the card starts under it, clear of the window's buttons.
         let overlay = div()
             .id("onboard")
             .absolute()
             .inset_0()
             .occlude()
-            .p_6()
+            .px_6()
+            .py(px(crate::shell::templates::code_mode::CODE_TOP_BAR))
             .flex()
             .items_center()
             .justify_center()

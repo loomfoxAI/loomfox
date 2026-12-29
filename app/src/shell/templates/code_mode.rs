@@ -20,7 +20,7 @@ use crate::ui::scroll_area::ScrollArea;
 use crate::ui::tooltip::Tooltip;
 
 /// Code mode's top bar, as its boards draw it (Companies' stays at [`TOP_BAR`]).
-const CODE_TOP_BAR: f32 = 48.0;
+pub(in crate::shell) const CODE_TOP_BAR: f32 = 48.0;
 
 pub(in crate::shell) fn empty_state(title: &str, line: &str, theme: &Theme) -> Div {
     div()

@@ -1798,7 +1798,8 @@ impl Shell {
             )
         });
         // The wordmark and "Set up later"; the bar stays the flow's on Done too, so nothing
-        // under it (the right panel's tab tooltips) reacts to a pointer resting there.
+        // under it (the right panel's tab tooltips) reacts to a pointer resting there. It covers
+        // the top bar, so the wordmark starts right of the window's buttons.
         let bar = div()
             .id("setup-later-slot")
             .absolute()
@@ -1806,20 +1807,18 @@ impl Shell {
             .left_0()
             .right_0()
             .h(px(52.0))
-            .px_6()
+            .pl(px(crate::shell::WINDOW_BUTTONS_END))
+            .pr_6()
             .flex()
             .items_center()
             .justify_between()
             .border_b_1()
             .border_color(theme.border)
             .occlude()
-            .child(
-                div()
-                    .text_size(px(18.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme.foreground)
-                    .child("loomfox"),
-            )
+            .child(probed(
+                "setup-wordmark",
+                div().text_size(px(18.0)).font_weight(FontWeight::BOLD).text_color(theme.foreground).child("loomfox"),
+            ))
             .children(later);
         Some(
             div()
