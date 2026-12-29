@@ -590,7 +590,8 @@ fn write_saved(page: &Path, id: &str, old: Option<&Version>, cleaned: &Cleaned, 
 }
 
 /// A digest of what version shows: its cleaned HTML and every file in its `assets/` (by path
-/// and content). None when it has no HTML.
+/// and content). None when it has no HTML, or its `assets/` holds anything a save wouldn't
+/// have made: then it can't be picked, and a pick of it is stale.
 pub fn content_digest(version: &Version) -> Option<String> {
     use sha2::Digest;
     let mut hash = sha2::Sha256::new();
@@ -598,17 +599,26 @@ pub fn content_digest(version: &Version) -> Option<String> {
     hash.update((html.len() as u64).to_le_bytes());
     hash.update(html.as_bytes());
     let mut files = Vec::new();
-    let mut stack = vec![(version.assets_dir(), String::new(), 0usize)];
+    let assets = version.assets_dir();
+    let mut stack = match std::fs::symlink_metadata(&assets) {
+        Ok(meta) if meta.file_type().is_dir() => vec![(assets, String::new(), 0usize)],
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        _ => return None,
+    };
+    // Anything a save wouldn't have made (a link, something other than a file or a folder,
+    // folders deeper than a save copies) means the content can't be vouched for.
     while let Some((dir, prefix, depth)) = stack.pop() {
-        if !std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_dir()) || depth > ASSET_DEPTH {
-            continue;
-        }
-        for entry in crate::list_dir(&dir) {
-            let shown = if prefix.is_empty() { entry.name.clone() } else { format!("{prefix}/{}", entry.name) };
-            match std::fs::symlink_metadata(&entry.path) {
-                Ok(meta) if meta.file_type().is_dir() => stack.push((entry.path.clone(), shown, depth + 1)),
-                Ok(meta) if meta.file_type().is_file() => files.push((shown, entry.path.clone())),
-                _ => {},
+        for entry in std::fs::read_dir(&dir).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            let shown = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            let meta = std::fs::symlink_metadata(entry.path()).ok()?;
+            if meta.file_type().is_dir() && depth + 1 < ASSET_DEPTH {
+                stack.push((entry.path(), shown, depth + 1));
+            } else if meta.file_type().is_file() {
+                files.push((shown, entry.path()));
+            } else {
+                return None;
             }
         }
     }
@@ -897,6 +907,41 @@ mod tests {
         std::fs::write(a.assets_dir().join("x.png"), b"png").unwrap();
         assert_ne!(content_digest(a).unwrap(), before);
         assert_eq!(design.status(&company), Status::Exploring);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn odd_assets_leave_a_version_without_a_digest() {
+        let (dir, company) = company();
+        create(&company, new("X")).unwrap();
+        let draft = Draft { target: Target::Next, html: "<p>x</p>", assets: None, title: None, author: Author::Bot("fern".into()) };
+        save_version(&company, "x", "page-1", draft).unwrap();
+        let design = open(&company, "x").unwrap();
+        let a = design.pages[0].version("a").unwrap().clone();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("x.png"), b"png").unwrap();
+        // No assets folder is fine; a linked one isn't.
+        assert!(content_digest(&a).is_some());
+        std::os::unix::fs::symlink(&outside, a.assets_dir()).unwrap();
+        assert!(content_digest(&a).is_none());
+        assert!(records::pick(&company, &design, "page-1", "a", Author::Person(crate::fox::GOD.into())).is_err());
+        std::fs::remove_file(a.assets_dir()).unwrap();
+        // Nor a linked file in it, nor folders deeper than a save copies.
+        std::fs::create_dir_all(a.assets_dir()).unwrap();
+        std::os::unix::fs::symlink(outside.join("x.png"), a.assets_dir().join("x.png")).unwrap();
+        assert!(content_digest(&a).is_none());
+        std::fs::remove_file(a.assets_dir().join("x.png")).unwrap();
+        let deep = (0..ASSET_DEPTH).fold(a.assets_dir(), |path, at| path.join(format!("d{at}")));
+        std::fs::create_dir_all(&deep).unwrap();
+        assert!(content_digest(&a).is_none());
+        std::fs::remove_dir_all(a.assets_dir().join("d0/d1/d2/d3")).unwrap();
+        std::fs::write(a.assets_dir().join("d0/d1/d2/x.png"), b"png").unwrap();
+        assert!(content_digest(&a).is_some());
+        // A pick made while it was fine is stale once it isn't.
+        records::pick(&company, &design, "page-1", "a", Author::Person(crate::fox::GOD.into())).unwrap();
+        std::os::unix::fs::symlink(&outside, a.assets_dir().join("d0/link")).unwrap();
+        assert!(records::read(&company, &design).current_pick(&design, "page-1").is_none());
     }
 
     #[test]

@@ -312,10 +312,12 @@ fn clean_attributes(node: &NodeRef, tag: &str, removed: &mut Removed) {
                 }
             },
             "srcset" => {
-                if !srcset_ok(&value) {
+                let Some(rebuilt) = srcset(&value) else {
                     removed.note(format!("outside address in {tag} srcset"));
                     continue;
-                }
+                };
+                kept.push((written, rebuilt));
+                continue;
             },
             // Only a page's own description: a refresh or a redirect is `http-equiv`, never kept.
             "content" if tag != "meta" => continue,
@@ -336,9 +338,39 @@ fn clean_attributes(node: &NodeRef, tag: &str, removed: &mut Removed) {
     }
 }
 
-/// Every address in a `srcset` (`a.png 1x, b.png 2x`) is a local asset.
-fn srcset_ok(value: &str) -> bool {
-    value.split(',').all(|candidate| candidate.split_whitespace().next().is_some_and(|url| local_ref(url, Allowed::Asset)))
+/// A `srcset` (`a.png 1x, b.png 2x`) written again from its parts, or None unless every
+/// candidate is a local asset with at most one `<number>x` or `<number>w` and nothing but
+/// ASCII white space between them.
+fn srcset(value: &str) -> Option<String> {
+    let mut out = Vec::new();
+    for candidate in value.split(',') {
+        if candidate.chars().any(|ch| (ch.is_whitespace() || ch.is_control()) && !ch.is_ascii_whitespace()) {
+            return None;
+        }
+        let parts: Vec<&str> = candidate.split_ascii_whitespace().collect();
+        match parts.as_slice() {
+            [] => continue,
+            [url] if local_ref(url, Allowed::Asset) => out.push(url.to_string()),
+            [url, descriptor] if local_ref(url, Allowed::Asset) && descriptor_ok(descriptor) => out.push(format!("{url} {descriptor}")),
+            _ => return None,
+        }
+    }
+    (!out.is_empty()).then(|| out.join(", "))
+}
+
+/// `2x`, `1.5x` or `640w`: a positive number, then `x` or `w` (`w` takes a whole number).
+fn descriptor_ok(descriptor: &str) -> bool {
+    let Some((number, unit)) = descriptor.split_at_checked(descriptor.len().saturating_sub(1)) else { return false };
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let positive = number.bytes().any(|byte| matches!(byte, b'1'..=b'9'));
+    match unit {
+        "w" => digits(number) && positive,
+        "x" => {
+            let (whole, fraction) = number.split_once('.').unwrap_or((number, "0"));
+            (whole.is_empty() || digits(whole)) && digits(fraction) && !(whole.is_empty() && fraction.is_empty()) && positive
+        },
+        _ => false,
+    }
 }
 
 /// Gives every layer an id: kept when well formed and the first to use it, else made from
@@ -496,6 +528,30 @@ mod tests {
         assert!(once.contains("<style>a{b:c}rl(https://e/x)</style>") && !once.contains("<text>") && !once.contains("<desc>"), "{once}");
         assert_eq!(clean(&once).html, once);
         assert!(clean(html).removed.iter().any(|what| what.contains("element in a style sheet")));
+    }
+
+    #[test]
+    fn a_srcset_is_written_again_from_checked_parts() {
+        assert_eq!(srcset("assets/a.png 1x,\n assets/b.png   2x").as_deref(), Some("assets/a.png 1x, assets/b.png 2x"));
+        assert_eq!(srcset("assets/a.png, assets/b.png 640w, assets/c.png .5x,").as_deref(), Some("assets/a.png, assets/b.png 640w, assets/c.png .5x"));
+        for bad in [
+            "assets/a.png 1x 2x",
+            "assets/a.png 1y",
+            "assets/a.png 0x",
+            "assets/a.png 1.5w",
+            "assets/a.png -1x",
+            "assets/a.png 1e1x",
+            "assets/a.png\u{a0}1x",
+            "assets/a.png\u{2028}https://e/b.png",
+            "assets/a.png\u{85}1x",
+            "assets/a.png 1x, https://e/b.png 2x",
+            "",
+            ",",
+        ] {
+            assert_eq!(srcset(bad), None, "{bad:?}");
+        }
+        let out = body("<img srcset=\"assets/a.png   1x ,assets/b.png 2x\"><img srcset=\"assets/a.png 1x javascript:x\">");
+        assert_eq!(out, r#"<img srcset="assets/a.png 1x, assets/b.png 2x"><img>"#);
     }
 
     #[test]

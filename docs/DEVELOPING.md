@@ -576,7 +576,8 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
   built pages are `design::records`: one JSON file per design in the state folder
   (`designs/{hash of the company path}/{design}-{uid}.json`), written only by a vouching
   process under `RecordLock`. A pick needs a ready version and keeps a digest of its cleaned
-  HTML and assets (`content_digest`): changed since, it is no longer current; a picked
+  HTML and assets (`content_digest`, none when the assets hold a link, anything but files
+  and folders, or folders too deep): changed since, it is no longer current; a picked
   version can't be saved over or marked again. The design's status (Exploring, Picked while a
   pick is current, Built) comes from them. Version authors are shown marked unverified.
 
