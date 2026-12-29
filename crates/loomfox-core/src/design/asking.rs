@@ -1,0 +1,267 @@
+//! What came of asking a bot to draw ([`super::records::Ask`]): worked out each time from the
+//! design's versions and the bot's run, never written, so it is the same after a restart.
+//!
+//! An ask is done once every version it asked for came. Until then it is drawing while the run
+//! that has it is going and its turn on your message hasn't ended; it stopped when that run
+//! ended, or the turn ended, with versions missing. A run whose agent never says its turn ended
+//! still stops: after [`QUIET_SECS`] with no new version it reads as gone quiet.
+
+use super::Design;
+use super::records::{Ask, Sent};
+use crate::Company;
+
+/// With no new version for this long, a drawing ask has gone quiet (it stopped).
+pub const QUIET_SECS: u64 = 15 * 60;
+/// An ask never marked sent for this long (the app quit while sending it) wasn't sent.
+const SENDING_SECS: u64 = 2 * 60;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum State {
+    /// Being sent now.
+    Sending,
+    /// Waiting for your OK on the bot's folder, in Needs you.
+    Held,
+    /// The bot is on it: `done` of `wanted` versions came.
+    Drawing { done: usize, wanted: usize },
+    /// Every version asked for came.
+    Done,
+    /// The bot stopped with `done` of `wanted` versions.
+    Stopped { done: usize, wanted: usize, why: Stop },
+    /// It never got to the bot: why.
+    NotStarted(String),
+}
+
+/// Why a drawing ask stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// Its run, or its turn on your message, ended.
+    Ended,
+    /// Nothing came for [`QUIET_SECS`].
+    Quiet,
+    /// You chose Not now on the bot's folder.
+    SetAside,
+}
+
+impl State {
+    /// Whether more may still come of it.
+    pub fn live(&self) -> bool {
+        matches!(self, State::Sending | State::Held | State::Drawing { .. })
+    }
+}
+
+/// What came of `ask` on `design` in `company`, at `now` (seconds since the epoch).
+pub fn state(company: &Company, design: &Design, ask: &Ask, now: u64) -> State {
+    let wanted = ask.pages.len() * ask.count as usize;
+    // Versions that came since: finished ones (saved, or failed with a reason), at most the
+    // number asked for on each page, and when the newest of them was made.
+    let mut done = 0;
+    let mut newest = crate::time::parse_rfc3339(&ask.at).unwrap_or(now);
+    for asked in &ask.pages {
+        let Some(page) = design.page(&asked.page) else { continue };
+        let came = ask.new_on(&page.id, page.versions.iter().map(|version| version.id.as_str()));
+        let finished = page.versions.iter().filter(|version| came.contains(&version.id.as_str()) && version.state != super::VersionState::Drawing).count();
+        done += finished.min(ask.count as usize);
+        for version in page.versions.iter().filter(|version| came.contains(&version.id.as_str())) {
+            newest = newest.max(crate::time::parse_rfc3339(&version.created).unwrap_or(0));
+        }
+    }
+    if done >= wanted {
+        return State::Done;
+    }
+    let asked_at = crate::time::parse_rfc3339(&ask.at).unwrap_or(now);
+    let stopped = |why| State::Stopped { done, wanted, why };
+    let (run, message) = match &ask.sent {
+        None if now.saturating_sub(asked_at) > SENDING_SECS => return State::NotStarted("It wasn't sent.".into()),
+        None => return State::Sending,
+        Some(Sent::Failed { why }) => return State::NotStarted(why.clone()),
+        Some(Sent::Run { run, message }) => (*run, message.as_deref()),
+        Some(Sent::Held { message }) => {
+            let items = crate::approval::list(&company.path);
+            match crate::workflow_chat::held_by(&company.path, &ask.bot, &items) {
+                Some(item) if item.status == crate::approval::Status::Declined => return stopped(Stop::SetAside),
+                Some(_) => return State::Held,
+                None => {},
+            }
+            // Allowed: the run Allow started with it, if it started after this was asked.
+            let allowed = crate::workflow_chat::allowed_run(&company.path, &ask.bot)
+                .filter(|n| crate::dispatch::get(company, *n).and_then(|run| crate::time::parse_rfc3339(&run.started)).is_some_and(|started| started >= asked_at));
+            match allowed {
+                Some(run) => (run, message.as_deref()),
+                None => return stopped(Stop::Ended),
+            }
+        },
+    };
+    let over = match crate::dispatch::get(company, run) {
+        None => true,
+        Some(found) if found.ended.is_some() => true,
+        Some(found) => message.is_some_and(|message| {
+            crate::turn::read(&company.path, run).is_some_and(|turn| turn.message.as_deref().is_some_and(|given| crate::turn::covers(given, message)) && turn.over(&found.session_file))
+        }),
+    };
+    if over {
+        stopped(Stop::Ended)
+    } else if now.saturating_sub(newest) > QUIET_SECS {
+        stopped(Stop::Quiet)
+    } else {
+        State::Drawing { done, wanted }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::design::records::{self, NewAsk};
+    use crate::design::{self, Author, Draft, Target};
+    use crate::fox::{GOD, NewFox, create_fox};
+
+    /// `globes/me/companies/co` with a folder project, Fern, and a design with one page.
+    fn company() -> (tempfile::TempDir, Company, Design) {
+        let dir = tempfile::tempdir().unwrap();
+        crate::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+        let path = dir.path().join("globes/me/companies/co");
+        std::fs::create_dir_all(path.join("projects/shop/sessions")).unwrap();
+        std::fs::write(path.join("company.toml"), "name = \"Co\"\n").unwrap();
+        std::fs::write(path.join("projects/shop/project.toml"), "name = \"Shop\"\nkind = \"folder\"\n").unwrap();
+        create_fox(&path, &NewFox { id: "fern".into(), name: "Fern".into(), reports_to: GOD.into(), ..NewFox::default() }).unwrap();
+        let company = Company::open(&path).unwrap();
+        let new = design::NewDesign { name: design::UNTITLED.into(), project: "shop".into(), created_from: None, first_page: Some("Prices".into()) };
+        let made = design::create(&company.path, new).unwrap();
+        (dir, company, made)
+    }
+
+    fn ask(company: &Company, design: &Design, count: u32) -> Ask {
+        records::ask(&company.path, design, NewAsk { bot: "fern".into(), text: "A pricing page".into(), pages: vec!["prices".into()], count }).unwrap()
+    }
+
+    /// A run of Fern's, given your message `message`, its session file started.
+    fn run(company: &Company, message: &str) -> crate::dispatch::Run {
+        let project = company.projects().into_iter().find(|project| project.id == "shop").unwrap();
+        let file = project.sessions_dir().join("2026-12-29-000000-s1.jsonl");
+        std::fs::write(&file, format!("{{\"ts\":\"{}\",\"event\":\"start\",\"agent\":\"claude\",\"fox\":\"fern\"}}\n", crate::time::now())).unwrap();
+        let new = crate::dispatch::NewRun {
+            project: &project,
+            task: None,
+            worker: Some("fern".into()),
+            by: None,
+            goal: None,
+            channel: None,
+            agent: "claude".into(),
+            session_id: "s1".into(),
+            session_file: file,
+        };
+        let run = crate::dispatch::start(&company.path, new).unwrap();
+        crate::turn::begin(&company.path, &run, None, Some(message.into()));
+        run
+    }
+
+    fn save(company: &Company, design: &Design) {
+        let draft = Draft { target: Target::Next, html: "<h1>Plans</h1>", assets: None, title: None, author: Author::Bot("fern".into()) };
+        design::save_version(&company.path, &design.id, "prices", draft).unwrap();
+    }
+
+    fn state_now(company: &Company, id: &str) -> State {
+        let design = design::open(&company.path, id).unwrap();
+        let ask = records::read(&company.path, &design).asks.pop().unwrap();
+        state(company, &design, &ask, crate::time::now_secs())
+    }
+
+    /// Sent to a run that is going: drawing until the versions come, done once they all have.
+    #[test]
+    fn an_ask_draws_until_every_version_came() {
+        let (_dir, company, made) = company();
+        let asked = ask(&company, &made, 2);
+        assert_eq!(state_now(&company, &made.id), State::Sending);
+        let run = run(&company, "t#1");
+        records::sent(&company.path, &made, &asked.id, Sent::Run { run: run.n, message: Some("t#1".into()) }).unwrap();
+        assert_eq!(state_now(&company, &made.id), State::Drawing { done: 0, wanted: 2 });
+        // A version being drawn isn't one that came.
+        design::start_version(&company.path, &made.id, "prices", None, Author::Bot("fern".into())).unwrap();
+        assert_eq!(state_now(&company, &made.id), State::Drawing { done: 0, wanted: 2 });
+        let draft = Draft { target: Target::Existing("a".into()), html: "<h1>Plans</h1>", assets: None, title: None, author: Author::Bot("fern".into()) };
+        design::save_version(&company.path, &made.id, "prices", draft).unwrap();
+        assert_eq!(state_now(&company, &made.id), State::Drawing { done: 1, wanted: 2 });
+        save(&company, &made);
+        assert_eq!(state_now(&company, &made.id), State::Done);
+    }
+
+    /// The bot's DM session stays open after its turn: the turn on your message ending with a
+    /// version missing stops the ask, as does the run ending. A turn on an earlier message doesn't.
+    #[test]
+    fn an_ask_stops_when_its_turn_or_run_ends_short() {
+        let (_dir, company, made) = company();
+        let asked = ask(&company, &made, 2);
+        let run = run(&company, "t#1");
+        records::sent(&company.path, &made, &asked.id, Sent::Run { run: run.n, message: Some("t#2".into()) }).unwrap();
+        save(&company, &made);
+        let idle = format!("{{\"ts\":\"{}\",\"event\":\"status\",\"status\":\"idle\"}}\n", crate::time::now());
+        let mut session = std::fs::read_to_string(&run.session_file).unwrap();
+        session.push_str(&idle);
+        std::fs::write(&run.session_file, &session).unwrap();
+        assert_eq!(state_now(&company, &made.id), State::Drawing { done: 1, wanted: 2 }, "the turn that ended was on an earlier message");
+        // Your message handed to the open session as mail: its next turn is on it.
+        let mail: crate::mail::Mail = serde_json::from_value(serde_json::json!({
+            "id": "m1", "from": GOD, "from_name": "You", "to": format!("dispatch:{}", run.n), "type": "message", "about": "dm@t#2", "at": crate::time::now(),
+        }))
+        .unwrap();
+        crate::turn::handed(&company.path, &run, &[mail]);
+        assert_eq!(state_now(&company, &made.id), State::Drawing { done: 1, wanted: 2 });
+        session.push_str(&idle);
+        std::fs::write(&run.session_file, &session).unwrap();
+        assert_eq!(state_now(&company, &made.id), State::Stopped { done: 1, wanted: 2, why: Stop::Ended });
+
+        let (_other, company, made) = self::company();
+        let asked = ask(&company, &made, 1);
+        let mut run = self::run(&company, "t#1");
+        records::sent(&company.path, &made, &asked.id, Sent::Run { run: run.n, message: Some("t#1".into()) }).unwrap();
+        run.ended = Some(crate::time::now());
+        crate::dispatch::save(&run).unwrap();
+        assert_eq!(state_now(&company, &made.id), State::Stopped { done: 0, wanted: 1, why: Stop::Ended });
+        // A run that is gone too.
+        records::sent(&company.path, &made, &asked.id, Sent::Run { run: 99, message: None }).unwrap();
+        assert_eq!(state_now(&company, &made.id), State::Stopped { done: 0, wanted: 1, why: Stop::Ended });
+    }
+
+    /// A run that never says its turn ended still stops: quiet for long enough.
+    #[test]
+    fn a_quiet_ask_stops() {
+        let (_dir, company, made) = company();
+        let asked = ask(&company, &made, 1);
+        let run = run(&company, "t#1");
+        records::sent(&company.path, &made, &asked.id, Sent::Run { run: run.n, message: Some("t#1".into()) }).unwrap();
+        let design = design::open(&company.path, &made.id).unwrap();
+        let ask = records::read(&company.path, &design).asks.pop().unwrap();
+        let later = crate::time::now_secs() + QUIET_SECS + 1;
+        assert_eq!(state(&company, &design, &ask, later), State::Stopped { done: 0, wanted: 1, why: Stop::Quiet });
+    }
+
+    /// One that never got to the bot says why; one left unsent says it wasn't sent.
+    #[test]
+    fn an_ask_that_never_started_says_why() {
+        let (_dir, company, made) = company();
+        let asked = ask(&company, &made, 1);
+        let design = design::open(&company.path, &made.id).unwrap();
+        let unsent = records::read(&company.path, &design).asks.pop().unwrap();
+        assert_eq!(state(&company, &design, &unsent, crate::time::now_secs() + 3600), State::NotStarted("It wasn't sent.".into()));
+        records::sent(&company.path, &made, &asked.id, Sent::Failed { why: "Fern is paused".into() }).unwrap();
+        assert_eq!(state_now(&company, &made.id), State::NotStarted("Fern is paused".into()));
+        assert!(!state_now(&company, &made.id).live());
+    }
+
+    /// The message names the design and pages by id, the count, and how to save; an untitled
+    /// design is to be named.
+    #[test]
+    fn the_message_says_what_to_draw_and_how_to_save_it() {
+        let (_dir, company, made) = company();
+        let asked = ask(&company, &made, 3);
+        let text = design::ask_message(&made, &asked);
+        assert!(text.starts_with("A pricing page\n\n"), "{text}");
+        assert!(text.contains("design untitled-design, page prices, 3 new versions"), "{text}");
+        assert!(text.contains("loomfox design save untitled-design --page prices --version V --file FILE"), "{text}");
+        assert!(text.contains("loomfox design rename untitled-design"), "{text}");
+        let named = design::rename(&company.path, &made.id, "Studio pricing").unwrap();
+        assert_eq!((named.id.as_str(), named.name.as_str()), ("untitled-design", "Studio pricing"));
+        assert!(!design::ask_message(&named, &asked).contains("rename"));
+        assert!(design::rename(&company.path, &made.id, " ").is_err());
+        assert!(design::rename(&company.path, &made.id, "two\nlines").is_err());
+    }
+}

@@ -259,7 +259,14 @@ loomfox design draw booking-form --page checkout --title "Calmer, two columns"  
 loomfox design save booking-form --page checkout --version a --file a.html
 loomfox design layers booking-form --page checkout --version a
 loomfox design mark booking-form --page checkout --version a --state failed --note "No brief for the confirm step"
+loomfox design rename untitled-design --name "Studio pricing"
 ```
+
+- Asked from the app's Designs page, your direct message names the design, its pages and how
+  many versions to draw: draw and save each one as below, one at a time, so they show up as you
+  finish them. A design that is still "Untitled design" gets a short name from you
+  (`rename`; its id stays). Then reply in the direct message. If you can't draw one, mark it
+  failed with a note saying why rather than leaving it drawing.
 
 - HTML and CSS only: inline styles and `<style>` are kept. Scripts, event handlers
   (`onclick`…), frames and every outside address (http, https, `//`) are removed on save, and
@@ -308,7 +315,7 @@ loomfox design mark booking-form --page checkout --version a --state failed --no
 - `loomfox task` (list, show, ready, create, start, move, assign, block, unblock, parent, order, say, edit, diff, merge, pr, archive, unarchive, delete, discard): a task's whole life; `ready` lists the ones whose waits are done, `pr` opens or shows its pull request, `archive` keeps the branch, `discard` drops it, `delete` moves it to the Trash (its own branch kept as `trash/<id>`; `--keep-subtasks` keeps its sub-tasks as top-level tasks; refused while a session runs on it).
 - `loomfox approval` (request, list, show, answer, approve, decline, request-changes, snooze, retry, folder-access, revoke-folders): bots request and answer; approve, decline, request-changes, snooze, retry and revoke-folders are the user's alone. `folder-access` shows what bots may do in folders unasked.
 - `loomfox connector` (list, request): connectors a bot can ask for.
-- `loomfox design` (list, show, create, page add, draw, save, mark, layers): designs and their versions (above).
+- `loomfox design` (list, show, create, rename, page add, draw, save, mark, layers): designs and their versions (above).
 - `loomfox channel` (list, read, post, allow): channels; `allow` is the user's OK for bots to work in channel folders.
 - `loomfox goal` (list, create, done) and `loomfox dispatch list`, `loomfox send`, `loomfox ask`, `loomfox reply`, `loomfox done`, `loomfox inbox`: goals and the mail loop (loomfox-orchestration).
 - `loomfox agent` (installed, launch, list, read, send, keys, wait, kill): agents on this Mac and sessions in the host; read, send, keys and wait are for people and debugging (below).
