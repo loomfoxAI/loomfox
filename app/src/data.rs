@@ -75,6 +75,75 @@ pub struct CompanyView {
     pub waitlist: Option<loomfox_core::waitlist::Joined>,
     /// `lead` in `company.toml`: the bot you chose to lead (Make lead), if one is set.
     pub lead: Option<String>,
+    /// The company's designs, newest first; read only while [`designs_on`].
+    pub designs: Vec<DesignView>,
+}
+
+/// A design as Companies › Designs shows it: read with what Loomfox's own records say of it,
+/// when the company is read, so drawing never reads a file or checks a pick.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DesignView {
+    pub design: loomfox_core::design::Design,
+    /// Its comments, picks and built pages; an error when they are there but can't be read.
+    pub records: Result<loomfox_core::design::records::Records, String>,
+    /// Exploring, Picked (while a pick is current) or Built; None while the records can't be read.
+    pub status: Option<loomfox_core::design::Status>,
+    /// The version picked for each page whose pick is current, by page id.
+    pub picked: HashMap<String, String>,
+    /// The version picked for each page that has changed since, by page id.
+    pub stale: HashMap<String, String>,
+}
+
+impl DesignView {
+    pub fn read(company: &std::path::Path, design: loomfox_core::design::Design) -> Self {
+        let records = loomfox_core::design::records::try_read(company, &design);
+        let (mut picked, mut stale) = (HashMap::new(), HashMap::new());
+        let status = records.as_ref().ok().map(|records| {
+            for page in &design.pages {
+                if let Some(pick) = records.picked_for(&page.id) {
+                    let current = records.current_pick(&design, &page.id).is_some();
+                    (if current { &mut picked } else { &mut stale }).insert(page.id.clone(), pick.version.clone());
+                }
+            }
+            if !records.built.is_empty() {
+                loomfox_core::design::Status::Built
+            } else if picked.is_empty() {
+                loomfox_core::design::Status::Exploring
+            } else {
+                loomfox_core::design::Status::Picked
+            }
+        });
+        DesignView { design, records, status, picked, stale }
+    }
+
+    /// Its open comments, oldest first.
+    pub fn comments(&self) -> Vec<&loomfox_core::design::records::Comment> {
+        self.records.as_ref().map(|records| records.open_comments().collect()).unwrap_or_default()
+    }
+}
+
+thread_local! {
+    static DESIGNS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether Companies › Designs is shown: only with `LOOMFOX_DESIGNS=1` until asking a bot for a
+/// design works from the page.
+pub fn designs_on() -> bool {
+    DESIGNS_HERE.with(std::cell::Cell::get).unwrap_or_else(|| std::env::var_os("LOOMFOX_DESIGNS").is_some_and(|value| value == "1"))
+}
+
+/// Turns Designs on or off for calls on this thread, whatever the environment says: for tests.
+#[cfg(test)]
+pub fn designs_on_this_thread(on: bool) {
+    DESIGNS_HERE.with(|here| here.set(Some(on)));
+}
+
+/// The company's designs ([`DesignView`]), newest first; none while Designs is off.
+fn designs(company: &std::path::Path) -> Vec<DesignView> {
+    if !designs_on() {
+        return Vec::new();
+    }
+    loomfox_core::design::list(company).into_iter().map(|design| DesignView::read(company, design)).collect()
 }
 
 /// Whose run a session is and what it is on.
@@ -1108,6 +1177,7 @@ fn company(globe: &Globe, company: loomfox_core::Company) -> CompanyView {
         workflows: loomfox_core::workflow::list(&company_path),
         waitlist,
         lead: loomfox_core::org::company_lead(&company_path),
+        designs: designs(&company_path),
     }
 }
 

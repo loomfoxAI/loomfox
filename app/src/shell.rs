@@ -224,6 +224,8 @@ pub struct Shell {
     skills_sheet: organisms::skills_sheet::SkillsSheet,
     /// Companies › Skills.
     skl: pages::skills_library::SkillsUi,
+    /// Companies › Designs: its search and filters, the design open and New design.
+    ds: pages::designs::DesignsUi,
     /// Companies › Bots.
     bots: pages::bots::BotsUi,
     /// Companies › Tasks.
@@ -442,6 +444,7 @@ impl Shell {
             bot_card: organisms::bot_card::BotCardUi::new(cx),
             skills_sheet: organisms::skills_sheet::SkillsSheet::new(cx),
             skl: pages::skills_library::SkillsUi::new(cx),
+            ds: pages::designs::DesignsUi::new(cx),
             bots: pages::bots::BotsUi::new(cx),
             tk: pages::tasks_page::TasksUi::new(cx),
             tasks: organisms::tasks::TaskUi::new(cx),
@@ -1949,6 +1952,17 @@ impl Shell {
                     "org" => Page::Org,
                     "workflows" => Page::Workflows,
                     "workflow" => Page::Workflow,
+                    // `design:<id>` opens a design; `design:<id>:<page>` one of its pages.
+                    "designs" => Page::Designs,
+                    "design" => {
+                        let (id, page) = arg.split_once(':').unwrap_or((arg, ""));
+                        self.ds.page = (!page.is_empty()).then(|| page.to_string());
+                        Page::Design(id.to_string())
+                    },
+                    "new-design" => {
+                        self.open_new_design(window, cx);
+                        Page::Designs
+                    },
                     "spend" => Page::Spend,
                     "skills" => Page::Skills,
                     "connectors" => Page::Connectors,

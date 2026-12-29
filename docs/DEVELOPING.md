@@ -1828,6 +1828,8 @@ The screenshot run also understands these variables:
 - `LOOMFOX_SCREENSHOT_SKILLS=<fox id>` opens that fox's Skills & memories sheet (`ss-…` names).
 - `LOOMFOX_SCREENSHOT_OPEN=<path>` opens a file as Files does.
 - `LOOMFOX_SCREENSHOT_PAGE=<page>` opens a Companies page: `inbox` (Needs you; `inbox:<row>` selects the nth row, 0 first, `inbox:history` opens History, and `LOOMFOX_SCREENSHOT_COMPOSE` types into the selected question's answer box), `approval:<n>` (approval n’s page), `workers`, `org`, `workflows`,
+  `designs` (needs `LOOMFOX_DESIGNS=1`), `design:<id>[:<page>]` (that design, on that page),
+  `new-design` (Designs with the New design dialog open),
   `skills`, `connectors`, `spend`, `storefront`, `discovery`, `activity`, `archived`, `tasks[:<spec>]` (the Tasks page; the spec is comma-separated `list`, `bot`, `project`, `goal`, `mine`, `needs`, `hidden`, `done`, `project=<id>`, `bot=<id>`, `pick=<id>`, `focus=<id>`), `task:<id>`, `task-activity:<id>`, `task-related:<id>`, `task-browser:<id>` (that tab), or `project:<n>` (the
   nth shown project's page, 0 first; `project:<n>:bots` opens its Bots tab, likewise `tasks`,
   `runs` and `spend`), `channel:<name>`, `notes`, `direct:<worker id>`, `new-channel` (Home
@@ -1983,8 +1985,22 @@ notice (`dx self-update` would break the match).
 
 ## Stubbed and known gaps
 
-- **Designs**: the data, cleaning and `loomfox design` only. The app has no Designs page yet,
-  and comments, picking a version and marking a page built are only `design::records` calls.
+- **Designs**: the Designs page is hidden unless `LOOMFOX_DESIGNS=1` is set (no sidebar row,
+  no ⌘K entry, nothing read, a saved Designs page opens Home), until prompting a bot to draw
+  works end to end. With it on, Designs (after Workflows) is a grid of the company's designs
+  read through `DesignView` (`app/src/data.rs`): status, pages, versions, open comments, who
+  drew it (from `version.toml`, so shown with "(unverified)" and never "You"), search, project
+  and status filters, and New design (a name and a project; `design::create`, then it opens).
+  An open design lists its pages on the left, the selected page's versions side by side and
+  its open comments on the right. Versions are drawn as a read-only outline of their layers
+  (`design::layers`), not the HTML itself, and cards show a placeholder strip, not a
+  thumbnail. Not built yet: prompting, the canvas that shows the real page, adding pages,
+  writing or answering comments, Use/Pick, Compare, Import and Export; comments, picking a
+  version and marking a page built are still only `design::records` calls. Probes: `ds-new`,
+  `ds-empty`, `ds-search`, `ds-project-N`, `ds-status-N`, `ds-no-match`, `ds-card-N`,
+  `ds-new-name`, `ds-new-project-N`, `ds-new-no-project`, `ds-new-error`, `ds-new-create`,
+  `ds-new-cancel`, `ds-back`, `ds-gone`, `ds-name`, `ds-page-N`, `ds-versions`, `ds-version-N`,
+  `ds-page-empty`, `ds-no-comments`, `ds-comment-N`.
 - **Who started the session host**: on macOS and Linux a release host vouches only with its
   starter's one-time ticket (`loomfox_core::host_start`, `client::start_host`) and a living parent
   that runs the same file. A ticket is issued only when the starter may start a vouching host

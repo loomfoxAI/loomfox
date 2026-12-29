@@ -132,6 +132,9 @@ pub(in crate::shell) fn pages(channels: &[String], projects: &[(String, String)]
     ];
     let mut out: Vec<PageHit> =
         own.into_iter().map(|(label, page)| PageHit { label: label.into(), meta: "Page".into(), page }).collect();
+    if crate::data::designs_on() {
+        out.insert(5, PageHit { label: "Designs".into(), meta: "Page".into(), page: Page::Designs });
+    }
     out.extend(channels.iter().map(|name| PageHit { label: format!("#{name}"), meta: "Channel".into(), page: Page::Channel(name.clone()) }));
     out.extend(
         projects.iter().map(|(id, name)| PageHit { label: name.clone(), meta: "Project".into(), page: Page::Project(id.clone()) }),
