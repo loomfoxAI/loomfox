@@ -1998,7 +1998,8 @@ notice (`dx self-update` would break the match).
 ## Stubbed and known gaps
 
 - **Designs**: the Designs page is hidden unless `LOOMFOX_DESIGNS=1` is set (no sidebar row,
-  no ⌘K entry, nothing read, a saved Designs page opens Home) until it has been tried. With it on, Designs (after Workflows) is a grid of the company's designs
+  no ⌘K entry, nothing read, a saved Designs page opens Home) until it has been tried. With it
+  on, Designs (after Workflows) is a grid of the company's designs
   read through `DesignView` (`app/src/data.rs`): status, pages, versions, open comments, who
   drew it (from `version.toml`: the plain name, a person as "Someone in Terminal" and never
   "You", with a tooltip saying Loomfox can't confirm it; the CLI and JSON still say
