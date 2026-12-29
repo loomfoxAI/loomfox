@@ -322,11 +322,6 @@ impl DesignCanvasView {
         }
     }
 
-    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
-    pub fn is_suppressed(&self) -> bool {
-        self.suppressed.get()
-    }
-
     /// Runs `js` in the editor page; its result is printed (dev checks only).
     pub fn eval(&self, js: &str) {
         if let Some(webview) = self.webview.borrow().as_ref() {

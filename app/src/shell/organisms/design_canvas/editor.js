@@ -165,6 +165,8 @@
   }
 
   function select(frame, el) {
+    // A field still being edited commits to the layer it belongs to, before the selection moves.
+    if (document.activeElement && props.contains(document.activeElement)) document.activeElement.blur();
     const same = sel && sel.el === el;
     sel = { frame, el };
     if (!same) {
@@ -243,6 +245,9 @@
     if (!sel || locked()) return;
     apply(sel.el, property, value);
     send({ kind: 'edit', frame: sel.frame.def.id, layer: layerId(), property, value });
+    // An edit can grow or shrink the document: fit the frame to it again.
+    measure(sel.frame);
+    layout();
     refresh();
   }
 
@@ -539,6 +544,9 @@
   for (const input of props.querySelectorAll('input[data-prop]')) {
     const property = input.dataset.prop;
     const live = property === 'width' || property === 'fill' || property === 'color' || property === 'height';
+    // The layer as it was when the field took focus, to put back if the field ends up invalid.
+    let before = null;
+    input.addEventListener('focus', () => { before = sel ? { el: sel.el, css: sel.el.style.cssText } : null; });
     input.addEventListener('input', () => {
       const value = READ[property](input.value);
       input.parentElement.classList.toggle('bad', value === null);
@@ -551,6 +559,10 @@
     input.addEventListener('change', () => {
       const value = READ[property](input.value);
       if (value === null) {
+        if (before && sel && before.el === sel.el) {
+          sel.el.style.cssText = before.css;
+          draw();
+        }
         fillProps();
         return;
       }
