@@ -1,0 +1,372 @@
+//! `loomfox design …`: designs in the company folder, through `loomfox_core::design`. Bots
+//! draw versions here; picking a version, comments and building are the app's, so this only
+//! reads them.
+
+use std::path::Path;
+
+use loomfox_core::design::{self, Author, Design, Page, Source, Target, Version, VersionState};
+use loomfox_core::fox;
+use serde_json::{Value, json};
+
+use crate::cli::{DesignCommand, DesignPageCommand, DesignStateArg};
+use crate::context::{self, Global, Here};
+use crate::{Out, Result};
+
+/// The most a version's HTML file may weigh.
+const HTML_MAX: u64 = 5 * 1024 * 1024;
+
+pub fn design(global: &Global, command: DesignCommand) -> Result<Out> {
+    let here = context::company(global)?;
+    let company = here.company.path.clone();
+    match command {
+        DesignCommand::List => {
+            let designs = design::list(&company);
+            let mut text = String::new();
+            let mut items = Vec::new();
+            for found in &designs {
+                let status = found.status(&company);
+                let pages = found.pages.len();
+                text.push_str(&format!(
+                    "{:<24} {} · {} · {} · {pages} {}\n",
+                    found.id,
+                    found.name,
+                    found.project,
+                    status.label(),
+                    if pages == 1 { "page" } else { "pages" }
+                ));
+                items.push(design_json(&here, found, false));
+            }
+            if designs.is_empty() {
+                text = "No designs yet. Start one with `loomfox design create --name NAME --project PROJECT`.".into();
+            }
+            Ok(Out::new(text, Value::Array(items)))
+        },
+        DesignCommand::Show { design: id } => {
+            let found = open(&company, &id)?;
+            design::records::try_read(&company, &found)?;
+            Ok(Out::new(show_text(&here, &found), design_json(&here, &found, true)))
+        },
+        DesignCommand::Create { name, project, page, from, post } => {
+            here.project(&project)?;
+            let created_from = match from {
+                Some(from) => Some(source(&from, post)?),
+                None => None,
+            };
+            let made = design::create(&company, design::NewDesign { name, project, created_from, first_page: page })?;
+            let text = format!(
+                "Made {} ({}) for {} with page {}.\nDraw a version: loomfox design draw {}\n",
+                made.name,
+                made.id,
+                made.project,
+                made.pages.first().map(|page| page.name.as_str()).unwrap_or_default(),
+                made.id
+            );
+            Ok(Out::new(text, design_json(&here, &made, false)))
+        },
+        DesignCommand::Page { command: DesignPageCommand::Add { design: id, name } } => {
+            let page = design::add_page(&company, &id, &name)?;
+            Ok(Out::new(format!("Added page {} ({}) to {id}.", page.name, page.id), page_json(&here, &page)))
+        },
+        DesignCommand::Draw { design: id, page, title } => {
+            let page = page_of(&company, &id, page)?;
+            let version = design::start_version(&company, &id, &page.id, title, author())?;
+            let text = format!(
+                "Drawing version {} of {}. Save it with:\n  loomfox design save {id} --page {} --version {} --file FILE\n",
+                version.label, page.name, page.id, version.id
+            );
+            Ok(Out::new(text, version_json(&here, &version)))
+        },
+        DesignCommand::Save { design: id, page, file, version, original, assets, title } => {
+            let page = page_of(&company, &id, page)?;
+            let html = read_html(&file)?;
+            let assets = assets.or_else(|| file.parent().map(|dir| dir.join("assets")).filter(|dir| dir.is_dir()));
+            let target = match version {
+                _ if original => Target::Original,
+                Some(version) if version == "original" => Target::Original,
+                Some(version) => Target::Existing(version.to_ascii_lowercase()),
+                None => Target::Next,
+            };
+            let draft = design::Draft { target, html: &html, assets: assets.as_deref(), title, author: author() };
+            let saved = design::save_version(&company, &id, &page.id, draft)?;
+            let layers = design::layers(&saved.version).len();
+            let mut text = format!(
+                "Saved version {} of {} ({layers} layers) as {}\nTo change it, edit that file and save it again with --version {}.\n",
+                saved.version.label,
+                page.name,
+                saved.version.html_path().display(),
+                saved.version.id
+            );
+            if !saved.lost_layers.is_empty() {
+                text.push_str(&format!("Layers no longer there (comments on them lose their place): {}.\n", saved.lost_layers.join(", ")));
+            }
+            if !saved.removed.is_empty() {
+                text.push_str(&format!("Removed: {}.\n", saved.removed.join(", ")));
+            }
+            if !saved.assets.is_empty() {
+                text.push_str(&format!("Assets copied: {}.\n", saved.assets.len()));
+            }
+            for skipped in &saved.skipped {
+                text.push_str(&format!("Not copied: {skipped}.\n"));
+            }
+            let mut value = version_json(&here, &saved.version);
+            value["layers"] = json!(layers);
+            value["removed"] = json!(saved.removed);
+            value["assets"] = json!(saved.assets);
+            value["skipped"] = json!(saved.skipped);
+            value["lost_layers"] = json!(saved.lost_layers);
+            Ok(Out::new(text, value))
+        },
+        DesignCommand::Mark { design: id, page, version, state, note } => {
+            let page = page_of(&company, &id, page)?;
+            let state = match state {
+                DesignStateArg::Drawing => VersionState::Drawing,
+                DesignStateArg::Failed => VersionState::Failed,
+            };
+            let version = design::set_state(&company, &id, &page.id, &version.to_ascii_lowercase(), state, note)?;
+            Ok(Out::new(format!("Version {} of {} is {}.", version.label, page.name, state.as_str()), version_json(&here, &version)))
+        },
+        DesignCommand::Layers { design: id, page, version } => {
+            let page = page_of(&company, &id, page)?;
+            let version = version.to_ascii_lowercase();
+            let found = page.version(&version).ok_or_else(|| format!("No version {version} on page {}.", page.id))?;
+            let layers = design::layers(found);
+            let mut text = String::new();
+            for layer in &layers {
+                let depth = depth(&layers, layer);
+                text.push_str(&format!("{}{} <{}>{}\n", "  ".repeat(depth), layer.id, layer.tag, if layer.text.is_empty() { String::new() } else { format!(" {}", layer.text) }));
+            }
+            if layers.is_empty() {
+                text = format!("Version {} has no layers yet.", found.label);
+            }
+            Ok(Out::new(text, json!(layers)))
+        },
+    }
+}
+
+/// How many layers `layer` is in.
+fn depth(layers: &[design::Layer], layer: &design::Layer) -> usize {
+    let mut depth = 0;
+    let mut parent = layer.parent.as_deref();
+    while let Some(id) = parent
+        && depth < 64
+    {
+        depth += 1;
+        parent = layers.iter().find(|other| other.id == id).and_then(|other| other.parent.as_deref());
+    }
+    depth
+}
+
+fn open(company: &Path, id: &str) -> Result<Design> {
+    design::open(company, id).ok_or_else(|| format!("No design {id}. See `loomfox design list`.").into())
+}
+
+/// The page `page` names, or the design's only one.
+fn page_of(company: &Path, id: &str, page: Option<String>) -> Result<Page> {
+    let found = open(company, id)?;
+    match page {
+        Some(page) => found.page(&page).cloned().ok_or_else(|| format!("No page {page} in {id}. Its pages: {}.", page_ids(&found)).into()),
+        None if found.pages.len() == 1 => Ok(found.pages[0].clone()),
+        None => Err(format!("{id} has several pages; name one with --page: {}.", page_ids(&found)).into()),
+    }
+}
+
+fn page_ids(found: &Design) -> String {
+    found.pages.iter().map(|page| page.id.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+fn read_html(file: &Path) -> Result<String> {
+    let meta = std::fs::metadata(file).map_err(|error| format!("Can't read {}: {error}", file.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a file.", file.display()).into());
+    }
+    if meta.len() > HTML_MAX {
+        return Err("A version's HTML file may be at most 5 MB; put images in its assets folder.".into());
+    }
+    std::fs::read_to_string(file).map_err(|error| format!("Can't read {} as text: {error}", file.display()).into())
+}
+
+/// `channel:ID`, `dm:BOT` or `task:N`.
+fn source(from: &str, post: Option<String>) -> Result<Source> {
+    let (kind, id) = from.split_once(':').unwrap_or_default();
+    if !matches!(kind, "channel" | "dm" | "task") || id.trim().is_empty() {
+        return Err(format!("--from is channel:ID, dm:BOT or task:N, not {from:?}.").into());
+    }
+    Ok(Source { kind: kind.into(), id: id.trim().into(), post })
+}
+
+/// Who this command draws as: the session's bot, you outside every session, else no one known.
+fn author() -> Author {
+    match crate::approval::author() {
+        author if author == fox::GOD => Author::Person(author),
+        author if author == loomfox_core::orchestrate::UNREGISTERED_HANDLE => Author::Unknown,
+        author => Author::Bot(author),
+    }
+}
+
+/// Who wrote a comment or a reply, from Loomfox's own records: there, you are "You".
+fn author_name(here: &Here, author: &Author) -> String {
+    match author {
+        Author::Bot(id) => here.fox_name(id),
+        Author::Person(id) if id == fox::GOD => "You".into(),
+        Author::Person(id) => id.clone(),
+        Author::Imported => "Imported".into(),
+        Author::Unknown => "Unknown".into(),
+    }
+}
+
+/// Who a version says drew it: whatever wrote its `version.toml` said so, so it is never "You"
+/// and always marked unverified.
+fn drawn_by(here: &Here, author: &Author) -> String {
+    match author {
+        Author::Bot(id) => format!("{} (unverified)", here.fox_name(id)),
+        Author::Person(id) if id == fox::GOD => "Terminal (unverified)".into(),
+        Author::Person(id) => format!("{id} (unverified)"),
+        Author::Imported => "Imported (unverified)".into(),
+        Author::Unknown => "Unknown".into(),
+    }
+}
+
+fn author_json(here: &Here, author: &Author) -> Value {
+    author_value(author, author_name(here, author), true)
+}
+
+/// A version's author, as [`drawn_by`] says it.
+fn drawn_json(here: &Here, author: &Author) -> Value {
+    author_value(author, drawn_by(here, author), false)
+}
+
+fn author_value(author: &Author, name: String, verified: bool) -> Value {
+    let (kind, id) = match author {
+        Author::Bot(id) => ("bot", Some(id.as_str())),
+        Author::Person(id) => ("person", Some(id.as_str())),
+        Author::Imported => ("imported", None),
+        Author::Unknown => ("unknown", None),
+    };
+    json!({ "kind": kind, "id": id, "name": name, "verified": verified })
+}
+
+fn version_json(here: &Here, version: &Version) -> Value {
+    json!({
+        "id": version.id,
+        "label": version.label,
+        "title": version.title,
+        "author": drawn_json(here, &version.author),
+        "state": version.state.as_str(),
+        "created": version.created,
+        "note": version.note,
+        "file": version.html_path(),
+        "assets": version.assets_dir(),
+    })
+}
+
+fn page_json(here: &Here, page: &Page) -> Value {
+    json!({
+        "id": page.id,
+        "name": page.name,
+        "order": page.order,
+        "versions": page.versions.iter().map(|version| version_json(here, version)).collect::<Vec<_>>(),
+    })
+}
+
+fn design_json(here: &Here, found: &Design, comments: bool) -> Value {
+    let records = design::records::read(&here.company.path, found);
+    let mut value = json!({
+        "id": found.id,
+        "name": found.name,
+        "project": found.project,
+        "status": records.status(found).as_str(),
+        "created": found.created,
+        "created_from": found.created_from,
+        "pages": found.pages.iter().map(|page| {
+            let mut value = page_json(here, page);
+            value["picked"] = json!(records.picked_for(&page.id).map(|choice| &choice.version));
+            value["picked_changed"] = json!(records.picked_for(&page.id).is_some() && records.current_pick(found, &page.id).is_none());
+            value
+        }).collect::<Vec<_>>(),
+    });
+    if comments {
+        value["comments"] = records
+            .open_comments()
+            .map(|comment| {
+                json!({
+                    "id": comment.id,
+                    "page": comment.page,
+                    "version": comment.version,
+                    "anchor": comment.anchor,
+                    "author": author_json(here, &comment.author),
+                    "text": comment.text,
+                    "created": comment.created,
+                    "replies": comment.replies.iter().map(|reply| json!({
+                        "id": reply.id,
+                        "author": author_json(here, &reply.author),
+                        "text": reply.text,
+                        "created": reply.created,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+    }
+    value
+}
+
+/// A version's label (A, Original) from its folder name.
+fn label(version: &str) -> String {
+    design::version_label(version).unwrap_or_else(|| version.to_string())
+}
+
+fn show_text(here: &Here, found: &Design) -> String {
+    let records = design::records::read(&here.company.path, found);
+    let mut text = format!("{} ({}) · {} · {}\n", found.name, found.id, found.project, records.status(found).label());
+    if let Some(from) = &found.created_from {
+        let place = match from.kind.as_str() {
+            "channel" => format!("#{}", from.id),
+            "dm" => format!("a direct message with {}", here.fox_name(&from.id)),
+            _ => format!("task {}", from.id),
+        };
+        text.push_str(&format!("Asked in {place}\n"));
+    }
+    text.push_str("\nPages\n");
+    for page in &found.pages {
+        let picked = match (records.picked_for(&page.id), records.current_pick(found, &page.id)) {
+            (Some(pick), Some(_)) => format!(" · using {}", label(&pick.version)),
+            (Some(pick), None) => format!(" · {} was picked, and has changed since", label(&pick.version)),
+            (None, _) => String::new(),
+        };
+        text.push_str(&format!("  {:<20} {}{picked}\n", page.id, page.name));
+        if page.versions.is_empty() {
+            text.push_str("    no versions yet\n");
+        }
+        for version in &page.versions {
+            let title = version.title.as_deref().map(|title| format!(" · {title}")).unwrap_or_default();
+            let note = version.note.as_deref().map(|note| format!(" · {note}")).unwrap_or_default();
+            text.push_str(&format!("    {:<9} {:<8} {}{title}{note}\n", version.label, version.state.as_str(), drawn_by(here, &version.author)));
+            if loomfox_core::is_regular_file(&version.html_path()) {
+                text.push_str(&format!("              {}\n", version.html_path().display()));
+            }
+        }
+    }
+    let open: Vec<_> = records.open_comments().collect();
+    if !open.is_empty() {
+        text.push_str("\nOpen comments\n");
+        for comment in open {
+            let on = match &comment.anchor {
+                design::records::Anchor::Layer { layer } => format!(" on {layer}"),
+                design::records::Anchor::Point { .. } => String::new(),
+            };
+            let replies = match comment.replies.len() {
+                0 => String::new(),
+                1 => " (1 reply)".into(),
+                n => format!(" ({n} replies)"),
+            };
+            text.push_str(&format!(
+                "  {:<4} {} · {}{on}  {}: {}{replies}\n",
+                comment.id,
+                found.page(&comment.page).map_or(comment.page.as_str(), |page| page.name.as_str()),
+                label(&comment.version),
+                author_name(here, &comment.author),
+                comment.text
+            ));
+        }
+    }
+    text
+}

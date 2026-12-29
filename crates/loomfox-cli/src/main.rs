@@ -17,6 +17,7 @@ mod cleanup;
 mod cli;
 mod context;
 mod data;
+mod design;
 mod devin;
 mod import;
 mod orchestrate;
@@ -210,6 +211,7 @@ fn run(cli: Cli) -> Result<Out> {
         Command::Project { command } => data::project(&global, command),
         Command::Worker { command } => data::fox(&global, command),
         Command::Task { command } => data::task(&global, command),
+        Command::Design { command } => design::design(&global, command),
         Command::Approval { command } => approval::approval(&global, command),
         Command::Connector { command } => approval::connector(&global, command),
         Command::Usage { month } => approval::usage(&global, month),

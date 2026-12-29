@@ -58,6 +58,12 @@ pub enum Command {
         #[command(subcommand)]
         command: TaskCommand,
     },
+    /// Designs: pages of a product drawn as versions (A, B, C…) for a project. A version is one
+    /// HTML file with its images; the app shows them side by side.
+    Design {
+        #[command(subcommand)]
+        command: DesignCommand,
+    },
     /// Approvals: decisions bots ask you to make (publishing, hiring, budgets, other calls).
     Approval {
         #[command(subcommand)]
@@ -671,6 +677,127 @@ pub enum BrowserCommand {
         #[command(flatten)]
         who: BrowserWho,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DesignCommand {
+    /// The company's designs, newest first.
+    List,
+    /// A design: its pages, their versions and the open comments.
+    Show {
+        /// The design's id.
+        design: String,
+    },
+    /// Start a design for a project, with one empty page.
+    Create {
+        /// What it is: "Booking form".
+        #[arg(long)]
+        name: String,
+        /// The project it is for, by id.
+        #[arg(long)]
+        project: String,
+        /// Its first page's name. Default: Page 1.
+        #[arg(long)]
+        page: Option<String>,
+        /// Where it was asked for: channel:ID, dm:BOT or task:N.
+        #[arg(long, value_name = "WHERE")]
+        from: Option<String>,
+        /// The post it was asked in, with --from.
+        #[arg(long, requires = "from")]
+        post: Option<String>,
+    },
+    /// A design's pages.
+    Page {
+        #[command(subcommand)]
+        command: DesignPageCommand,
+    },
+    /// Start the next version of a page (A, B, C…), shown as being drawn until you save it.
+    /// Prints the version's letter.
+    Draw {
+        /// The design's id.
+        design: String,
+        /// The page's id. Default: the design's only page.
+        #[arg(long)]
+        page: Option<String>,
+        /// What this version tries, in a few words: "Calmer, two columns".
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// Save an HTML file as a version of a page and mark it ready. The HTML is cleaned (no
+    /// scripts, no event handlers, no outside addresses) and every element gets a layer id
+    /// (data-lf-id); the files in --assets are copied in as its assets/ folder. To change a
+    /// version, edit its saved file (printed here and by `design show`) and save that again, so
+    /// its layer ids stay.
+    Save {
+        /// The design's id.
+        design: String,
+        /// The page's id. Default: the design's only page.
+        #[arg(long)]
+        page: Option<String>,
+        /// The HTML file.
+        #[arg(long, value_name = "FILE")]
+        file: PathBuf,
+        /// The version to save into (its letter, from `design draw`). Default: a new version.
+        #[arg(long, conflicts_with = "original")]
+        version: Option<String>,
+        /// Save it as the page's Original (what is there now, imported or copied).
+        #[arg(long)]
+        original: bool,
+        /// A folder of images and fonts the HTML uses as assets/…. Default: the assets folder
+        /// next to the file, when there is one.
+        #[arg(long, value_name = "DIR")]
+        assets: Option<PathBuf>,
+        /// What this version tries, in a few words. Default: the title it was drawn with.
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// Mark a version as being drawn again, or as failed (say why with --note).
+    Mark {
+        /// The design's id.
+        design: String,
+        /// The page's id. Default: the design's only page.
+        #[arg(long)]
+        page: Option<String>,
+        /// The version's letter.
+        #[arg(long)]
+        version: String,
+        #[arg(long, value_enum)]
+        state: DesignStateArg,
+        /// What happened, in a sentence.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// The layers of a version: each element's layer id, tag, text and the layer it is in.
+    Layers {
+        /// The design's id.
+        design: String,
+        /// The page's id. Default: the design's only page.
+        #[arg(long)]
+        page: Option<String>,
+        /// The version's letter, or original.
+        #[arg(long)]
+        version: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DesignPageCommand {
+    /// Add a page after the others.
+    Add {
+        /// The design's id.
+        design: String,
+        /// The page's name: "Confirm", "Welcome email".
+        #[arg(long)]
+        name: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum DesignStateArg {
+    /// Being drawn.
+    Drawing,
+    /// Couldn't be drawn.
+    Failed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

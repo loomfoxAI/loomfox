@@ -549,6 +549,38 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
   to `localhost`, `127.0.0.1` or `[::1]`; any other address makes Join show an error and save
   nothing), and set but empty means nothing is sent. The email box takes Return as Join.
 
+- **Designs** (`design`): `companies/{c}/designs/{design}/design.toml` (name, project,
+  created, `created_from`: a channel, a direct message or a task; a random `uid`),
+  `pages/{page}/page.toml` (name, order) and one folder per version, `original`, `a`, `b`…
+  (`version.toml`: title, author as a bot, a person, imported or unknown; state drawing, ready
+  or failed; created; note), each with `index.html` and `assets/`. New design, page and letter
+  folders are made with one `create_dir`, so two bots never get the same letter.
+  `save_version` cleans first, copies the assets (regular images and fonts only, within
+  limits), writes the HTML, then marks the version ready, each file written whole; a new
+  version that fails is removed, and saving over a version lists the layer ids it lost.
+  `design::html` cleans with html5ever (`dom_query`): allowed elements and attributes only, no
+  scripts, handlers, frames, `<base>`, `<link>` or refreshing `<meta>`; `src`, `href`,
+  `srcset` and CSS `url()`/`image-set()` only to `#fragments`, `assets/…` or raster `data:`
+  images; `@import` and `@namespace` become `/**/`. CSS is read as tokens with `cssparser`
+  (line ends and NUL normalised first) and only the bad ranges cut, again until nothing
+  changes; a `<` that could start a tag is written apart, and a sheet that still could, nests
+  too deep or doesn't settle is dropped. A `<style>` keeps only its own text. C0 control
+  characters other than tab, LF and CR go, and every `<meta charset>` is replaced by one
+  `<meta charset="utf-8">` first in `<head>`: a viewer must serve versions as UTF-8. Every
+  design, pages, page and version folder must be a plain folder (no link) directly inside its
+  parent, checked when read and again before each write. `prepare` also gives every layer
+  (body elements but `br`, `style` and the inside of an `svg`) a `data-lf-id`: kept when well
+  formed and first, else `l` and a hash of its place, so the same document gets the same ids.
+  `read_html` cleans again on every read; `layers` lists id, tag, text and parent layer.
+  Comments (on a layer or a point, with replies and resolved), the picked version per page and
+  built pages are `design::records`: one JSON file per design in the state folder
+  (`designs/{hash of the company path}/{design}-{uid}.json`), written only by a vouching
+  process under `RecordLock`. A pick needs a ready version and keeps a digest of its cleaned
+  HTML and assets (`content_digest`, none when the assets hold a link, anything but files
+  and folders, or folders too deep): changed since, it is no longer current; a picked
+  version can't be saved over or marked again. The design's status (Exploring, Picked while a
+  pick is current, Built) comes from them. Version authors are shown marked unverified.
+
 ### Session records (loomfox-agents)
 
 Every tab Loomfox opens in a project (your shell or a fox's folder) writes
@@ -1950,6 +1982,8 @@ notice (`dx self-update` would break the match).
 
 ## Stubbed and known gaps
 
+- **Designs**: the data, cleaning and `loomfox design` only. The app has no Designs page yet,
+  and comments, picking a version and marking a page built are only `design::records` calls.
 - **Who started the session host**: on macOS and Linux a release host vouches only with its
   starter's one-time ticket (`loomfox_core::host_start`, `client::start_host`) and a living parent
   that runs the same file. A ticket is issued only when the starter may start a vouching host
@@ -2924,6 +2958,13 @@ loomfox skills install [--agent claude|codex|cursor|droid|grok|kiro|all] [--forc
 loomfox skills status                            # where the skill is, and whether it is this version
 loomfox setup cli [--target PATH]                # link ~/.local/bin/loomfox
 loomfox setup status                             # the link, the login shell's PATH, the skills
+loomfox design list | show ID                    # designs; show lists pages, versions, open comments
+loomfox design create --name N --project P [--page N] [--from channel:ID|dm:BOT|task:N [--post ID]]
+loomfox design page add ID --name N
+loomfox design draw ID [--page P] [--title T]    # the next letter, marked drawing
+loomfox design save ID [--page P] --file F [--version V | --original] [--assets DIR] [--title T]
+loomfox design mark ID [--page P] --version V --state drawing|failed [--note S]
+loomfox design layers ID [--page P] --version V
 loomfox approval request --kind publish|budget|decision --title T [--summary S] [--on-approval S]
        [--risks S] [--file PATH]... [--decide-by TIME] [--channel C] [--project P] [--task N] [--from W]
 loomfox approval list [--all] | show N
