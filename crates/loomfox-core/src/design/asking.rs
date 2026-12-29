@@ -49,19 +49,28 @@ impl State {
     }
 }
 
+/// The versions on `page` made since `ask` was, finished or still being drawn.
+pub fn new_versions<'a>(design: &'a Design, ask: &Ask, page: &str) -> Vec<&'a super::Version> {
+    let Some(page) = design.page(page) else { return Vec::new() };
+    let new = ask.new_on(&page.id, page.versions.iter().map(|version| version.id.as_str()));
+    page.versions.iter().filter(|version| new.contains(&version.id.as_str())).collect()
+}
+
+/// How many of the versions `ask` wanted on `page` came: finished since (saved, or failed with
+/// a reason), at most the number asked for.
+pub fn came(design: &Design, ask: &Ask, page: &str) -> usize {
+    new_versions(design, ask, page).iter().filter(|version| version.state != super::VersionState::Drawing).count().min(ask.count as usize)
+}
+
 /// What came of `ask` on `design` in `company`, at `now` (seconds since the epoch).
 pub fn state(company: &Company, design: &Design, ask: &Ask, now: u64) -> State {
     let wanted = ask.pages.len() * ask.count as usize;
     // Versions that came since: finished ones (saved, or failed with a reason), at most the
     // number asked for on each page, and when the newest of them was made.
-    let mut done = 0;
+    let done: usize = ask.pages.iter().map(|asked| came(design, ask, &asked.page)).sum();
     let mut newest = crate::time::parse_rfc3339(&ask.at).unwrap_or(now);
     for asked in &ask.pages {
-        let Some(page) = design.page(&asked.page) else { continue };
-        let came = ask.new_on(&page.id, page.versions.iter().map(|version| version.id.as_str()));
-        let finished = page.versions.iter().filter(|version| came.contains(&version.id.as_str()) && version.state != super::VersionState::Drawing).count();
-        done += finished.min(ask.count as usize);
-        for version in page.versions.iter().filter(|version| came.contains(&version.id.as_str())) {
+        for version in new_versions(design, ask, &asked.page) {
             newest = newest.max(crate::time::parse_rfc3339(&version.created).unwrap_or(0));
         }
     }

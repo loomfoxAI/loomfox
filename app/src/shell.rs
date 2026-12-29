@@ -1952,16 +1952,31 @@ impl Shell {
                     "org" => Page::Org,
                     "workflows" => Page::Workflows,
                     "workflow" => Page::Workflow,
-                    // `design:<id>` opens a design; `design:<id>:<page>` one of its pages.
+                    // `design:<id>` opens a design; `design:<id>:<page>` one of its pages. With
+                    // `new-design` too, LOOMFOX_SCREENSHOT_COMPOSE types into the prompt box, and
+                    // LOOMFOX_SCREENSHOT_DS opens one of its menus (`scope`, `count`, `bot`,
+                    // `project`) or sends it (`send`).
                     "designs" => Page::Designs,
-                    "design" => {
-                        let (id, page) = arg.split_once(':').unwrap_or((arg, ""));
-                        self.ds.page = (!page.is_empty()).then(|| page.to_string());
-                        Page::Design(id.to_string())
-                    },
-                    "new-design" => {
-                        self.open_new_design(window, cx);
-                        Page::Designs
+                    "design" | "new-design" => {
+                        let page = if kind == "design" {
+                            let (id, page) = arg.split_once(':').unwrap_or((arg, ""));
+                            self.open_design(id.to_string(), cx);
+                            self.ds.page = (!page.is_empty()).then(|| page.to_string());
+                            Page::Design(id.to_string())
+                        } else {
+                            self.open_new_design(window, cx);
+                            Page::NewDesign
+                        };
+                        self.go(page.clone(), cx);
+                        if let Ok(text) = std::env::var("LOOMFOX_SCREENSHOT_COMPOSE") {
+                            self.ds_compose(&text, window, cx);
+                        }
+                        match std::env::var("LOOMFOX_SCREENSHOT_DS").as_deref() {
+                            Ok("send") => self.ds_send(window, cx),
+                            Ok(menu) => self.ds_open_menu(menu, cx),
+                            Err(_) => {},
+                        }
+                        return;
                     },
                     "spend" => Page::Spend,
                     "skills" => Page::Skills,

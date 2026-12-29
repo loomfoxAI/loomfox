@@ -92,6 +92,8 @@ pub struct DesignView {
     pub picked: HashMap<String, String>,
     /// The version picked for each page that has changed since, by page id.
     pub stale: HashMap<String, String>,
+    /// What you asked bots to draw here, oldest first, each with what came of it so far.
+    pub asks: Vec<(loomfox_core::design::records::Ask, loomfox_core::design::asking::State)>,
 }
 
 impl DesignView {
@@ -113,7 +115,19 @@ impl DesignView {
                 loomfox_core::design::Status::Picked
             }
         });
-        DesignView { design, records, status, picked, stale }
+        let asks = match (&records, loomfox_core::Company::open(company)) {
+            (Ok(records), Some(open)) => {
+                let now = loomfox_core::time::now_secs();
+                records.asks.iter().map(|ask| (ask.clone(), loomfox_core::design::asking::state(&open, &design, ask, now))).collect()
+            },
+            _ => Vec::new(),
+        };
+        DesignView { design, records, status, picked, stale, asks }
+    }
+
+    /// The asks still drawing (or waiting to) on `page`.
+    pub fn live_on(&self, page: &str) -> impl Iterator<Item = &(loomfox_core::design::records::Ask, loomfox_core::design::asking::State)> {
+        self.asks.iter().filter(move |(ask, state)| state.live() && ask.pages.iter().any(|asked| asked.page == page))
     }
 
     /// Its open comments, oldest first.

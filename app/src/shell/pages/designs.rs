@@ -2,7 +2,9 @@
 //! each), New design, and a design's own page: its pages on the left, each page's versions side
 //! by side, and the page's comments on the right. The data is `loomfox_core::design`, read with
 //! the company ([`crate::data::DesignView`]); the page reads nothing itself but a shown
-//! version's layers, kept until its file changes.
+//! version's layers, kept until its file changes. New design and the box under a design's
+//! versions ask a bot to draw ([`prompt`]); pages it is drawing show it, and an ask that stopped
+//! short says so with Retry.
 //!
 //! Versions show as a read-only outline of their layers (headings, text, fields, buttons), not
 //! rendered: the design canvas is a later step. Who drew a version is what its own file says,
@@ -16,6 +18,7 @@ use std::rc::Rc;
 use std::time::SystemTime;
 
 use gpui::{AnyElement, Context, Div, Entity, FontWeight, Hsla, Subscription, Window, div, prelude::*, px, relative};
+use loomfox_core::design::asking::{self, State};
 use loomfox_core::design::records::{Anchor, Comment};
 use loomfox_core::design::{self, Author, Layer, Status, Version, VersionState};
 
@@ -29,9 +32,9 @@ use crate::tokens::brand;
 use crate::tokens::fonts;
 use crate::tokens::icons::{CHEVRON_RIGHT, PLUS, SEARCH, icon};
 use crate::tokens::theme::Theme;
-use crate::ui::button::{Button, ButtonVariant};
-use crate::ui::dialog::Dialog;
 use crate::ui::input::{InputEvent, TextInput};
+
+mod prompt;
 
 // The boards' colors that the theme has no slot for.
 const FG: u32 = 0xF6F5F4;
@@ -51,6 +54,8 @@ const GREEN: u32 = 0x2F7A64;
 const ORANGE: u32 = 0xFF9A4B;
 const BLUE: u32 = 0x8AB4FF;
 const CREAM: u32 = 0xFFF5DF;
+const SKELETON: u32 = 0x232326;
+const DASH: u32 = 0x3A3A3D;
 /// How many layers a version's outline shows.
 const OUTLINE_ROWS: usize = 14;
 /// A version column's width on a design's page.
@@ -72,20 +77,11 @@ pub(in crate::shell) struct DesignsUi {
     status: Option<Status>,
     /// The page open on a design's page, by its id; None (or one that is gone): the first.
     pub page: Option<String>,
-    /// New design, while it is open.
-    new: Option<NewDesign>,
+    /// The prompt box: on New design, and under a design's versions.
+    ask: prompt::Asking,
     /// Each shown version's layers, by its document, with the document's time when read.
     outlines: RefCell<HashMap<PathBuf, Outline>>,
     _search: Subscription,
-}
-
-/// New design's fields.
-struct NewDesign {
-    name: Entity<TextInput>,
-    /// The project picked, by id.
-    project: Option<String>,
-    error: Option<String>,
-    _submit: Subscription,
 }
 
 impl DesignsUi {
@@ -96,7 +92,7 @@ impl DesignsUi {
                 cx.notify();
             }
         });
-        Self { search, project: None, status: None, page: None, new: None, outlines: RefCell::new(HashMap::new()), _search }
+        Self { search, project: None, status: None, page: None, ask: prompt::Asking::new(cx), outlines: RefCell::new(HashMap::new()), _search }
     }
 }
 
@@ -248,7 +244,7 @@ fn shown_page<'a>(view: &'a DesignView, asked: Option<&str>) -> Option<&'a desig
 
 impl Shell {
     /// Companies › Designs: the header, search and filters, and a card per design.
-    pub(in crate::shell) fn designs_page(&self, company: &CompanyView, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::shell) fn designs_page(&self, company: &CompanyView, cx: &mut Context<Self>) -> AnyElement {
         let query = self.ds.search.read(cx).text();
         let shown: Vec<&DesignView> = company
             .designs
@@ -321,7 +317,6 @@ impl Shell {
             .flex()
             .flex_col()
             .child(page_scroll("designs-scroll", body))
-            .child(self.new_design_dialog(company, theme, window, cx))
             .into_any_element()
     }
 
@@ -463,152 +458,28 @@ impl Shell {
     /// Opens design `id` on its first page.
     pub(in crate::shell) fn open_design(&mut self, id: String, cx: &mut Context<Self>) {
         self.ds.page = None;
+        self.ds.ask.reset();
         self.go(Page::Design(id), cx);
     }
 
-    /// New design: a name and the project it is for.
+    /// New design: what to design first, its name later (the bot drawing it names it). The
+    /// only project, or the one the library is narrowed to, else the first, is picked already.
     pub(in crate::shell) fn open_new_design(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = cx.new(|cx| TextInput::new(cx).placeholder(t!("ds.name_placeholder").to_string()));
-        let _submit = cx.subscribe(&name, |this, _, event: &InputEvent, cx| {
-            if let InputEvent::Submit(_) = event {
-                this.create_design(cx);
-            }
+        self.ds.ask.reset();
+        let project = self.current_company().and_then(|company| {
+            let visible: Vec<_> = company.projects.iter().filter(|project| !project.hidden).collect();
+            self.ds.project.clone().filter(|id| visible.iter().any(|project| project.id == *id)).or_else(|| visible.first().map(|project| project.id.clone()))
         });
-        // The only project, or the one the library is narrowed to, is picked already.
-        let project = self.current_company().and_then(|company| match company.projects.as_slice() {
-            [one] => Some(one.id.clone()),
-            _ => self.ds.project.clone().filter(|id| company.projects.iter().any(|project| project.id == *id)),
-        });
-        let handle = gpui::Focusable::focus_handle(name.read(cx), cx);
+        self.ds.ask.project = project;
+        let handle = gpui::Focusable::focus_handle(self.ds.ask.input.text.read(cx), cx);
         window.focus(&handle, cx);
-        self.ds.new = Some(NewDesign { name, project, error: None, _submit });
-        cx.notify();
-    }
-
-    /// Makes the design New design describes and opens it once the company is read again.
-    fn create_design(&mut self, cx: &mut Context<Self>) {
-        let Some(company) = self.current_company().map(|company| company.path.clone()) else { return };
-        let Some(new) = self.ds.new.as_mut() else { return };
-        let name = new.name.read(cx).text().trim().to_string();
-        let Some(project) = new.project.clone() else {
-            new.error = Some(t!("ds.pick_project").into());
-            cx.notify();
-            return;
-        };
-        if name.is_empty() {
-            new.error = Some(t!("ds.name_needed").into());
-            cx.notify();
-            return;
-        }
-        let made = design::create(&company, design::NewDesign { name, project, created_from: None, first_page: None });
-        match made {
-            Ok(made) => {
-                self.ds.new = None;
-                self.ds.page = None;
-                let id = made.id;
-                self.reload_then(cx, move |this, _, cx| this.go(Page::Design(id), cx));
-            },
-            Err(error) => new.error = Some(error),
-        }
-        cx.notify();
-    }
-
-    fn new_design_dialog(&self, company: &CompanyView, theme: &Theme, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(new) = &self.ds.new else {
-            return Dialog::new("ds-new-dialog", false).into_any_element();
-        };
-        let label = |text: String| div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(text);
-        let mut content = div().w_full().flex().flex_col().gap(px(14.0));
-        let can_create = !company.projects.is_empty();
-        if can_create {
-            let chips: Vec<AnyElement> = company
-                .projects
-                .iter()
-                .filter(|project| !project.hidden)
-                .enumerate()
-                .map(|(ix, project)| {
-                    let on = new.project.as_deref() == Some(project.id.as_str());
-                    let id = project.id.clone();
-                    probed(
-                        format!("ds-new-project-{ix}"),
-                        div()
-                            .id(("ds-new-project", ix))
-                            .px(px(11.0))
-                            .py(px(5.0))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(hex(if on { FG } else { LINE }))
-                            .when(on, |this| this.bg(hex(SEG_ON)))
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(hex(if on { FG } else { MUTED }))
-                            .cursor_pointer()
-                            .child(project.name.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(new) = this.ds.new.as_mut() {
-                                    new.project = Some(id.clone());
-                                    new.error = None;
-                                }
-                                cx.notify();
-                            })),
-                    )
-                })
-                .collect();
-            content = content
-                .child(div().flex().flex_col().gap(px(6.0)).child(label(t!("ds.name").into())).child(probed("ds-new-name", new.name.clone())))
-                .child(div().flex().flex_col().gap(px(6.0)).child(label(t!("ds.project").into())).child(div().flex().flex_wrap().gap_2().children(chips)));
-        } else {
-            content = content.child(probed("ds-new-no-project", div().text_sm().text_color(theme.muted_foreground).child(t!("ds.no_projects").to_string())));
-        }
-        let content = content.children(new.error.clone().map(|error| probed("ds-new-error", div().text_sm().text_color(theme.destructive).child(error))));
-        let footer = div()
-            .flex()
-            .gap_2()
-            .child(probed(
-                "ds-new-cancel",
-                Button::new("ds-new-cancel", t!("common.cancel").to_string()).variant(ButtonVariant::Ghost).on_click(cx.listener(|this, _, _, cx| {
-                    this.ds.new = None;
-                    cx.notify();
-                })),
-            ))
-            .when(can_create, |this| {
-                this.child(probed(
-                    "ds-new-create",
-                    Button::new("ds-new-create", t!("ds.create").to_string()).on_click(cx.listener(|this, _, _, cx| this.create_design(cx))),
-                ))
-            });
-        Dialog::new("ds-new-dialog", true)
-            .width(px(440.0))
-            .title(t!("ds.new_title").into_owned())
-            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
-                if !*open {
-                    this.ds.new = None;
-                    cx.notify();
-                }
-            }))
-            .child(content)
-            .footer(footer)
-            .into_any_element()
+        self.go(Page::NewDesign, cx);
     }
 
     /// A design's page: Designs › its name, its pages, the shown page's versions side by side
     /// and that page's comments.
     pub(in crate::shell) fn design_page(&self, company: &CompanyView, id: &str, theme: &Theme, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let back = probed(
-            "ds-back",
-            div()
-                .id("ds-back")
-                .flex()
-                .items_center()
-                .gap_1()
-                .text_size(px(13.0))
-                .text_color(hex(MUTED))
-                .cursor_pointer()
-                .hover(|style| style.text_color(hex(FG)))
-                .child(t!("ds.title").to_string())
-                .child(icon(CHEVRON_RIGHT).size(px(12.0)).text_color(hex(DIM)))
-                .on_click(cx.listener(|this, _, _, cx| this.go(Page::Designs, cx))),
-        );
+        let back = back_link(cx);
         let Some(view) = company.designs.iter().find(|view| view.design.id == id) else {
             return div()
                 .flex_1()
@@ -664,15 +535,25 @@ impl Shell {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(self.design_pages(view, page, cx))
-                    .child(self.design_versions(company, view, page))
+                    .child(self.design_pages(company, view, page, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .bg(hex(FIELD))
+                            .child(self.design_versions(company, view, page, cx))
+                            .child(div().flex_none().flex().justify_center().px(px(24.0)).pb(px(18.0)).child(div().w_full().max_w(px(680.0)).child(self.design_ask_box(company, Some(view), page, theme, cx)))),
+                    )
                     .child(self.design_comments(company, view, page, theme)),
             )
             .into_any_element()
     }
 
     /// The design's pages, in order: a picture, the name and its versions; the shown one lit.
-    fn design_pages(&self, view: &DesignView, shown: Option<&design::Page>, cx: &mut Context<Self>) -> AnyElement {
+    fn design_pages(&self, company: &CompanyView, view: &DesignView, shown: Option<&design::Page>, cx: &mut Context<Self>) -> AnyElement {
         let comments = view.comments();
         let rows: Vec<AnyElement> = view
             .design
@@ -682,10 +563,14 @@ impl Shell {
             .map(|(ix, page)| {
                 let on = shown.is_some_and(|shown| shown.id == page.id);
                 let drawing = page.versions.iter().find(|version| version.state == VersionState::Drawing);
-                let line = match drawing {
-                    Some(_) => t!("ds.drawing_now").into(),
-                    None if page.versions.is_empty() => t!("ds.no_versions").into(),
-                    None => crate::i18n::count(page.versions.len(), "ds.versions"),
+                let latest = view.asks.iter().rev().find(|(ask, _)| ask.pages.iter().any(|asked| asked.page == page.id));
+                let line = match (latest, drawing) {
+                    (Some((ask, State::Drawing { .. } | State::Sending)), _) => t!("ds.bot_drawing", bot = prompt::bot_name(company, &ask.bot)).into(),
+                    (Some((_, State::Held)), _) => t!("ds.waiting_for_ok").into(),
+                    (Some((_, State::Stopped { .. } | State::NotStarted(_))), _) => t!("ds.stopped_short").into(),
+                    (_, Some(_)) => t!("ds.drawing_now").into(),
+                    _ if page.versions.is_empty() => t!("ds.no_versions").into(),
+                    _ => crate::i18n::count(page.versions.len(), "ds.versions"),
                 };
                 let open = comments.iter().filter(|comment| comment.page == page.id).count();
                 let id = page.id.clone();
@@ -739,17 +624,49 @@ impl Shell {
             .into_any_element()
     }
 
-    /// The shown page's versions side by side, each as an outline of its layers.
-    fn design_versions(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>) -> AnyElement {
-        let area = div().id("ds-versions").flex_1().min_w_0().h_full().overflow_x_scroll().bg(hex(FIELD));
-        let Some(page) = page.filter(|page| !page.versions.is_empty()) else {
+    /// The shown page's versions side by side, each as an outline of its layers; above them what
+    /// the latest ask on the page came to, and a waiting column for each version still to come.
+    fn design_versions(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>, cx: &mut Context<Self>) -> AnyElement {
+        let area = div().id("ds-versions").flex_1().min_h_0().w_full().overflow_x_scroll();
+        let Some(page) = page else { return area.into_any_element() };
+        let latest = view.asks.iter().rev().find(|(ask, _)| ask.pages.iter().any(|asked| asked.page == page.id));
+        let note = latest.and_then(|(ask, state)| {
+            let (text, retry) = prompt::ask_note(company, ask, state)?;
+            let color = if retry { ORANGE } else { MUTED };
+            Some(probed(
+                "ds-ask-note",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(24.0))
+                    .pt(px(18.0))
+                    .child(div().text_size(px(13.5)).text_color(hex(color)).child(text))
+                    .children(retry.then(|| prompt::retry_button(view.design.id.clone(), ask.id.clone(), cx))),
+            ))
+        });
+        // The versions live asks are drawing, with who, and how many more each is to bring.
+        let mut drawing_by: HashMap<&str, &str> = HashMap::new();
+        let mut waiting: Vec<&str> = Vec::new();
+        for (ask, _) in view.live_on(&page.id) {
+            let new = asking::new_versions(&view.design, ask, &page.id);
+            let drawing: Vec<&Version> = new.iter().copied().filter(|version| version.state == VersionState::Drawing).collect();
+            for version in &drawing {
+                drawing_by.insert(version.id.as_str(), ask.bot.as_str());
+            }
+            let more = (ask.count as usize).saturating_sub(asking::came(&view.design, ask, &page.id) + drawing.len());
+            waiting.extend(std::iter::repeat_n(ask.bot.as_str(), more));
+        }
+        if page.versions.is_empty() && waiting.is_empty() {
             return area
+                .children(note)
                 .child(probed("ds-page-empty", div().p(px(24.0)).max_w(px(460.0)).text_size(px(14.0)).line_height(px(22.0)).text_color(hex(MUTED)).child(t!("ds.page_empty").to_string())))
                 .into_any_element();
-        };
+        }
         let picked = view.picked.get(&page.id);
         let stale = view.stale.get(&page.id);
-        let columns: Vec<AnyElement> = page
+        let now = loomfox_core::time::now_secs();
+        let mut columns: Vec<AnyElement> = page
             .versions
             .iter()
             .enumerate()
@@ -758,10 +675,17 @@ impl Shell {
                     Some(title) => format!("{} · {title}", version.label),
                     None => version.label.clone(),
                 };
+                // A version left drawing with no ask on it going, untouched for a while: its bot
+                // stopped without saving it.
+                let stalled = version.state == VersionState::Drawing
+                    && !drawing_by.contains_key(version.id.as_str())
+                    && loomfox_core::time::parse_rfc3339(&version.created).is_some_and(|at| now.saturating_sub(at) > asking::QUIET_SECS);
                 let tag = if picked == Some(&version.id) {
                     Some((t!("ds.picked").to_string(), BLUE))
                 } else if stale == Some(&version.id) {
                     Some((t!("ds.changed_since").to_string(), ORANGE))
+                } else if version.state == VersionState::Drawing && !stalled {
+                    Some((t!("ds.drawing_tag").to_string(), ORANGE))
                 } else {
                     None
                 };
@@ -789,15 +713,38 @@ impl Shell {
                                     div().flex_none().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(hex(color)).child(word)
                                 })),
                         )
-                        .child(self.version_sheet(version, picked == Some(&version.id))),
+                        .child(self.version_sheet(version, picked == Some(&version.id), stalled)),
                 )
             })
             .collect();
-        area.child(div().flex().items_start().gap(px(16.0)).p(px(24.0)).children(columns)).into_any_element()
+        columns.extend(waiting.into_iter().enumerate().map(|(ix, bot)| {
+            let fox = company.profile(bot);
+            let name = prompt::bot_name(company, bot);
+            probed(
+                format!("ds-waiting-{ix}"),
+                div()
+                    .flex_none()
+                    .w(px(VERSION_W))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(fox_badge(&name, fox.and_then(|fox| fox.portrait.as_ref()), 16.0))
+                            .child(div().text_size(px(12.5)).text_color(hex(MUTED)).child(t!("ds.waiting", bot = name).to_string())),
+                    )
+                    .child(skeleton(false)),
+            )
+        }));
+        area.children(note).child(div().flex().items_start().gap(px(16.0)).p(px(24.0)).children(columns)).into_any_element()
     }
 
-    /// A version as a sheet: drawing, failed with why, or an outline of its layers.
-    fn version_sheet(&self, version: &Version, picked: bool) -> AnyElement {
+    /// A version as a sheet: being drawn (a skeleton), stopped without saving, failed with why,
+    /// or an outline of its layers.
+    fn version_sheet(&self, version: &Version, picked: bool, stalled: bool) -> AnyElement {
         let sheet = div()
             .w_full()
             .min_h(px(220.0))
@@ -811,7 +758,8 @@ impl Shell {
             .gap(px(8.0));
         let note = |text: String| div().text_size(px(13.0)).line_height(px(19.0)).text_color(hex(INK_SOFT)).child(text);
         match version.state {
-            VersionState::Drawing => return sheet.child(note(t!("ds.drawing").into())).into_any_element(),
+            VersionState::Drawing if stalled => return sheet.child(note(t!("ds.stopped_unsaved").into())).into_any_element(),
+            VersionState::Drawing => return skeleton(true).into_any_element(),
             VersionState::Failed => {
                 let why = version.note.clone().map(|why| t!("ds.failed_why", why = why).to_string()).unwrap_or_else(|| t!("ds.failed").into());
                 return sheet.child(note(why)).into_any_element();
@@ -843,6 +791,42 @@ impl Shell {
     /// The shown page's open comments: who, when, on which version and layer, and replies.
     fn design_comments(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>, theme: &Theme) -> AnyElement {
         let comments: Vec<&Comment> = view.comments().into_iter().filter(|comment| page.is_some_and(|page| comment.page == page.id)).collect();
+        // What you asked bots to draw on this page, as your words: the brief and each ask since.
+        let asks: Vec<AnyElement> = view
+            .asks
+            .iter()
+            .filter(|(ask, _)| page.is_some_and(|page| ask.pages.iter().any(|asked| asked.page == page.id)))
+            .enumerate()
+            .map(|(ix, (ask, _))| {
+                let bot = prompt::bot_name(company, &ask.bot);
+                let place = t!("ds.asked", bot = bot, versions = crate::i18n::count(ask.count as usize, "ds.versions")).to_string();
+                probed_wide(
+                    format!("ds-asked-{ix}"),
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .p(px(12.0))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(hex(LINE))
+                        .bg(hex(CARD))
+                        .child(div().truncate().text_size(px(12.5)).text_color(hex(MUTED)).child(place))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(you_avatar(16.0, theme))
+                                .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(hex(FG)).child(t!("ds.you").to_string()))
+                                .child(div().text_size(px(12.0)).text_color(hex(DIM)).child(ago(&ask.at))),
+                        )
+                        .child(div().w_full().text_size(px(13.0)).line_height(px(19.0)).text_color(hex(FG)).child(ask.text.clone())),
+                )
+            })
+            .collect();
         let tab = div()
             .flex_none()
             .px(px(12.0))
@@ -861,7 +845,9 @@ impl Shell {
                     .flex()
                     .child(t!("ds.comments_tab").to_string()),
             );
-        let list: Vec<AnyElement> = if comments.is_empty() {
+        let list: Vec<AnyElement> = if comments.is_empty() && !asks.is_empty() {
+            Vec::new()
+        } else if comments.is_empty() {
             vec![probed("ds-no-comments", div().text_size(px(13.0)).line_height(px(19.0)).text_color(hex(MUTED)).child(t!("ds.no_comments").to_string()))]
         } else {
             comments
@@ -937,9 +923,60 @@ impl Shell {
             .border_l_1()
             .border_color(hex(LINE))
             .child(tab)
-            .child(div().id("ds-comments").flex_1().min_h_0().overflow_y_scroll().p(px(12.0)).flex().flex_col().gap(px(10.0)).children(list))
+            .child(div().id("ds-comments").flex_1().min_h_0().overflow_y_scroll().p(px(12.0)).flex().flex_col().gap(px(10.0)).children(asks).children(list))
             .into_any_element()
     }
+}
+
+/// Designs ›, back to the library.
+fn back_link(cx: &mut Context<Shell>) -> AnyElement {
+    probed(
+        "ds-back",
+        div()
+            .id("ds-back")
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_size(px(13.0))
+            .text_color(hex(MUTED))
+            .cursor_pointer()
+            .hover(|style| style.text_color(hex(FG)))
+            .child(t!("ds.title").to_string())
+            .child(icon(CHEVRON_RIGHT).size(px(12.0)).text_color(hex(DIM)))
+            .on_click(cx.listener(|this, _, _, cx| this.go(Page::Designs, cx))),
+    )
+}
+
+/// A version still to come, as the drawing board shows it: grey bars in a dashed frame, with an
+/// orange bar under them while it is being drawn.
+fn skeleton(drawing: bool) -> Div {
+    let bar = |width: f32, height: f32| div().w(relative(width)).h(px(height)).rounded(px(4.0)).bg(hex(SKELETON));
+    div()
+        .w_full()
+        .min_h(px(220.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_dashed()
+        .border_color(hex(DASH))
+        .bg(hex(CARD))
+        .p(px(16.0))
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(bar(0.6, 14.0))
+        .child(bar(0.85, 8.0))
+        .child(bar(0.7, 8.0))
+        .child(div().w_full().h(px(80.0)).rounded(px(6.0)).bg(hex(SKELETON)))
+        .child(bar(1.0, 20.0))
+        .child(
+            div()
+                .mt(px(6.0))
+                .w_full()
+                .h(px(3.0))
+                .rounded_full()
+                .bg(hex(SKELETON))
+                .when(drawing, |this| this.child(div().w(relative(0.6)).h_full().rounded_full().bg(hex(ORANGE)))),
+        )
 }
 
 /// A layer as one line of a version's outline: a heading bold, a field as an empty box, a
