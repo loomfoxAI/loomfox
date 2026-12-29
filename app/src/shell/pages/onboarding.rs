@@ -129,15 +129,15 @@ impl SetupPath {
 
     fn title(self) -> &'static str {
         match self {
-            SetupPath::Entrepreneur => "I'm an entrepreneur",
-            SetupPath::Coder => "I'm a coder",
+            SetupPath::Entrepreneur => "Run a company",
+            SetupPath::Coder => "Write code",
         }
     }
 
     fn line(self) -> &'static str {
         match self {
-            SetupPath::Entrepreneur => "Hire AI bots, approve their work and watch what they spend.",
-            SetupPath::Coder => "Open your repositories and run AI agents side by side in tabs.",
+            SetupPath::Entrepreneur => "Hire bots, approve their work and see what they spend.",
+            SetupPath::Coder => "Open your repositories and run agents side by side in tabs.",
         }
     }
 
@@ -686,7 +686,7 @@ impl OnboardingUi {
             brief: cx.new(|cx| {
                 TextInput::new(cx)
                     .multi_line(4)
-                    .placeholder("A sentence or two is plenty. What it is, who it’s for, what you want first.")
+                    .placeholder("What it is, who it’s for and what you want first.")
             }),
             bring_off: Vec::new(),
             bring_copy: false,
@@ -841,11 +841,6 @@ impl Shell {
     /// The name on the first step, trimmed.
     fn typed_user_name(&self, cx: &gpui::App) -> String {
         self.onboarding.user_name.read(cx).text().trim().to_string()
-    }
-
-    /// The first word of the name on the first step.
-    fn first_name(&self, cx: &gpui::App) -> Option<String> {
-        self.typed_user_name(cx).split_whitespace().next().map(str::to_string)
     }
 
     /// "{first name}'s company" from the name on the first step, else "My company".
@@ -1737,14 +1732,14 @@ impl Shell {
             CEO => self.ceo_body(theme, cx),
             BRING => self.bring_body(theme, cx),
             PHONE => self.phone_body(theme, cx),
-            CLI => self.detail_head("The loomfox command", "Agents and Terminal use it to list projects, start tasks and read status.", self.cli_body(theme, cx), theme),
+            CLI => self.detail_head("Set up the loomfox command", "Agents and Terminal use it to list projects, start tasks and read status.", self.cli_body(theme, cx), theme),
             SKILLS => self.detail_head(
-                "The Loomfox skills",
-                "Two skills, written into each folder below: loomfox-cli teaches your agents the loomfox command, and loomfox-orchestration how to hand work to bots and report back by mail.",
+                "Install the Loomfox skills",
+                "Your agents need them to use the loomfox command and hand work to bots.",
                 self.skills_body(theme, cx),
                 theme,
             ),
-            _ => self.done_body(theme, cx),
+            _ => self.done_body(theme),
         };
         let message = self.onboarding.message.clone().map(|(ok, text)| {
             div()
@@ -1957,8 +1952,8 @@ impl Shell {
             .child(forward)
     }
 
-    /// Step 1: who the user is here (the Global Operations Director of a globe), their light (or
-    /// a picture of their own), their name and their globe's.
+    /// Step 1: the user's light (or a picture of their own), their name and their globe's, with
+    /// one line saying what a globe is.
     fn name_body(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let hues = loomfox_core::globe_new::HUES.into_iter().enumerate().map(|(ix, hue)| {
             let on = self.onboarding.user_hue == hue && self.onboarding.user_picture.is_none();
@@ -2003,15 +1998,9 @@ impl Shell {
                 loomfox_core::globe_new::slug(&self.chosen_globe_name(cx), &taken)
             },
         };
-        // Word by word, so the line wraps like text with its starred words in bold.
-        let words = "In Loomfox, your workspace is called a *globe,* and you are its *Global* *Operations* \
-                     *Director.* Your companies, bots and what they remember all live in it.";
-        let intro = div().flex().flex_wrap().gap_x(px(4.0)).text_color(theme.muted_foreground).children(
-            words.split_whitespace().map(|word| match word.strip_prefix('*').and_then(|word| word.strip_suffix('*')) {
-                Some(bold) => div().font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child(bold.to_string()),
-                None => div().child(word.to_string()),
-            }),
-        );
+        let intro = div()
+            .text_color(theme.muted_foreground)
+            .child("A globe is your workspace. It holds your companies, bots and what they remember.");
         div()
             .flex()
             .flex_col()
@@ -2023,7 +2012,7 @@ impl Shell {
                     .flex_col()
                     .gap(px(10.0))
                     .child(div().text_size(px(15.0)).text_color(theme.muted_foreground).child("Welcome to Loomfox."))
-                    .child(headline("This globe is", "yours."))
+                    .child(headline("Add your name", "and picture."))
                     .child(intro),
             )
             .child(
@@ -2035,7 +2024,7 @@ impl Shell {
                     .child(probed("setup-you-name", self.onboarding.user_name.clone()))
                     .when(self.onboarding.name_from_mac, |this| {
                         this.child(div().text_sm().text_color(theme.muted_foreground).child(
-                            "We filled this in from your Mac account. Type over it to change it.",
+                            "Filled in from your Mac account.",
                         ))
                     }),
             )
@@ -2044,13 +2033,13 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(small_label("Your globe", theme))
+                    .child(small_label("Globe name", theme))
                     .child(probed("setup-globe-name", self.onboarding.globe_name.clone()))
                     .child(
                         div()
                             .text_sm()
                             .text_color(theme.muted_foreground)
-                            .child(format!("{} · you can make more globes later", self.globe_folder_text(&slug))),
+                            .child(format!("{} · You can add more globes later.", self.globe_folder_text(&slug))),
                     ),
             )
             .into_any_element()
@@ -2087,7 +2076,7 @@ impl Shell {
                     .gap(px(10.0))
                     .child(headline("Name your", "company."))
                     .child(div().text_size(px(15.0)).text_color(theme.muted_foreground).child(format!(
-                        "Your AI bots belong to it. No name yet? Skip for now and we’ll call it “{fallback}”."
+                        "Your bots work in it. If you skip this, it’s called “{fallback}”."
                     ))),
             )
             .child(
@@ -2117,10 +2106,7 @@ impl Shell {
 
     /// Step 3: the user's light and name, then the two path cards.
     fn path_body(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let title = match self.first_name(cx) {
-            Some(first) => headline("Nice to meet you,", &format!("{first}.")),
-            None => headline("Nice to meet", "you."),
-        };
+        let title = headline("Choose how you’ll", "use Loomfox.");
         let cards = div()
             .flex()
             .gap_4()
@@ -2136,18 +2122,11 @@ impl Shell {
                         div()
                             .text_size(px(15.0))
                             .text_color(theme.muted_foreground)
-                            .child("How will you use Loomfox? You can switch any time from the top bar."),
+                            .child("You can switch any time from the top bar."),
                     ),
                 ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(small_label("What brings you here?", theme))
-                    .child(cards),
-            )
+            .child(cards)
             .into_any_element()
     }
 
@@ -2367,7 +2346,7 @@ impl Shell {
             .gap_2()
             .child(title_line("Connect your agents"))
             .child(div().text_color(theme.muted_foreground).child(
-                "Connecting teaches an agent the Loomfox skills (loomfox-cli and loomfox-orchestration), so your bots can run on it, take tasks and report back.",
+                "Connecting adds the Loomfox skills to an agent, so your bots can run on it.",
             ));
         let Some(status) = &self.onboarding.status else {
             return div().flex().flex_col().gap_5().child(head).child(checking(theme)).into_any_element();
@@ -2680,22 +2659,19 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap(px(6.0))
-                        .child(headline(&format!("Meet {name},"), &format!("your {role}.")))
-                        .child(div().text_xs().text_color(brand::apricot()).child(format!(
-                            "{role} · reports to {} · runs on {agent_name}",
-                            self.first_name(cx).unwrap_or_else(|| "you".into())
-                        ))),
+                        .child(headline(&format!("Tell {name}"), "what you’re building."))
+                        .child(div().text_xs().text_color(brand::apricot()).child(format!("{role} · runs on {agent_name}"))),
                 ),
             )
             .child(div().text_size(px(15.0)).text_color(theme.muted_foreground).child(format!(
-                "{name} already works here. Tell {name} what you’re building, and {name} will put together a team for you. Nobody is hired until you approve."
+                "{name} suggests a team for it, and nobody is hired until you approve."
             )))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("What are you building?"))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Brief"))
                     .child(probed("setup-brief", self.onboarding.brief.clone()))
                     .child(
                         div()
@@ -2715,9 +2691,9 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_2()
-            .child(title_line("Bring your skills and memory"))
+            .child(title_line("Bring in your skills and memory"))
             .child(div().text_color(theme.muted_foreground).child(
-                "We found these on this Mac. Every agent you run in Loomfox gets them, and your originals stay where they are.",
+                "Every agent you run in Loomfox gets these, and your originals stay where they are.",
             ));
         let Some(status) = &self.onboarding.status else {
             return div().flex().flex_col().gap_5().child(head).child(checking(theme)).into_any_element();
@@ -2812,9 +2788,9 @@ impl Shell {
                     .child(segment("Copy", copy, true, cx)),
             )
             .child(div().flex_1().min_w_0().text_sm().text_color(theme.muted_foreground).child(if copy {
-                "Copies are Loomfox’s own; edits to the originals won’t carry over."
+                "Copies don’t change when you edit the originals."
             } else {
-                "Recommended. Linked skills stay in sync when you update the originals."
+                "Recommended. Links stay in sync with the originals."
             }));
         div()
             .flex()
@@ -3180,7 +3156,7 @@ impl Shell {
 
     /// Done: what is ready, and only that: the company, the connected agents, then the CEO
     /// (entrepreneur) or the skills brought in (coder).
-    fn done_body(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn done_body(&self, theme: &Theme) -> AnyElement {
         let company = self.current_company();
         let mode = self.onboarding.path.unwrap_or(SetupPath::Entrepreneur);
         let connected: Vec<&AgentFound> = self
@@ -3240,7 +3216,7 @@ impl Shell {
                     let line = if self.ceo_brief().is_some() {
                         format!("{CEO_ROLE} · has your brief")
                     } else {
-                        format!("{CEO_ROLE} · waiting for your direction")
+                        format!("{CEO_ROLE} · no brief yet")
                     };
                     rows.push(row(
                         crate::shell::molecules::foxes::fox_avatar(&fox.name, fox.portrait.as_ref(), 32.0),
@@ -3259,15 +3235,12 @@ impl Shell {
                 }
             },
         }
-        let title = match self.first_name(cx) {
-            Some(first) => headline(&format!("You’re set, {first}."), "In good paws."),
-            None => headline("You’re set.", "In good paws."),
-        };
+        let title = headline("Start using", "Loomfox.");
         let globe = self.active_globe().map(|globe| {
             div()
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child(format!("Your globe: {}. Make another any time from your light in the top left.", globe.name))
+                .child(format!("Your globe is {}. To add another, use the globe menu at the top left.", globe.name))
         });
         div()
             .flex()
@@ -3296,7 +3269,7 @@ impl Shell {
         Dialog::new("setup-skip", self.onboarding.skip_confirm)
             .width(px(380.0))
             .title("Skip setup?")
-            .description("It won't take long. You can finish it any time from Settings › Setup.")
+            .description("You can finish it any time in Settings › Setup.")
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 this.onboarding.skip_confirm = *open;
                 cx.notify();
@@ -3329,7 +3302,7 @@ impl Shell {
         Dialog::new("setup-rc", self.onboarding.rc_confirm)
             .width(px(480.0))
             .title(format!("Add to {rc}?"))
-            .description("Loomfox adds these two lines at the end, once. New Terminal windows will find loomfox.")
+            .description("Loomfox adds these two lines to the end of the file, so new Terminal windows find loomfox.")
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 this.onboarding.rc_confirm = *open;
                 this.onboarding.needs_focus = !*open;
@@ -3567,7 +3540,7 @@ impl Shell {
         )
     }
 
-    /// "Setup incomplete · Finish" (or "Update Loomfox skill") in the footer.
+    /// "Finish setup" (or "Update Loomfox skill") in the footer.
     pub(in crate::shell) fn setup_chip(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.nudge_wanted() {
             return None;

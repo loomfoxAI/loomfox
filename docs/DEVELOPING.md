@@ -1206,11 +1206,12 @@ Loomfox skill for each agent found: `~/.claude/skills/loomfox-cli/SKILL.md` for 
 Droid's, Grok's and Kiro's own folders when they exist) and **Done** (a summary, Open Loomfox,
 and Try it: Claude Code asked to use the CLI).
 
-The first step greets you as the globe's Global Operations Director ("This globe is yours."): your picture (one of six lights,
-or Upload a photo), YOUR NAME, and YOUR GLOBE, which defaults to "{first name}'s globe" (or "My
-globe") with its folder underneath. Continue names the active globe, or makes the first one with
-`globe_new` when there is none. Done says "Your globe: {name}. Make another any time from your
-light in the top left."
+The first step ("Add your name and picture.") says once what a globe is ("A globe is your
+workspace. It holds your companies, bots and what they remember."), then asks for your picture
+(one of six lights, or Upload a photo), Your name, and Globe name, which defaults to "{first
+name}'s globe" (or "My globe") with its folder underneath. Continue names the active globe, or
+makes the first one with `globe_new` when there is none. Done says "Your globe is {name}. To add
+another, use the globe menu at the top left."
 
 - **Keys**: ⌘↵ continues; Escape asks "Skip setup?" (Skip / No, keep going). "Set up later"
   finishes setup as it is. Each step shows Done, Needs action or Skipped and why.
@@ -1218,7 +1219,7 @@ light in the top left."
   A copy from another build is updated as is; a copy you edited is only replaced from its
   Replace… confirm, which says how many lines differ. A skill folder that is a link is left alone.
 - **Afterwards**: while the command or the skill is missing, a Finish setup card (bottom left,
-  closable) and a "Setup incomplete · Finish" footer chip open setup at the missing step; when a
+  closable) and a "Finish setup" footer chip open setup at the missing step; when a
   new build brings a new skill, they say "Update Loomfox skill". Setup opens again from Settings ›
   Setup and from the + menu's search ("setup"). Someone who used Loomfox before setup existed
   sees the card, not the full flow.
@@ -1775,8 +1776,8 @@ The screenshot run also understands these variables:
   `LOOMFOX_SCREENSHOT_SUBMENU=<agent id>` also opens that agent's submenu.
 - `LOOMFOX_SCREENSHOT_AGENTS=1` opens Agent settings.
 - `LOOMFOX_SCREENSHOT_SETUP=project:<n>` opens Settings › the company's nth project (0 first).
-- `LOOMFOX_SCREENSHOT_SETUP=phone` opens setup at its phone step ("Use Loomfox from your phone or
-  another computer?"); its cards are `setup-phone-0|1|2` (Cloud, this computer, not now) and its
+- `LOOMFOX_SCREENSHOT_SETUP=phone` opens setup at its phone step ("Choose how your phone reaches
+  Loomfox."); its cards are `setup-phone-0|1|2` (Cloud, this computer, not now) and its
   button `setup-continue`.
 - `LOOMFOX_SCREENSHOT_HELPER=none|installed|tailscale-running|tailscale-missing|tailscale-stopped|off|not-running|failed|installing`
   stands in for the phone helper in the setup step and Settings › Computers & phones: no service
