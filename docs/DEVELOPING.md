@@ -1989,7 +1989,9 @@ notice (`dx self-update` would break the match).
   no ⌘K entry, nothing read, a saved Designs page opens Home), until prompting a bot to draw
   works end to end. With it on, Designs (after Workflows) is a grid of the company's designs
   read through `DesignView` (`app/src/data.rs`): status, pages, versions, open comments, who
-  drew it (from `version.toml`, so shown with "(unverified)" and never "You"), search, project
+  drew it (from `version.toml`: the plain name, a person as "Someone in Terminal" and never
+  "You", with a tooltip saying Loomfox can't confirm it; the CLI and JSON still say
+  "(unverified)" and `verified: false`), search, project
   and status filters, and New design (a name and a project; `design::create`, then it opens).
   An open design lists its pages on the left, the selected page's versions side by side and
   its open comments on the right. Versions are drawn as a read-only outline of their layers

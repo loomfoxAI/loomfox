@@ -6,8 +6,8 @@
 //!
 //! Versions show as a read-only outline of their layers (headings, text, fields, buttons), not
 //! rendered: the design canvas is a later step. Who drew a version is what its own file says,
-//! so a name there is marked unverified and a person is never shown as you; only comments, which
-//! are Loomfox's own records, can say "You". Shown only while [`crate::data::designs_on`].
+//! so a name there carries a tooltip saying Loomfox can't confirm it, and a person is never shown
+//! as you; only comments, which are Loomfox's own records, can say "You". Shown only while [`crate::data::designs_on`].
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -23,6 +23,7 @@ use crate::data::{CompanyView, DesignView};
 use crate::shell::Shell;
 use crate::shell::molecules::foxes::{fox_badge, you_avatar};
 use crate::shell::pages::onboarding::probed;
+use crate::ui::tooltip::Tooltip;
 use crate::shell::templates::companies::{PAGE_X, Page, page_scroll, probed_wide};
 use crate::tokens::brand;
 use crate::tokens::fonts;
@@ -149,17 +150,27 @@ fn matches(company: &CompanyView, view: &DesignView, query: &str) -> bool {
         || project_name(company, &view.design.project).to_lowercase().contains(&query)
 }
 
-/// Who a version says drew it: a bot's name or "Terminal", marked unverified, or "Imported";
-/// None when nothing says. Never "You": the version's own file says it, not Loomfox.
-pub(in crate::shell) fn drawn_by(company: &CompanyView, author: &Author) -> Option<String> {
-    let name = match author {
-        Author::Bot(id) => company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.clone()),
-        Author::Person(id) if id == loomfox_core::fox::GOD => t!("ds.terminal").into(),
-        Author::Person(id) => id.clone(),
-        Author::Imported => return Some(t!("ds.imported").into()),
-        Author::Unknown => return None,
-    };
-    Some(t!("ds.unverified", name = name).into())
+/// Who a version says drew it: a bot's name, "Someone in Terminal" for a person, or "Imported";
+/// None when nothing says. The flag is true when the name is only the version's own word (a bot
+/// or a person), so it is shown with [`unverified_name`]'s tooltip. Never "You": the version's
+/// own file says it, not Loomfox.
+pub(in crate::shell) fn drawn_by(company: &CompanyView, author: &Author) -> Option<(String, bool)> {
+    match author {
+        Author::Bot(id) => Some((company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.clone()), true)),
+        Author::Person(_) => Some((t!("ds.someone_in_terminal").into(), true)),
+        Author::Imported => Some((t!("ds.imported").into(), false)),
+        Author::Unknown => None,
+    }
+}
+
+/// A name from a version's own file: `name` styled by the caller, with a tooltip saying Loomfox
+/// can't confirm it when `unverified`.
+fn unverified_name(id: impl Into<gpui::ElementId>, name: Div, unverified: bool) -> AnyElement {
+    if unverified {
+        Tooltip::new(id, t!("ds.unverified_tip").to_string()).trigger(name).into_any_element()
+    } else {
+        name.into_any_element()
+    }
 }
 
 /// Who wrote a comment or a reply, from Loomfox's own records: you are "You".
@@ -199,15 +210,21 @@ pub(in crate::shell) fn card_facts(company: &CompanyView, view: &DesignView) -> 
     facts.join(" · ")
 }
 
-/// "Drawn by Fern (unverified) · 2h ago" from the newest version, or "Made 2h ago".
-pub(in crate::shell) fn card_when(company: &CompanyView, view: &DesignView) -> String {
+/// "Drawn by Fern · 2h ago" from the newest version, or "Made 2h ago", as the text before the
+/// name, the name with whether it is only the version's word, and the text after it.
+pub(in crate::shell) fn card_when(company: &CompanyView, view: &DesignView) -> (String, Option<(String, bool)>, String) {
     let newest = view.design.pages.iter().flat_map(|page| &page.versions).max_by(|a, b| a.created.cmp(&b.created));
     match newest {
         Some(version) => match drawn_by(company, &version.author) {
-            Some(who) => t!("ds.drawn_by", who = who, ago = ago(&version.created)).into(),
-            None => t!("ds.made", ago = ago(&version.created)).into(),
+            Some(who) => {
+                // Split the sentence at the name, so each language keeps its own word order.
+                let line = t!("ds.drawn_by", who = "\u{1}", ago = ago(&version.created)).to_string();
+                let (before, after) = line.split_once('\u{1}').unwrap_or((line.as_str(), ""));
+                (before.to_string(), Some(who), after.to_string())
+            },
+            None => (t!("ds.made", ago = ago(&version.created)).into(), None, String::new()),
         },
-        None => t!("ds.made", ago = ago(&view.design.created)).into(),
+        None => (t!("ds.made", ago = ago(&view.design.created)).into(), None, String::new()),
     }
 }
 
@@ -425,7 +442,19 @@ impl Shell {
                                 .children((!faces.is_empty()).then(|| div().flex().flex_none().gap(px(2.0)).children(faces)))
                                 .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).text_color(hex(MUTED)).child(card_facts(company, view))),
                         )
-                        .child(div().truncate().text_size(px(12.5)).text_color(hex(DIM)).child(card_when(company, view))),
+                        .child({
+                            let (before, who, after) = card_when(company, view);
+                            div()
+                                .flex()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .text_color(hex(DIM))
+                                .child(div().flex_none().whitespace_nowrap().child(before))
+                                .children(who.map(|(name, unverified)| {
+                                    probed(format!("ds-card-who-{ix}"), unverified_name(("ds-card-who", ix), div().min_w_0().truncate().child(name), unverified))
+                                }))
+                                .child(div().flex_none().whitespace_nowrap().child(after))
+                        }),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.open_design(id.clone(), cx))),
         )
@@ -752,7 +781,10 @@ impl Shell {
                                 .gap(px(8.0))
                                 .min_w_0()
                                 .child(div().flex_none().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(hex(FG)).child(title))
-                                .children(who.map(|who| div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(hex(MUTED)).child(who)))
+                                .children(who.map(|(name, unverified)| {
+                                    let name = div().min_w_0().truncate().text_size(px(12.5)).text_color(hex(MUTED)).child(name);
+                                    div().flex_1().min_w_0().flex().child(probed(format!("ds-version-who-{ix}"), unverified_name(("ds-version-who", ix), name, unverified)))
+                                }))
                                 .children(tag.map(|(word, color)| {
                                     div().flex_none().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(hex(color)).child(word)
                                 })),
