@@ -25,6 +25,7 @@
 //! picked for each page and what was built. Those live in Loomfox's state folder and only the
 //! app writes them; a design's [`Status`] comes from them.
 
+pub mod asking;
 mod css;
 pub mod html;
 pub mod records;
@@ -339,6 +340,49 @@ impl Page {
     pub fn version(&self, id: &str) -> Option<&Version> {
         self.versions.iter().find(|version| version.id == id)
     }
+}
+
+/// A design's name until it gets one: a design started from a prompt is named by the bot that
+/// draws it, or by you.
+pub const UNTITLED: &str = "Untitled design";
+
+/// Renames design `id`; its id (folder) stays.
+pub fn rename(company: &Path, id: &str, name: &str) -> Result<Design, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("A design needs a name.".into());
+    }
+    if name.chars().count() > 120 || name.chars().any(char::is_control) {
+        return Err("A design's name is one line of at most 120 characters.".into());
+    }
+    let found = open(company, id).ok_or_else(|| format!("No design {id}."))?;
+    let path = found.path.join("design.toml");
+    let mut file: DesignFile = read_toml(&path).ok_or_else(|| format!("Can't read design {id}."))?;
+    file.name = name.into();
+    write_toml(&path, &file)?;
+    open(company, id).ok_or_else(|| "The design was renamed but can't be read.".into())
+}
+
+/// What a bot is sent for `ask` on `design`: your words, then what to draw and how to save it.
+/// Only ids name the design and its pages: their names come from files anything can write, and
+/// this goes to the bot as yours.
+pub fn ask_message(design: &Design, ask: &records::Ask) -> String {
+    let pages: Vec<&str> = ask.pages.iter().map(|asked| asked.page.as_str()).collect();
+    let id = &design.id;
+    let (which, page) = match pages.as_slice() {
+        [one] => (format!("page {one}"), (*one).to_string()),
+        many => (format!("pages {}", many.join(", ")), "PAGE".to_string()),
+    };
+    let versions = if ask.count == 1 { "1 new version".to_string() } else { format!("{} new versions", ask.count) };
+    let mut out = format!(
+        "{}\n\nDraw this as a Loomfox design: design {id}, {which}, {versions} of each page, one at a time. For each version run `loomfox design draw {id} --page {page} --title \"…\"`, then save it with `loomfox design save {id} --page {page} --version V --file FILE` (see \"Drawing a design\" in the loomfox-cli skill).",
+        ask.text
+    );
+    if design.name == UNTITLED {
+        out.push_str(&format!(" It has no name yet: name it with `loomfox design rename {id} --name \"…\"`."));
+    }
+    out.push_str(" Draw it yourself in this conversation; don't make a task for it. Reply here when you're done.");
+    out
 }
 
 /// What a new design is.

@@ -265,6 +265,8 @@ pub(in crate::shell) enum Page {
     Designs,
     /// A design's own page, by its id: its pages, versions and comments.
     Design(String),
+    /// New design: what to design, asked of a bot before it has a name.
+    NewDesign,
     Spend,
     Skills,
     /// A skill's page, by name.
@@ -327,7 +329,7 @@ impl Page {
             | Page::Activity
             | Page::Archived => PageFrame::Body,
             Page::Tasks | Page::Inbox | Page::Workflow => PageFrame::Rows,
-            Page::Task | Page::Channel(_) | Page::Notes | Page::Direct(_) | Page::Approval(_) | Page::Reply(_) | Page::Design(_) => {
+            Page::Task | Page::Channel(_) | Page::Notes | Page::Direct(_) | Page::Approval(_) | Page::Reply(_) | Page::Design(_) | Page::NewDesign => {
                 PageFrame::Panes
             },
         }
@@ -357,7 +359,7 @@ impl Page {
             Page::Project(id) => format!("project:{id}"),
             Page::Activity => "activity".into(),
             Page::Archived => "archived".into(),
-            Page::Approval(_) | Page::Reply(_) | Page::Workflow | Page::Task | Page::Discovery => return None,
+            Page::Approval(_) | Page::Reply(_) | Page::Workflow | Page::Task | Page::Discovery | Page::NewDesign => return None,
         })
     }
 
@@ -705,8 +707,9 @@ impl Shell {
             Page::Org => self.org_page(company, theme, cx),
             Page::Workflows => self.workflows_page(company, theme, window, cx),
             Page::Workflow => self.workflow_page(company, theme, window, cx),
-            Page::Designs => self.designs_page(company, theme, window, cx),
+            Page::Designs => self.designs_page(company, cx),
             Page::Design(id) => self.design_page(company, id, theme, window, cx),
+            Page::NewDesign => self.new_design_page(company, theme, cx),
             Page::Spend => self.spend_page(company, theme, cx),
             Page::Skills => self.skills_page(company, theme, cx),
             Page::Skill(name) => self.skill_page(company, name, theme, cx),
@@ -851,7 +854,7 @@ impl Shell {
                 || (target == Page::Workers && matches!(page, Page::Worker(_)))
                 || (target == Page::Skills && matches!(page, Page::Skill(_)))
                 || (target == Page::Workflows && page == Page::Workflow)
-                || (target == Page::Designs && matches!(page, Page::Design(_)))
+                || (target == Page::Designs && matches!(page, Page::Design(_) | Page::NewDesign))
                 || (target == Page::Home && page == Page::Activity);
             probed(
                 format!("co-nav-{id}"),

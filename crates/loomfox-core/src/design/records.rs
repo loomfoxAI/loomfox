@@ -1,5 +1,5 @@
-//! A design's records: comments, which version of each page was picked (Use A) and by whom, and which
-//! pages were built. These are Loomfox's own, kept in its state folder (one JSON file per
+//! A design's records: comments, which version of each page was picked (Use A) and by whom, which
+//! pages were built, and what you asked bots to draw. These are Loomfox's own, kept in its state folder (one JSON file per
 //! design, by the company folder's path and the design's random uid), never in the company
 //! folder; only the app (or the session host, for a session) writes them. A record file that is missing or
 //! can't be read is a design with no comments and nothing picked.
@@ -20,6 +20,59 @@ pub struct Records {
     pub built: Vec<Built>,
     #[serde(default)]
     pub comments: Vec<Comment>,
+    #[serde(default)]
+    pub asks: Vec<Ask>,
+}
+
+/// You asked a bot to draw versions of some pages, from the app. The bot was sent your words in
+/// your direct messages with it ([`super::ask_message`]); what came of it is worked out from the
+/// design's versions and the bot's run ([`super::asking::state`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ask {
+    /// `a1`, `a2`…, in the order they were made.
+    pub id: String,
+    /// The bot asked, by its id.
+    pub bot: String,
+    /// Your words.
+    pub text: String,
+    /// The pages to draw, by id, each with the versions it had when asked: the ones it gets
+    /// since are this ask's.
+    pub pages: Vec<AskedPage>,
+    /// How many versions of each page.
+    pub count: u32,
+    pub at: String,
+    /// What came of sending it, once it was sent.
+    #[serde(default)]
+    pub sent: Option<Sent>,
+}
+
+/// A page an [`Ask`] is for, with the versions it had then.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskedPage {
+    pub page: String,
+    #[serde(default)]
+    pub before: Vec<String>,
+}
+
+/// What came of sending an [`Ask`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Sent {
+    /// This run of the bot has it (a fresh one, or its open DM session); `message` is your
+    /// message's key in the DM ([`crate::turn::message_key`]).
+    Run { run: u32, message: Option<String> },
+    /// Waiting for your OK on the bot's folder, in Needs you.
+    Held { message: Option<String> },
+    /// The bot didn't start: why.
+    Failed { why: String },
+}
+
+impl Ask {
+    /// The versions `page` has that it didn't have when this was asked, among `versions` (ids).
+    pub fn new_on<'a>(&self, page: &str, versions: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+        let Some(asked) = self.pages.iter().find(|asked| asked.page == page) else { return Vec::new() };
+        versions.into_iter().filter(|id| !asked.before.iter().any(|before| before == id)).collect()
+    }
 }
 
 /// A version picked for a page ("Use A").
@@ -235,6 +288,57 @@ pub fn pick(company: &Path, design: &Design, page: &str, version: &str, by: Auth
         let choice = Pick { page: page.into(), version: version.into(), by, at: crate::time::now(), digest };
         records.picked.push(choice.clone());
         Ok(choice)
+    })
+}
+
+/// What you asked, before it is sent: the pages by id.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewAsk {
+    pub bot: String,
+    pub text: String,
+    pub pages: Vec<String>,
+    pub count: u32,
+}
+
+/// The most versions one ask may be for, per page.
+pub const MOST_VERSIONS: u32 = 6;
+
+/// Keeps what you asked `design`'s bot to draw, before it is sent; returns it with its id.
+pub fn ask(company: &Path, design: &Design, new: NewAsk) -> Result<Ask, String> {
+    let text = new.text.trim().to_string();
+    if text.is_empty() {
+        return Err("Say what to draw.".into());
+    }
+    if !super::plain_id(&new.bot) {
+        return Err("Pick a bot to draw it.".into());
+    }
+    if new.pages.is_empty() {
+        return Err("Pick a page to draw.".into());
+    }
+    if !(1..=MOST_VERSIONS).contains(&new.count) {
+        return Err(format!("Ask for 1 to {MOST_VERSIONS} versions."));
+    }
+    let mut pages = Vec::new();
+    for id in &new.pages {
+        let page = design.page(id).ok_or_else(|| format!("No page {id} in {}.", design.id))?;
+        if !pages.iter().any(|asked: &AskedPage| asked.page == page.id) {
+            pages.push(AskedPage { page: page.id.clone(), before: page.versions.iter().map(|version| version.id.clone()).collect() });
+        }
+    }
+    change(company, design, |records| {
+        let n = records.asks.iter().filter_map(|ask| ask.id.strip_prefix('a')?.parse::<u32>().ok()).max().unwrap_or(0) + 1;
+        let ask = Ask { id: format!("a{n}"), bot: new.bot, text, pages, count: new.count, at: crate::time::now(), sent: None };
+        records.asks.push(ask.clone());
+        Ok(ask)
+    })
+}
+
+/// Notes what came of sending ask `id`.
+pub fn sent(company: &Path, design: &Design, id: &str, sent: Sent) -> Result<(), String> {
+    change(company, design, |records| {
+        let ask = records.asks.iter_mut().find(|ask| ask.id == id).ok_or_else(|| format!("No ask {id}."))?;
+        ask.sent = Some(sent);
+        Ok(())
     })
 }
 

@@ -706,6 +706,15 @@ pub enum DesignCommand {
         #[arg(long, requires = "from")]
         post: Option<String>,
     },
+    /// Name a design (its id stays): one started from a prompt is called "Untitled design" until
+    /// you or the bot drawing it names it.
+    Rename {
+        /// The design's id.
+        design: String,
+        /// Its new name.
+        #[arg(long)]
+        name: String,
+    },
     /// A design's pages.
     Page {
         #[command(subcommand)]

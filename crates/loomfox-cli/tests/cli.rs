@@ -550,6 +550,7 @@ fn agent_context_is_json_covering_every_command() {
         "design list",
         "design show",
         "design create",
+        "design rename",
         "design page add",
         "design draw",
         "design save",
@@ -659,7 +660,7 @@ fn agent_context_is_json_covering_every_command() {
     ] {
         assert!(commands.contains(&format!("loomfox {expected}").as_str()), "agent-context lacks {expected}");
     }
-    assert_eq!(commands.len(), 120, "a command was added: list it above too");
+    assert_eq!(commands.len(), 121, "a command was added: list it above too");
     let merge = context["commands"].as_array().unwrap().iter().find(|c| c["command"] == "loomfox task merge").unwrap();
     assert!(merge["args"].as_array().unwrap().iter().any(|arg| arg["long"] == "--commit-all"));
     assert!(context["global_options"].as_array().unwrap().iter().any(|arg| arg["long"] == "--json"));
@@ -5845,8 +5846,9 @@ fn the_skills_design_example_runs() {
         assert!(out.status.success(), "`{line}` failed: {}", String::from_utf8_lossy(&out.stderr));
         ran += 1;
     }
-    assert_eq!(ran, 5);
+    assert_eq!(ran, 6);
     let shown = env.json(&["design", "show", "booking-form"]);
+    assert_eq!(shown["name"].as_str(), Some("Table booking"), "renamed, the id the same");
     let a = &shown["pages"][0]["versions"][0];
     assert_eq!((a["title"].as_str(), a["state"].as_str(), a["note"].as_str()), (Some("Calmer, two columns"), Some("failed"), Some("No brief for the confirm step")));
     let text = env.ok(&["design", "show", "booking-form"]);

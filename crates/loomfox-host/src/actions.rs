@@ -329,22 +329,33 @@ pub fn dm(env: &impl Env, company: &Company, fox: &str, text: &str) -> Result<su
 /// [`dm`], telling apart a message not kept (the outer error) from one kept whose bot didn't
 /// start (the inner error): the message is in the DM either way then.
 pub fn dm_kept(env: &impl Env, company: &Company, fox: &str, text: &str) -> Result<Result<summon::DmStart, String>, String> {
+    dm_keyed(env, company, fox, text).map(|(started, _)| started)
+}
+
+/// [`dm_kept`], with your message's key in the DM ([`loomfox_core::turn::message_key`]) as it
+/// was kept: what tells the bot's turn on it from its turns on others.
+pub fn dm_keyed(env: &impl Env, company: &Company, fox: &str, text: &str) -> Result<(Result<summon::DmStart, String>, Option<String>), String> {
     use loomfox_core::workflow_chat;
     let bot = company.foxes().into_iter().find(|each| each.id == fox).ok_or("That bot isn't in the company.")?;
     let mine = workflow_chat::yours(text, &[])?;
     workflow_chat::keep(&company.path, &bot.id, &mine)?;
-    Ok((|| {
-        let turns = workflow_chat::turns(&company.path, &bot.id);
+    let turns = workflow_chat::turns(&company.path, &bot.id);
+    // The newest of yours, up to the one just kept: one sent meanwhile is never this one's.
+    let end = turns.iter().rposition(|turn| turn.yours() && turn.ts == mine.ts && turn.text == mine.text).map_or(turns.len(), |at| at + 1);
+    let turns = &turns[..end];
+    let message = loomfox_core::turn::message_key(turns);
+    let started = (|| {
         let actions = loomfox_core::chat_actions::section_for(&company.path, &bot.id);
-        let prompt = workflow_chat::work_prompt(&company.name, &bot.name, &turns, &actions);
-        let follow_up = workflow_chat::follow_up(&turns);
-        let message = loomfox_core::turn::message_key(&turns);
+        let prompt = workflow_chat::work_prompt(&company.name, &bot.name, turns, &actions);
+        let follow_up = workflow_chat::follow_up(turns);
+        let message = message.clone();
         let globe = loomfox_core::worker::globe_of(&company.path).unwrap_or_default();
         let spec = summon::agent_for(&globe, company, &bot.id)?;
         let claude_json = env.claude_json().unwrap_or_default();
         let host = env.host()?;
         summon::dm_wake(&host, company, &bot.id, prompt, follow_up, message, spec, &claude_json, None)
-    })())
+    })();
+    Ok((started, message))
 }
 
 /// Moves task `id` of `company` from `from` (the status you saw) to `to`, as the task page's

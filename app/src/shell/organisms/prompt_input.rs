@@ -191,6 +191,7 @@ pub(in crate::shell) fn prompt_input(
         // Probe ids are static: one per box this is built for.
         match id {
             "dm" => "dm-send",
+            "ds" => "ds-send",
             _ => "wf-describe-send",
         },
         can_send,

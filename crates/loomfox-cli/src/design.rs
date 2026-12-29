@@ -63,6 +63,10 @@ pub fn design(global: &Global, command: DesignCommand) -> Result<Out> {
             );
             Ok(Out::new(text, design_json(&here, &made, false)))
         },
+        DesignCommand::Rename { design: id, name } => {
+            let renamed = design::rename(&company, &id, &name)?;
+            Ok(Out::new(format!("Renamed {id} to {}.", renamed.name), design_json(&here, &renamed, false)))
+        },
         DesignCommand::Page { command: DesignPageCommand::Add { design: id, name } } => {
             let page = design::add_page(&company, &id, &name)?;
             Ok(Out::new(format!("Added page {} ({}) to {id}.", page.name, page.id), page_json(&here, &page)))
