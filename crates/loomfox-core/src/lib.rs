@@ -9,6 +9,7 @@
 //!     company.toml  skills/  memories/
 //!     foxes/{fox}/fox.toml  skills/  memories/
 //!     channels/{channel}/channel.toml  messages.jsonl   (see [`channel`])
+//!     designs/{design}/design.toml  pages/…            (see [`design`])
 //!     projects/{project}/
 //!       project.toml  repo/  sessions/
 //!       tasks/{n}-{slug}.md     one file per task (see [`task`])
@@ -29,6 +30,7 @@ pub mod approval;
 pub mod channel;
 pub mod chat_actions;
 pub mod decided;
+pub mod design;
 pub mod dm_read;
 pub mod checks;
 pub mod checkpoint;

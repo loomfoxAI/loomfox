@@ -247,6 +247,36 @@ never reuse the one from an earlier message. Use `--body-file FILE` (or `-` for 
 long reply. Only the run their message started
 can reply, and the user sees only what you send this way.
 
+## Drawing a design
+
+A design is a set of pages (steps of a flow, emails, states) for one project; each page has
+versions A, B, C… shown side by side in the app. Each version is one HTML file with its
+images. When asked to design something, draw a version and save it:
+
+```sh
+loomfox design create --name "Booking form" --project booking --page Checkout
+loomfox design draw booking-form --page checkout --title "Calmer, two columns"   # starts version A; it shows as drawing
+loomfox design save booking-form --page checkout --version a --file a.html
+loomfox design layers booking-form --page checkout --version a
+loomfox design mark booking-form --page checkout --version a --state failed --note "No brief for the confirm step"
+```
+
+- HTML and CSS only: inline styles and `<style>` are kept. Scripts, event handlers
+  (`onclick`…), frames and every outside address (http, https, `//`) are removed on save, and
+  `save` says what it removed.
+- Images and fonts go in an `assets/` folder next to the file, used as `assets/logo.png`;
+  `save` copies them in (or name the folder with `--assets DIR`). Nothing loads from the
+  network.
+- Every element gets a layer id, `data-lf-id`, which comments and the user's selections point
+  at. To change a version, edit the saved file `save` prints (also in `loomfox design show`)
+  and save that file again with `--version`, keeping the `data-lf-id` of every element you
+  keep. Saving your first file again gives new ids, and `save` lists the layers that went.
+- One file per version. A new idea is a new version (`draw`, then `save`), not an edit of
+  someone else's. Run `loomfox design show booking-form` for its pages, versions and the open
+  comments to answer.
+- Picking a version (Use A) and building it is the user's, in the app. A picked version
+  can't be saved over: save your change as a new version.
+
 ## Rules
 
 - Merge only after reading `task diff`. If merge reports conflicts, say which files and stop;
@@ -278,6 +308,7 @@ can reply, and the user sees only what you send this way.
 - `loomfox task` (list, show, ready, create, start, move, assign, block, unblock, parent, order, say, edit, diff, merge, pr, archive, unarchive, delete, discard): a task's whole life; `ready` lists the ones whose waits are done, `pr` opens or shows its pull request, `archive` keeps the branch, `discard` drops it, `delete` moves it to the Trash (its own branch kept as `trash/<id>`; `--keep-subtasks` keeps its sub-tasks as top-level tasks; refused while a session runs on it).
 - `loomfox approval` (request, list, show, answer, approve, decline, request-changes, snooze, retry, folder-access, revoke-folders): bots request and answer; approve, decline, request-changes, snooze, retry and revoke-folders are the user's alone. `folder-access` shows what bots may do in folders unasked.
 - `loomfox connector` (list, request): connectors a bot can ask for.
+- `loomfox design` (list, show, create, page add, draw, save, mark, layers): designs and their versions (above).
 - `loomfox channel` (list, read, post, allow): channels; `allow` is the user's OK for bots to work in channel folders.
 - `loomfox goal` (list, create, done) and `loomfox dispatch list`, `loomfox send`, `loomfox ask`, `loomfox reply`, `loomfox done`, `loomfox inbox`: goals and the mail loop (loomfox-orchestration).
 - `loomfox agent` (installed, launch, list, read, send, keys, wait, kill): agents on this Mac and sessions in the host; read, send, keys and wait are for people and debugging (below).

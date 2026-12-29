@@ -547,6 +547,14 @@ fn agent_context_is_json_covering_every_command() {
         "company skill remove",
         "connector list",
         "connector request",
+        "design list",
+        "design show",
+        "design create",
+        "design page add",
+        "design draw",
+        "design save",
+        "design mark",
+        "design layers",
         "project list",
         "project show",
         "project create",
@@ -651,7 +659,7 @@ fn agent_context_is_json_covering_every_command() {
     ] {
         assert!(commands.contains(&format!("loomfox {expected}").as_str()), "agent-context lacks {expected}");
     }
-    assert_eq!(commands.len(), 112, "a command was added: list it above too");
+    assert_eq!(commands.len(), 120, "a command was added: list it above too");
     let merge = context["commands"].as_array().unwrap().iter().find(|c| c["command"] == "loomfox task merge").unwrap();
     assert!(merge["args"].as_array().unwrap().iter().any(|arg| arg["long"] == "--commit-all"));
     assert!(context["global_options"].as_array().unwrap().iter().any(|arg| arg["long"] == "--json"));
@@ -5713,4 +5721,134 @@ fn a_command_inside_a_session_issues_no_host_ticket() {
     assert!(log.contains("refused inside a Loomfox session"), "{log}");
     assert!(!log.contains("handed a start ticket"), "{log}");
     assert!(!other.join("host.pid").exists());
+}
+
+/// A bot draws a design: makes it for a project, adds a page, starts a version, saves an HTML
+/// file into it (cleaned, with layer ids and its images), lists its layers, and marks one that
+/// failed. Comments and choices are the app's; the command line shows them.
+#[test]
+fn designs_are_made_drawn_and_shown() {
+    let env = Env::new();
+    env.booking();
+    assert!(env.ok(&["design", "list"]).contains("No designs yet"));
+    let made = env.json(&["design", "create", "--name", "Booking form", "--project", "booking", "--page", "Checkout", "--from", "channel:general", "--post", "p1"]);
+    assert_eq!((made["id"].as_str(), made["status"].as_str(), made["pages"][0]["id"].as_str()), (Some("booking-form"), Some("exploring"), Some("checkout")));
+    assert_eq!(made["created_from"], serde_json::json!({ "kind": "channel", "id": "general", "post": "p1" }));
+    assert!(env.fails(&["design", "create", "--name", "X", "--project", "nope"], 1).contains("nope"));
+    assert!(env.fails(&["design", "create", "--name", "X", "--project", "booking", "--from", "mail:x"], 1).contains("--from"));
+
+    // One page: no --page needed.
+    let drawing = env.json(&["design", "draw", "booking-form"]);
+    assert_eq!((drawing["id"].as_str(), drawing["state"].as_str(), drawing["author"]["kind"].as_str()), (Some("a"), Some("drawing"), Some("person")));
+    let work = env.home.join("work");
+    std::fs::create_dir_all(work.join("assets")).unwrap();
+    std::fs::write(work.join("assets/logo.png"), b"png").unwrap();
+    std::fs::write(work.join("assets/notes.txt"), b"x").unwrap();
+    std::fs::write(
+        work.join("a.html"),
+        "<html><head><style>.cta{background:url(https://e/x.png)}</style><script>fetch('https://e')</script></head>\
+         <body><main data-lf-id=\"main\"><h1>Book a table</h1><img src=\"assets/logo.png\" alt=\"Logo\" onerror=\"x()\"><button class=\"cta\">Book</button></main></body></html>",
+    )
+    .unwrap();
+    let file = work.join("a.html");
+    let saved = env.json(&["design", "save", "booking-form", "--version", "a", "--file", file.to_str().unwrap()]);
+    assert_eq!((saved["state"].as_str(), saved["layers"].as_u64()), (Some("ready"), Some(4)), "{saved}");
+    assert_eq!(saved["assets"], serde_json::json!(["logo.png"]));
+    let removed = saved["removed"].to_string();
+    assert!(removed.contains("script element") && removed.contains("onerror") && removed.contains("CSS"), "{removed}");
+    let html = std::fs::read_to_string(saved["file"].as_str().unwrap()).unwrap();
+    assert!(!html.contains("script") && !html.contains("https") && html.contains("data-lf-id=\"main\""), "{html}");
+    assert!(env.company().join("designs/booking-form/pages/checkout/a/assets/logo.png").is_file());
+    let text = env.ok(&["design", "save", "booking-form", "--file", file.to_str().unwrap()]);
+    assert!(text.contains("Saved version B of Checkout") && text.contains("Removed:") && text.contains("Not copied: notes.txt"), "{text}");
+
+    // Saving the same file again gives the same layer ids.
+    let layers = env.json(&["design", "layers", "booking-form", "--version", "a"]);
+    let again = env.json(&["design", "layers", "booking-form", "--version", "b"]);
+    assert_eq!(layers, again);
+    assert_eq!(layers[0]["id"].as_str(), Some("main"));
+    assert_eq!((layers[1]["tag"].as_str(), layers[1]["text"].as_str(), layers[1]["parent"].as_str()), (Some("h1"), Some("Book a table"), Some("main")));
+    let text = env.ok(&["design", "layers", "booking-form", "--version", "a"]);
+    assert!(text.starts_with("main <main>\n") && text.contains(&format!("\n  {} <h1> Book a table\n", layers[1]["id"].as_str().unwrap())), "{text}");
+
+    env.json(&["design", "page", "add", "booking-form", "--name", "Confirm"]);
+    assert!(env.fails(&["design", "draw", "booking-form"], 1).contains("--page"));
+    env.json(&["design", "draw", "booking-form", "--page", "confirm"]);
+    let failed = env.json(&["design", "mark", "booking-form", "--page", "confirm", "--version", "a", "--state", "failed", "--note", "No brief for this page"]);
+    assert_eq!((failed["state"].as_str(), failed["note"].as_str()), (Some("failed"), Some("No brief for this page")));
+    assert!(env.fails(&["design", "mark", "booking-form", "--page", "confirm", "--version", "q", "--state", "drawing"], 1).contains("No version q"));
+
+    // The app comments and picks; the command line shows it, open comments only.
+    env.in_app(|company, _| {
+        use loomfox_core::design::records::{self, Anchor, NewComment};
+        let design = loomfox_core::design::open(company, "booking-form").unwrap();
+        let you = loomfox_core::design::Author::Person(loomfox_core::fox::GOD.into());
+        let new = |text: &str| NewComment { page: "checkout".into(), version: "a".into(), anchor: Anchor::Layer { layer: "main".into() }, author: you.clone(), text: text.into() };
+        records::comment(company, &design, new("Bigger button")).unwrap();
+        records::comment(company, &design, new("Old note")).unwrap();
+        records::resolve(company, &design, "c2", true).unwrap();
+        records::pick(company, &design, "checkout", "a", you.clone()).unwrap();
+    });
+    let shown = env.json(&["design", "show", "booking-form"]);
+    assert_eq!(shown["status"].as_str(), Some("picked"));
+    assert_eq!(shown["pages"][0]["picked"].as_str(), Some("a"));
+    assert_eq!(shown["comments"].as_array().map(Vec::len), Some(1));
+    let text = env.ok(&["design", "show", "booking-form"]);
+    assert!(text.contains("Booking form (booking-form) · booking · Picked"), "{text}");
+    assert!(text.contains("Asked in #general") && text.contains("using A") && text.contains("c1   Checkout · A on main  You: Bigger button"), "{text}");
+    assert!(text.contains("failed   Terminal (unverified) · No brief for this page") && !text.contains("Old note"), "{text}");
+    assert!(env.ok(&["design", "list"]).contains("booking-form             Booking form · booking · Picked · 2 pages"));
+}
+
+/// A version drawn in a bot's session is that bot's.
+#[cfg(unix)]
+#[test]
+fn a_bots_version_is_by_the_bot() {
+    let env = Env::new();
+    env.booking();
+    env.json(&["design", "create", "--name", "Menu", "--project", "booking"]);
+    let agent = session_file(&env, "claude", "ren");
+    let out = env.in_session_with(Some("ren"), &agent, &["--json", "design", "draw", "menu"], &[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let drawn: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((drawn["author"]["kind"].as_str(), drawn["author"]["id"].as_str(), drawn["author"]["name"].as_str()), (Some("bot"), Some("ren"), Some("Ren (unverified)")));
+    assert_eq!(drawn["author"]["verified"], false);
+}
+
+/// The design commands the loomfox-cli skill shows run as written, one after another.
+#[test]
+fn the_skills_design_example_runs() {
+    let env = Env::new();
+    env.booking();
+    let skill = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../loomfox-core/skills/loomfox-cli/SKILL.md")).unwrap();
+    let block = skill.split("## Drawing a design").nth(1).and_then(|rest| rest.split("```sh\n").nth(1)).and_then(|rest| rest.split("```").next()).unwrap();
+    let work = env.home.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("a.html"), "<main><h1>Book a table</h1></main>").unwrap();
+    let mut ran = 0;
+    for line in block.lines().filter(|line| line.starts_with("loomfox ")) {
+        let line = line.split("  #").next().unwrap().trim();
+        // Words, with "…" quoting.
+        let mut words = Vec::new();
+        let mut word = String::new();
+        let mut quoted = false;
+        for ch in line.chars() {
+            match ch {
+                '"' => quoted = !quoted,
+                ' ' if !quoted => words.push(std::mem::take(&mut word)),
+                _ => word.push(ch),
+            }
+        }
+        words.push(word);
+        let args: Vec<&str> = words.iter().skip(1).map(String::as_str).filter(|word| !word.is_empty()).collect();
+        let out = env.cmd(&args).current_dir(&work).output().unwrap();
+        assert!(out.status.success(), "`{line}` failed: {}", String::from_utf8_lossy(&out.stderr));
+        ran += 1;
+    }
+    assert_eq!(ran, 5);
+    let shown = env.json(&["design", "show", "booking-form"]);
+    let a = &shown["pages"][0]["versions"][0];
+    assert_eq!((a["title"].as_str(), a["state"].as_str(), a["note"].as_str()), (Some("Calmer, two columns"), Some("failed"), Some("No brief for the confirm step")));
+    let text = env.ok(&["design", "show", "booking-form"]);
+    assert!(text.contains("A         failed   Terminal (unverified) · Calmer, two columns · No brief") && text.contains(&Path::new("checkout").join("a").join("index.html").display().to_string()), "{text}");
 }

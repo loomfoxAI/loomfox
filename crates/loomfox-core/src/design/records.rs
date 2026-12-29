@@ -1,0 +1,354 @@
+//! A design's records: comments, which version of each page was picked (Use A) and by whom, and which
+//! pages were built. These are Loomfox's own, kept in its state folder (one JSON file per
+//! design, by the company folder's path and the design's random uid), never in the company
+//! folder; only the app (or the session host, for a session) writes them. A record file that is missing or
+//! can't be read is a design with no comments and nothing picked.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::{Author, Design, Status};
+use crate::record_lock::RecordLock;
+
+/// Everything kept for one design.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Records {
+    #[serde(default)]
+    pub picked: Vec<Pick>,
+    #[serde(default)]
+    pub built: Vec<Built>,
+    #[serde(default)]
+    pub comments: Vec<Comment>,
+}
+
+/// A version picked for a page ("Use A").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pick {
+    pub page: String,
+    pub version: String,
+    pub by: Author,
+    pub at: String,
+    /// The version's content when it was picked ([`super::content_digest`]): a pick whose
+    /// version changed since is stale ([`Records::current_pick`]).
+    pub digest: String,
+}
+
+/// A page built from its picked version, by a task.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Built {
+    pub page: String,
+    /// The task's id.
+    pub task: String,
+    pub at: String,
+}
+
+/// Where on a version a comment is pinned.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Anchor {
+    /// On a layer, by its id (`data-lf-id`).
+    Layer { layer: String },
+    /// On a point of the version, in its own pixels from its top left.
+    Point { x: f64, y: f64 },
+}
+
+/// A comment on one page's version, with its thread.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Comment {
+    /// `c1`, `c2`…, in the order they were made.
+    pub id: String,
+    pub page: String,
+    pub version: String,
+    pub anchor: Anchor,
+    pub author: Author,
+    pub text: String,
+    pub created: String,
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default)]
+    pub replies: Vec<Reply>,
+}
+
+/// An answer in a comment's thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reply {
+    /// The comment's id and `-r1`, `-r2`…
+    pub id: String,
+    pub author: Author,
+    pub text: String,
+    pub created: String,
+}
+
+impl Records {
+    /// Exploring until a version is picked; Picked while a pick is current (its version as it
+    /// was picked); Built once a page is built.
+    pub fn status(&self, design: &Design) -> Status {
+        if !self.built.is_empty() {
+            Status::Built
+        } else if design.pages.iter().any(|page| self.current_pick(design, &page.id).is_some()) {
+            Status::Picked
+        } else {
+            Status::Exploring
+        }
+    }
+
+    /// The pick for `page` while its version is still as it was picked.
+    pub fn current_pick(&self, design: &Design, page: &str) -> Option<&Pick> {
+        let pick = self.picked_for(page)?;
+        let version = design.page(page)?.version(&pick.version)?;
+        (super::content_digest(version).as_deref() == Some(pick.digest.as_str())).then_some(pick)
+    }
+
+    /// The version picked for `page`, if any, current or not.
+    pub fn picked_for(&self, page: &str) -> Option<&Pick> {
+        self.picked.iter().find(|choice| choice.page == page)
+    }
+
+    /// The comments not resolved yet, in order.
+    pub fn open_comments(&self) -> impl Iterator<Item = &Comment> {
+        self.comments.iter().filter(|comment| !comment.resolved)
+    }
+}
+
+/// Where `design`'s records are for the company in folder `company`: `designs/` in the state
+/// folder, by a hash of the company folder's path (so a company restored at its path keeps
+/// them), then the design's id and uid (so a design made again under its id starts afresh).
+/// None for a design with no uid (one made by hand): it keeps no records.
+pub fn file(company: &Path, design: &Design) -> Option<PathBuf> {
+    let uid = &design.uid;
+    if !super::plain_id(&design.id) || uid.len() != 16 || !uid.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return None;
+    }
+    // FNV-1a: stable across runs, unlike the std hasher.
+    let hash = company.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+    Some(crate::git::state_file("designs")?.join(format!("{hash:016x}")).join(format!("{}-{uid}.json", design.id)))
+}
+
+/// `design`'s records; empty when there are none, or they can't be read ([`try_read`] says).
+pub fn read(company: &Path, design: &Design) -> Records {
+    try_read(company, design).unwrap_or_default()
+}
+
+/// `design`'s records: empty when it has none yet, an error when they are there but can't be
+/// read.
+pub fn try_read(company: &Path, design: &Design) -> Result<Records, String> {
+    let Some(file) = file(company, design) else { return Ok(Records::default()) };
+    match std::fs::symlink_metadata(&file) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Records::default()),
+        Err(error) => return Err(format!("Can't read the design's comments: {error}")),
+        Ok(_) => {},
+    }
+    let text = crate::read_regular(&file).ok_or("Can't read the design's comments.")?;
+    serde_json::from_str(&text).map_err(|error| format!("The design's comments can't be read: {error}"))
+}
+
+/// Changes `design`'s records under their lock and writes them back. Only a process that vouches
+/// (the app, the session host) writes records.
+fn change<T>(company: &Path, design: &Design, edit: impl FnOnce(&mut Records) -> Result<T, String>) -> Result<T, String> {
+    if !crate::channel::vouching() {
+        return Err("Only the Loomfox app keeps a design's comments and picks.".into());
+    }
+    let file = file(company, design).ok_or("That design has no place for its records.")?;
+    let dir = file.parent().ok_or("That design has no place for its records.")?;
+    std::fs::create_dir_all(dir).map_err(|error| format!("Nothing was saved: {error}"))?;
+    let _lock = RecordLock::take(&file, "A design")?;
+    let mut records = try_read(company, design)?;
+    let out = edit(&mut records)?;
+    let text = serde_json::to_string_pretty(&records).map_err(|error| error.to_string())?;
+    crate::write_atomic(&file, text.as_bytes()).map_err(|error| format!("Nothing was saved: {error}"))?;
+    Ok(out)
+}
+
+/// A new comment, before it has an id.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewComment {
+    pub page: String,
+    pub version: String,
+    pub anchor: Anchor,
+    pub author: Author,
+    pub text: String,
+}
+
+/// Adds a comment to `design`; returns it with its id.
+pub fn comment(company: &Path, design: &Design, new: NewComment) -> Result<Comment, String> {
+    let text = new.text.trim().to_string();
+    if text.is_empty() {
+        return Err("A comment needs some text.".into());
+    }
+    if let Anchor::Layer { layer } = &new.anchor
+        && !super::html::well_formed(layer)
+    {
+        return Err(format!("{layer:?} is not a layer id."));
+    }
+    change(company, design, |records| {
+        let n = records.comments.iter().filter_map(|comment| comment.id.strip_prefix('c')?.parse::<u32>().ok()).max().unwrap_or(0) + 1;
+        let comment = Comment {
+            id: format!("c{n}"),
+            page: new.page,
+            version: new.version,
+            anchor: new.anchor,
+            author: new.author,
+            text,
+            created: crate::time::now(),
+            resolved: false,
+            replies: Vec::new(),
+        };
+        records.comments.push(comment.clone());
+        Ok(comment)
+    })
+}
+
+/// Answers comment `id` in its thread.
+pub fn reply(company: &Path, design: &Design, id: &str, author: Author, text: &str) -> Result<Reply, String> {
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return Err("A reply needs some text.".into());
+    }
+    change(company, design, |records| {
+        let comment = records.comments.iter_mut().find(|comment| comment.id == id).ok_or_else(|| format!("No comment {id}."))?;
+        let reply = Reply { id: format!("{id}-r{}", comment.replies.len() + 1), author, text, created: crate::time::now() };
+        comment.replies.push(reply.clone());
+        Ok(reply)
+    })
+}
+
+/// Marks comment `id` resolved, or open again.
+pub fn resolve(company: &Path, design: &Design, id: &str, resolved: bool) -> Result<(), String> {
+    change(company, design, |records| {
+        let comment = records.comments.iter_mut().find(|comment| comment.id == id).ok_or_else(|| format!("No comment {id}."))?;
+        comment.resolved = resolved;
+        Ok(())
+    })
+}
+
+/// Picks `version` for `page` (Use A), in place of any pick before.
+pub fn pick(company: &Path, design: &Design, page: &str, version: &str, by: Author) -> Result<Pick, String> {
+    let found = design.page(page).ok_or_else(|| format!("No page {page} in {}.", design.id))?;
+    let picked = found.version(version).ok_or_else(|| format!("No version {version} on page {page}."))?;
+    if picked.state != super::VersionState::Ready {
+        return Err(format!("Version {} isn't ready.", picked.label));
+    }
+    let digest = super::content_digest(picked).ok_or_else(|| format!("Version {} can't be read.", picked.label))?;
+    change(company, design, |records| {
+        records.picked.retain(|choice| choice.page != page);
+        let choice = Pick { page: page.into(), version: version.into(), by, at: crate::time::now(), digest };
+        records.picked.push(choice.clone());
+        Ok(choice)
+    })
+}
+
+/// Notes that `page` was built by task `task`.
+pub fn mark_built(company: &Path, design: &Design, page: &str, task: &str) -> Result<(), String> {
+    design.page(page).ok_or_else(|| format!("No page {page} in {}.", design.id))?;
+    change(company, design, |records| {
+        records.built.retain(|built| built.page != page);
+        records.built.push(Built { page: page.into(), task: task.into(), at: crate::time::now() });
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bot(id: &str) -> Author {
+        Author::Bot(id.into())
+    }
+
+    fn design() -> (tempfile::TempDir, std::path::PathBuf, Design) {
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path().join("co");
+        std::fs::create_dir_all(company.join("projects/booking")).unwrap();
+        let new = super::super::NewDesign { name: "Booking".into(), project: "booking".into(), created_from: None, first_page: Some("Checkout".into()) };
+        let design = super::super::create(&company, new).unwrap();
+        for html in ["<p>A</p>", "<p>B</p>"] {
+            let draft = super::super::Draft { target: super::super::Target::Next, html, assets: None, title: None, author: bot("fern") };
+            super::super::save_version(&company, &design.id, "checkout", draft).unwrap();
+        }
+        let design = super::super::open(&company, &design.id).unwrap();
+        (dir, company, design)
+    }
+
+    #[test]
+    fn comments_threads_and_choices_round_trip() {
+        let (_dir, company, booking) = design();
+        assert_eq!(read(&company, &booking), Records::default());
+        assert_eq!(read(&company, &booking).status(&booking), Status::Exploring);
+
+        let first = comment(&company, &booking, NewComment {
+            page: "checkout".into(),
+            version: "a".into(),
+            anchor: Anchor::Layer { layer: "hero".into() },
+            author: Author::Person(crate::fox::GOD.into()),
+            text: "  Bigger button  ".into(),
+        })
+        .unwrap();
+        assert_eq!((first.id.as_str(), first.text.as_str()), ("c1", "Bigger button"));
+        let second = comment(&company, &booking, NewComment {
+            page: "checkout".into(),
+            version: "b".into(),
+            anchor: Anchor::Point { x: 12.5, y: 40.0 },
+            author: bot("fern"),
+            text: "Here?".into(),
+        })
+        .unwrap();
+        assert_eq!(second.id, "c2");
+        let answer = reply(&company, &booking, "c1", bot("fern"), "Done in B").unwrap();
+        assert_eq!(answer.id, "c1-r1");
+        resolve(&company, &booking, "c2", true).unwrap();
+        pick(&company, &booking, "checkout", "a", Author::Person(crate::fox::GOD.into())).unwrap();
+        pick(&company, &booking, "checkout", "b", Author::Person(crate::fox::GOD.into())).unwrap();
+
+        let records = read(&company, &booking);
+        assert_eq!(records.status(&booking), Status::Picked);
+        assert_eq!(records.picked.len(), 1, "one pick per page");
+        assert_eq!(records.picked_for("checkout").map(|choice| choice.version.as_str()), Some("b"));
+        assert_eq!(records.open_comments().map(|comment| comment.id.as_str()).collect::<Vec<_>>(), ["c1"]);
+        assert_eq!(records.comments[0].replies[0].text, "Done in B");
+        assert_eq!(records.comments[1].anchor, Anchor::Point { x: 12.5, y: 40.0 });
+
+        // A picked version changed by hand is no longer the pick.
+        std::fs::write(booking.page("checkout").unwrap().version("b").unwrap().html_path(), "<p>Changed</p>").unwrap();
+        assert!(read(&company, &booking).current_pick(&booking, "checkout").is_none());
+        assert_eq!(read(&company, &booking).status(&booking), Status::Exploring);
+        // Only a ready version that is there can be picked.
+        assert!(pick(&company, &booking, "checkout", "q", Author::Person(crate::fox::GOD.into())).is_err());
+        assert!(pick(&company, &booking, "nope", "a", Author::Person(crate::fox::GOD.into())).is_err());
+        let drawing = super::super::start_version(&company, &booking.id, "checkout", None, bot("fern")).unwrap();
+        let booking = super::super::open(&company, &booking.id).unwrap();
+        assert!(pick(&company, &booking, "checkout", &drawing.id, Author::Person(crate::fox::GOD.into())).is_err());
+
+        mark_built(&company, &booking, "checkout", "12").unwrap();
+        assert_eq!(read(&company, &booking).status(&booking), Status::Built);
+
+        // Kept in the state folder, not in the company's.
+        let file = file(&company, &booking).unwrap();
+        assert!(file.is_file() && !file.starts_with(&company), "{}", file.display());
+    }
+
+    #[test]
+    fn refuses_empty_text_odd_layers_and_unknown_comments() {
+        let (_dir, company, d) = design();
+        let new = |text: &str, layer: &str| NewComment {
+            page: "p".into(),
+            version: "a".into(),
+            anchor: Anchor::Layer { layer: layer.into() },
+            author: bot("fern"),
+            text: text.into(),
+        };
+        assert!(comment(&company, &d, new(" ", "hero")).is_err());
+        assert!(comment(&company, &d, new("x", "\"><script>")).is_err());
+        assert!(reply(&company, &d, "c9", bot("fern"), "x").is_err());
+        assert!(file(&company, &Design { id: "../escape".into(), ..d.clone() }).is_none());
+        assert!(file(&company, &Design { uid: String::new(), ..d.clone() }).is_none(), "no uid, no records");
+
+        // Made again under the same id, a design starts with no records.
+        let old = d.clone();
+        comment(&company, &old, new("Kept", "hero")).unwrap();
+        std::fs::remove_dir_all(&old.path).unwrap();
+        let again = super::super::create(&company, super::super::NewDesign { name: "Booking".into(), project: "booking".into(), created_from: None, first_page: None }).unwrap();
+        assert_eq!(again.id, old.id);
+        assert!(read(&company, &again).comments.is_empty());
+    }
+}

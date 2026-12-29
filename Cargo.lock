@@ -4273,7 +4273,9 @@ name = "loomfox-core"
 version = "0.1.7"
 dependencies = [
  "chrono",
+ "cssparser",
  "ctor",
+ "dom_query",
  "getrandom 0.3.4",
  "libc",
  "loomfox-link",
