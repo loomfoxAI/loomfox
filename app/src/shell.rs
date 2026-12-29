@@ -1482,7 +1482,9 @@ impl Shell {
     /// A menu, dialog or sheet of the app's own is open over whatever is shown, or a tab is
     /// being dragged.
     pub(in crate::shell) fn overlay_open(&self, cx: &App) -> bool {
-        self.menu.open
+        // Setup covers the window: web pages and design canvases stay hidden under it.
+        self.onboarding.open
+            || self.menu.open
             || self.agent_settings.open
             || self.new_fox.open
             || self.profile.open
@@ -1544,7 +1546,7 @@ impl Shell {
             .filter_map(|pane| pane.active_tab().and_then(OpenTab::design).map(|view| view.entity_id()))
             .collect();
         for view in self.tab_sets.values().flat_map(|set| set.tabs()).filter_map(OpenTab::design) {
-            view.read(cx).set_suppressed(!code || overlay || self.onboarding.open || !designs.contains(&view.entity_id()));
+            view.read(cx).set_suppressed(!code || overlay || !designs.contains(&view.entity_id()));
         }
         for view in self.tab_sets.values().flat_map(|set| set.tabs()).filter_map(OpenTab::browser) {
             let browser = view.read(cx);
