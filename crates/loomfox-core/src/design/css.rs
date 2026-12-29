@@ -119,7 +119,7 @@ fn walk_level(parser: &mut Parser, cuts: &mut Cuts, cut: &mut Cut, depth: usize)
         };
         match token {
             Token::UnquotedUrl(url) => {
-                if !local_ref(&url, Allowed::Asset) {
+                if !unquoted_ok(&url) {
                     cuts.push((start, at(parser), "none"));
                     cut.urls += 1;
                 }
@@ -175,6 +175,12 @@ fn walk_level(parser: &mut Parser, cuts: &mut Cuts, cut: &mut Cut, depth: usize)
     }
 }
 
+/// An unquoted `url(…)`: a local asset, and no comment marks in it, which other readers of
+/// the sheet could take for a comment.
+fn unquoted_ok(url: &str) -> bool {
+    !url.contains("/*") && !url.contains("*/") && local_ref(url, Allowed::Asset)
+}
+
 /// The inside of `url(` or `src(` with a quoted address: that one local address and nothing else.
 fn url_argument(parser: &mut Parser) -> bool {
     let mut seen = false;
@@ -204,7 +210,8 @@ fn image_set(parser: &mut Parser) -> bool {
         };
         let ok = match token {
             Token::WhiteSpace(_) | Token::Comment(_) | Token::Comma | Token::Number { .. } | Token::Dimension { .. } => true,
-            Token::QuotedString(value) | Token::UnquotedUrl(value) => local_ref(&value, Allowed::Asset),
+            Token::QuotedString(value) => local_ref(&value, Allowed::Asset),
+            Token::UnquotedUrl(value) => unquoted_ok(&value),
             Token::Function(name) if URLS.iter().any(|url| name.eq_ignore_ascii_case(url)) => nested(parser, url_argument) == Some(true),
             Token::Function(name) if name.eq_ignore_ascii_case("type") => nested(parser, type_argument) == Some(true),
             _ => false,
@@ -372,6 +379,14 @@ mod tests {
         assert_eq!(cleaned("a{b:src(\"https://e/x\")}"), "a{b:none}");
         // NUL is read as U+FFFD, and that is what is written.
         assert_eq!(cleaned("a{b:c\0}"), "a{b:c\u{fffd}}");
+    }
+
+    #[test]
+    fn an_unquoted_address_holds_no_comment_marks() {
+        assert_eq!(cleaned("a{b:url(assets/a/*x*/.png)}"), "a{b:none}");
+        assert_eq!(cleaned("a{b:url(assets/a*/.png)}"), "a{b:none}");
+        assert_eq!(cleaned("a{b:image-set(url(assets/a/*.png) 1x)}"), "a{b:none}");
+        assert_eq!(cleaned("a{b:url(\"assets/a.png\")}"), "a{b:url(\"assets/a.png\")}");
     }
 
     #[test]

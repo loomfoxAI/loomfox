@@ -94,8 +94,12 @@ pub struct Layer {
 pub const SNIPPET: usize = 60;
 
 /// `html` cleaned (see the module's description). Cleaning what was cleaned changes nothing.
+///
+/// The result is always UTF-8 and says so: every `<meta charset>` it had is removed and one
+/// `<meta charset="utf-8">` is written first in its `<head>`. Whatever shows a version must
+/// serve it as UTF-8 too (`text/html; charset=utf-8`), never letting the document choose.
 pub fn clean(html: &str) -> Cleaned {
-    let document = Document::from(html);
+    let document = Document::from(without_controls(html).as_str());
     let mut removed = Removed::default();
     clean_document(&document, &mut removed);
     Cleaned { html: document.html().to_string(), removed: removed.words() }
@@ -106,7 +110,7 @@ pub fn clean(html: &str) -> Cleaned {
 /// element that has none, get one made from where the element is, so the same document always
 /// gets the same ids, and saving it again changes nothing.
 pub fn prepare(html: &str) -> Cleaned {
-    let document = Document::from(html);
+    let document = Document::from(without_controls(html).as_str());
     let mut removed = Removed::default();
     clean_document(&document, &mut removed);
     assign_ids(&document);
@@ -164,6 +168,17 @@ fn tag_of(node: &NodeRef) -> String {
     node.qual_name_ref().map(|name| name.local.to_ascii_lowercase()).map(|local| local.to_string()).unwrap_or_default()
 }
 
+/// `text` without C0 control characters other than tab, line feed and carriage return; a
+/// form feed (white space to HTML) becomes a space, so nothing joins.
+fn without_controls(text: &str) -> String {
+    text.chars().filter_map(|ch| match ch {
+        '\t' | '\n' | '\r' => Some(ch),
+        '\x0c' => Some(' '),
+        ch if ch.is_ascii_control() => None,
+        ch => Some(ch),
+    }).collect()
+}
+
 fn clean_document(document: &Document, removed: &mut Removed) {
     let root = document.root();
     for node in root.descendants() {
@@ -177,9 +192,19 @@ fn clean_document(document: &Document, removed: &mut Removed) {
         }
         if node.is_element() {
             clean_element(&node, removed);
-        } else if !node.is_text() && !node.is_doctype() {
+        } else if node.is_text() {
+            // A character reference (`&#27;`) can still make a control character.
+            let text = node.text().to_string();
+            let plain = without_controls(&text);
+            if plain != text {
+                node.set_text(plain.as_str());
+            }
+        } else if !node.is_doctype() {
             node.remove_from_parent();
         }
+    }
+    if let Some(head) = document.head() {
+        head.prepend_html(r#"<meta charset="utf-8">"#);
     }
 }
 
@@ -202,7 +227,15 @@ fn clean_element(node: &NodeRef, removed: &mut Removed) {
         node.remove_from_parent();
         return;
     }
-    if tag == "meta" && !node.has_attr("charset") && node.attr("name").is_none_or(|name| !name.eq_ignore_ascii_case("viewport")) {
+    if tag == "meta" && node.has_attr("charset") {
+        // The one written first in `<head>` takes its place (see [`clean`]).
+        if node.attr("charset").is_none_or(|charset| !charset.trim().eq_ignore_ascii_case("utf-8")) {
+            removed.note("meta charset");
+        }
+        node.remove_from_parent();
+        return;
+    }
+    if tag == "meta" && node.attr("name").is_none_or(|name| !name.eq_ignore_ascii_case("viewport")) {
         removed.note("meta element");
         node.remove_from_parent();
         return;
@@ -214,7 +247,7 @@ fn clean_element(node: &NodeRef, removed: &mut Removed) {
         let mut text = String::new();
         for child in node.children() {
             if child.is_text() {
-                text.push_str(&child.text());
+                text.push_str(&without_controls(&child.text()));
             } else if child.is_element() {
                 removed.note("element in a style sheet");
             }
@@ -252,6 +285,7 @@ fn clean_attributes(node: &NodeRef, tag: &str, removed: &mut Removed) {
         .collect();
     let mut kept: Vec<(String, String)> = Vec::new();
     for (written, name, value) in attrs {
+        let value = without_controls(&value);
         let lower_written = written.to_ascii_lowercase();
         if name.starts_with("on") {
             removed.note(format!("{name} attribute"));
@@ -374,13 +408,33 @@ mod tests {
         out[start..end].to_string()
     }
 
-    #[test]
-    fn strips_scripts_handlers_and_frames() {
-        let nasty = r#"<div onclick="alert(1)" ONMOUSEOVER=alert(2) class="card">Hi<script>alert(3)</script></div>
+    const SCRIPTS: &str = r#"<div onclick="alert(1)" ONMOUSEOVER=alert(2) class="card">Hi<script>alert(3)</script></div>
 <img src=x onerror=alert(4)><iframe src="https://e"></iframe><object data="x"></object><embed src="x">
 <svg onload="alert(5)"><animate attributeName="href" to="javascript:alert(6)"/><foreignObject><div>x</div></foreignObject><set attributeName="onclick"/></svg>
 <noscript><img src="assets/a.png"></noscript><template><script>alert(7)</script></template>
 <base href="https://e/"><link rel="stylesheet" href="https://e/a.css"><meta http-equiv="refresh" content="0;url=https://e">"#;
+
+    const ADDRESSES: &str = r##"<a href="javascript:alert(1)">a</a><a href=" JAVASCRIPT:alert(1)">b</a><a href="https://e">c</a><a href="#top">d</a>
+<img src="https://e/x.png"><img src="//e/x.png"><img src="assets/ok.png"><img srcset="assets/a.png 1x, https://e/b.png 2x">
+<svg><use href="https://e/s.svg#x"/><use xlink:href="data:image/svg+xml,x"/><use href="#icon"/><image href="assets/i.png"/></svg>
+<form action="https://e/collect"><button formaction="https://e">Go</button></form>
+<div style="background:url(https://e/t.png); color: red">x</div><rect fill="url(https://e/#g)"/>
+<a href="java&#x09;script:alert(1)">e</a><a href="&#106;avascript:alert(1)">f</a><svg><a href="javascript:alert(1)"><text>g</text></a><a xlink:href="javascript:alert(1)"><text>h</text></a></svg>
+<input type="image" src="https://e/i.png"><img src="assets/a.png" style="behavior:url(x.htc)"><p xml:base="https://e/">i</p>"##;
+
+    const SHEETS: &[&str] = &[
+        "<svg><style>a{content:\"&lt;/style&gt;&lt;img src=x onerror=alert(1)&gt;\"}</style></svg><style>b{content:\"\\3c/style>\"}</style>",
+        "<style>\\<@import 'x';/style>\\<img src=x onerror=alert(1)></style>",
+        "<svg><style>a{content:\"\\&lt;/style&gt;\\&lt;img src=x onerror=alert(1)&gt;\"}</style></svg>",
+        "<svg><style>a{b:c}<a><text>u</text></a>rl(https://e/x)</style><style>d{e:f}<desc>x</desc></style></svg>",
+        "<style>a{b:u@import;rl(https://e/x)}c{d:image-set(var(--x) 1x)}e{f:url(assets/a/*x*/.png)}</style>",
+        "<head><meta charset=\"windows-1252\"><meta http-equiv=\"content-type\" content=\"text/html; charset=utf-7\"></head><p>+ADw-script+AD4-</p>",
+        "<p title=\"a\x1b[31mb\">c\x1bd&#27;e\x0cf</p><style>a{b:c\x01d}</style>",
+    ];
+
+    #[test]
+    fn strips_scripts_handlers_and_frames() {
+        let nasty = SCRIPTS;
         let out = body(nasty);
         for gone in ["script", "alert", "onclick", "onmouseover", "onerror", "onload", "iframe", "object", "embed", "animate", "foreignobject", "<set", "noscript", "template", "<base", "<link", "http-equiv", "refresh"] {
             assert!(!out.to_ascii_lowercase().contains(gone), "{gone} kept in {out}");
@@ -393,15 +447,7 @@ mod tests {
 
     #[test]
     fn javascript_and_network_addresses_go() {
-        let out = body(
-            r##"<a href="javascript:alert(1)">a</a><a href=" JAVASCRIPT:alert(1)">b</a><a href="https://e">c</a><a href="#top">d</a>
-<img src="https://e/x.png"><img src="//e/x.png"><img src="assets/ok.png"><img srcset="assets/a.png 1x, https://e/b.png 2x">
-<svg><use href="https://e/s.svg#x"/><use xlink:href="data:image/svg+xml,x"/><use href="#icon"/><image href="assets/i.png"/></svg>
-<form action="https://e/collect"><button formaction="https://e">Go</button></form>
-<div style="background:url(https://e/t.png); color: red">x</div><rect fill="url(https://e/#g)"/>
-<a href="java&#x09;script:alert(1)">e</a><a href="&#106;avascript:alert(1)">f</a><svg><a href="javascript:alert(1)"><text>g</text></a><a xlink:href="javascript:alert(1)"><text>h</text></a></svg>
-<input type="image" src="https://e/i.png"><img src="assets/a.png" style="behavior:url(x.htc)"><p xml:base="https://e/">i</p>"##,
-        );
+        let out = body(ADDRESSES);
         assert!(!out.contains("https://") && !out.contains("javascript") && !out.contains("//e"), "{out}");
         assert!(out.contains(r##"<a href="#top">d</a>"##), "{out}");
         assert!(out.contains(r#"<img src="assets/ok.png">"#), "{out}");
@@ -453,6 +499,24 @@ mod tests {
     }
 
     #[test]
+    fn the_document_is_utf_8_whatever_it_says() {
+        let out = clean(SHEETS[5]).html;
+        assert_eq!(out.matches("<meta").count(), 1, "{out}");
+        assert!(out.starts_with(r#"<html><head><meta charset="utf-8">"#), "{out}");
+        assert!(clean(SHEETS[5]).removed.contains(&"meta charset".to_string()));
+        // One is written even when there was none, before a viewport.
+        let out = clean(r#"<meta name="viewport" content="width=device-width"><p>x</p>"#).html;
+        assert!(out.contains(r#"<head><meta charset="utf-8"><meta name="viewport" content="width=device-width"></head>"#), "{out}");
+    }
+
+    #[test]
+    fn control_characters_go() {
+        let out = clean(SHEETS[6]).html;
+        assert!(!out.chars().any(|ch| ch.is_ascii_control() && !matches!(ch, '\t' | '\n' | '\r')), "{out:?}");
+        assert!(out.contains(r#"<p title="a[31mb">cde f</p>"#) && out.contains("a{b:cd}"), "{out:?}");
+    }
+
+    #[test]
     fn unknown_harmless_elements_are_unwrapped() {
         assert_eq!(body("<font color=red><b>Bold</b> text</font><x-card>Card</x-card>"), "<b>Bold</b> textCard");
     }
@@ -465,7 +529,12 @@ mod tests {
             "<table><tr><td>cell<div>block in a table</div></td></tr></table><p>unclosed <b>bold",
             "<select><option>One<option>Two</select><form><form>nested</form></form>",
             "<math><mi>x</mi></math><svg><desc><p>html in svg</p></desc></svg>",
-        ] {
+            SCRIPTS,
+            ADDRESSES,
+        ]
+        .into_iter()
+        .chain(SHEETS.iter().copied())
+        {
             let once = clean(html).html;
             assert_eq!(clean(&once).html, once, "{html}");
             let prepared = prepare(html).html;

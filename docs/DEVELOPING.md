@@ -564,9 +564,11 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
   images; `@import` and `@namespace` become `/**/`. CSS is read as tokens with `cssparser`
   (line ends and NUL normalised first) and only the bad ranges cut, again until nothing
   changes; a `<` that could start a tag is written apart, and a sheet that still could, nests
-  too deep or doesn't settle is dropped. A `<style>` keeps only its own text. Every design,
-  pages, page and version folder must be a plain folder (no link) directly inside its parent,
-  checked when read and again before each write. `prepare` also gives every layer
+  too deep or doesn't settle is dropped. A `<style>` keeps only its own text. C0 control
+  characters other than tab, LF and CR go, and every `<meta charset>` is replaced by one
+  `<meta charset="utf-8">` first in `<head>`: a viewer must serve versions as UTF-8. Every
+  design, pages, page and version folder must be a plain folder (no link) directly inside its
+  parent, checked when read and again before each write. `prepare` also gives every layer
   (body elements but `br`, `style` and the inside of an `svg`) a `data-lf-id`: kept when well
   formed and first, else `l` and a hash of its place, so the same document gets the same ids.
   `read_html` cleans again on every read; `layers` lists id, tag, text and parent layer.
