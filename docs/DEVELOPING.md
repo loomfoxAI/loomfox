@@ -1881,6 +1881,17 @@ view". To check pages, run the normal build with `LOOMFOX_OPEN_URL=<url>` (opens
 on start) and `LOOMFOX_LOG_PAGES=1` (prints where the web view was placed and each page's
 address and title).
 
+Design canvas prototype (debug builds only, not shown to users): `LOOMFOX_DEV_DESIGN=1` opens a
+Design tab in Code mode's first row. It is one wry web view showing an editor page served from the
+`loomfox-design` custom protocol (`app/src/shell/organisms/design_canvas/`), with three fixture
+versions in iframes sandboxed without `allow-scripts`. The editor reads the frames' DOM (same
+origin) and hit-tests clicks itself through a transparent layer over each frame: WebKit doesn't
+run listeners the parent attaches inside a frame that may not run scripts. Selection, prompts,
+comments and edits reach the app over IPC as typed JSON, checked by `design_canvas::parse_message`
+and printed to stderr. `LOOMFOX_DEV_DESIGN_STEPS=<file>` drives it without real input: each time
+the file appears it is read and removed; `@overlay on|off` opens or closes the shortcuts sheet over
+it, anything else runs as JavaScript in the editor page.
+
 `LOOMFOX_RENDER_STATS=1` counts how often each view renders and prints the rates to stderr
 (`loomfox: renders/s over 1.0s Shell=12.0 TerminalView=3.0`), at most once a second and only
 while something draws. The Shell is never cached, so every frame renders it: its count is the
@@ -1950,6 +1961,9 @@ notice (`dx self-update` would break the match).
 
 ## Stubbed and known gaps
 
+- **Design canvas**: a debug-only prototype on fixture documents (see `LOOMFOX_DEV_DESIGN`). Edits
+  change the page in memory only and are logged, not saved; prompts and comments go nowhere yet.
+  Tested on macOS (WKWebView) only.
 - **Who started the session host**: on macOS and Linux a release host vouches only with its
   starter's one-time ticket (`loomfox_core::host_start`, `client::start_host`) and a living parent
   that runs the same file. A ticket is issued only when the starter may start a vouching host

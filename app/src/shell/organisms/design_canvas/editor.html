@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Design</title>
+<link rel="stylesheet" href="editor.css">
+</head>
+<body>
+<div id="canvas" class="canvas">
+  <div id="frames" class="frames"></div>
+  <!-- Selection chrome: drawn unscaled over the frames, positioned from the selected layer. -->
+  <div id="sel" class="sel" hidden>
+    <div id="sel-box" class="sel-box">
+      <span class="hd tl"></span><span class="hd tr"></span><span class="hd bl"></span><span class="hd br"></span>
+      <span id="sel-size" class="size"></span>
+    </div>
+    <div id="toolbar" class="tb" role="toolbar" aria-label="Layer">
+      <div class="tb-group">
+        <button type="button" id="tb-size" class="b" aria-haspopup="true" aria-expanded="false" title="Font size">Inter <span id="tb-size-v" class="dim">13</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+        <div id="pop-size" class="pop" hidden></div>
+      </div>
+      <button type="button" id="tb-bold" class="b" aria-pressed="false" title="Bold"><b>B</b></button>
+      <button type="button" id="tb-italic" class="b" aria-pressed="false" title="Italic"><i>I</i></button>
+      <button type="button" id="tb-underline" class="b" aria-pressed="false" title="Underline"><u>U</u></button>
+      <div class="tb-group">
+        <button type="button" id="tb-color" class="b" aria-haspopup="true" aria-expanded="false" title="Colour"><span id="tb-color-v" class="cs"></span></button>
+        <div id="pop-color" class="pop swatches" hidden></div>
+      </div>
+      <span class="dv"></span>
+      <button type="button" id="tb-align" class="b" title="Alignment"><svg id="tb-align-i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h14"/></svg></button>
+      <div class="tb-group">
+        <button type="button" id="tb-link" class="b" aria-haspopup="true" aria-expanded="false" title="Link"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg></button>
+        <form id="pop-link" class="pop link" hidden><input id="link-in" type="text" placeholder="https://" autocomplete="off" spellcheck="false"><button type="submit" class="mini">Set</button></form>
+      </div>
+      <button type="button" id="tb-lock" class="b" aria-pressed="false" title="Lock"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path id="lock-shackle" d="M8 11V8a4 4 0 0 1 8 0v3"/></svg></button>
+      <span class="dv"></span>
+      <button type="button" id="tb-comment" class="b" aria-pressed="false" title="Comment"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg></button>
+      <button type="button" id="tb-props" class="b" aria-pressed="false" title="Properties"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg></button>
+    </div>
+    <form id="ask" class="ask">
+      <span class="face" aria-hidden="true">F</span>
+      <input id="ask-in" type="text" autocomplete="off" spellcheck="false">
+      <button type="submit" id="ask-send" class="send" title="Send" aria-label="Send">↑</button>
+    </form>
+  </div>
+  <div id="toast" class="toast" hidden></div>
+</div>
+
+<aside id="props" class="po" aria-hidden="true">
+  <div class="poh"><span id="props-name"></span><button type="button" id="props-close" class="x" title="Close" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
+  <nav id="props-path" class="pth"></nav>
+  <div class="ep">
+    <section class="sec">
+      <h2 class="sh">Size</h2>
+      <label class="er2"><span>Width</span><span class="nf"><input id="p-width" data-prop="width" inputmode="decimal"><u>px</u></span><span class="nf ro" id="p-width-mode"></span></label>
+      <label class="er2"><span>Height</span><span class="nf"><input id="p-height" data-prop="height" inputmode="decimal"><u>px</u></span><span class="nf ro" id="p-height-mode"></span></label>
+    </section>
+    <section class="sec">
+      <h2 class="sh">Layout</h2>
+      <div class="er"><span>Layout</span><span class="nf ro" id="p-layout"></span></div>
+      <label class="er"><span>Gap</span><span class="nf"><input id="p-gap" data-prop="gap" inputmode="decimal"><u>px</u></span></label>
+      <label class="er"><span>Padding</span><span class="nf"><input id="p-padding" data-prop="padding" inputmode="decimal"><u>px</u></span></label>
+    </section>
+    <section class="sec">
+      <h2 class="sh">Appearance</h2>
+      <label class="er"><span>Fill</span><span class="nf"><span id="p-fill-sw" class="sw"></span><input id="p-fill" data-prop="fill" spellcheck="false"></span></label>
+      <label class="er"><span>Opacity</span><span class="nf"><input id="p-opacity" data-prop="opacity" inputmode="decimal"><u>%</u></span></label>
+      <label class="er"><span>Corners</span><span class="nf"><input id="p-radius" data-prop="radius" inputmode="decimal"><u>px</u></span></label>
+    </section>
+    <section class="sec">
+      <h2 class="sh">Text</h2>
+      <label class="er"><span>Size</span><span class="nf"><input id="p-font-size" data-prop="font_size" inputmode="decimal"><u>px</u></span></label>
+      <label class="er"><span>Colour</span><span class="nf"><span id="p-color-sw" class="sw"></span><input id="p-color" data-prop="color" spellcheck="false"></span></label>
+      <div class="er"><span>Align</span><span class="sg" id="p-align"><button type="button" data-align="left">Left</button><button type="button" data-align="center">Centre</button><button type="button" data-align="right">Right</button></span></div>
+    </section>
+  </div>
+</aside>
+<script src="editor.js"></script>
+</body>
+</html>

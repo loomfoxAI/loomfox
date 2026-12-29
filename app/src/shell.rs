@@ -1360,7 +1360,7 @@ impl Shell {
             Tab::Viewer(view) => cx.observe(view, |_, _, cx| cx.notify()).detach(),
             Tab::Simulator(view) => cx.observe(view, |_, _, cx| cx.notify()).detach(),
             Tab::Browser(view) => cx.observe(view, |_, _, cx| cx.notify()).detach(),
-            Tab::Diff(_) => {},
+            Tab::Diff(_) | Tab::Design(_) => {},
         }
         let fox = self.selected_row().and_then(|row| row.fox.clone());
         self.push_tab(&path, OpenTab { tab, fox, name: None }, cx);
@@ -1410,6 +1410,40 @@ impl Shell {
     pub fn open_url(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
         let tab = Tab::Browser(cx.new(|cx| BrowserView::new(Some(url), window, cx)));
         self.open_view_tab(tab, window, cx);
+    }
+
+    /// Opens the design canvas prototype in the selected row (`LOOMFOX_DEV_DESIGN`, debug builds
+    /// only), switching to Code mode and its first row if none is selected.
+    pub fn open_design_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != CODE_MODE {
+            self.set_mode(CODE_MODE, window, cx);
+        }
+        if self.selected.is_none() {
+            self.selected = self.rows().first().map(|row| row.path.clone());
+        }
+        let view = cx.new(crate::shell::organisms::design_canvas::DesignCanvasView::new);
+        self.open_view_tab(Tab::Design(view.clone()), window, cx);
+        // Dev checks drive it without real input: each time the file named by
+        // `LOOMFOX_DEV_DESIGN_STEPS` appears it is read and removed. `@overlay on|off` opens or
+        // closes the shortcuts sheet over it; any other text runs in the editor page.
+        let Some(steps) = std::env::var_os("LOOMFOX_DEV_DESIGN_STEPS").map(PathBuf::from) else { return };
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                let Ok(text) = std::fs::read_to_string(&steps) else { continue };
+                let _ = std::fs::remove_file(&steps);
+                let alive = this.update_in(cx, |this, _, cx| match text.trim() {
+                    "@overlay on" => this.bar.shortcuts = true,
+                    "@overlay off" => this.bar.shortcuts = false,
+                    js => view.read(cx).eval(js),
+                });
+                if alive.is_err() {
+                    break;
+                }
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
     }
 
     /// Opens a file from the Files panel: Markdown as a Markdown tab, anything else read-only.
@@ -1502,6 +1536,16 @@ impl Shell {
             || self.co.answer.is_some()
             || self.co.fire.is_some()
             || self.co.make_lead.is_some();
+        // A design canvas is a web view too: it shows only as the active tab in Code mode.
+        let designs: Vec<_> = self
+            .layout()
+            .into_iter()
+            .flat_map(|layout| layout.panes.values())
+            .filter_map(|pane| pane.active_tab().and_then(OpenTab::design).map(|view| view.entity_id()))
+            .collect();
+        for view in self.tab_sets.values().flat_map(|set| set.tabs()).filter_map(OpenTab::design) {
+            view.read(cx).set_suppressed(!code || overlay || self.onboarding.open || !designs.contains(&view.entity_id()));
+        }
         for view in self.tab_sets.values().flat_map(|set| set.tabs()).filter_map(OpenTab::browser) {
             let browser = view.read(cx);
             // code-center: a Browser tab wears Code mode's chrome there, the plain look elsewhere.
