@@ -1,0 +1,1056 @@
+//! Companies › Designs: every design in the company (search, project and status filters, a card
+//! each), New design, and a design's own page: its pages on the left, each page's versions side
+//! by side, and the page's comments on the right. The data is `loomfox_core::design`, read with
+//! the company ([`crate::data::DesignView`]); the page reads nothing itself but a shown
+//! version's layers, kept until its file changes.
+//!
+//! Versions show as a read-only outline of their layers (headings, text, fields, buttons), not
+//! rendered: the design canvas is a later step. Who drew a version is what its own file says,
+//! so a name there is marked unverified and a person is never shown as you; only comments, which
+//! are Loomfox's own records, can say "You". Shown only while [`crate::data::designs_on`].
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::SystemTime;
+
+use gpui::{AnyElement, Context, Div, Entity, FontWeight, Hsla, Subscription, Window, div, prelude::*, px};
+use loomfox_core::design::records::{Anchor, Comment};
+use loomfox_core::design::{self, Author, Layer, Status, Version, VersionState};
+
+use crate::data::{CompanyView, DesignView};
+use crate::shell::Shell;
+use crate::shell::molecules::foxes::{fox_badge, you_avatar};
+use crate::shell::pages::onboarding::probed;
+use crate::shell::templates::companies::{PAGE_X, Page, page_scroll, probed_wide};
+use crate::tokens::brand;
+use crate::tokens::fonts;
+use crate::tokens::icons::{CHEVRON_RIGHT, PLUS, SEARCH, icon};
+use crate::tokens::theme::Theme;
+use crate::ui::button::{Button, ButtonVariant};
+use crate::ui::dialog::Dialog;
+use crate::ui::input::{InputEvent, TextInput};
+
+// The boards' colors that the theme has no slot for.
+const FG: u32 = 0xF6F5F4;
+const MUTED: u32 = 0xAAA9AD;
+const DIM: u32 = 0x8D8C90;
+const LINE: u32 = 0x303032;
+const CARD: u32 = 0x161618;
+const FIELD: u32 = 0x0B0B0C;
+const SEG_TRACK: u32 = 0x141416;
+const SEG_ON: u32 = 0x2A2A2D;
+const HOVER: u32 = 0x1A1A1C;
+const PAPER: u32 = 0xFBF8F2;
+const INK: u32 = 0x1A1A1C;
+const INK_SOFT: u32 = 0x6F6E72;
+const PAPER_LINE: u32 = 0xDEDAD2;
+const GREEN: u32 = 0x2F7A64;
+const ORANGE: u32 = 0xFF9A4B;
+const BLUE: u32 = 0x8AB4FF;
+const CREAM: u32 = 0xFFF5DF;
+/// How many layers a version's outline shows.
+const OUTLINE_ROWS: usize = 14;
+/// A version column's width on a design's page.
+const VERSION_W: f32 = 300.0;
+
+fn hex(value: u32) -> Hsla {
+    gpui::rgb(value).into()
+}
+
+/// A version's layers, with its document's time when they were read.
+type Outline = (Option<SystemTime>, Rc<Vec<Layer>>);
+
+/// Companies › Designs' state.
+pub(in crate::shell) struct DesignsUi {
+    search: Entity<TextInput>,
+    /// The project filter, by project id; None: every project.
+    project: Option<String>,
+    /// The status filter; None: any status.
+    status: Option<Status>,
+    /// The page open on a design's page, by its id; None (or one that is gone): the first.
+    pub page: Option<String>,
+    /// New design, while it is open.
+    new: Option<NewDesign>,
+    /// Each shown version's layers, by its document, with the document's time when read.
+    outlines: RefCell<HashMap<PathBuf, Outline>>,
+    _search: Subscription,
+}
+
+/// New design's fields.
+struct NewDesign {
+    name: Entity<TextInput>,
+    /// The project picked, by id.
+    project: Option<String>,
+    error: Option<String>,
+    _submit: Subscription,
+}
+
+impl DesignsUi {
+    pub(in crate::shell) fn new(cx: &mut Context<Shell>) -> Self {
+        let search = cx.new(|cx| TextInput::new(cx).placeholder(t!("ds.search").to_string()).bare());
+        let _search = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+            if let InputEvent::Change(_) = event {
+                cx.notify();
+            }
+        });
+        Self { search, project: None, status: None, page: None, new: None, outlines: RefCell::new(HashMap::new()), _search }
+    }
+}
+
+/// The status filter's choices, in order.
+const STATUSES: [Option<Status>; 4] = [None, Some(Status::Exploring), Some(Status::Picked), Some(Status::Built)];
+
+fn status_label(status: Option<Status>) -> String {
+    match status {
+        None => t!("ds.any_status").into(),
+        Some(Status::Exploring) => t!("ds.exploring").into(),
+        Some(Status::Picked) => t!("ds.picked").into(),
+        Some(Status::Built) => t!("ds.built").into(),
+    }
+}
+
+/// A design's status as a pill: Exploring orange, Picked blue, Built cream.
+fn status_pill(status: Status) -> Div {
+    let color = match status {
+        Status::Exploring => ORANGE,
+        Status::Picked => BLUE,
+        Status::Built => CREAM,
+    };
+    div()
+        .flex_none()
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded_full()
+        .border_1()
+        .border_color(hex(color).opacity(0.5))
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(hex(color))
+        .child(status_label(Some(status)))
+}
+
+/// A page's serif title, as the boards draw it.
+fn page_title(text: String) -> Div {
+    div().text_size(px(32.0)).line_height(px(34.0)).font_family(fonts::headline()).text_color(brand::done()).child(text)
+}
+
+/// The project's name, else its id.
+fn project_name(company: &CompanyView, id: &str) -> String {
+    company.projects.iter().find(|project| project.id == id).map(|project| project.name.clone()).unwrap_or_else(|| id.to_string())
+}
+
+/// Whether `view` passes the search: its name or its project's name holds `query`.
+fn matches(company: &CompanyView, view: &DesignView, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    query.is_empty()
+        || view.design.name.to_lowercase().contains(&query)
+        || project_name(company, &view.design.project).to_lowercase().contains(&query)
+}
+
+/// Who a version says drew it: a bot's name or "Terminal", marked unverified, or "Imported";
+/// None when nothing says. Never "You": the version's own file says it, not Loomfox.
+pub(in crate::shell) fn drawn_by(company: &CompanyView, author: &Author) -> Option<String> {
+    let name = match author {
+        Author::Bot(id) => company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.clone()),
+        Author::Person(id) if id == loomfox_core::fox::GOD => t!("ds.terminal").into(),
+        Author::Person(id) => id.clone(),
+        Author::Imported => return Some(t!("ds.imported").into()),
+        Author::Unknown => return None,
+    };
+    Some(t!("ds.unverified", name = name).into())
+}
+
+/// Who wrote a comment or a reply, from Loomfox's own records: you are "You".
+fn comment_author(company: &CompanyView, author: &Author, theme: &Theme) -> (String, AnyElement) {
+    match author {
+        Author::Person(id) if id == loomfox_core::fox::GOD => (t!("ds.you").into(), you_avatar(16.0, theme)),
+        Author::Bot(id) => {
+            let fox = company.profile(id);
+            let name = fox.map(|fox| fox.name.clone()).unwrap_or_else(|| id.clone());
+            let face = fox_badge(&name, fox.and_then(|fox| fox.portrait.as_ref()), 16.0);
+            (name, face)
+        },
+        Author::Person(id) => (id.clone(), fox_badge(id, None, 16.0)),
+        Author::Imported => (t!("ds.imported").into(), div().into_any_element()),
+        Author::Unknown => (t!("ds.someone").into(), div().into_any_element()),
+    }
+}
+
+/// "5m ago" for an RFC 3339 time; empty when it doesn't read.
+fn ago(stamp: &str) -> String {
+    loomfox_core::time::parse_rfc3339(stamp).map(|at| crate::i18n::ago(at, loomfox_core::time::now_secs())).unwrap_or_default()
+}
+
+/// "booking · 2 pages · 3 versions · 4 comments": the card's facts, the counts above zero
+/// (pages only when there are more than one).
+pub(in crate::shell) fn card_facts(company: &CompanyView, view: &DesignView) -> String {
+    let versions: usize = view.design.pages.iter().map(|page| page.versions.len()).sum();
+    let comments = view.comments().len();
+    let mut facts = vec![project_name(company, &view.design.project)];
+    if view.design.pages.len() > 1 {
+        facts.push(crate::i18n::count(view.design.pages.len(), "ds.pages"));
+    }
+    facts.push(if versions == 0 { t!("ds.no_versions").into() } else { crate::i18n::count(versions, "ds.versions") });
+    if comments > 0 {
+        facts.push(crate::i18n::count(comments, "ds.comments"));
+    }
+    facts.join(" · ")
+}
+
+/// "Drawn by Fern (unverified) · 2h ago" from the newest version, or "Made 2h ago".
+pub(in crate::shell) fn card_when(company: &CompanyView, view: &DesignView) -> String {
+    let newest = view.design.pages.iter().flat_map(|page| &page.versions).max_by(|a, b| a.created.cmp(&b.created));
+    match newest {
+        Some(version) => match drawn_by(company, &version.author) {
+            Some(who) => t!("ds.drawn_by", who = who, ago = ago(&version.created)).into(),
+            None => t!("ds.made", ago = ago(&version.created)).into(),
+        },
+        None => t!("ds.made", ago = ago(&view.design.created)).into(),
+    }
+}
+
+/// "from #general": where the design was asked for, when it says.
+fn asked_in(company: &CompanyView, view: &DesignView) -> Option<String> {
+    let from = view.design.created_from.as_ref()?;
+    Some(match from.kind.as_str() {
+        "channel" => t!("ds.from_channel", name = from.id).into(),
+        "dm" => {
+            let name = company.profile(&from.id).map(|fox| fox.name.clone()).unwrap_or_else(|| from.id.clone());
+            t!("ds.from_dm", name = name).into()
+        },
+        _ => t!("ds.from_task", id = from.id).into(),
+    })
+}
+
+/// The page shown of `view`: the one asked for while it is there, else the first.
+fn shown_page<'a>(view: &'a DesignView, asked: Option<&str>) -> Option<&'a design::Page> {
+    asked.and_then(|id| view.design.page(id)).or_else(|| view.design.pages.first())
+}
+
+impl Shell {
+    /// Companies › Designs: the header, search and filters, and a card per design.
+    pub(in crate::shell) fn designs_page(&self, company: &CompanyView, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.ds.search.read(cx).text();
+        let shown: Vec<&DesignView> = company
+            .designs
+            .iter()
+            .filter(|view| self.ds.project.as_ref().is_none_or(|project| view.design.project == *project))
+            .filter(|view| self.ds.status.is_none_or(|status| view.status == Some(status)))
+            .filter(|view| matches(company, view, &query))
+            .collect();
+
+        let header = div()
+            .flex()
+            .items_end()
+            .justify_between()
+            .gap(px(20.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .min_w_0()
+                    .child(page_title(t!("ds.title").into()))
+                    .child(div().text_size(px(13.5)).text_color(hex(MUTED)).child(t!("ds.subtitle", company = company.name).to_string())),
+            )
+            .child(probed(
+                "ds-new",
+                div()
+                    .id("ds-new")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1p5()
+                    .h(px(34.0))
+                    .px(px(14.0))
+                    .rounded_full()
+                    .bg(hex(FG))
+                    .text_color(hex(FIELD))
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.9))
+                    .child(icon(PLUS).size(px(13.0)).text_color(hex(FIELD)))
+                    .child(t!("ds.new").to_string())
+                    .on_click(cx.listener(|this, _, window, cx| this.open_new_design(window, cx))),
+            ));
+
+        let mut body = div().flex().flex_col().gap(px(20.0)).child(header);
+        if company.designs.is_empty() {
+            body = body.child(probed(
+                "ds-empty",
+                div()
+                    .max_w(px(560.0))
+                    .pt(px(24.0))
+                    .text_size(px(14.0))
+                    .line_height(px(22.0))
+                    .text_color(hex(MUTED))
+                    .child(t!("ds.empty").to_string()),
+            ));
+        } else {
+            body = body.child(self.designs_toolbar(company, cx));
+            if shown.is_empty() {
+                body = body.child(probed("ds-no-match", div().text_size(px(14.0)).text_color(hex(MUTED)).child(t!("ds.no_match").to_string())));
+            } else {
+                let cards: Vec<AnyElement> = shown.into_iter().enumerate().map(|(ix, view)| self.design_card(ix, company, view, cx)).collect();
+                body = body.child(div().w_full().flex().flex_wrap().gap(px(16.0)).children(cards));
+            }
+        }
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(page_scroll("designs-scroll", body))
+            .child(self.new_design_dialog(company, theme, window, cx))
+            .into_any_element()
+    }
+
+    /// The search box, a chip per project with designs, and the status switch.
+    fn designs_toolbar(&self, company: &CompanyView, cx: &mut Context<Self>) -> AnyElement {
+        let search = probed(
+            "ds-search",
+            div()
+                .flex_1()
+                .min_w(px(180.0))
+                .max_w(px(320.0))
+                .h(px(36.0))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px(px(12.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(hex(LINE))
+                .bg(hex(FIELD))
+                .child(icon(SEARCH).size(px(14.0)).text_color(hex(DIM)))
+                .child(div().flex_1().min_w_0().child(self.ds.search.clone())),
+        );
+        let mut projects: Vec<String> = Vec::new();
+        for view in &company.designs {
+            if !projects.contains(&view.design.project) {
+                projects.push(view.design.project.clone());
+            }
+        }
+        let mut chips: Vec<(String, Option<String>)> = vec![(t!("ds.all_projects").into(), None)];
+        chips.extend(projects.into_iter().map(|id| (project_name(company, &id), Some(id))));
+        let project_seg = segments(
+            "ds-project",
+            chips.iter().map(|(label, id)| (label.clone(), self.ds.project == *id)).collect(),
+            chips.into_iter().map(|(_, id)| id).collect(),
+            |this, id| this.ds.project = id,
+            cx,
+        );
+        let status_seg = segments(
+            "ds-status",
+            STATUSES.iter().map(|status| (status_label(*status), self.ds.status == *status)).collect(),
+            STATUSES.to_vec(),
+            |this, status| this.ds.status = status,
+            cx,
+        );
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .child(search)
+            .child(div().flex_none().child(project_seg))
+            .child(div().flex_none().ml_auto().child(status_seg))
+            .into_any_element()
+    }
+
+    /// A design's card: a picture of its versions, its name and status, then its facts.
+    fn design_card(&self, ix: usize, company: &CompanyView, view: &DesignView, cx: &mut Context<Self>) -> AnyElement {
+        let id = view.design.id.clone();
+        let versions = view.design.pages.first().map_or(0, |page| page.versions.len());
+        let faces: Vec<AnyElement> = {
+            let mut bots: Vec<&str> = Vec::new();
+            for version in view.design.pages.iter().flat_map(|page| &page.versions) {
+                if let Author::Bot(bot) = &version.author
+                    && !bots.contains(&bot.as_str())
+                {
+                    bots.push(bot);
+                }
+            }
+            bots.into_iter()
+                .take(3)
+                .filter_map(|bot| company.profile(bot))
+                .map(|fox| fox_badge(&fox.name, fox.portrait.as_ref(), 18.0))
+                .collect()
+        };
+        let status = match view.status {
+            Some(status) => status_pill(status).into_any_element(),
+            None => div().flex_none().text_size(px(12.0)).text_color(hex(DIM)).child(t!("ds.unreadable").to_string()).into_any_element(),
+        };
+        probed(
+            format!("ds-card-{ix}"),
+            div()
+                .id(("ds-card", ix))
+                .w(px(320.0))
+                .flex_grow(1.0)
+                .max_w(px(420.0))
+                .flex()
+                .flex_col()
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(hex(LINE))
+                .bg(hex(CARD))
+                .overflow_hidden()
+                .cursor_pointer()
+                .hover(|style| style.border_color(hex(0x4A4A4E)))
+                .child(thumbnail(versions))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .px(px(14.0))
+                        .py(px(12.0))
+                        .border_t_1()
+                        .border_color(hex(LINE))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().truncate().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).text_color(hex(FG)).child(view.design.name.clone()))
+                                .child(status),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .children((!faces.is_empty()).then(|| div().flex().flex_none().gap(px(2.0)).children(faces)))
+                                .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).text_color(hex(MUTED)).child(card_facts(company, view))),
+                        )
+                        .child(div().truncate().text_size(px(12.5)).text_color(hex(DIM)).child(card_when(company, view))),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.open_design(id.clone(), cx))),
+        )
+    }
+
+    /// Opens design `id` on its first page.
+    pub(in crate::shell) fn open_design(&mut self, id: String, cx: &mut Context<Self>) {
+        self.ds.page = None;
+        self.go(Page::Design(id), cx);
+    }
+
+    /// New design: a name and the project it is for.
+    pub(in crate::shell) fn open_new_design(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = cx.new(|cx| TextInput::new(cx).placeholder(t!("ds.name_placeholder").to_string()));
+        let _submit = cx.subscribe(&name, |this, _, event: &InputEvent, cx| {
+            if let InputEvent::Submit(_) = event {
+                this.create_design(cx);
+            }
+        });
+        // The only project, or the one the library is narrowed to, is picked already.
+        let project = self.current_company().and_then(|company| match company.projects.as_slice() {
+            [one] => Some(one.id.clone()),
+            _ => self.ds.project.clone().filter(|id| company.projects.iter().any(|project| project.id == *id)),
+        });
+        let handle = gpui::Focusable::focus_handle(name.read(cx), cx);
+        window.focus(&handle, cx);
+        self.ds.new = Some(NewDesign { name, project, error: None, _submit });
+        cx.notify();
+    }
+
+    /// Makes the design New design describes and opens it once the company is read again.
+    fn create_design(&mut self, cx: &mut Context<Self>) {
+        let Some(company) = self.current_company().map(|company| company.path.clone()) else { return };
+        let Some(new) = self.ds.new.as_mut() else { return };
+        let name = new.name.read(cx).text().trim().to_string();
+        let Some(project) = new.project.clone() else {
+            new.error = Some(t!("ds.pick_project").into());
+            cx.notify();
+            return;
+        };
+        if name.is_empty() {
+            new.error = Some(t!("ds.name_needed").into());
+            cx.notify();
+            return;
+        }
+        let made = design::create(&company, design::NewDesign { name, project, created_from: None, first_page: None });
+        match made {
+            Ok(made) => {
+                self.ds.new = None;
+                self.ds.page = None;
+                let id = made.id;
+                self.reload_then(cx, move |this, _, cx| this.go(Page::Design(id), cx));
+            },
+            Err(error) => new.error = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn new_design_dialog(&self, company: &CompanyView, theme: &Theme, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(new) = &self.ds.new else {
+            return Dialog::new("ds-new-dialog", false).into_any_element();
+        };
+        let label = |text: String| div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(text);
+        let mut content = div().w_full().flex().flex_col().gap(px(14.0));
+        let can_create = !company.projects.is_empty();
+        if can_create {
+            let chips: Vec<AnyElement> = company
+                .projects
+                .iter()
+                .filter(|project| !project.hidden)
+                .enumerate()
+                .map(|(ix, project)| {
+                    let on = new.project.as_deref() == Some(project.id.as_str());
+                    let id = project.id.clone();
+                    probed(
+                        format!("ds-new-project-{ix}"),
+                        div()
+                            .id(("ds-new-project", ix))
+                            .px(px(11.0))
+                            .py(px(5.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(hex(if on { FG } else { LINE }))
+                            .when(on, |this| this.bg(hex(SEG_ON)))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(hex(if on { FG } else { MUTED }))
+                            .cursor_pointer()
+                            .child(project.name.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(new) = this.ds.new.as_mut() {
+                                    new.project = Some(id.clone());
+                                    new.error = None;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                })
+                .collect();
+            content = content
+                .child(div().flex().flex_col().gap(px(6.0)).child(label(t!("ds.name").into())).child(probed("ds-new-name", new.name.clone())))
+                .child(div().flex().flex_col().gap(px(6.0)).child(label(t!("ds.project").into())).child(div().flex().flex_wrap().gap_2().children(chips)));
+        } else {
+            content = content.child(probed("ds-new-no-project", div().text_sm().text_color(theme.muted_foreground).child(t!("ds.no_projects").to_string())));
+        }
+        let content = content.children(new.error.clone().map(|error| probed("ds-new-error", div().text_sm().text_color(theme.destructive).child(error))));
+        let footer = div()
+            .flex()
+            .gap_2()
+            .child(probed(
+                "ds-new-cancel",
+                Button::new("ds-new-cancel", t!("common.cancel").to_string()).variant(ButtonVariant::Ghost).on_click(cx.listener(|this, _, _, cx| {
+                    this.ds.new = None;
+                    cx.notify();
+                })),
+            ))
+            .when(can_create, |this| {
+                this.child(probed(
+                    "ds-new-create",
+                    Button::new("ds-new-create", t!("ds.create").to_string()).on_click(cx.listener(|this, _, _, cx| this.create_design(cx))),
+                ))
+            });
+        Dialog::new("ds-new-dialog", true)
+            .width(px(440.0))
+            .title(t!("ds.new_title").into_owned())
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                if !*open {
+                    this.ds.new = None;
+                    cx.notify();
+                }
+            }))
+            .child(content)
+            .footer(footer)
+            .into_any_element()
+    }
+
+    /// A design's page: Designs › its name, its pages, the shown page's versions side by side
+    /// and that page's comments.
+    pub(in crate::shell) fn design_page(&self, company: &CompanyView, id: &str, theme: &Theme, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let back = probed(
+            "ds-back",
+            div()
+                .id("ds-back")
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(13.0))
+                .text_color(hex(MUTED))
+                .cursor_pointer()
+                .hover(|style| style.text_color(hex(FG)))
+                .child(t!("ds.title").to_string())
+                .child(icon(CHEVRON_RIGHT).size(px(12.0)).text_color(hex(DIM)))
+                .on_click(cx.listener(|this, _, _, cx| this.go(Page::Designs, cx))),
+        );
+        let Some(view) = company.designs.iter().find(|view| view.design.id == id) else {
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .px(px(PAGE_X))
+                .pt(px(20.0))
+                .child(div().flex().child(back))
+                .child(probed("ds-gone", div().text_size(px(14.0)).text_color(hex(MUTED)).child(t!("ds.gone").to_string())))
+                .into_any_element();
+        };
+        let page = shown_page(view, self.ds.page.as_deref());
+        let mut facts = vec![project_name(company, &view.design.project)];
+        if view.design.pages.len() > 1 {
+            facts.push(crate::i18n::count(view.design.pages.len(), "ds.pages"));
+        }
+        facts.extend(asked_in(company, view));
+        let header = div()
+            .flex_none()
+            .px(px(PAGE_X))
+            .pt(px(14.0))
+            .pb(px(14.0))
+            .border_b_1()
+            .border_color(hex(LINE))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(div().flex().child(back))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .min_w_0()
+                    .child(probed("ds-name", div().flex_none().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(hex(FG)).child(view.design.name.clone())))
+                    .children(view.status.map(status_pill))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).text_color(hex(MUTED)).child(facts.join(" · "))),
+            );
+        let records_error = view.records.as_ref().err().map(|error| {
+            probed("ds-records-error", div().px(px(PAGE_X)).py(px(8.0)).text_sm().text_color(theme.destructive).child(t!("ds.records_error", error = error).to_string()))
+        });
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(header)
+            .children(records_error)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(self.design_pages(company, view, page, cx))
+                    .child(self.design_versions(company, view, page))
+                    .child(self.design_comments(company, view, page, theme)),
+            )
+            .into_any_element()
+    }
+
+    /// The design's pages, in order: a picture, the name and its versions; the shown one lit.
+    fn design_pages(&self, company: &CompanyView, view: &DesignView, shown: Option<&design::Page>, cx: &mut Context<Self>) -> AnyElement {
+        let comments = view.comments();
+        let rows: Vec<AnyElement> = view
+            .design
+            .pages
+            .iter()
+            .enumerate()
+            .map(|(ix, page)| {
+                let on = shown.is_some_and(|shown| shown.id == page.id);
+                let drawing = page.versions.iter().find(|version| version.state == VersionState::Drawing);
+                let line = match drawing.and_then(|version| drawn_by(company, &version.author)) {
+                    Some(who) => t!("ds.drawing_by", who = who).into(),
+                    None if page.versions.is_empty() => t!("ds.no_versions").into(),
+                    None => crate::i18n::count(page.versions.len(), "ds.versions"),
+                };
+                let open = comments.iter().filter(|comment| comment.page == page.id).count();
+                let id = page.id.clone();
+                probed(
+                    format!("ds-page-{ix}"),
+                    div()
+                        .id(("ds-page", ix))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .when(on, |this| this.bg(hex(SEG_ON)))
+                        .when(!on, |this| this.hover(|style| style.bg(hex(HOVER))))
+                        .child(page_glyph())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().truncate().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).text_color(hex(FG)).child(page.name.clone()))
+                                .child(div().truncate().text_size(px(12.0)).text_color(hex(MUTED)).child(line)),
+                        )
+                        .children((open > 0).then(|| {
+                            div().flex_none().text_size(px(12.0)).font_features(fonts::numeric()).text_color(hex(MUTED)).child(open.to_string())
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.ds.page = Some(id.clone());
+                            cx.notify();
+                        })),
+                )
+            })
+            .collect();
+        div()
+            .id("ds-pages")
+            .flex_none()
+            .w(px(220.0))
+            .h_full()
+            .overflow_y_scroll()
+            .border_r_1()
+            .border_color(hex(LINE))
+            .p(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// The shown page's versions side by side, each as an outline of its layers.
+    fn design_versions(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>) -> AnyElement {
+        let area = div().id("ds-versions").flex_1().min_w_0().h_full().overflow_x_scroll().bg(hex(FIELD));
+        let Some(page) = page.filter(|page| !page.versions.is_empty()) else {
+            return area
+                .child(probed("ds-page-empty", div().p(px(24.0)).max_w(px(460.0)).text_size(px(14.0)).line_height(px(22.0)).text_color(hex(MUTED)).child(t!("ds.page_empty").to_string())))
+                .into_any_element();
+        };
+        let picked = view.picked.get(&page.id);
+        let stale = view.stale.get(&page.id);
+        let columns: Vec<AnyElement> = page
+            .versions
+            .iter()
+            .enumerate()
+            .map(|(ix, version)| {
+                let title = match &version.title {
+                    Some(title) => format!("{} · {title}", version.label),
+                    None => version.label.clone(),
+                };
+                let tag = if picked == Some(&version.id) {
+                    Some((t!("ds.picked").to_string(), BLUE))
+                } else if stale == Some(&version.id) {
+                    Some((t!("ds.changed_since").to_string(), ORANGE))
+                } else {
+                    None
+                };
+                let who = drawn_by(company, &version.author);
+                probed(
+                    format!("ds-version-{ix}"),
+                    div()
+                        .flex_none()
+                        .w(px(VERSION_W))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .min_w_0()
+                                .child(div().flex_none().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(hex(FG)).child(title))
+                                .children(who.map(|who| div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(hex(MUTED)).child(who)))
+                                .children(tag.map(|(word, color)| {
+                                    div().flex_none().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(hex(color)).child(word)
+                                })),
+                        )
+                        .child(self.version_sheet(version, picked == Some(&version.id))),
+                )
+            })
+            .collect();
+        area.child(div().flex().items_start().gap(px(16.0)).p(px(24.0)).children(columns)).into_any_element()
+    }
+
+    /// A version as a sheet: drawing, failed with why, or an outline of its layers.
+    fn version_sheet(&self, version: &Version, picked: bool) -> AnyElement {
+        let sheet = div()
+            .w_full()
+            .min_h(px(220.0))
+            .rounded(px(8.0))
+            .border_2()
+            .border_color(if picked { hex(ORANGE) } else { hex(FIELD) })
+            .bg(hex(PAPER))
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0));
+        let note = |text: String| div().text_size(px(13.0)).line_height(px(19.0)).text_color(hex(INK_SOFT)).child(text);
+        match version.state {
+            VersionState::Drawing => return sheet.child(note(t!("ds.drawing").into())).into_any_element(),
+            VersionState::Failed => {
+                let why = version.note.clone().map(|why| t!("ds.failed_why", why = why).to_string()).unwrap_or_else(|| t!("ds.failed").into());
+                return sheet.child(note(why)).into_any_element();
+            },
+            VersionState::Ready => {},
+        }
+        let layers = self.outline(version);
+        let rows: Vec<AnyElement> = layers.iter().filter_map(outline_row).take(OUTLINE_ROWS).collect();
+        if rows.is_empty() {
+            return sheet.child(note(t!("ds.nothing_to_show").into())).into_any_element();
+        }
+        sheet.children(rows).into_any_element()
+    }
+
+    /// `version`'s layers, read once and again only when its document changes.
+    fn outline(&self, version: &Version) -> Rc<Vec<Layer>> {
+        let path = version.html_path();
+        let stamp = std::fs::metadata(&path).and_then(|meta| meta.modified()).ok();
+        if let Some((seen, layers)) = self.ds.outlines.borrow().get(&path)
+            && *seen == stamp
+        {
+            return layers.clone();
+        }
+        let layers = Rc::new(design::layers(version));
+        self.ds.outlines.borrow_mut().insert(path, (stamp, layers.clone()));
+        layers
+    }
+
+    /// The shown page's open comments: who, when, on which version and layer, and replies.
+    fn design_comments(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>, theme: &Theme) -> AnyElement {
+        let comments: Vec<&Comment> = view.comments().into_iter().filter(|comment| page.is_some_and(|page| comment.page == page.id)).collect();
+        let tab = div()
+            .flex_none()
+            .px(px(16.0))
+            .pt(px(12.0))
+            .border_b_1()
+            .border_color(hex(LINE))
+            .child(
+                div()
+                    .pb(px(9.0))
+                    .border_b_2()
+                    .border_color(hex(ORANGE))
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hex(FG))
+                    .w_auto()
+                    .flex()
+                    .child(t!("ds.comments_tab").to_string()),
+            );
+        let list: Vec<AnyElement> = if comments.is_empty() {
+            vec![probed("ds-no-comments", div().text_size(px(13.0)).line_height(px(19.0)).text_color(hex(MUTED)).child(t!("ds.no_comments").to_string()))]
+        } else {
+            comments
+                .iter()
+                .enumerate()
+                .map(|(ix, comment)| {
+                    let version = page.and_then(|page| page.version(&comment.version));
+                    let label = version.map(|version| version.label.clone()).unwrap_or_else(|| comment.version.clone());
+                    let place = match (&comment.anchor, version) {
+                        (Anchor::Layer { layer }, Some(version)) => {
+                            let named = self.outline(version).iter().find(|each| each.id == *layer).map(|each| if each.text.is_empty() { each.tag.clone() } else { each.text.clone() });
+                            match named {
+                                Some(named) => t!("ds.on_layer", version = label, layer = named).to_string(),
+                                None => t!("ds.on_version", version = label).to_string(),
+                            }
+                        },
+                        _ => t!("ds.on_version", version = label).to_string(),
+                    };
+                    let entry = |author: &Author, text: &str, created: &str| {
+                        let (name, face) = comment_author(company, author, theme);
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(face)
+                                    .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(hex(FG)).child(name))
+                                    .child(div().text_size(px(12.0)).text_color(hex(DIM)).child(ago(created))),
+                            )
+                            .child(div().w_full().text_size(px(13.0)).line_height(px(19.0)).text_color(hex(FG)).child(text.to_string()))
+                    };
+                    let replies = comment.replies.len();
+                    probed_wide(
+                        format!("ds-comment-{ix}"),
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .p(px(12.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(hex(LINE))
+                            .bg(hex(CARD))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(hex(MUTED)).child(place))
+                                    .children((replies > 0).then(|| div().flex_none().text_size(px(12.5)).text_color(hex(MUTED)).child(crate::i18n::count(replies, "ds.replies")))),
+                            )
+                            .child(entry(&comment.author, &comment.text, &comment.created))
+                            .children(comment.replies.iter().map(|reply| entry(&reply.author, &reply.text, &reply.created))),
+                    )
+                })
+                .collect()
+        };
+        div()
+            .flex_none()
+            .w(px(300.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(hex(LINE))
+            .child(tab)
+            .child(div().id("ds-comments").flex_1().min_h_0().overflow_y_scroll().p(px(12.0)).flex().flex_col().gap(px(10.0)).children(list))
+            .into_any_element()
+    }
+}
+
+/// A layer as one line of a version's outline: a heading bold, a field as an empty box, a
+/// button green, a picture grey; None for a layer with nothing to show.
+fn outline_row(layer: &Layer) -> Option<AnyElement> {
+    let text = layer.text.clone();
+    let row = match layer.tag.as_str() {
+        "h1" | "h2" => div().text_size(px(16.0)).line_height(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(hex(INK)).child(text),
+        "h3" | "h4" | "h5" | "h6" | "label" | "legend" => {
+            if text.is_empty() {
+                return None;
+            }
+            div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(hex(INK)).child(text)
+        },
+        "input" | "textarea" | "select" => div()
+            .h(px(26.0))
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .rounded(px(5.0))
+            .border_1()
+            .border_color(hex(PAPER_LINE))
+            .bg(gpui::white())
+            .text_size(px(11.5))
+            .text_color(hex(INK_SOFT))
+            .child(text),
+        "button" => div()
+            .h(px(28.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.0))
+            .bg(hex(GREEN))
+            .text_size(px(12.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(gpui::white())
+            .child(text),
+        "img" | "svg" | "picture" | "video" => div().h(px(56.0)).rounded(px(6.0)).bg(hex(PAPER_LINE)),
+        "a" if !text.is_empty() => div().text_size(px(12.5)).text_color(hex(GREEN)).child(text),
+        _ if !text.is_empty() => div().text_size(px(12.5)).line_height(px(17.0)).text_color(hex(INK_SOFT)).child(text),
+        _ => return None,
+    };
+    Some(row.into_any_element())
+}
+
+/// A card's picture: a sheet per version (three at most) on the boards' dotted dark, plain
+/// cream sheets with a few lines, not the versions themselves.
+fn thumbnail(versions: usize) -> AnyElement {
+    let sheet = || {
+        div()
+            .flex_none()
+            .w(px(96.0))
+            .h(px(112.0))
+            .rounded(px(4.0))
+            .bg(hex(PAPER))
+            .p(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(div().w(px(52.0)).h(px(6.0)).rounded(px(2.0)).bg(hex(INK)))
+            .child(div().w(px(70.0)).h(px(4.0)).rounded(px(2.0)).bg(hex(PAPER_LINE)))
+            .child(div().w_full().h(px(12.0)).rounded(px(2.0)).border_1().border_color(hex(PAPER_LINE)))
+            .child(div().w_full().h(px(12.0)).rounded(px(2.0)).border_1().border_color(hex(PAPER_LINE)))
+            .child(div().mt_auto().w_full().h(px(12.0)).rounded(px(2.0)).bg(hex(GREEN)))
+    };
+    div()
+        .h(px(150.0))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(14.0))
+        .bg(hex(FIELD))
+        .overflow_hidden()
+        .children((0..versions.clamp(1, 3)).map(|_| sheet()))
+        .when(versions == 0, |this| this.opacity(0.35))
+        .into_any_element()
+}
+
+/// The small sheet beside a page's name.
+fn page_glyph() -> Div {
+    div()
+        .flex_none()
+        .w(px(30.0))
+        .h(px(36.0))
+        .rounded(px(3.0))
+        .bg(hex(PAPER))
+        .p(px(4.0))
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .child(div().w(px(14.0)).h(px(3.0)).bg(hex(INK)))
+        .child(div().w_full().h(px(3.0)).bg(hex(PAPER_LINE)))
+        .child(div().w_full().h(px(3.0)).bg(hex(PAPER_LINE)))
+        .child(div().mt_auto().w_full().h(px(4.0)).bg(hex(GREEN)))
+}
+
+/// The boards' segmented switch: a dark track with the picked segment raised.
+fn segments<T: Clone + 'static>(
+    id: &'static str,
+    items: Vec<(String, bool)>,
+    values: Vec<T>,
+    pick: fn(&mut Shell, T),
+    cx: &mut Context<Shell>,
+) -> AnyElement {
+    let parts: Vec<AnyElement> = items
+        .into_iter()
+        .zip(values)
+        .enumerate()
+        .map(|(ix, ((label, on), value))| {
+            probed(
+                format!("{id}-{ix}"),
+                div()
+                    .id((id, ix))
+                    .px(px(11.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(hex(if on { FG } else { MUTED }))
+                    .cursor_pointer()
+                    .when(on, |this| this.bg(hex(SEG_ON)))
+                    .when(!on, |this| this.hover(|style| style.text_color(hex(FG))))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        pick(this, value.clone());
+                        cx.notify();
+                    })),
+            )
+        })
+        .collect();
+    div()
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .p(px(3.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(hex(LINE))
+        .bg(hex(SEG_TRACK))
+        .children(parts)
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests;

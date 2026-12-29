@@ -11,6 +11,7 @@ pub(super) mod bots;
 pub(super) mod channels;
 pub(super) mod companies_pages;
 pub(super) mod connectors;
+pub(super) mod designs;
 pub(super) mod direct;
 pub(super) mod discovery;
 pub(super) mod company_home;

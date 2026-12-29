@@ -24,7 +24,7 @@ use crate::ui::motion;
 use crate::shell::pages::onboarding::probed;
 use crate::shell::{CODE_MODE, SIDEBAR, Shell};
 use crate::tokens::brand;
-use crate::tokens::icons::{BOT, CIRCLE_DOLLAR_SIGN, FOLDER, HOUSE, INBOX, NETWORK, PLUG, ROUTE, SQUARE_CHECK, STORE, ZAP, icon};
+use crate::tokens::icons::{BOT, CIRCLE_DOLLAR_SIGN, DIAMOND, FOLDER, HOUSE, INBOX, NETWORK, PLUG, ROUTE, SQUARE_CHECK, STORE, ZAP, icon};
 use crate::data::{CompanyView, FoxView, HomeView, RunView};
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
@@ -261,6 +261,10 @@ pub(in crate::shell) enum Page {
     Workflows,
     /// The New workflow page (also a saved workflow, opened to edit).
     Workflow,
+    /// Every design in the company (shown only while [`crate::data::designs_on`]).
+    Designs,
+    /// A design's own page, by its id: its pages, versions and comments.
+    Design(String),
     Spend,
     Skills,
     /// A skill's page, by name.
@@ -312,6 +316,7 @@ impl Page {
             | Page::Worker(_)
             | Page::Org
             | Page::Workflows
+            | Page::Designs
             | Page::Spend
             | Page::Skills
             | Page::Skill(_)
@@ -322,7 +327,9 @@ impl Page {
             | Page::Activity
             | Page::Archived => PageFrame::Body,
             Page::Tasks | Page::Inbox | Page::Workflow => PageFrame::Rows,
-            Page::Task | Page::Channel(_) | Page::Notes | Page::Direct(_) | Page::Approval(_) | Page::Reply(_) => PageFrame::Panes,
+            Page::Task | Page::Channel(_) | Page::Notes | Page::Direct(_) | Page::Approval(_) | Page::Reply(_) | Page::Design(_) => {
+                PageFrame::Panes
+            },
         }
     }
 
@@ -337,6 +344,8 @@ impl Page {
             Page::Worker(id) => format!("worker:{id}"),
             Page::Org => "org".into(),
             Page::Workflows => "workflows".into(),
+            Page::Designs => "designs".into(),
+            Page::Design(id) => format!("design:{id}"),
             Page::Spend => "spend".into(),
             Page::Skills => "skills".into(),
             Page::Skill(name) => format!("skill:{name}"),
@@ -363,6 +372,8 @@ impl Page {
             "worker" if company.profile(arg).is_some() => Page::Worker(arg.into()),
             "org" => Page::Org,
             "workflows" => Page::Workflows,
+            "designs" if crate::data::designs_on() => Page::Designs,
+            "design" if crate::data::designs_on() && company.designs.iter().any(|view| view.design.id == arg) => Page::Design(arg.into()),
             "spend" => Page::Spend,
             "skills" => Page::Skills,
             "skill" if company.library.iter().any(|skill| skill.name == arg) => Page::Skill(arg.into()),
@@ -694,6 +705,8 @@ impl Shell {
             Page::Org => self.org_page(company, theme, cx),
             Page::Workflows => self.workflows_page(company, theme, window, cx),
             Page::Workflow => self.workflow_page(company, theme, window, cx),
+            Page::Designs => self.designs_page(company, theme, window, cx),
+            Page::Design(id) => self.design_page(company, id, theme, window, cx),
             Page::Spend => self.spend_page(company, theme, cx),
             Page::Skills => self.skills_page(company, theme, cx),
             Page::Skill(name) => self.skill_page(company, name, theme, cx),
@@ -838,6 +851,7 @@ impl Shell {
                 || (target == Page::Workers && matches!(page, Page::Worker(_)))
                 || (target == Page::Skills && matches!(page, Page::Skill(_)))
                 || (target == Page::Workflows && page == Page::Workflow)
+                || (target == Page::Designs && matches!(page, Page::Design(_)))
                 || (target == Page::Home && page == Page::Activity);
             probed(
                 format!("co-nav-{id}"),
@@ -1026,6 +1040,12 @@ impl Shell {
                         .child(nav("workers", BOT, t!("co.bots_nav").into(), Page::Workers, None, cx))
                         .child(nav("org", NETWORK, t!("co.org_chart").into(), Page::Org, None, cx))
                         .child(nav("workflows", ROUTE, t!("co.workflows").into(), Page::Workflows, None, cx))
+                        .when(crate::data::designs_on(), |this| {
+                            let count = (!company.designs.is_empty()).then(|| {
+                                div().flex_none().text_xs().text_color(theme.muted_foreground).child(company.designs.len().to_string()).into_any_element()
+                            });
+                            this.child(nav("designs", DIAMOND, t!("co.designs").into(), Page::Designs, count, cx))
+                        })
                         .child(nav("skills", ZAP, t!("co.skills").into(), Page::Skills, None, cx))
                         .child(nav("connectors", PLUG, t!("co.connectors").into(), Page::Connectors, None, cx))
                         .child(nav("spend", CIRCLE_DOLLAR_SIGN, t!("notify.spend").into(), Page::Spend, spend, cx))
@@ -2876,6 +2896,7 @@ mod tests {
 
     #[test]
     fn a_saved_page_comes_back_and_a_gone_one_is_home() {
+        crate::data::designs_on_this_thread(true);
         let mut company = CompanyView::default();
         company.profiles.push(FoxView { id: "wren".into(), ..FoxView::default() });
         company.channels.push(loomfox_core::channel::Channel { name: "general".into(), ..Default::default() });
@@ -2888,6 +2909,7 @@ mod tests {
             Page::Worker("wren".into()),
             Page::Org,
             Page::Workflows,
+            Page::Designs,
             Page::Spend,
             Page::Skills,
             Page::Connectors,
@@ -2902,7 +2924,7 @@ mod tests {
             let key = page.key().expect("a page with a place");
             assert_eq!(Page::from_key(&key, &company), page, "{key}");
         }
-        for gone in ["worker:old", "channel:old", "direct:old", "project:old", "skill:old", "nonsense", ""] {
+        for gone in ["worker:old", "channel:old", "direct:old", "project:old", "skill:old", "design:old", "nonsense", ""] {
             assert_eq!(Page::from_key(gone, &company), Page::Home, "{gone}");
         }
         // Archived comes back only while a channel is archived: once the last is deleted, Home.
@@ -3534,6 +3556,7 @@ mod page_inset {
             Page::Worker("mira".into()),
             Page::Org,
             Page::Workflows,
+            Page::Designs,
             Page::Spend,
             Page::Skills,
             Page::Connectors,
