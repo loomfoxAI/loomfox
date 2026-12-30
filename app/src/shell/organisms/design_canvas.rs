@@ -57,6 +57,8 @@ pub struct View {
 const EDITOR_HTML: &str = include_str!("design_canvas/editor.html");
 const EDITOR_CSS: &str = include_str!("design_canvas/editor.css");
 const EDITOR_JS: &str = include_str!("design_canvas/editor.js");
+const COMPARE_JS: &str = include_str!("design_canvas/compare.js");
+const COMPARE_CSS: &str = include_str!("design_canvas/compare.css");
 const FONTS: [(&str, &[u8]); 3] = [
     ("Inter-400.ttf", include_bytes!("../../../assets/fonts/Inter-400.ttf")),
     ("Inter-500.ttf", include_bytes!("../../../assets/fonts/Inter-500.ttf")),
@@ -166,6 +168,33 @@ pub struct Scene {
     pub copy: HashMap<&'static str, String>,
     pub fonts: Vec<Font>,
     pub shadows: Vec<String>,
+    /// Two of the page's versions side by side, when comparing.
+    pub compare: Option<CompareScene>,
+}
+
+/// Compare: two ready versions side by side, moving together, each yours to change or use.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct CompareScene {
+    pub left: String,
+    pub right: String,
+    /// Every ready version either side may show, in the page's order.
+    pub choices: Vec<CompareChoice>,
+    /// The line at the bottom, and its button that ends Compare.
+    pub hint: String,
+    pub done: String,
+    /// Said over a side's name: that it opens the list of versions.
+    pub choose: String,
+}
+
+/// A version Compare may show.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct CompareChoice {
+    pub id: String,
+    pub name: String,
+    /// Picked, Built…
+    pub tag: Option<Tag>,
+    /// Its Use button's words, when it can be used ("Use A", "Make the task").
+    pub use_label: Option<String>,
 }
 
 /// What may be read for a scene: its versions' folders and the pictures of who drew them.
@@ -196,6 +225,14 @@ impl Known {
         }
         let layers = self.layers.get(frame).ok_or(Rejected::UnknownFrame)?;
         if layers.contains(layer) { Ok(()) } else { Err(Rejected::UnknownLayer) }
+    }
+
+    /// A ready version of the scene showing.
+    fn frame(&self, scene: &str, frame: &str) -> Result<(), Rejected> {
+        if scene != self.key {
+            return Err(Rejected::Stale);
+        }
+        if self.layers.contains_key(frame) { Ok(()) } else { Err(Rejected::UnknownFrame) }
     }
 }
 
@@ -310,6 +347,8 @@ fn serve(path: &str, sources: &Sources) -> Response<Cow<'static, [u8]>> {
         "/editor.html" => return respond("text/html; charset=utf-8", Some(EDITOR_CSP), Cow::Borrowed(EDITOR_HTML.as_bytes())),
         "/editor.css" => return respond("text/css; charset=utf-8", None, Cow::Borrowed(EDITOR_CSS.as_bytes())),
         "/editor.js" => return respond("text/javascript; charset=utf-8", None, Cow::Borrowed(EDITOR_JS.as_bytes())),
+        "/compare.js" => return respond("text/javascript; charset=utf-8", None, Cow::Borrowed(COMPARE_JS.as_bytes())),
+        "/compare.css" => return respond("text/css; charset=utf-8", None, Cow::Borrowed(COMPARE_CSS.as_bytes())),
         _ => {},
     }
     if let Some(name) = path.strip_prefix("/fonts/")
@@ -383,6 +422,12 @@ enum Message {
     Properties { open: bool },
     /// The canvas was panned or zoomed.
     View { scene: String, x: f64, y: f64, zoom: f64 },
+    /// Compare shows these two versions.
+    CompareSet { scene: String, left: String, right: String },
+    /// Compare ends (Done or Esc).
+    CompareEnd { scene: String },
+    /// Use, pressed for a version Compare shows.
+    CompareUse { scene: String, frame: String },
 }
 
 /// Why a message from the editor page was refused.
@@ -402,6 +447,8 @@ pub enum Rejected {
     BadEdit,
     BadText,
     BadView,
+    /// Compare with the same version on both sides.
+    SameVersion,
 }
 
 /// Checks one IPC message: from the editor page, small, well formed, naming only the shown
@@ -444,6 +491,19 @@ fn parse_message(from: &str, body: &str, known: &Known) -> Result<Message, Rejec
                 return Err(Rejected::BadEdit);
             }
         },
+        Message::CompareSet { scene, left, right } => {
+            known.frame(scene, left)?;
+            known.frame(scene, right)?;
+            if left == right {
+                return Err(Rejected::SameVersion);
+            }
+        },
+        Message::CompareUse { scene, frame } => known.frame(scene, frame)?,
+        Message::CompareEnd { scene } => {
+            if *scene != known.key {
+                return Err(Rejected::Stale);
+            }
+        },
         Message::View { scene, x, y, zoom } => {
             if *scene != known.key {
                 return Err(Rejected::Stale);
@@ -469,6 +529,23 @@ pub enum CanvasEvent {
     Edit { scene: String, version: String, layer: String, change: Change },
     /// The Properties card wants the room on the right, or gave it back.
     Properties(bool),
+    Compare(CompareEvent),
+}
+
+/// What was done in Compare, each naming the scene it was done on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompareEvent {
+    Set { scene: String, left: String, right: String },
+    End { scene: String },
+    Use { scene: String, version: String },
+}
+
+impl CompareEvent {
+    pub fn scene(&self) -> &str {
+        match self {
+            CompareEvent::Set { scene, .. } | CompareEvent::End { scene } | CompareEvent::Use { scene, .. } => scene,
+        }
+    }
 }
 
 /// A selected layer.
@@ -566,6 +643,7 @@ impl DesignCanvas {
             "copy": self.scene.copy,
             "fonts": self.scene.fonts,
             "shadows": self.scene.shadows,
+            "compare": self.scene.compare,
             "view": view,
         });
         let Ok(json) = serde_json::to_string(&payload) else { return };
@@ -620,9 +698,19 @@ impl DesignCanvas {
             Message::Comment { scene, frame, layer, text } => cx.emit(CanvasEvent::Comment { scene, version: frame, layer, text: text.trim().to_string() }),
             Message::Edit { scene, frame, layer, change } => cx.emit(CanvasEvent::Edit { scene, version: frame, layer, change: change.change() }),
             Message::Properties { open } => cx.emit(CanvasEvent::Properties(open)),
+            Message::CompareSet { scene, left, right } => cx.emit(CanvasEvent::Compare(CompareEvent::Set { scene, left, right })),
+            Message::CompareEnd { scene } => cx.emit(CanvasEvent::Compare(CompareEvent::End { scene })),
+            Message::CompareUse { scene, frame } => cx.emit(CanvasEvent::Compare(CompareEvent::Use { scene, version: frame })),
             Message::View { scene, x, y, zoom } => {
                 VIEWS.with_borrow_mut(|views| views.insert(scene, View { x, y, zoom }));
             },
+        }
+    }
+
+    /// Gives the editor page the keyboard, so its keys (Esc) work at once.
+    pub fn focus_view(&self) {
+        if let Some(webview) = self.webview.borrow().as_ref() {
+            let _ = webview.focus();
         }
     }
 
@@ -810,6 +898,23 @@ mod tests {
     }
 
     #[test]
+    fn compare_names_two_ready_versions_of_the_shown_page() {
+        let mut known = known();
+        known.layers.insert("b".into(), HashSet::from(["root".to_string()]));
+        let parse = |body: &str| parse_message(&editor_url(), body, &known);
+        assert!(parse(r#"{"kind":"compare_set","scene":"booking/pick","left":"a","right":"b"}"#).is_ok());
+        assert_eq!(parse(r#"{"kind":"compare_set","scene":"booking/pick","left":"a","right":"a"}"#), Err(Rejected::SameVersion));
+        assert_eq!(parse(r#"{"kind":"compare_set","scene":"booking/pick","left":"a","right":"waiting-0"}"#), Err(Rejected::UnknownFrame));
+        assert_eq!(parse(r#"{"kind":"compare_set","scene":"booking/other","left":"a","right":"b"}"#), Err(Rejected::Stale));
+        assert!(parse(r#"{"kind":"compare_use","scene":"booking/pick","frame":"b"}"#).is_ok());
+        assert_eq!(parse(r#"{"kind":"compare_use","scene":"booking/pick","frame":"c"}"#), Err(Rejected::UnknownFrame));
+        assert_eq!(parse(r#"{"kind":"compare_use","scene":"other/x","frame":"a"}"#), Err(Rejected::Stale));
+        assert!(parse(r#"{"kind":"compare_end","scene":"booking/pick"}"#).is_ok());
+        assert_eq!(parse(r#"{"kind":"compare_end","scene":"other/x"}"#), Err(Rejected::Stale));
+        assert!(matches!(parse(r#"{"kind":"compare_end","scene":"booking/pick","left":"a"}"#), Err(Rejected::Malformed(_))));
+    }
+
+    #[test]
     fn views_stay_in_bounds() {
         assert!(parse(r#"{"kind":"view","scene":"booking/pick","x":10.5,"y":-3,"zoom":1.5}"#).is_ok());
         assert_eq!(parse(r#"{"kind":"view","scene":"booking/pick","x":10,"y":0,"zoom":9}"#), Err(Rejected::BadView));
@@ -872,6 +977,8 @@ mod tests {
             assert_eq!(serve(path, &sources).status(), StatusCode::NOT_FOUND, "{path}");
         }
         assert_eq!(serve("/face/0", &sources).status(), StatusCode::OK, "a picture named in the scene");
+        assert_eq!(serve("/compare.js", &sources).status(), StatusCode::OK);
+        assert_eq!(header(&serve("/compare.css", &sources), "content-type"), "text/css; charset=utf-8");
         let editor = serve("/editor.html", &sources);
         assert!(header(&editor, "content-security-policy").contains("connect-src 'none'"));
     }

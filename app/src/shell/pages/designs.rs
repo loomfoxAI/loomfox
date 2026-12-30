@@ -37,6 +37,7 @@ use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::input::{InputEvent, TextInput};
 
 mod comments;
+mod compare;
 mod on_canvas;
 mod prompt;
 mod transfer;
@@ -104,6 +105,8 @@ pub(in crate::shell) struct DesignsUi {
     /// Words you sent about a layer, by ask id with that layer: its new version is selected
     /// once it shows.
     pub follow: Option<(String, String)>,
+    /// Two versions side by side on the canvas, while comparing.
+    compare: Option<compare::Comparing>,
     _search: Subscription,
     _canvas: Subscription,
 }
@@ -137,6 +140,7 @@ impl DesignsUi {
             selection: None,
             props_open: false,
             follow: None,
+            compare: None,
             _search,
             _canvas,
         }
@@ -554,6 +558,7 @@ impl Shell {
         self.ds.selection = None;
         self.ds.props_open = false;
         self.ds.follow = None;
+        self.ds.compare = None;
         self.go(Page::Design(id), cx);
     }
 
@@ -575,6 +580,7 @@ impl Shell {
         self.ds.selection = None;
         self.ds.props_open = false;
         self.ds.follow = None;
+        self.ds.compare = None;
         for input in [self.ds.ask.input.text.clone(), self.ds.comment.input.text.clone()] {
             input.update(cx, |input, cx| input.set_text("", window, cx));
         }
@@ -592,7 +598,7 @@ impl Shell {
         self.ds.ask.stamp(&mut hasher);
         self.ds.comment.stamp(&mut hasher);
         self.ds.transfer.hash(&mut hasher);
-        (self.ds.selection.as_ref().map(|selection| (&selection.version, &selection.layer)), self.ds.props_open).hash(&mut hasher);
+        (self.ds.selection.as_ref().map(|selection| (&selection.version, &selection.layer)), self.ds.props_open, &self.ds.compare).hash(&mut hasher);
         (self.ds.use_a.as_ref().map(|using| (&using.design, &using.page, &using.version, &using.bot)), self.ds.use_busy, self.ds.use_menu, &self.ds.use_error).hash(&mut hasher);
         (loomfox_core::time::now_secs() / 60).hash(&mut hasher);
         hasher.finish()
@@ -696,7 +702,8 @@ impl Shell {
                     .children(view.status.map(status_pill))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).text_color(hex(MUTED)).child(facts.join(" · ")))
                     .child(self.ds_transfer_buttons(view, page, cx))
-                    .children(page.and_then(|page| self.header_use(company, view, page, cx))),
+                    .children(page.and_then(|page| self.header_use(company, view, page, cx)))
+                    .children(page.filter(|_| live).and_then(|page| self.compare_button(view, page, cx))),
             );
         let records_error = view.records.as_ref().err().map(|error| {
             probed("ds-records-error", div().px(px(PAGE_X)).py(px(8.0)).text_sm().text_color(theme.destructive).child(t!("ds.records_error", error = error).to_string()))
@@ -800,6 +807,7 @@ impl Shell {
                             this.ds.comment.reset();
                             this.ds.selection = None;
                             this.ds.props_open = false;
+                            this.ds.compare = None;
                             cx.notify();
                         })),
                 )
