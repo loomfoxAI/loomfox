@@ -138,7 +138,8 @@
       tag.textContent = '· ' + def.tag.text;
       label.append(tag);
     }
-    label.title = def.who_tip || '';
+    // Either may be cut short with an ellipsis, so the hover says both in full.
+    label.title = [[def.name].concat(who).join(' · '), def.who_tip].filter(Boolean).join('\n');
     label.setAttribute('aria-label', [def.name].concat(who).join(', '));
   }
 
