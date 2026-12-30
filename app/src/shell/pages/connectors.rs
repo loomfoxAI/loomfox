@@ -277,16 +277,12 @@ impl Shell {
             if users.is_empty() { format!("{from} · no bot has it") } else { format!("{from} · {}", users.join(", ")) }
         };
         let row = |connector: &Connector, line: String, controls: Vec<AnyElement>| {
+            // A row of the card's list, parted by hairlines: no box inside the card.
             div()
                 .flex()
                 .items_center()
                 .gap_3()
-                .px_3()
-                .py_2()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(theme.border)
-                .bg(brand::panel())
+                .py(px(10.0))
                 .child(crate::shell::atoms::logos::connector_logo(connector, 28.0))
                 // Name, where it comes from and who has it, then its state, on one line.
                 .child(
@@ -298,6 +294,8 @@ impl Shell {
                         .gap_2()
                         .child(div().flex_none().text_sm().font_weight(FontWeight::SEMIBOLD).child(connector.name.clone()))
                         .child(div().min_w_0().truncate().text_sm().text_color(theme.muted_foreground).child(line))
+                        // Its state and buttons keep the card's right edge, row under row.
+                        .child(div().flex_1())
                         .child(div().flex().flex_none().items_center().gap_1().children(controls)),
                 )
                 .into_any_element()
@@ -343,7 +341,12 @@ impl Shell {
         card("Connectors", Some("Keys stay in your shell or the agent's sign-in, never in a folder.".into()), None, theme).child(if rows.is_empty() {
             quiet("No connectors yet. Add MCP server adds one; your globe's connectors show here too.", theme)
         } else {
-            div().flex().flex_col().gap_2().children(rows).into_any_element()
+            let rule = theme.border;
+            div()
+                .flex()
+                .flex_col()
+                .children(rows.into_iter().enumerate().map(|(ix, row)| div().when(ix > 0, |this| this.border_t_1().border_color(rule)).child(row)))
+                .into_any_element()
         })
     }
 
