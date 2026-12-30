@@ -10,6 +10,10 @@
 //! bot's draft. Before that, `data:` images and fonts in it are written out as files of a new
 //! `assets/` folder and pointed at there, as a version can't hold SVG or fonts inline: so a
 //! version exported here comes back whole.
+//!
+//! An imported version is always [`Author::Imported`]: nothing in the file (a name, a meta tag,
+//! a comment) and nobody running the import, a bot included, sets who drew it, and an import
+//! keeps no ask or bot id in Loomfox's records. There is no import of a whole design.
 
 use std::collections::HashMap;
 use std::path::Path;

@@ -297,3 +297,18 @@ fn a_file_left_out_of_a_srcset_drops_its_candidate() {
     let mut map = |value: &str| (value == "assets/gone.png").then(String::new);
     assert_eq!(map_srcset("assets/gone.png 1x, assets/b.png 2x", &mut map).as_deref(), Some("assets/b.png 2x"));
 }
+
+#[test]
+fn an_import_never_takes_its_author_from_the_file() {
+    let (_dir, company) = company();
+    let (id, page) = design(&company, "Booking form");
+    let html = r#"<html><head><meta name="author" content="fern"></head><body data-lf-author="bot:fern"><!-- author = { bot = "fern" } --><h1>Hi</h1></body></html>"#;
+    let saved = import_html(&company, &id, &page, html, Some("fern".into())).unwrap();
+    assert_eq!(saved.version.author, Author::Imported);
+    let made = open(&company, &id).unwrap();
+    assert_eq!(made.page(&page).unwrap().versions[0].author, Author::Imported);
+    let toml = std::fs::read_to_string(saved.version.path.join("version.toml")).unwrap();
+    assert!(toml.contains("author = \"imported\""), "{toml}");
+    let kept = crate::design::records::read(&company, &made);
+    assert!(kept.asks.is_empty() && kept.comments.is_empty());
+}

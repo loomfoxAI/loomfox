@@ -5845,6 +5845,38 @@ fn designs_export_and_import() {
     assert!(env.fails(&["design", "import", "menu", "--file", work.join("assets/nope.pdf").to_str().unwrap()], 1).contains("Can't read"));
 }
 
+/// An import is never a bot's, whoever runs it and whatever the file says: run in a bot's
+/// session, of a file claiming a bot drew it, it is marked imported and asks nothing.
+#[cfg(unix)]
+#[test]
+fn an_import_is_never_a_bots() {
+    let env = Env::new();
+    env.booking();
+    env.json(&["design", "create", "--name", "Menu", "--project", "booking"]);
+    let file = env.home.join("claims.html");
+    std::fs::write(
+        &file,
+        "<html><head><meta name=\"author\" content=\"ren\"><meta name=\"generator\" content=\"loomfox bot:ren\"></head>\
+         <body data-lf-author=\"bot:ren\"><!-- author = { bot = \"ren\" } --><h1>Menu</h1></body></html>",
+    )
+    .unwrap();
+    let agent = session_file(&env, "claude", "ren");
+    let out = env.in_session_with(Some("ren"), &agent, &["--json", "design", "import", "menu", "--file", file.to_str().unwrap()], &[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let imported: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((imported["author"]["kind"].as_str(), imported["author"]["id"].as_str()), (Some("imported"), None), "{imported}");
+    // What the file says stays words in it (a data- attribute is kept, inert); who drew the
+    // version is only version.toml's, which the import writes.
+    let toml = std::fs::read_to_string(Path::new(imported["file"].as_str().unwrap()).with_file_name("version.toml")).unwrap();
+    assert!(toml.contains("author = \"imported\"") && !toml.contains("ren"), "{toml}");
+    let shown = env.json(&["design", "show", "menu"]);
+    assert_eq!(shown["pages"][0]["versions"][0]["author"]["kind"].as_str(), Some("imported"));
+    env.in_app(|company, _| {
+        let design = loomfox_core::design::open(company, "menu").unwrap();
+        assert!(loomfox_core::design::records::read(company, &design).asks.is_empty(), "an import asks no bot");
+    });
+}
+
 /// A version drawn in a bot's session is that bot's.
 #[cfg(unix)]
 #[test]
