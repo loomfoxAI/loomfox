@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use loomfox_core::design::{self, Author, Design, Page, Source, Target, Version, VersionState};
+use loomfox_core::design::{self, Author, Design, Page, Source, Target, Version, VersionState, transfer};
 use loomfox_core::fox;
 use serde_json::{Value, json};
 
@@ -119,6 +119,58 @@ pub fn design(global: &Global, command: DesignCommand) -> Result<Out> {
             value["assets"] = json!(saved.assets);
             value["skipped"] = json!(saved.skipped);
             value["lost_layers"] = json!(saved.lost_layers);
+            Ok(Out::new(text, value))
+        },
+        DesignCommand::Export { design: id, page, version, out, force } => {
+            if !force && std::fs::symlink_metadata(&out).is_ok() {
+                return Err(format!("{} is already there; add --force to replace it.", out.display()).into());
+            }
+            let found = open(&company, &id)?;
+            match version {
+                Some(version) => {
+                    let page = page_of(&company, &id, page)?;
+                    let wanted = version.to_ascii_lowercase();
+                    let shown = page.version(&wanted).ok_or_else(|| format!("No version {version} on page {}.", page.id))?;
+                    let exported = transfer::export_version_to(shown, &out)?;
+                    let mut text = format!("Exported version {} of {} to {}\n", shown.label, page.name, out.display());
+                    for file in &exported.missing {
+                        text.push_str(&format!("Not put in (gone, a link, or not an image or a font): {file}\n"));
+                    }
+                    Ok(Out::new(text, json!({ "out": out, "missing": exported.missing })))
+                },
+                None => {
+                    let only: Option<Vec<(String, String)>> = match page {
+                        Some(page) => {
+                            let page = found.page(&page).ok_or_else(|| format!("No page {page} in {id}. Its pages: {}.", page_ids(&found)))?;
+                            Some(page.versions.iter().map(|version| (page.id.clone(), version.id.clone())).collect())
+                        },
+                        None => None,
+                    };
+                    let exported = transfer::export_design_to(&found, only.as_deref(), &out)?;
+                    let mut text = format!("Exported {} to {}\n", if exported.files.len() == 1 { "1 version".to_string() } else { format!("{} versions", exported.files.len()) }, out.display());
+                    for file in &exported.missing {
+                        text.push_str(&format!("Not put in (gone, a link, or not an image or a font): {file}\n"));
+                    }
+                    Ok(Out::new(text, json!({ "out": out, "files": exported.files, "missing": exported.missing })))
+                },
+            }
+        },
+        DesignCommand::Import { design: id, page, file } => {
+            let page = page_of(&company, &id, page)?;
+            let saved = transfer::import_file(&company, &id, &page.id, &file)?;
+            let layers = design::layers(&saved.version).len();
+            let mut text = format!("Imported {} as version {} of {} ({layers} layers)\n", file.display(), saved.version.label, page.name);
+            if !saved.removed.is_empty() {
+                text.push_str(&format!("Removed: {}.\n", saved.removed.join(", ")));
+            }
+            for skipped in &saved.skipped {
+                text.push_str(&format!("Not copied: {skipped}.\n"));
+            }
+            let mut value = version_json(&here, &saved.version);
+            value["layers"] = json!(layers);
+            value["removed"] = json!(saved.removed);
+            value["assets"] = json!(saved.assets);
+            value["skipped"] = json!(saved.skipped);
             Ok(Out::new(text, value))
         },
         DesignCommand::Mark { design: id, page, version, state, note } => {

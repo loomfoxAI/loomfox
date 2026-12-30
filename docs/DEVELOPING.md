@@ -3017,6 +3017,8 @@ loomfox design draw ID [--page P] [--title T]    # the next letter, marked drawi
 loomfox design save ID [--page P] --file F [--version V | --original] [--assets DIR] [--title T]
 loomfox design mark ID [--page P] --version V --state drawing|failed [--note S]
 loomfox design layers ID [--page P] --version V
+loomfox design export ID [--page P] [--version V] --out F [--force]   # a version: one .html; else a .zip
+loomfox design import ID [--page P] --file F     # .html or an image, as a new version marked imported
 loomfox approval request --kind publish|budget|decision --title T [--summary S] [--on-approval S]
        [--risks S] [--file PATH]... [--decide-by TIME] [--channel C] [--project P] [--task N] [--from W]
 loomfox approval list [--all] | show N

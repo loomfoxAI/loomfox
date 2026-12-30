@@ -556,6 +556,8 @@ fn agent_context_is_json_covering_every_command() {
         "design save",
         "design mark",
         "design layers",
+        "design export",
+        "design import",
         "design comment reply",
         "project list",
         "project show",
@@ -661,7 +663,7 @@ fn agent_context_is_json_covering_every_command() {
     ] {
         assert!(commands.contains(&format!("loomfox {expected}").as_str()), "agent-context lacks {expected}");
     }
-    assert_eq!(commands.len(), 122, "a command was added: list it above too");
+    assert_eq!(commands.len(), 124, "a command was added: list it above too");
     let merge = context["commands"].as_array().unwrap().iter().find(|c| c["command"] == "loomfox task merge").unwrap();
     assert!(merge["args"].as_array().unwrap().iter().any(|arg| arg["long"] == "--commit-all"));
     assert!(context["global_options"].as_array().unwrap().iter().any(|arg| arg["long"] == "--json"));
@@ -5800,6 +5802,44 @@ fn designs_are_made_drawn_and_shown() {
     assert!(text.contains("Asked in #general") && text.contains("using A") && text.contains("c1   Checkout · A on main  You: Bigger button"), "{text}");
     assert!(text.contains("failed   Terminal (unverified) · No brief for this page") && !text.contains("Old note"), "{text}");
     assert!(env.ok(&["design", "list"]).contains("booking-form             Booking form · booking · Picked · 2 pages"));
+}
+
+/// A version exports as one HTML file with its images inside, a design as a zip of its ready
+/// versions; an HTML file imports as a new version, cleaned like a save and marked imported.
+#[test]
+fn designs_export_and_import() {
+    let env = Env::new();
+    env.booking();
+    env.json(&["design", "create", "--name", "Menu", "--project", "booking"]);
+    let work = env.home.join("work");
+    std::fs::create_dir_all(work.join("assets")).unwrap();
+    std::fs::write(work.join("assets/logo.png"), b"\x89PNG\r\n\x1a\nlogo").unwrap();
+    std::fs::write(work.join("a.html"), "<main data-lf-id=\"main\"><h1>Menu</h1><img src=\"assets/logo.png\" alt=\"Logo\"></main>").unwrap();
+    env.json(&["design", "save", "menu", "--file", work.join("a.html").to_str().unwrap()]);
+    env.json(&["design", "draw", "menu"]);
+
+    let out = env.home.join("menu-a.html");
+    let exported = env.json(&["design", "export", "menu", "--version", "a", "--out", out.to_str().unwrap()]);
+    assert_eq!(exported["missing"], serde_json::json!([]));
+    let html = std::fs::read_to_string(&out).unwrap();
+    assert!(html.contains("data:image/png;base64,") && !html.contains("assets/") && html.contains("data-lf-id=\"main\""), "{html}");
+    assert!(env.fails(&["design", "export", "menu", "--version", "a", "--out", out.to_str().unwrap()], 1).contains("--force"));
+    env.json(&["design", "export", "menu", "--version", "a", "--out", out.to_str().unwrap(), "--force"]);
+    assert!(env.fails(&["design", "export", "menu", "--version", "b", "--out", env.home.join("b.html").to_str().unwrap()], 1).contains("isn't ready"));
+
+    let zip = env.home.join("menu.zip");
+    let exported = env.json(&["design", "export", "menu", "--out", zip.to_str().unwrap()]);
+    assert_eq!(exported["files"], serde_json::json!(["menu/page-1/a.html"]));
+    assert!(std::fs::read(&zip).unwrap().starts_with(b"PK\x03\x04"));
+
+    std::fs::write(work.join("Mockup.html"), "<html><head><script>x()</script></head><body><h1 onclick=\"x()\">Hi</h1><img src=\"https://e/t.png\"></body></html>").unwrap();
+    let imported = env.json(&["design", "import", "menu", "--file", work.join("Mockup.html").to_str().unwrap()]);
+    assert_eq!((imported["id"].as_str(), imported["author"]["kind"].as_str(), imported["title"].as_str()), (Some("c"), Some("imported"), Some("Mockup")), "{imported}");
+    let saved = std::fs::read_to_string(imported["file"].as_str().unwrap()).unwrap();
+    assert!(!saved.contains("script") && !saved.contains("onclick") && !saved.contains("https"), "{saved}");
+    let back = env.json(&["design", "import", "menu", "--file", out.to_str().unwrap()]);
+    assert_eq!(back["assets"], serde_json::json!(["import-1.png"]));
+    assert!(env.fails(&["design", "import", "menu", "--file", work.join("assets/nope.pdf").to_str().unwrap()], 1).contains("Can't read"));
 }
 
 /// A version drawn in a bot's session is that bot's.
