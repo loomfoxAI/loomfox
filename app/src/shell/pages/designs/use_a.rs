@@ -52,20 +52,44 @@ fn its_comments<'a>(view: &'a DesignView, page: &str, version: &str) -> Vec<&'a 
 impl Shell {
     /// Opens the Use confirm for `version` of `page` on the shown design.
     pub(in crate::shell) fn ds_use_open(&mut self, page: &str, version: &str, cx: &mut Context<Self>) {
-        let Some(company) = self.current_company() else { return };
-        let Page::Design(id) = &self.co.page else { return };
-        let Some(view) = company.designs.iter().find(|view| view.design.id == *id) else { return };
-        let Some(found) = view.design.page(page).and_then(|page| page.version(version)) else { return };
-        if found.state != VersionState::Ready {
-            return;
+        self.use_open(page, version, None, cx);
+    }
+
+    /// Opens the Use confirm for `version` of `page` as the canvas showed it: `seen` is the
+    /// digest of the content served to it. Content that changed since (or was never shown) is
+    /// refused, saying so; the task would build what you saw, or nothing.
+    pub(super) fn ds_use_open_seen(&mut self, page: &str, version: &str, seen: Option<String>, cx: &mut Context<Self>) -> bool {
+        match seen {
+            Some(seen) => self.use_open(page, version, Some(seen), cx),
+            None => {
+                self.ds.use_error = Some(t!("ds.use_changed").into());
+                cx.notify();
+                false
+            },
         }
-        let Some(digest) = design::content_digest(found) else { return };
+    }
+
+    /// Opens the Use confirm; with `seen`, only while the version's content is still that digest.
+    fn use_open(&mut self, page: &str, version: &str, seen: Option<String>, cx: &mut Context<Self>) -> bool {
+        let Some(company) = self.current_company() else { return false };
+        let Page::Design(id) = &self.co.page else { return false };
+        let Some(view) = company.designs.iter().find(|view| view.design.id == *id) else { return false };
+        let Some(found) = view.design.page(page).and_then(|page| page.version(version)) else { return false };
+        if found.state != VersionState::Ready {
+            return false;
+        }
+        let Some(digest) = design::content_digest(found) else { return false };
+        if seen.as_ref().is_some_and(|seen| *seen != digest) {
+            self.ds.use_error = Some(t!("ds.use_changed").into());
+            cx.notify();
+            return false;
+        }
         let Some(bot) = builder(company, view, page, version) else {
             self.ds.use_error = Some(t!("ds.no_bots").into());
             cx.notify();
-            return;
+            return false;
         };
-        let Some(shown) = view.design.page(page) else { return };
+        let Some(shown) = view.design.page(page) else { return false };
         let comments = its_comments(view, page, version);
         let brief = design::build_brief(&view.design, shown, found, &comments, |author: &Author| author_name(company, author));
         let title = t!("ds.build_title", design = id.clone(), page = page.to_string(), version = found.label.clone()).to_string();
@@ -73,6 +97,7 @@ impl Shell {
         self.ds.use_menu = false;
         self.ds.use_error = None;
         cx.notify();
+        true
     }
 
     /// Confirms Use: picks the version as it was shown, makes the task you were shown, then

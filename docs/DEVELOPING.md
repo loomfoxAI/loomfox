@@ -1941,7 +1941,10 @@ wry web view showing an editor page served from the `loomfox-design` custom prot
 (`app/src/shell/organisms/design_canvas/`), with the shown page's ready versions in iframes
 sandboxed with `allow-same-origin` only (no scripts). The protocol serves only those versions,
 as `design::read_html` cleans them (`text/html; charset=utf-8` under a strict CSP), and their own
-plain assets (`design::read_asset`); every other path is refused. The editor reads the frames'
+plain assets (`design::read_asset`), each at an address naming its content digest
+(`design::content_digest`, HTML and assets) and only while the content is still that; every
+other path is refused. Use from the canvas takes the digest that was served to the frame: content
+that changed since is refused with "changed since you looked" and the frame loads it again. The editor reads the frames'
 DOM and hit-tests clicks itself through a transparent layer over each frame: WebKit doesn't run
 listeners the parent attaches inside a frame that may not run scripts. What the page says reaches
 the app over IPC as typed JSON (`design_canvas::parse_message`: one kind each, unknown fields

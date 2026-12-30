@@ -1053,3 +1053,46 @@ fn export_and_import_from_the_design_page(cx: &mut TestAppContext) {
     assert!(saved.contains("Brought in") && !saved.contains("script") && !saved.contains("onclick") && !saved.contains("example.com"), "{saved}");
     assert!(shown(cx, "ds-transfer-note") && shown(cx, "ds-version-2"));
 }
+
+/// Use from the canvas takes the content it was served: once a version's asset changes (its
+/// files' times kept), Use is refused, saying so, and the frame's address changes so it loads
+/// again. Shown as it is now, Use opens.
+#[gpui::test]
+fn use_from_the_canvas_takes_what_was_shown(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    let a = company.join("designs/booking-form/pages/pick-a-time/a");
+    std::fs::create_dir_all(a.join("assets")).unwrap();
+    std::fs::write(a.join("assets/logo.png"), b"one").unwrap();
+    super::canvas::CANVAS.with(|on| on.set(true));
+    let (shell, cx) = open(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let address = |shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |shell, _| {
+            let company = shell.current_company().unwrap();
+            let view = company.designs.iter().find(|view| view.design.id == "booking-form").unwrap();
+            crate::shell::organisms::design_canvas::document_url(view.design.page("pick-a-time").unwrap().version("a").unwrap())
+        })
+    };
+    let shown = address(&shell, cx);
+    let status = shell.read_with(cx, |shell, cx| shell.ds.canvas().read(cx).answer(&shown));
+    assert_eq!(status, wry::http::StatusCode::OK);
+
+    let asset = a.join("assets/logo.png");
+    let at = std::fs::metadata(&asset).unwrap().modified().unwrap();
+    std::fs::write(&asset, b"two").unwrap();
+    std::fs::File::options().write(true).open(&asset).unwrap().set_modified(at).unwrap();
+    canvas_says(&shell, cx, serde_json::json!({"kind": "use", "frame": "a"}));
+    assert!(shell.read_with(cx, |shell, _| shell.ds.use_a.is_none()), "not what was shown");
+    assert_eq!(shell.read_with(cx, |shell, _| shell.ds.use_error.clone()), Some(t!("ds.use_changed").to_string()));
+    let now = address(&shell, cx);
+    assert_ne!(now, shown, "the frame loads it again");
+
+    let status = shell.read_with(cx, |shell, cx| shell.ds.canvas().read(cx).answer(&now));
+    assert_eq!(status, wry::http::StatusCode::OK);
+    canvas_says(&shell, cx, serde_json::json!({"kind": "use", "frame": "a"}));
+    assert!(shell.read_with(cx, |shell, _| shell.ds.use_a.is_some()), "shown as it is now");
+    super::canvas::CANVAS.with(|on| on.set(false));
+}

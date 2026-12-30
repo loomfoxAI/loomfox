@@ -145,6 +145,9 @@ struct Shared {
     /// The shown page's ready versions, by id: the only documents served.
     served: HashMap<String, Version>,
     known: Known,
+    /// The digest of each frame's document as it was last served on this load, by version id:
+    /// what the person was shown.
+    seen: HashMap<String, String>,
 }
 
 /// What messages may name: the frames shown and their layers, and the page's comments.
@@ -214,42 +217,83 @@ pub fn document_url(version: &Version) -> String {
     format!("/v/{}/{}/index.html", version.id, stamp(version))
 }
 
-/// A stamp for `version`'s document: when its HTML and its record were last written.
+/// How long a version's digest is taken as it is before it is worked out again for its
+/// address. What is served, and what Use takes, is always checked against a fresh one.
+const STAMP_FRESH: std::time::Duration = std::time::Duration::from_secs(2);
+
+thread_local! {
+    /// Each version's digest as last worked out for its address, by its folder, with when.
+    static STAMPS: RefCell<HashMap<std::path::PathBuf, (String, std::time::Instant)>> = RefCell::new(HashMap::new());
+}
+
+/// A stamp for `version`'s document: its content digest (`design::content_digest`, the HTML
+/// as shown and every asset), so any change to what it shows changes its address, whatever the
+/// files' times say. Empty when the version can't be vouched for (nothing is served then).
 fn stamp(version: &Version) -> String {
-    let at = |path: std::path::PathBuf| {
-        std::fs::metadata(path).and_then(|meta| meta.modified()).ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |at| at.as_millis())
-    };
-    format!("{:x}{:x}", at(version.html_path()), at(version.path.join("version.toml")))
+    STAMPS.with(|stamps| {
+        let mut stamps = stamps.borrow_mut();
+        if let Some((digest, at)) = stamps.get(&version.path)
+            && at.elapsed() < STAMP_FRESH
+        {
+            return digest.clone();
+        }
+        let digest = design::content_digest(version).unwrap_or_default();
+        stamps.insert(version.path.clone(), (digest.clone(), std::time::Instant::now()));
+        digest
+    })
+}
+
+/// Works `version`'s stamp out again next time: its content changed from what was served.
+pub fn forget_stamp(version: &Version) {
+    STAMPS.with(|stamps| stamps.borrow_mut().remove(&version.path));
 }
 
 /// Answers the custom protocol: the editor page, its files, and the shown versions' documents
-/// and assets (`/v/{version}/{stamp}/index.html`, `/v/{version}/{stamp}/assets/…`). Anything
-/// else is a 404.
-fn serve(path: &str, served: &HashMap<String, Version>) -> Response<Cow<'static, [u8]>> {
+/// and assets (`/v/{version}/{digest}/index.html`, `/v/{version}/{digest}/assets/…`). A
+/// version's files are served only while its content is still the digest its address names;
+/// a document served says so, with that digest (what the person saw, for Use). Anything else
+/// is a 404.
+/// A protocol answer, with the version id and digest of the document it served, if it served one.
+type Served = (Response<Cow<'static, [u8]>>, Option<(String, String)>);
+
+fn serve(path: &str, served: &HashMap<String, Version>) -> Served {
     match path {
-        "/editor.html" => return respond("text/html; charset=utf-8", Some(EDITOR_CSP), Cow::Borrowed(EDITOR_HTML.as_bytes())),
-        "/editor.css" => return respond("text/css; charset=utf-8", None, Cow::Borrowed(EDITOR_CSS.as_bytes())),
-        "/editor.js" => return respond("text/javascript; charset=utf-8", None, Cow::Borrowed(EDITOR_JS.as_bytes())),
+        "/editor.html" => return (respond("text/html; charset=utf-8", Some(EDITOR_CSP), Cow::Borrowed(EDITOR_HTML.as_bytes())), None),
+        "/editor.css" => return (respond("text/css; charset=utf-8", None, Cow::Borrowed(EDITOR_CSS.as_bytes())), None),
+        "/editor.js" => return (respond("text/javascript; charset=utf-8", None, Cow::Borrowed(EDITOR_JS.as_bytes())), None),
         _ => {},
     }
     if let Some(name) = path.strip_prefix("/fonts/")
         && let Some((_, bytes)) = FONTS.iter().find(|(file, _)| *file == name)
     {
-        return respond("font/ttf", None, Cow::Borrowed(bytes));
+        return (respond("font/ttf", None, Cow::Borrowed(bytes)), None);
     }
-    let Some(rest) = path.strip_prefix("/v/") else { return not_found() };
+    let Some(rest) = path.strip_prefix("/v/") else { return (not_found(), None) };
     let mut parts = rest.splitn(3, '/');
-    let (Some(id), Some(stamp), Some(file)) = (parts.next(), parts.next(), parts.next()) else { return not_found() };
+    let (Some(id), Some(stamp), Some(file)) = (parts.next(), parts.next(), parts.next()) else { return (not_found(), None) };
     if stamp.is_empty() || !stamp.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return not_found();
+        return (not_found(), None);
     }
-    let Some(version) = served.get(id).filter(|version| version.state == VersionState::Ready) else { return not_found() };
-    if file == "index.html" {
-        return design::read_html(version).map(document_response).unwrap_or_else(not_found);
+    let Some(version) = served.get(id).filter(|version| version.state == VersionState::Ready) else { return (not_found(), None) };
+    // Its content now, before and after reading the file: both must be what the address names.
+    let current = || design::content_digest(version).filter(|digest| digest == stamp);
+    if current().is_none() {
+        return (not_found(), None);
     }
-    match design::read_asset(version, file) {
-        Some((bytes, kind)) => respond(asset_type(&kind), Some(DOCUMENT_CSP), Cow::Owned(bytes)),
-        None => not_found(),
+    let (response, document) = if file == "index.html" {
+        match design::read_html(version) {
+            Some(html) => (document_response(html), true),
+            None => return (not_found(), None),
+        }
+    } else {
+        match design::read_asset(version, file) {
+            Some((bytes, kind)) => (respond(asset_type(&kind), Some(DOCUMENT_CSP), Cow::Owned(bytes)), false),
+            None => return (not_found(), None),
+        }
+    };
+    match current() {
+        Some(digest) => (response, document.then(|| (id.to_string(), digest))),
+        None => (not_found(), None),
     }
 }
 
@@ -584,6 +628,7 @@ impl DesignCanvasView {
             let Ok(mut shared) = self.shared.lock() else { return };
             if *self.key.borrow() != key {
                 shared.generation += 1;
+                shared.seen.clear();
                 *self.key.borrow_mut() = key.to_string();
                 self.props.set(false);
             }
@@ -599,6 +644,23 @@ impl DesignCanvasView {
         self.push();
     }
 
+    /// The digest of frame `id`'s document as it was served on this load: the content the
+    /// person saw there, if it was shown at all.
+    pub fn seen_digest(&self, id: &str) -> Option<String> {
+        self.shared.lock().ok()?.seen.get(id).cloned()
+    }
+
+    /// Tests: answers `path` as the web view's protocol does, keeping what it served.
+    #[cfg(test)]
+    pub fn answer(&self, path: &str) -> StatusCode {
+        let Ok(mut shared) = self.shared.lock() else { return StatusCode::INTERNAL_SERVER_ERROR };
+        let (response, document) = serve(path, &shared.served);
+        if let Some((id, digest)) = document {
+            shared.seen.insert(id, digest);
+        }
+        response.status()
+    }
+
     /// Forgets what it showed: the next scene is a new load, and nothing the page sends until
     /// then is taken (another design or page is about to show, or nothing).
     pub fn forget(&self) {
@@ -606,6 +668,7 @@ impl DesignCanvasView {
             shared.generation += 1;
             shared.served.clear();
             shared.known = Known::default();
+            shared.seen.clear();
         }
         self.key.borrow_mut().clear();
         self.sent.borrow_mut().clear();
@@ -707,7 +770,13 @@ impl DesignCanvasView {
             .with_bounds(rect)
             .with_background_color((11, 11, 12, 255))
             .with_custom_protocol(SCHEME.into(), move |_, request: Request<Vec<u8>>| match serving.lock() {
-                Ok(shared) => serve(request.uri().path(), &shared.served),
+                Ok(mut shared) => {
+                    let (response, document) = serve(request.uri().path(), &shared.served);
+                    if let Some((id, digest)) = document {
+                        shared.seen.insert(id, digest);
+                    }
+                    response
+                },
                 Err(_) => not_found(),
             })
             .with_navigation_handler(|url| may_load(&url))
@@ -856,19 +925,23 @@ mod tests {
             ("a".to_string(), version(dir.path(), "a", VersionState::Ready, "<p data-lf-id=\"x\">Hi</p><script>alert(1)</script>")),
             ("b".to_string(), version(dir.path(), "b", VersionState::Drawing, "<p>half</p>")),
         ]);
-        let page = serve("/editor.html", &served);
+        let page = serve("/editor.html", &served).0;
         assert_eq!(page.status(), StatusCode::OK);
         assert_eq!(page.headers()["Content-Security-Policy"], EDITOR_CSP);
-        let doc = serve("/v/a/1f/index.html", &served);
+        let digest = design::content_digest(&served["a"]).unwrap();
+        let (doc, document) = serve(&format!("/v/a/{digest}/index.html"), &served);
         assert_eq!(doc.status(), StatusCode::OK);
+        assert_eq!(document, Some(("a".to_string(), digest.clone())), "a document served says what it was");
         assert_eq!(doc.headers()[header::CONTENT_TYPE], DOCUMENT_TYPE);
         assert_eq!(doc.headers()["Content-Security-Policy"], DOCUMENT_CSP);
         assert!(!String::from_utf8_lossy(doc.body()).contains("script"), "cleaned again as it is read");
-        let image = serve("/v/a/1f/assets/a.png", &served);
+        let (image, document) = serve(&format!("/v/a/{digest}/assets/a.png"), &served);
+        assert!(document.is_none());
         assert_eq!((image.status(), image.headers()[header::CONTENT_TYPE].to_str().unwrap()), (StatusCode::OK, "image/png"));
         for missing in [
             "/v/b/1f/index.html",
             "/v/z/1f/index.html",
+            "/v/a/1f/index.html",
             "/v/a/1f/version.toml",
             "/v/a/1f/assets/../index.html",
             "/v/a/1f/assets/%2e%2e/index.html",
@@ -879,15 +952,23 @@ mod tests {
             "/doc/original.html",
             "/",
         ] {
-            assert_eq!(serve(missing, &served).status(), StatusCode::NOT_FOUND, "{missing}");
+            assert_eq!(serve(missing, &served).0.status(), StatusCode::NOT_FOUND, "{missing}");
         }
+        // An address for content it no longer has: nothing, even with the files' times unchanged.
+        let asset = served["a"].path.join("assets/a.png");
+        let at = std::fs::metadata(&asset).unwrap().modified().unwrap();
+        std::fs::write(&asset, b"\x89PNG\r\n\x1a\nother").unwrap();
+        std::fs::File::options().write(true).open(&asset).unwrap().set_modified(at).unwrap();
+        assert_eq!(serve(&format!("/v/a/{digest}/index.html"), &served).0.status(), StatusCode::NOT_FOUND);
+        assert_eq!(serve(&format!("/v/a/{digest}/assets/a.png"), &served).0.status(), StatusCode::NOT_FOUND);
     }
 
     #[test]
     fn serves_every_document_as_utf8_whatever_it_declares() {
         let dir = tempfile::tempdir().unwrap();
         let served = HashMap::from([("a".to_string(), version(dir.path(), "a", VersionState::Ready, "<meta charset=\"windows-1252\"><p>카페</p>"))]);
-        let doc = serve("/v/a/1/index.html", &served);
+        let digest = design::content_digest(&served["a"]).unwrap();
+        let doc = serve(&format!("/v/a/{digest}/index.html"), &served).0;
         assert_eq!(doc.headers()[header::CONTENT_TYPE], DOCUMENT_TYPE);
         let body = String::from_utf8(doc.body().to_vec()).unwrap();
         assert!(body.contains("카페") && !body.contains("windows-1252"), "{body}");

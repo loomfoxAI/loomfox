@@ -375,8 +375,16 @@ impl Shell {
             },
             DesignMessage::Resolve { comment, .. } => self.dsc_resolve(comment, true, cx),
             DesignMessage::Use { frame, .. } => {
-                if ready(frame).is_some() {
-                    self.ds_use_open(&page.id, frame, cx);
+                // Use takes the content the canvas was served, never the file as it is now.
+                let Some(version) = ready(frame) else { return };
+                let seen = self.ds.canvas.read(cx).seen_digest(frame);
+                if seen.is_none() || seen != design::content_digest(&version) {
+                    // Changed since it was shown: show it as it is now, and say so.
+                    dc::forget_stamp(&version);
+                    self.ds.use_error = Some(t!("ds.use_changed").into());
+                    self.canvas_notice(Some(t!("ds.use_changed").into()));
+                } else {
+                    self.ds_use_open_seen(&page.id, frame, seen, cx);
                 }
             },
             DesignMessage::OpenTask { frame, .. } => {
