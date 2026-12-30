@@ -708,6 +708,8 @@ fn use_a_picks_and_makes_a_task_built_when_done(cx: &mut TestAppContext) {
     cx.run_until_parked();
     click(cx, "ds-use-0");
     assert!(shown(cx, "ds-use-line") && shown(cx, "ds-use-make"));
+    assert!(shown(cx, "ds-use-brief") && shown(cx, "ds-use-bot"));
+    let shown_brief = shell.read_with(cx, |shell, _| shell.ds.use_a.clone().unwrap().brief);
     click(cx, "ds-use-make");
     cx.run_until_parked();
     let view = view_of(&shell, cx, "booking-form");
@@ -716,9 +718,10 @@ fn use_a_picks_and_makes_a_task_built_when_done(cx: &mut TestAppContext) {
     assert!(!done && link.project == "booking");
     let project = loomfox_core::Project::open(company.join("projects/booking"));
     let task = loomfox_core::task::get(&project, &[], &link.key).unwrap();
-    assert_eq!((task.fox.as_deref(), task.title.as_str()), (Some("fern"), "Build Booking form: Your details, version A"));
+    assert_eq!((task.fox.as_deref(), task.title.as_str()), (Some("fern"), "Build booking-form: page your-details, version A"));
     assert!(task.body.contains("loomfox design layers booking-form --page your-details --version a") && task.body.contains("- You: Make the email field bigger") && task.body.contains("  - Fern: Done in A"), "{}", task.body);
     assert!(!task.body.contains(company.to_str().unwrap()), "no file paths");
+    assert_eq!(task.body.trim(), shown_brief.trim(), "the task is the one you were shown");
     assert!(shown(cx, "ds-task-0") && !shown(cx, "ds-use-0") && !shown(cx, "ds-use-line"));
     assert!(shell.read_with(cx, |shell, _| shell.current_company().unwrap().designs.iter().any(|view| view.tasks.contains_key("your-details"))));
 
@@ -775,4 +778,64 @@ fn pages_with_something_new_have_a_dot_until_opened(cx: &mut TestAppContext) {
     shell.update_in(cx, |shell, _, cx| shell.reload(cx));
     cx.run_until_parked();
     assert!(shown(cx, "ds-page-new-1"));
+}
+
+/// Who builds a version comes from what Loomfox asked, or the bot drawing goes to by default,
+/// never from the author a version's file names; the confirm's chip changes it.
+#[gpui::test]
+fn use_a_builder_is_from_loomfox_records_and_yours_to_change(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    more_bots(&company);
+    // Reed's name in a version's file proves nothing.
+    let draft = Draft { target: Target::Next, html: "<h2>Details</h2>", assets: None, title: Some("Reed's".into()), author: Author::Bot("reed".into()) };
+    design::save_version(&company, "booking-form", "your-details", draft).unwrap();
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, _, cx| {
+        shell.open_design("booking-form".into(), cx);
+        shell.ds.page = Some("your-details".into());
+    });
+    cx.run_until_parked();
+    let (builder, default) = shell.read_with(cx, |shell, _| {
+        let company = shell.current_company().unwrap();
+        let view = company.designs.iter().find(|view| view.design.id == "booking-form").unwrap();
+        (super::use_a::builder(company, view, "your-details", "b"), super::prompt::default_bot(company, Some("booking")))
+    });
+    assert_eq!(builder, default);
+    assert_ne!(builder.as_deref(), Some("reed"));
+    click(cx, "ds-use-1");
+    shell.update_in(cx, |shell, _, cx| {
+        shell.ds_use_bot("wren", cx);
+        assert_ne!(shell.ds.use_a.as_ref().unwrap().bot, "wren", "Wren is paused");
+        shell.ds_use_bot("reed", cx);
+    });
+    click(cx, "ds-use-make");
+    cx.run_until_parked();
+    let (link, _) = view_of(&shell, cx, "booking-form").tasks.get("your-details").cloned().unwrap();
+    let project = loomfox_core::Project::open(company.join("projects/booking"));
+    assert_eq!(loomfox_core::task::get(&project, &[], &link.key).unwrap().fox.as_deref(), Some("reed"));
+}
+
+/// A version picked before (its task not made yet) that changed since isn't given a task.
+#[gpui::test]
+fn make_the_task_refuses_a_pick_changed_since(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    let found = design::open(&company, "booking-form").unwrap();
+    records::pick(&company, &found, "your-details", "a", Author::Person(loomfox_core::fox::GOD.into()), None).unwrap();
+    let html = found.page("your-details").unwrap().version("a").unwrap().html_path();
+    std::fs::write(&html, "<h2>Changed after the pick</h2>").unwrap();
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, _, cx| {
+        shell.open_design("booking-form".into(), cx);
+        shell.ds.page = Some("your-details".into());
+    });
+    cx.run_until_parked();
+    // The confirm opens on the version as it is now; the pick was of what it was.
+    shell.update_in(cx, |shell, _, cx| shell.ds_use_open("your-details", "a", cx));
+    click(cx, "ds-use-make");
+    cx.run_until_parked();
+    assert!(shown(cx, "ds-use-error"));
+    let project = loomfox_core::Project::open(company.join("projects/booking"));
+    assert!(loomfox_core::task::list(&project, &[], &|id| id.to_string()).is_empty(), "no task made");
 }

@@ -86,6 +86,8 @@ pub(in crate::shell) struct DesignsUi {
     /// The Use confirm, while open; whether its task is being made; why it failed.
     use_a: Option<use_a::UseA>,
     use_busy: bool,
+    /// The Use confirm's bot menu is open.
+    use_menu: bool,
     use_error: Option<String>,
     /// What was last marked seen (design, page, ids), so a page is marked once per change.
     seen_marked: RefCell<Option<(String, String, Vec<String>)>>,
@@ -111,6 +113,7 @@ impl DesignsUi {
             comment: comments::Commenting::new(cx),
             use_a: None,
             use_busy: false,
+            use_menu: false,
             use_error: None,
             seen_marked: RefCell::new(None),
             outlines: RefCell::new(HashMap::new()),

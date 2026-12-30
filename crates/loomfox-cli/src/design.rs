@@ -334,6 +334,12 @@ fn label(version: &str) -> String {
     design::version_label(version).unwrap_or_else(|| version.to_string())
 }
 
+/// Someone's words in a thread: control characters out, and every line after the first marked
+/// "| " under `indent`, so no line of it can pass for another author's.
+fn said(text: &str, indent: &str) -> String {
+    design::plain_text(text).lines().collect::<Vec<_>>().join(&format!("\n{indent}| "))
+}
+
 fn show_text(here: &Here, found: &Design) -> String {
     let records = design::records::read(&here.company.path, found);
     let mut text = format!("{} ({}) · {} · {}\n", found.name, found.id, found.project, records.status(&here.company.path, found).label());
@@ -379,10 +385,10 @@ fn show_text(here: &Here, found: &Design) -> String {
                 comment.id,
                 found.page(&comment.page).map_or(comment.page.as_str(), |page| page.name.as_str()),
                 author_name(here, &comment.author),
-                comment.text
+                said(&comment.text, "         ")
             ));
             for reply in &comment.replies {
-                text.push_str(&format!("         {}: {}\n", author_name(here, &reply.author), reply.text));
+                text.push_str(&format!("         {}: {}\n", author_name(here, &reply.author), said(&reply.text, "         ")));
             }
         }
     }

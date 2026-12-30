@@ -301,8 +301,9 @@ pub struct NewComment {
 /// The longest a comment or a reply may be, in characters.
 pub const MOST_CHARS: usize = 8_000;
 
+/// `text` kept as words: control characters (other than newlines) taken out, then trimmed.
 fn clean_text(text: &str, what: &str) -> Result<String, String> {
-    let text = text.trim().to_string();
+    let text = super::plain_text(text).trim().to_string();
     if text.is_empty() {
         return Err(format!("A {what} needs some text."));
     }
@@ -425,11 +426,18 @@ pub fn pick(company: &Path, design: &Design, page: &str, version: &str, by: Auth
     })
 }
 
-/// Links the task made to build `page`'s pick of `version`. Nothing when the page's pick is
-/// another version by now.
-pub fn link_task(company: &Path, design: &Design, page: &str, version: &str, task: TaskLink) -> Result<(), String> {
+/// Links the task made to build `page`'s pick of `version`, only while that pick stands and the
+/// version is still `expect` (its digest when picked and now).
+pub fn link_task(company: &Path, design: &Design, page: &str, version: &str, expect: &str, task: TaskLink) -> Result<(), String> {
+    let now = design.page(page).and_then(|found| found.version(version)).and_then(super::content_digest);
+    if now.as_deref() != Some(expect) {
+        return Err(format!("Version {version} changed since it was picked: look again before you use it."));
+    }
     change(company, design, |records| {
         let pick = records.picked.iter_mut().find(|choice| choice.page == page && choice.version == version).ok_or_else(|| format!("Version {version} isn't picked for page {page}."))?;
+        if pick.digest != expect {
+            return Err(format!("Version {version} changed since it was picked: look again before you use it."));
+        }
         pick.task = Some(task);
         Ok(())
     })
@@ -578,12 +586,15 @@ mod tests {
         assert!(pick(&company, &booking, "checkout", &drawing.id, Author::Person(crate::fox::GOD.into()), None).is_err());
 
         // Built once the task made for the current pick is done; Picked again after a new pick.
-        pick(&company, &booking, "checkout", "b", Author::Person(crate::fox::GOD.into()), None).unwrap();
+        let picked = pick(&company, &booking, "checkout", "b", Author::Person(crate::fox::GOD.into()), None).unwrap();
+        let digest = picked.digest.clone();
         let project = crate::Project::open(company.join("projects/booking"));
         let task = crate::task::create(&project, &crate::task::NewTask { title: "Build B".into(), ..Default::default() }).unwrap();
         let link = TaskLink { project: "booking".into(), key: task.key.clone(), id: task.id.clone() };
-        assert!(link_task(&company, &booking, "checkout", "a", link.clone()).is_err(), "A isn't the pick");
-        link_task(&company, &booking, "checkout", "b", link.clone()).unwrap();
+        let a = super::super::content_digest(booking.page("checkout").unwrap().version("a").unwrap()).unwrap();
+        assert!(link_task(&company, &booking, "checkout", "a", &a, link.clone()).is_err(), "A isn't the pick");
+        assert!(link_task(&company, &booking, "checkout", "b", "old", link.clone()).is_err(), "not as picked");
+        link_task(&company, &booking, "checkout", "b", &digest, link.clone()).unwrap();
         assert_eq!(read(&company, &booking).status(&company, &booking), Status::Picked, "the task is still to do");
         crate::task::set_status(&project, &task, crate::task::TaskStatus::Done).unwrap();
         assert!(task_done(&company, &link));
@@ -591,6 +602,14 @@ mod tests {
         assert!(!task_done(&company, &TaskLink { project: "../booking".into(), ..link.clone() }));
         pick(&company, &booking, "checkout", "b", Author::Person(crate::fox::GOD.into()), None).unwrap();
         assert_eq!(read(&company, &booking).status(&company, &booking), Status::Picked, "a new pick has no task yet");
+
+        // A version changed after its pick doesn't get a task linked.
+        let html = booking.page("checkout").unwrap().version("b").unwrap().html_path();
+        let before = std::fs::read_to_string(&html).unwrap();
+        let picked = pick(&company, &booking, "checkout", "b", Author::Person(crate::fox::GOD.into()), None).unwrap();
+        std::fs::write(&html, "<p>Changed after the pick</p>").unwrap();
+        assert!(link_task(&company, &booking, "checkout", "b", &picked.digest, link.clone()).is_err());
+        std::fs::write(&html, before).unwrap();
 
         // Kept in the state folder, not in the company's.
         let file = file(&company, &booking).unwrap();
