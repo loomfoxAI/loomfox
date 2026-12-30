@@ -254,15 +254,46 @@ fn a_file_too_big_is_refused_before_it_is_read() {
     let (id, page) = design(&company, "Booking form");
     let file = dir.path().join("big.html");
     std::fs::File::create(&file).unwrap().set_len(IMPORT_MAX + 1).unwrap();
-    assert!(import_file(&company, &id, &page, &file).unwrap_err().contains("50 MB"));
+    assert!(import_file(&company, &id, &page, &file).unwrap_err().contains("150 MB"));
     assert!(open(&company, &id).unwrap().page(&page).unwrap().versions.is_empty());
 }
 
 #[test]
 fn data_addresses_decode_as_browsers_read_them() {
-    assert_eq!(decode_data("data:image/svg+xml,%3Csvg%3E"), Some(("image/svg+xml".into(), b"<svg>".to_vec())));
-    assert_eq!(decode_data("DATA:Image/PNG;base64,iVBO Rw=="), Some(("image/png".into(), vec![0x89, 0x50, 0x4e, 0x47])));
+    assert_eq!(decode_data("data:image/svg+xml,%3Csvg fill='#f60'%3E"), Some(("image/svg+xml".into(), b"<svg fill='#f60'>".to_vec(), String::new())));
+    assert_eq!(decode_data("DATA:Image/PNG;base64,iVBO Rw=="), Some(("image/png".into(), vec![0x89, 0x50, 0x4e, 0x47], String::new())));
+    assert_eq!(decode_data("data:image/svg+xml;base64,PHN2Zz4=#star"), Some(("image/svg+xml".into(), b"<svg>".to_vec(), "#star".into())));
     assert_eq!(decode_data("data:image/png;base64,%zz"), None);
     assert_eq!(decode_data("assets/a.png"), None);
     assert_eq!(extension_of("text/html"), None);
+}
+
+#[test]
+fn fragments_survive_the_round_trip() {
+    let (dir, company) = company();
+    let (id, page, version) = saved_with_assets(&company, dir.path());
+    std::fs::write(version.html_path(), r#"<html><head><style>.s{background:url(assets/icons/star.svg#s)}</style></head><body><img src="assets/icons/star.svg#s" alt="Star"></body></html>"#).unwrap();
+    let exported = export_version(&self::version(&company, &id, &page, &version.id)).unwrap();
+    assert!(exported.html.contains("#s\""), "{}", exported.html);
+    let saved = import_html(&company, &id, &page, &exported.html, None).unwrap();
+    let html = crate::design::read_html(&saved.version).unwrap();
+    assert!(html.contains(r#"src="assets/import-1.svg#s""#) && html.contains("url(\"assets/import-1.svg#s\")"), "{html}");
+    assert!(missing_assets(&saved.version).is_empty());
+}
+
+#[test]
+fn an_import_names_the_files_it_lacks_and_refuses_too_much_html() {
+    let (_dir, company) = company();
+    let (id, page) = design(&company, "Booking form");
+    let saved = import_html(&company, &id, &page, r#"<img src="assets/logo.png" alt="Logo"><img src="assets/a/b.svg">"#, None).unwrap();
+    assert_eq!(missing_assets(&saved.version), ["assets/a/b.svg", "assets/logo.png"]);
+    let big = format!("<p>{}</p>", "x".repeat(IMPORT_HTML_MAX + 1));
+    assert!(import_html(&company, &id, &page, &big, None).unwrap_err().contains("5 MB"));
+    assert_eq!(open(&company, &id).unwrap().page(&page).unwrap().versions.len(), 1);
+}
+
+#[test]
+fn a_file_left_out_of_a_srcset_drops_its_candidate() {
+    let mut map = |value: &str| (value == "assets/gone.png").then(String::new);
+    assert_eq!(map_srcset("assets/gone.png 1x, assets/b.png 2x", &mut map).as_deref(), Some("assets/b.png 2x"));
 }

@@ -290,12 +290,22 @@ impl Shell {
             });
             let shown = file_name(&file);
             let id = made.id.clone();
-            let done = cx.background_executor().spawn(async move { transfer::import_file(&company, &id, &page, &file) }).await;
+            let done = cx.background_executor().spawn(async move { transfer::import_file(&company, &id, &page, &file).map(|saved| { let missing = transfer::missing_assets(&saved.version); (saved, missing) }) }).await;
             let _ = this.update(cx, |this, cx| {
                 this.ds.transfer.busy = false;
                 this.ds.transfer.note = Some(match done {
-                    Ok(saved) if saved.removed.is_empty() => (t!("ds.imported_as", file = shown, version = saved.version.label).to_string(), false),
-                    Ok(saved) => (t!("ds.imported_removed", file = shown, version = saved.version.label, removed = saved.removed.join(", ")).to_string(), false),
+                    Ok((saved, missing)) => {
+                        let mut line = if saved.removed.is_empty() {
+                            t!("ds.imported_as", file = shown, version = saved.version.label.clone()).to_string()
+                        } else {
+                            t!("ds.imported_removed", file = shown, version = saved.version.label.clone(), removed = saved.removed.join(", ")).to_string()
+                        };
+                        if !missing.is_empty() {
+                            line.push(' ');
+                            line.push_str(&t!("ds.imported_missing", files = missing.join(", ")));
+                        }
+                        (line, !missing.is_empty())
+                    },
                     Err(error) => (error, true),
                 });
                 this.reload(cx);

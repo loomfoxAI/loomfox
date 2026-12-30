@@ -26,7 +26,10 @@ const EXPORT_MAX: usize = 150 * 1024 * 1024;
 /// The most a whole design's zip may weigh.
 const ZIP_MAX: usize = 500 * 1024 * 1024;
 /// The most a file to import may weigh.
-pub const IMPORT_MAX: u64 = 50 * 1024 * 1024;
+pub const IMPORT_MAX: u64 = 150 * 1024 * 1024;
+/// The most an imported version's HTML may weigh once its `data:` files are written out: as
+/// much as `loomfox design save` takes.
+const IMPORT_HTML_MAX: usize = 5 * 1024 * 1024;
 
 /// Files [`import_file`] takes, by extension.
 pub const IMPORT_KINDS: &[&str] = &["html", "htm", "png", "jpg", "jpeg", "gif", "webp", "svg"];
@@ -179,6 +182,11 @@ fn map_srcset(value: &str, map: &mut dyn FnMut(&str) -> Option<String>) -> Optio
             rest = &rest[end..];
         }
         let url = match map(url) {
+            Some(new) if new.is_empty() => {
+                // A file that couldn't be put in: no candidate, rather than one named by its descriptor.
+                changed = true;
+                continue;
+            },
             Some(new) => {
                 changed = true;
                 new
@@ -363,22 +371,28 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// The media type and bytes of a `data:` address; None when it is none or doesn't decode.
-fn decode_data(value: &str) -> Option<(String, Vec<u8>)> {
+/// The media type and bytes of a `data:` address, and the `#fragment` after base64 data (as
+/// export writes `assets/icons.svg#star`); None when it is none or doesn't decode.
+fn decode_data(value: &str) -> Option<(String, Vec<u8>, String)> {
     let value = value.trim();
     let rest = value.get(..5).filter(|scheme| scheme.eq_ignore_ascii_case("data:")).map(|_| &value[5..])?;
     let (header, data) = rest.split_once(',')?;
     let mut params = header.split(';');
     let media = params.next()?.trim().to_ascii_lowercase();
     let base64 = params.any(|param| param.trim().eq_ignore_ascii_case("base64"));
-    let bytes = percent_decode_bytes(data)?;
     if !base64 {
-        return Some((media, bytes));
+        // Not split at `#`: SVG written out often holds a raw colour (`#f60`).
+        return Some((media, percent_decode_bytes(data)?, String::new()));
     }
+    let (data, fragment) = match data.split_once('#') {
+        Some((data, fragment)) => (data, format!("#{fragment}")),
+        None => (data, String::new()),
+    };
+    let bytes = percent_decode_bytes(data)?;
     let text: Vec<u8> = bytes.into_iter().filter(|byte| !byte.is_ascii_whitespace()).collect();
     let engine = base64::engine::general_purpose::STANDARD;
     let decoded = engine.decode(&text).or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&text)).ok()?;
-    Some((media, decoded))
+    Some((media, decoded, fragment))
 }
 
 fn percent_decode_bytes(text: &str) -> Option<Vec<u8>> {
@@ -410,10 +424,10 @@ pub fn import_html(company: &Path, design: &str, page: &str, html: &str, title: 
         if !value.trim_start().get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:")) {
             return None;
         }
-        let (media, bytes) = decode_data(value)?;
+        let (media, bytes, fragment) = decode_data(value)?;
         let ext = extension_of(&media)?;
         if let Some(name) = written.get(&bytes) {
-            return Some(format!("assets/{name}"));
+            return Some(format!("assets/{name}{fragment}"));
         }
         let size = bytes.len() as u64;
         if size > ASSET_MAX || total + size > ASSETS_MAX || written.len() >= ASSET_FILES_MAX {
@@ -426,15 +440,52 @@ pub fn import_html(company: &Path, design: &str, page: &str, html: &str, title: 
         }
         total += size;
         written.insert(bytes, name.clone());
-        Some(format!("assets/{name}"))
+        Some(format!("assets/{name}{fragment}"))
     });
     if let Some(error) = failed {
         return Err(error);
     }
     let html = document.html().to_string();
+    if html.len() > IMPORT_HTML_MAX {
+        return Err("The HTML to import may be at most 5 MB besides its images and fonts.".into());
+    }
     let title = title.map(|title| super::one_line(&title, super::BRIEF_TITLE_CHARS)).filter(|title| !title.is_empty());
     let draft = Draft { target: Target::Next, html: &html, assets: (!written.is_empty()).then_some(assets.path()), title, author: Author::Imported };
     super::save_version(company, design, page, draft)
+}
+
+/// The files under `assets/` that `version`'s HTML names and it doesn't hold (or holds as a
+/// link, or as anything but an image or a font): an imported page that used its own `assets/`
+/// folder shows these as broken.
+pub fn missing_assets(version: &Version) -> Vec<String> {
+    let Some(html) = super::read_html(version) else { return Vec::new() };
+    let document = Document::from(html.as_str());
+    let mut missing: Vec<String> = Vec::new();
+    map_document(&document, &mut |value: &str| {
+        let rel = asset_path(value)?;
+        if !missing.contains(&rel) && read_asset_meta(version, &rel).is_none() {
+            missing.push(rel);
+        }
+        None
+    });
+    missing.sort();
+    missing
+}
+
+/// [`read_asset`]'s checks without reading the file.
+fn read_asset_meta(version: &Version, rel: &str) -> Option<()> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let (file, folders) = parts.split_last()?;
+    let mut dir = version.path.clone();
+    for folder in folders {
+        dir = plain_dir(&dir, folder)?;
+    }
+    let ext = Path::new(file).extension()?.to_str()?;
+    if !ASSET_KINDS.contains(&ext.to_ascii_lowercase().as_str()) || file.starts_with('.') {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(dir.join(file)).ok()?;
+    (meta.file_type().is_file() && meta.len() <= ASSET_MAX).then_some(())
 }
 
 /// Whether `bytes` start as an image of kind `ext` does.
@@ -457,7 +508,7 @@ pub fn import_file(company: &Path, design: &str, page: &str, file: &Path) -> Res
         return Err(format!("{} is not a file.", file.display()));
     }
     if meta.len() > IMPORT_MAX {
-        return Err("A file to import may be at most 50 MB.".into());
+        return Err("A file to import may be at most 150 MB.".into());
     }
     let ext = file.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
     if !IMPORT_KINDS.contains(&ext.as_str()) {
@@ -466,7 +517,7 @@ pub fn import_file(company: &Path, design: &str, page: &str, file: &Path) -> Res
     let title = file.file_stem().and_then(|stem| stem.to_str()).map(str::to_string);
     let bytes = std::fs::read(file).map_err(|error| format!("Can't read {}: {error}", file.display()))?;
     if bytes.len() as u64 > IMPORT_MAX {
-        return Err("A file to import may be at most 50 MB.".into());
+        return Err("A file to import may be at most 150 MB.".into());
     }
     let text = || String::from_utf8(bytes.clone()).map_err(|_| format!("{} isn't UTF-8 text.", file.display()));
     match ext.as_str() {

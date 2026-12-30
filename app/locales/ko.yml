@@ -3592,3 +3592,4 @@ ds.exported_missing: "%{file}에 저장했어요. 버전에 없는 파일은 빠
 ds.imported_as: "%{file} 파일을 버전 %{version}(으)로 가져왔어요."
 ds.imported_removed: "%{file} 파일을 버전 %{version}(으)로 가져왔어요. 뺀 것: %{removed}."
 ds.import_no_page: "이 디자인에는 가져올 페이지가 없어요."
+ds.imported_missing: "함께 오지 않은 파일이 있어 깨져 보여요: %{files}."

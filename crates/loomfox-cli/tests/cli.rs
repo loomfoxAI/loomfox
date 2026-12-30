@@ -5839,6 +5839,9 @@ fn designs_export_and_import() {
     assert!(!saved.contains("script") && !saved.contains("onclick") && !saved.contains("https"), "{saved}");
     let back = env.json(&["design", "import", "menu", "--file", out.to_str().unwrap()]);
     assert_eq!(back["assets"], serde_json::json!(["import-1.png"]));
+    assert_eq!(back["missing"], serde_json::json!([]));
+    let shown = env.json(&["design", "import", "menu", "--file", work.join("a.html").to_str().unwrap()]);
+    assert_eq!(shown["missing"], serde_json::json!(["assets/logo.png"]));
     assert!(env.fails(&["design", "import", "menu", "--file", work.join("assets/nope.pdf").to_str().unwrap()], 1).contains("Can't read"));
 }
 

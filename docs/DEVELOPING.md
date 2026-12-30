@@ -592,10 +592,11 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
   within the asset limits) inline as a `data:` address, and a design as a stored zip of those
   files at `{design}/{page}/{version}.html`, named by ids only. Import saves through
   `save_version` (so it is cleaned like any draft, author `imported`, titled by the file name)
-  after writing its `data:` images and fonts out as `assets/import-N.ext`, so an export comes
-  back whole; an image file becomes a version showing it (checked by its first bytes) and an SVG
-  is cleaned inline. `design::ask_message` is what the bot gets: your words, then the design and page ids,
-  the count, `loomfox design draw/save` and, for an untitled design, `rename`.
+  after writing its `data:` images and fonts out as `assets/import-N.ext` (a base64 address's
+  `#fragment` kept), so an export comes back whole; its HTML may then be at most 5 MB, as for
+  `save`, and `missing_assets` lists `assets/` files it names but lacks; an image file becomes
+  a version showing it (checked by its first bytes) and an SVG is cleaned inline.
+  `design::ask_message` is what the bot gets: your words, then the design and page ids, the count, `loomfox design draw/save` and, for an untitled design, `rename`.
 
 ### Session records (loomfox-agents)
 
@@ -2038,8 +2039,9 @@ notice (`dx self-update` would break the match).
   `design::transfer`): Export lists the shown page's ready versions with the first ticked; one
   ticked saves a self-contained `.html`, several a `.zip` of them, and Save the design file a
   zip of every ready version. Import picks an HTML file or a PNG, JPEG, GIF, WebP or SVG and
-  saves it as the shown page's next version. File work runs off the UI thread and a line under
-  the header says what it did. The board's PNG/JPG/SVG/PDF formats, sizes, Copy as image, Copy
+  saves it as the shown page's next version, naming any `assets/` files its page uses that
+  didn't come with it. File work runs off the UI thread and a line under
+  the header says what it did. PNG/JPG/SVG/PDF formats, sizes, Copy as image, Copy
   link and the Figma and web page imports wait for the canvas. Not built yet: the canvas that
   shows the real page, adding pages, writing or answering comments, Use/Pick, Compare; comments, picking a
   version and marking a page built are still only `design::records` calls. Probes: `ds-new`,

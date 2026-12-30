@@ -3588,3 +3588,4 @@ ds.exported_missing: "Saved %{file}. Left out, as the version doesn't hold them:
 ds.imported_as: "Imported %{file} as version %{version}."
 ds.imported_removed: "Imported %{file} as version %{version}. Taken out: %{removed}."
 ds.import_no_page: "This design has no page to import into."
+ds.imported_missing: "Its page names files it didn't bring, so they show broken: %{files}."

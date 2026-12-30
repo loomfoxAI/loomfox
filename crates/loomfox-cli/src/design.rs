@@ -166,11 +166,16 @@ pub fn design(global: &Global, command: DesignCommand) -> Result<Out> {
             for skipped in &saved.skipped {
                 text.push_str(&format!("Not copied: {skipped}.\n"));
             }
+            let missing = transfer::missing_assets(&saved.version);
+            if !missing.is_empty() {
+                text.push_str(&format!("Not in the version, so shown broken: {}. Save it again with --version {} and --assets DIR to bring them.\n", missing.join(", "), saved.version.id));
+            }
             let mut value = version_json(&here, &saved.version);
             value["layers"] = json!(layers);
             value["removed"] = json!(saved.removed);
             value["assets"] = json!(saved.assets);
             value["skipped"] = json!(saved.skipped);
+            value["missing"] = json!(missing);
             Ok(Out::new(text, value))
         },
         DesignCommand::Mark { design: id, page, version, state, note } => {
