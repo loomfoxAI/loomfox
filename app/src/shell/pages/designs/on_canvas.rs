@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::time::UNIX_EPOCH;
 
-use gpui::Context;
+use gpui::{App, Context};
 use loomfox_core::design::edit::{self, Change, FONTS, SHADOWS};
 use loomfox_core::design::records::{self, Anchor, NewAsk, NewComment};
 use loomfox_core::design::{self, Author, Version, VersionState};
@@ -16,7 +16,6 @@ use super::{BLUE, CREAM, ORANGE, comments, drawn_by, prompt, shown_page, stalled
 use crate::data::{CompanyView, DesignView};
 use crate::shell::Shell;
 use crate::shell::organisms::design_canvas::{CanvasEvent, Font, Frame, FrameState, Scene, Sources, Tag, document_src};
-use crate::shell::templates::companies::Page;
 
 /// The words the canvas's editor uses, by key: `dse.<key>` in the locales.
 const COPY: &[&str] = &[
@@ -190,31 +189,32 @@ impl Shell {
             },
             // Made on a page no longer shown (you moved on before it arrived): dropped, so it never
             // lands on another page's version of the same letter.
-            CanvasEvent::Prompt { scene, .. } | CanvasEvent::Comment { scene, .. } | CanvasEvent::Edit { scene, .. } if !self.ds_showing(scene) => {},
+            CanvasEvent::Prompt { scene, .. } | CanvasEvent::Comment { scene, .. } | CanvasEvent::Edit { scene, .. } if !self.ds_showing(scene, cx) => {},
             CanvasEvent::Prompt { version, layer, text, .. } => self.ds_ask_about(version, layer, text, cx),
             CanvasEvent::Comment { version, layer, text, .. } => self.ds_comment_on(version, layer, text, cx),
             CanvasEvent::Edit { version, layer, change, .. } => self.ds_edit(version, layer, change, cx),
         }
     }
 
-    /// The design and page shown, with the company's folder.
-    fn ds_on_canvas(&self) -> Option<(&CompanyView, &DesignView, &design::Page)> {
+    /// The design and page shown (Companies' design page, or the Design tab in front in Code
+    /// mode), with its company.
+    fn ds_on_canvas<'a>(&'a self, cx: &App) -> Option<(&'a CompanyView, &'a DesignView, &'a design::Page)> {
+        let (_, id) = self.shown_design_key(cx)?;
         let company = self.current_company()?;
-        let Page::Design(id) = &self.co.page else { return None };
-        let view = company.designs.iter().find(|view| view.design.id == *id)?;
+        let view = company.designs.iter().find(|view| view.design.id == id)?;
         let page = shown_page(view, self.ds.page.as_deref())?;
         Some((company, view, page))
     }
 
-    /// Whether the canvas is on screen: a design's page is open and its shown page has versions,
-    /// or an ask is still to bring some.
-    pub(in crate::shell) fn ds_canvas_wanted(&self) -> bool {
-        self.ds_on_canvas().is_some_and(|(_, view, page)| super::canvas_wanted(view, page))
+    /// Whether the canvas is on screen: a design is shown and its shown page has versions, or an
+    /// ask is still to bring some.
+    pub(in crate::shell) fn ds_canvas_wanted(&self, cx: &App) -> bool {
+        self.ds_on_canvas(cx).is_some_and(|(_, view, page)| super::canvas_wanted(view, page))
     }
 
     /// Whether `scene` (`design/page`) is the one shown.
-    fn ds_showing(&self, scene: &str) -> bool {
-        self.ds_on_canvas().is_some_and(|(_, view, page)| format!("{}/{}", view.design.id, page.id) == scene)
+    fn ds_showing(&self, scene: &str, cx: &App) -> bool {
+        self.ds_on_canvas(cx).is_some_and(|(_, view, page)| format!("{}/{}", view.design.id, page.id) == scene)
     }
 
     fn ds_toast(&self, text: &str, cx: &mut Context<Self>) {
@@ -224,7 +224,7 @@ impl Shell {
     /// Words for a bot about `layer` of `version`: it changes the version where it is, or, when
     /// the version is picked, draws a new one.
     pub(in crate::shell) fn ds_ask_about(&mut self, version: &str, layer: &str, text: &str, cx: &mut Context<Self>) {
-        let Some((company, view, page)) = self.ds_on_canvas() else { return };
+        let Some((company, view, page)) = self.ds_on_canvas(cx) else { return };
         let Some(found) = page.version(version) else { return };
         let Some(bot) = asked_bot(company, view, Some(found)) else {
             let why = t!("ds.no_bots").to_string();
@@ -247,7 +247,7 @@ impl Shell {
 
     /// A comment on `layer` of `version`, sent to who it names, else every bot that can answer.
     pub(in crate::shell) fn ds_comment_on(&mut self, version: &str, layer: &str, text: &str, cx: &mut Context<Self>) {
-        let Some((company, view, page)) = self.ds_on_canvas() else { return };
+        let Some((company, view, page)) = self.ds_on_canvas(cx) else { return };
         let to = comments::comment_to(company, text, None);
         let who = comments::who_answers(company, &to);
         let (path, made) = (company.path.clone(), view.design.clone());
@@ -275,7 +275,7 @@ impl Shell {
     /// Writes a hand edit to `layer` of `version` at once (a small file, so on this thread: edits
     /// made one after another land in order).
     pub(in crate::shell) fn ds_edit(&mut self, version: &str, layer: &str, change: &Change, cx: &mut Context<Self>) {
-        let Some((company, view, page)) = self.ds_on_canvas() else { return };
+        let Some((company, view, page)) = self.ds_on_canvas(cx) else { return };
         let (path, id, page) = (company.path.clone(), view.design.id.clone(), page.id.clone());
         match edit::edit_layer(&path, &id, &page, version, layer, change) {
             Ok(saved) => {

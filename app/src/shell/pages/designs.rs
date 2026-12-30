@@ -566,6 +566,8 @@ impl Shell {
         self.ds.use_menu = false;
         self.ds.use_error = None;
         self.ds.transfer = Default::default();
+        self.ds.selection = None;
+        self.ds.props_open = false;
         for input in [self.ds.ask.input.text.clone(), self.ds.comment.input.text.clone()] {
             input.update(cx, |input, cx| input.set_text("", window, cx));
         }
@@ -583,6 +585,7 @@ impl Shell {
         self.ds.ask.stamp(&mut hasher);
         self.ds.comment.stamp(&mut hasher);
         self.ds.transfer.hash(&mut hasher);
+        (self.ds.selection.as_ref().map(|selection| (&selection.version, &selection.layer)), self.ds.props_open).hash(&mut hasher);
         (self.ds.use_a.as_ref().map(|using| (&using.design, &using.page, &using.version, &using.bot)), self.ds.use_busy, self.ds.use_menu, &self.ds.use_error).hash(&mut hasher);
         (loomfox_core::time::now_secs() / 60).hash(&mut hasher);
         hasher.finish()
@@ -710,7 +713,7 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .bg(hex(FIELD))
-                            .child(self.design_versions(company, view, page, cx))
+                            .child(self.design_versions(company, view, page, live, cx))
                             .when(live, |this| this.child(div().flex_none().flex().justify_center().px(px(24.0)).pb(px(18.0)).child(div().w_full().max_w(px(680.0)).child(self.design_ask_box(company, Some(view), page, theme, cx))))),
                     )
                     .when(live && !self.ds.props_open, |this| this.child(self.design_comments(company, view, page, theme, cx))),
@@ -808,8 +811,9 @@ impl Shell {
     }
 
     /// The shown page's versions side by side on the canvas, with a waiting frame for each version
-    /// still to come; above them what the latest ask on the page came to.
-    fn design_versions(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>, cx: &mut Context<Self>) -> AnyElement {
+    /// still to come; above them what the latest ask on the page came to. The canvas is one view,
+    /// so only the design in front (`live`) holds it: a Design tab beside it shows it once clicked.
+    fn design_versions(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>, live: bool, cx: &mut Context<Self>) -> AnyElement {
         let area = div().id("ds-versions").flex_1().min_h_0().w_full();
         let Some(page) = page else { return area.into_any_element() };
         let latest = view.asks.iter().rev().find(|(ask, _)| ask.pages.iter().any(|asked| asked.page == page.id));
@@ -838,14 +842,13 @@ impl Shell {
         let changed = view.stale.get(&page.id).and_then(|id| page.version(id)).map(|version| {
             probed("ds-pick-changed", div().px(px(24.0)).pt(px(18.0)).text_size(px(13.5)).text_color(hex(ORANGE)).child(t!("ds.picked_changed", version = version.label.clone()).to_string()))
         });
+        let area = area.flex().flex_col().children(note).children(changed);
+        if !live {
+            return area.into_any_element();
+        }
         let (scene, sources) = self.design_scene(company, view, page);
         self.ds.canvas.update(cx, |canvas, cx| canvas.set_scene(scene, sources, cx));
-        area.flex()
-            .flex_col()
-            .children(note)
-            .children(changed)
-            .child(probed("ds-canvas", div().flex_1().min_h_0().w_full().child(self.ds.canvas.clone())))
-            .into_any_element()
+        area.child(probed("ds-canvas", div().flex_1().min_h_0().w_full().child(self.ds.canvas.clone()))).into_any_element()
     }
 
     /// The header's Use: the picked version's task (or Make the task), else Use for the version

@@ -1577,10 +1577,12 @@ impl Shell {
                 browser.set_suppressed(true);
             }
         }
-        // A design's page shows its canvas, under nothing: the task page's menus and dialogs, the
-        // company search and globe menus, and the page's own Use dialog and prompt menus hide it.
-        let design_overlay = task_overlay || self.company_find.open || self.company_search.open || self.globe_menu.open || self.ds.overlay_open();
-        let design = self.mode == COMPANIES_MODE && self.ds_canvas_wanted() && !design_overlay;
+        // The design shown (Companies' design page, or the Design tab in front) shows its canvas,
+        // under nothing: in Code mode what hides a Browser tab; in Companies the task page's
+        // menus and dialogs, the company search and globe menus. The design's own Use dialog,
+        // prompt menus and Export menu hide it in both.
+        let mode_overlay = if code { overlay } else { task_overlay || self.company_find.open || self.company_search.open || self.globe_menu.open };
+        let design = self.ds_canvas_wanted(cx) && !mode_overlay && !self.ds.overlay_open();
         self.ds.canvas.read(cx).set_suppressed(!design);
     }
 

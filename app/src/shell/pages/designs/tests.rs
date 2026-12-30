@@ -1137,7 +1137,7 @@ fn a_design_opens_as_a_tab_in_code_mode(cx: &mut TestAppContext) {
     assert_eq!(design_tabs(&shell, cx), [("booking-form".to_string(), "Booking form".to_string())]);
     assert_eq!(shell.read_with(cx, |shell, _| shell.mode), crate::shell::CODE_MODE, "still in Code mode");
     assert_eq!(page(&shell, cx), Page::Designs, "Companies mode's page is left as it was");
-    assert!(shown(cx, "ds-name") && shown(cx, "ds-ask") && shown(cx, "ds-version-who-0"), "the design's own view");
+    assert!(shown(cx, "ds-name") && shown(cx, "ds-ask") && shown(cx, "ds-canvas"), "the design's own view");
     assert!(!shown(cx, "ds-back"), "no link back to Companies");
 
     // Opened again: the same tab, not a second one.
@@ -1241,7 +1241,7 @@ fn drafts_stay_with_their_design(cx: &mut TestAppContext) {
         shell.ds_compose("Bigger slots", window, cx);
     });
     cx.run_until_parked();
-    click(cx, "ds-use-0");
+    click(cx, "ds-use-1");
     assert!(shown(cx, "ds-use-line"), "Use is open on the booking form");
     shell.update_in(cx, |shell, window, cx| shell.open_design_tab("pricing", window, cx));
     cx.run_until_parked();
@@ -1268,6 +1268,13 @@ fn drafts_stay_with_their_design(cx: &mut TestAppContext) {
     let live = shell.read_with(cx, |shell, _| shell.ds.design.clone());
     assert_eq!(live.map(|(_, id)| id).as_deref(), Some("pricing"));
     assert!(shown(cx, "ds-ask"), "the one in front asks");
+    // One canvas, in the tab in front, showing that design; on screen in Code mode.
+    let (key, frames, on) = shell.read_with(cx, |shell, cx| {
+        let canvas = shell.ds.canvas.read(cx);
+        (canvas.scene().key.clone(), canvas.scene().frames.len(), !canvas.suppressed())
+    });
+    assert_eq!((key.as_str(), frames), ("pricing/page-1", 1));
+    assert!(on, "the front Design tab shows its canvas");
 }
 
 /// Design ids repeat across companies: the Designs state is keyed by company and id, so a
