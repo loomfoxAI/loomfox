@@ -873,7 +873,6 @@ fn make_the_task_refuses_a_pick_changed_since(cx: &mut TestAppContext) {
     assert!(loomfox_core::task::list(&project, &[], &|id| id.to_string()).is_empty(), "no task made");
 }
 
-<<<<<<< HEAD
 /// Export saves the ticked version as one HTML file, two ticked as a zip, and Save the design
 /// file every ready version; Import saves a file as the page's next version, cleaned like a
 /// bot's draft and marked imported.
@@ -929,8 +928,10 @@ fn export_and_import_from_the_design_page(cx: &mut TestAppContext) {
     assert_eq!((new.author.clone(), new.title.as_deref()), (Author::Imported, Some("Mockup")));
     let saved = design::read_html(new).unwrap();
     assert!(saved.contains("Brought in") && !saved.contains("script") && !saved.contains("onclick") && !saved.contains("example.com"), "{saved}");
-    assert!(shown(cx, "ds-transfer-note") && shown(cx, "ds-version-2"));
-=======
+    assert!(shown(cx, "ds-transfer-note"));
+    assert!(frames(&shell, cx).iter().any(|frame| frame.id == "c"), "C is on the canvas");
+}
+
 /// The id of the first layer of `version` on `page` with tag `tag`.
 fn layer_of(company: &Path, page: &str, version: &str, tag: &str) -> String {
     let found = design::open(company, "booking-form").unwrap();
@@ -1074,10 +1075,13 @@ fn the_canvas_makes_room_and_hides_under_dialogs(cx: &mut TestAppContext) {
     assert!(!wanted(&shell, cx), "under the Use dialog");
     shell.update_in(cx, |shell, _, _| shell.ds.use_a = None);
     assert!(wanted(&shell, cx));
+    click(cx, "ds-export");
+    assert!(!wanted(&shell, cx), "under the Export menu");
+    shell.update_in(cx, |shell, _, _| shell.ds.transfer.open = false);
+    assert!(wanted(&shell, cx));
     shell.update_in(cx, |shell, _, cx| shell.go(Page::Designs, cx));
     assert!(!wanted(&shell, cx), "back on the library");
     let _ = company;
->>>>>>> 79a7f9a9 (Designs: show a page's versions on the canvas)
 }
 
 /// [`root`], with Booking a code project (so Code mode has a row for it) and its design.

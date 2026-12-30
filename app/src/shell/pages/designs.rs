@@ -141,7 +141,7 @@ impl DesignsUi {
 impl DesignsUi {
     /// The Use dialog or a prompt menu is open: the canvas hides under it.
     pub(in crate::shell) fn overlay_open(&self) -> bool {
-        self.use_a.is_some() || self.ask.menu_open()
+        self.use_a.is_some() || self.ask.menu_open() || self.transfer.open
     }
 }
 

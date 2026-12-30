@@ -198,7 +198,7 @@ impl Shell {
     }
 
     /// The design and page shown, with the company's folder.
-    fn ds_shown(&self) -> Option<(&CompanyView, &DesignView, &design::Page)> {
+    fn ds_on_canvas(&self) -> Option<(&CompanyView, &DesignView, &design::Page)> {
         let company = self.current_company()?;
         let Page::Design(id) = &self.co.page else { return None };
         let view = company.designs.iter().find(|view| view.design.id == *id)?;
@@ -209,12 +209,12 @@ impl Shell {
     /// Whether the canvas is on screen: a design's page is open and its shown page has versions,
     /// or an ask is still to bring some.
     pub(in crate::shell) fn ds_canvas_wanted(&self) -> bool {
-        self.ds_shown().is_some_and(|(_, view, page)| super::canvas_wanted(view, page))
+        self.ds_on_canvas().is_some_and(|(_, view, page)| super::canvas_wanted(view, page))
     }
 
     /// Whether `scene` (`design/page`) is the one shown.
     fn ds_showing(&self, scene: &str) -> bool {
-        self.ds_shown().is_some_and(|(_, view, page)| format!("{}/{}", view.design.id, page.id) == scene)
+        self.ds_on_canvas().is_some_and(|(_, view, page)| format!("{}/{}", view.design.id, page.id) == scene)
     }
 
     fn ds_toast(&self, text: &str, cx: &mut Context<Self>) {
@@ -224,7 +224,7 @@ impl Shell {
     /// Words for a bot about `layer` of `version`: it changes the version where it is, or, when
     /// the version is picked, draws a new one.
     pub(in crate::shell) fn ds_ask_about(&mut self, version: &str, layer: &str, text: &str, cx: &mut Context<Self>) {
-        let Some((company, view, page)) = self.ds_shown() else { return };
+        let Some((company, view, page)) = self.ds_on_canvas() else { return };
         let Some(found) = page.version(version) else { return };
         let Some(bot) = asked_bot(company, view, Some(found)) else {
             let why = t!("ds.no_bots").to_string();
@@ -247,7 +247,7 @@ impl Shell {
 
     /// A comment on `layer` of `version`, sent to who it names, else every bot that can answer.
     pub(in crate::shell) fn ds_comment_on(&mut self, version: &str, layer: &str, text: &str, cx: &mut Context<Self>) {
-        let Some((company, view, page)) = self.ds_shown() else { return };
+        let Some((company, view, page)) = self.ds_on_canvas() else { return };
         let to = comments::comment_to(company, text, None);
         let who = comments::who_answers(company, &to);
         let (path, made) = (company.path.clone(), view.design.clone());
@@ -275,7 +275,7 @@ impl Shell {
     /// Writes a hand edit to `layer` of `version` at once (a small file, so on this thread: edits
     /// made one after another land in order).
     pub(in crate::shell) fn ds_edit(&mut self, version: &str, layer: &str, change: &Change, cx: &mut Context<Self>) {
-        let Some((company, view, page)) = self.ds_shown() else { return };
+        let Some((company, view, page)) = self.ds_on_canvas() else { return };
         let (path, id, page) = (company.path.clone(), view.design.id.clone(), page.id.clone());
         match edit::edit_layer(&path, &id, &page, version, layer, change) {
             Ok(saved) => {
