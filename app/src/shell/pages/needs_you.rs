@@ -1765,7 +1765,9 @@ impl Shell {
             let mut button = Button::new(SharedString::from(format!("ny-primary-{}", row.key)), label).size(ButtonSize::Sm).disabled(deciding);
             if deciding {
                 button = button.leading(crate::shell::glyph_mark(Glyph::Working, 12.0, format!("ny-deciding-{ix}"), theme, cx));
-            } else if replies {
+            } else if replies || (wide && !selected) {
+                // Beside the detail pane, only the row you're on keeps the filled button; the
+                // rest stay outlined, so one action leads the screen.
                 button = button.variant(ButtonVariant::Outline);
             } else if selected && wide {
                 button = button.trailing(Kbd::new("⌘↵"));
@@ -2097,7 +2099,8 @@ impl Shell {
         let note = match (&row.id, item) {
             (ItemId::Approval(n), Some(item)) if item.kind != Kind::Access && !unfinished => {
                 self.co.nyd.note.as_ref().filter(|(at, _)| at == n).map(|(_, input)| {
-                    probed_wide("ny-note", div().w_full().px(px(14.0)).py(px(8.0)).rounded(px(10.0)).border_1().border_color(theme.border).child(input.clone()))
+                    // The field's own border, as on the approval page: no second box around it.
+                    probed_wide("ny-note", div().w_full().child(input.clone()))
                 })
             },
             _ => None,

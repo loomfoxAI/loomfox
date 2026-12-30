@@ -597,14 +597,8 @@ impl Shell {
                 let worker = item.row.fox.as_deref().map(name_of);
                 let face = match item.row.fox.as_deref().and_then(|id| company.profile(id)) {
                     Some(fox) => crate::shell::molecules::foxes::fox_avatar(&fox.name, fox.portrait.as_ref(), 28.0),
-                    None => div()
-                        .size(px(28.0))
-                        .flex_none()
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_dashed()
-                        .border_color(theme.border)
-                        .into_any_element(),
+                    // No bot on it: it is yours, as Tasks shows it.
+                    None => crate::shell::molecules::foxes::you_avatar(28.0, theme),
                 };
                 // Under the title: who, then what the state says. Working says what it does,
                 // for how long and what it cost so far; any other state says its own words.
