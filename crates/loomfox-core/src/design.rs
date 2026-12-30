@@ -332,7 +332,7 @@ impl Design {
 
     /// Its status, from Loomfox's records.
     pub fn status(&self, company: &Path) -> Status {
-        records::read(company, self).status(self)
+        records::read(company, self).status(company, self)
     }
 }
 
@@ -382,6 +382,32 @@ pub fn ask_message(design: &Design, ask: &records::Ask) -> String {
         out.push_str(&format!(" It has no name yet: name it with `loomfox design rename {id} --name \"…\"`."));
     }
     out.push_str(" Draw it yourself in this conversation; don't make a task for it. Reply here when you're done.");
+    out
+}
+
+/// What a bot is sent for your comment `comment` on `design` (or, with `reply`, your reply in
+/// its thread): where it is, your words, and how to answer in the thread.
+pub fn comment_message(design: &Design, comment: &records::Comment, reply: Option<&records::Reply>) -> String {
+    let id = &design.id;
+    let page = design.page(&comment.page);
+    let page_name = page.map_or(comment.page.as_str(), |page| page.name.as_str());
+    let version = page.and_then(|page| page.version(&comment.version)).map(|version| version.label.clone());
+    let place = match (&version, &comment.anchor) {
+        (Some(label), Some(records::Anchor::Layer { layer })) => format!("version {label}, layer {layer}"),
+        (Some(label), _) => format!("version {label}"),
+        (None, _) => "the whole page".to_string(),
+    };
+    let mut out = match reply {
+        None => format!("{}\n\nThis is a comment on the Loomfox design {} ({id}), page {page_name} ({}), {place}.", comment.text, design.name, comment.page),
+        Some(reply) => format!(
+            "{}\n\nThis is a reply in the thread of comment {} (\"{}\") on the Loomfox design {} ({id}), page {page_name} ({}), {place}.",
+            reply.text, comment.id, comment.text, design.name, comment.page
+        ),
+    };
+    out.push_str(&format!(
+        " See the design and the whole thread with `loomfox design show {id}`. If it asks for a change, draw a new version (`loomfox design draw {id} --page {}`). Answer in the thread with: loomfox design comment reply {id} {} --text \"…\" Do it yourself in this conversation; don't make a task for it.",
+        comment.page, comment.id
+    ));
     out
 }
 
@@ -596,8 +622,8 @@ pub fn save_version(company: &Path, design: &str, page: &str, draft: Draft) -> R
         .open_comments()
         .filter(|comment| comment.page == found.id && comment.version == id)
         .filter_map(|comment| match &comment.anchor {
-            records::Anchor::Layer { layer } => Some(layer.clone()),
-            records::Anchor::Point { .. } => None,
+            Some(records::Anchor::Layer { layer }) => Some(layer.clone()),
+            _ => None,
         })
         .collect();
     let saved = write_saved(&found.path, &id, old, &cleaned, &pinned, draft);
@@ -877,8 +903,9 @@ mod tests {
         let draft = |html| Draft { target: Target::Existing("a".into()), html, assets: None, title: None, author: Author::Bot("fern".into()) };
         let first = save_version(&company, "x", "page-1", draft("<div data-lf-id=\"hero\"><h1 data-lf-id=\"title\">Hi</h1></div>")).unwrap();
         assert_eq!((first.version.title.as_deref(), first.lost_layers.len()), (Some("Calmer, two columns"), 0));
+        let made = open(&company, &made.id).unwrap();
         for layer in ["title", "hero"] {
-            let comment = records::NewComment { page: "page-1".into(), version: "a".into(), anchor: records::Anchor::Layer { layer: layer.into() }, author: Author::Person(crate::fox::GOD.into()), text: "Bigger".into() };
+            let comment = records::NewComment { page: "page-1".into(), version: "a".into(), anchor: Some(records::Anchor::Layer { layer: layer.into() }), author: Author::Person(crate::fox::GOD.into()), text: "Bigger".into(), to: Vec::new() };
             records::comment(&company, &made, comment).unwrap();
         }
         let second = save_version(&company, "x", "page-1", draft("<div data-lf-id=\"hero\"><h2>Hi</h2></div>")).unwrap();
@@ -938,7 +965,7 @@ mod tests {
         save_version(&company, "x", "page-1", draft(Target::Next)).unwrap();
         let design = open(&company, "x").unwrap();
         let before = content_digest(design.pages[0].version("a").unwrap()).unwrap();
-        records::pick(&company, &design, "page-1", "a", Author::Person(crate::fox::GOD.into())).unwrap();
+        records::pick(&company, &design, "page-1", "a", Author::Person(crate::fox::GOD.into()), None).unwrap();
         assert!(save_version(&company, "x", "page-1", draft(Target::Existing("a".into()))).unwrap_err().contains("picked"));
         assert!(set_state(&company, "x", "page-1", "a", VersionState::Drawing, None).is_err());
         assert_eq!(save_version(&company, "x", "page-1", draft(Target::Next)).unwrap().version.id, "b");
@@ -969,7 +996,7 @@ mod tests {
         assert!(content_digest(&a).is_some());
         std::os::unix::fs::symlink(&outside, a.assets_dir()).unwrap();
         assert!(content_digest(&a).is_none());
-        assert!(records::pick(&company, &design, "page-1", "a", Author::Person(crate::fox::GOD.into())).is_err());
+        assert!(records::pick(&company, &design, "page-1", "a", Author::Person(crate::fox::GOD.into()), None).is_err());
         std::fs::remove_file(a.assets_dir()).unwrap();
         // Nor a linked file in it, nor folders deeper than a save copies.
         std::fs::create_dir_all(a.assets_dir()).unwrap();
@@ -983,7 +1010,7 @@ mod tests {
         std::fs::write(a.assets_dir().join("d0/d1/d2/x.png"), b"png").unwrap();
         assert!(content_digest(&a).is_some());
         // A pick made while it was fine is stale once it isn't.
-        records::pick(&company, &design, "page-1", "a", Author::Person(crate::fox::GOD.into())).unwrap();
+        records::pick(&company, &design, "page-1", "a", Author::Person(crate::fox::GOD.into()), None).unwrap();
         std::os::unix::fs::symlink(&outside, a.assets_dir().join("d0/link")).unwrap();
         assert!(records::read(&company, &design).current_pick(&design, "page-1").is_none());
     }

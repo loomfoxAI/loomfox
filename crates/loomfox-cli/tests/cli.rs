@@ -556,6 +556,7 @@ fn agent_context_is_json_covering_every_command() {
         "design save",
         "design mark",
         "design layers",
+        "design comment reply",
         "project list",
         "project show",
         "project create",
@@ -660,7 +661,7 @@ fn agent_context_is_json_covering_every_command() {
     ] {
         assert!(commands.contains(&format!("loomfox {expected}").as_str()), "agent-context lacks {expected}");
     }
-    assert_eq!(commands.len(), 121, "a command was added: list it above too");
+    assert_eq!(commands.len(), 122, "a command was added: list it above too");
     let merge = context["commands"].as_array().unwrap().iter().find(|c| c["command"] == "loomfox task merge").unwrap();
     assert!(merge["args"].as_array().unwrap().iter().any(|arg| arg["long"] == "--commit-all"));
     assert!(context["global_options"].as_array().unwrap().iter().any(|arg| arg["long"] == "--json"));
@@ -5784,11 +5785,11 @@ fn designs_are_made_drawn_and_shown() {
         use loomfox_core::design::records::{self, Anchor, NewComment};
         let design = loomfox_core::design::open(company, "booking-form").unwrap();
         let you = loomfox_core::design::Author::Person(loomfox_core::fox::GOD.into());
-        let new = |text: &str| NewComment { page: "checkout".into(), version: "a".into(), anchor: Anchor::Layer { layer: "main".into() }, author: you.clone(), text: text.into() };
+        let new = |text: &str| NewComment { page: "checkout".into(), version: "a".into(), anchor: Some(Anchor::Layer { layer: "main".into() }), author: you.clone(), text: text.into(), to: Vec::new() };
         records::comment(company, &design, new("Bigger button")).unwrap();
         records::comment(company, &design, new("Old note")).unwrap();
         records::resolve(company, &design, "c2", true).unwrap();
-        records::pick(company, &design, "checkout", "a", you.clone()).unwrap();
+        records::pick(company, &design, "checkout", "a", you.clone(), None).unwrap();
     });
     let shown = env.json(&["design", "show", "booking-form"]);
     assert_eq!(shown["status"].as_str(), Some("picked"));
@@ -5814,6 +5815,42 @@ fn a_bots_version_is_by_the_bot() {
     let drawn: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!((drawn["author"]["kind"].as_str(), drawn["author"]["id"].as_str(), drawn["author"]["name"].as_str()), (Some("bot"), Some("ren"), Some("Ren (unverified)")));
     assert_eq!(drawn["author"]["verified"], false);
+}
+
+/// A bot answers in a comment's thread from its own session, kept by the host as that bot's;
+/// from Terminal, a session with no bot or about a comment that isn't there, nothing is kept.
+#[cfg(unix)]
+#[test]
+fn a_bot_replies_in_a_comment_thread_from_its_own_session_only() {
+    let env = Env::new();
+    env.booking();
+    env.json(&["design", "create", "--name", "Menu", "--project", "booking"]);
+    std::fs::write(env.home.join("a.html"), "<main><h1>Menu</h1></main>").unwrap();
+    env.json(&["design", "save", "menu", "--file", env.home.join("a.html").to_str().unwrap()]);
+    env.in_app(|company, _| {
+        use loomfox_core::design::records::{self, NewComment};
+        let design = loomfox_core::design::open(company, "menu").unwrap();
+        let you = loomfox_core::design::Author::Person(loomfox_core::fox::GOD.into());
+        let new = NewComment { page: "page-1".into(), version: "a".into(), anchor: None, author: you, text: "Bigger title".into(), to: vec!["ren".into()] };
+        records::comment(company, &design, new).unwrap();
+    });
+    // From Terminal: no session, so no bot to reply as.
+    assert!(env.fails(&["design", "comment", "reply", "menu", "c1", "--text", "Done"], 1).contains("wasn't kept"));
+    let agent = session_file(&env, "claude", "ren");
+    let out = env.in_session_with(Some("ren"), &agent, &["design", "comment", "reply", "menu", "c9", "--text", "Done"], &[]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("No comment c9"));
+    let out = env.in_session_with(Some("ren"), &agent, &["--json", "design", "comment", "reply", "menu", "c1", "--text", "Made it 40 px in A."], &[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let shown = env.json(&["design", "show", "menu"]);
+    let reply = &shown["comments"][0]["replies"][0];
+    assert_eq!((reply["text"].as_str(), reply["author"]["id"].as_str(), reply["author"]["verified"].as_bool()), (Some("Made it 40 px in A."), Some("ren"), Some(true)));
+    let text = env.ok(&["design", "show", "menu"]);
+    assert!(text.contains("You: Bigger title") && text.contains("Ren: Made it 40 px in A."), "{text}");
+    // A session with no bot is nobody's to reply as.
+    let mine = session_file(&env, "claude", "");
+    let out = env.in_session_with(None, &mine, &["design", "comment", "reply", "menu", "c1", "--text", "As you"], &[]);
+    assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(env.json(&["design", "show", "menu"])["comments"][0]["replies"].as_array().map(Vec::len), Some(1));
 }
 
 /// The design commands the loomfox-cli skill shows run as written, one after another.

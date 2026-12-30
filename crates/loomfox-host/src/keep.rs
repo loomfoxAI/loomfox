@@ -24,7 +24,8 @@ pub(crate) fn keep(meta: &Value, body: &Value) -> Result<(), String> {
         Some("chat") => keep_chat(meta, body, &company, session),
         Some("activity") => keep_activity(meta, body, &company, session),
         Some("request") => keep_request(meta, body, &company, session),
-        _ => Err("Only posts, mail, task chat, activity and approval requests are kept.".into()),
+        Some("design-reply") => keep_design_reply(meta, body, &company, session),
+        _ => Err("Only posts, mail, task chat, activity, approval requests and design replies are kept.".into()),
     }
 }
 
@@ -144,6 +145,26 @@ fn keep_activity(meta: &Value, body: &Value, company: &Company, session: &Path) 
     let (id, digest) = loomfox_core::activity::kept_id(&event);
     loomfox_core::kept::keep_vouched(loomfox_core::kept::Kind::Activity, &company.path, &id, &digest);
     Ok(())
+}
+
+/// A bot's answer in a design comment's thread (`{"kind": "design-reply", "company": dir,
+/// "design": id, "comment": id, "text": "…"}`): written into the design's records here, as the
+/// session's own bot (never as you, a run or anyone the body names), on a design of the
+/// session's company. Nothing else a bot may do to those records: resolving and picking are the
+/// app's.
+fn keep_design_reply(meta: &Value, body: &Value, company: &Company, session: &Path) -> Result<(), String> {
+    if !is_company(company, body["company"].as_str()) {
+        return Err("That design isn't the session's company's.".into());
+    }
+    let bot = own_author(meta, company, session)?;
+    if !company.foxes().iter().any(|fox| fox.id == bot && !fox.pending) {
+        return Err("Only a hired bot's own session answers in a design's thread.".into());
+    }
+    let (Some(id), Some(comment), Some(text)) = (body["design"].as_str(), body["comment"].as_str(), body["text"].as_str()) else {
+        return Err("A reply needs a design, a comment and its text.".into());
+    };
+    let design = loomfox_core::design::open(&company.path, id).ok_or_else(|| format!("No design {id} in this company."))?;
+    loomfox_core::design::records::reply(&company.path, &design, comment, loomfox_core::design::Author::Bot(bot), text, Vec::new()).map(|_| ())
 }
 
 /// Who asked for an approval the session filed: its own bot or run, on a file that says so.

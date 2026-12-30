@@ -1,6 +1,7 @@
 //! `loomfox design …`: designs in the company folder, through `loomfox_core::design`. Bots
-//! draw versions here; picking a version, comments and building are the app's, so this only
-//! reads them.
+//! draw versions here, and answer in a comment's thread through the session host, which writes
+//! the reply as the session's own bot; comments, resolving them and picking a version are the
+//! app's, so this only reads them.
 
 use std::path::Path;
 
@@ -8,7 +9,7 @@ use loomfox_core::design::{self, Author, Design, Page, Source, Target, Version, 
 use loomfox_core::fox;
 use serde_json::{Value, json};
 
-use crate::cli::{DesignCommand, DesignPageCommand, DesignStateArg};
+use crate::cli::{DesignCommand, DesignCommentCommand, DesignPageCommand, DesignStateArg};
 use crate::context::{self, Global, Here};
 use crate::{Out, Result};
 
@@ -144,6 +145,21 @@ pub fn design(global: &Global, command: DesignCommand) -> Result<Out> {
             }
             Ok(Out::new(text, json!(layers)))
         },
+        DesignCommand::Comment { command: DesignCommentCommand::Reply { design: id, comment, text } } => {
+            let found = open(&company, &id)?;
+            let records = design::records::try_read(&company, &found)?;
+            if !records.comments.iter().any(|each| each.id == comment) {
+                return Err(format!("No comment {comment} on {id}. See them with `loomfox design show {id}`.").into());
+            }
+            // The records are Loomfox's: the session host writes the reply, as this session's bot.
+            let dir = loomfox_host::dir().ok_or("No session host to keep the reply.")?;
+            let body = json!({ "company": company, "design": id, "comment": comment, "text": text });
+            loomfox_host::client::keep_item(&dir, "design-reply", &body).map_err(|why| format!("The reply wasn't kept: {why}"))?;
+            let thread = design::records::read(&company, &found).comments.into_iter().find(|each| each.id == comment);
+            let reply = thread.as_ref().and_then(|each| each.replies.last());
+            let text = format!("Replied in comment {comment}'s thread on {}.", found.name);
+            Ok(Out::new(text, json!({ "design": id, "comment": comment, "reply": reply.map(|reply| &reply.id) })))
+        },
     }
 }
 
@@ -278,7 +294,7 @@ fn design_json(here: &Here, found: &Design, comments: bool) -> Value {
         "id": found.id,
         "name": found.name,
         "project": found.project,
-        "status": records.status(found).as_str(),
+        "status": records.status(&here.company.path, found).as_str(),
         "created": found.created,
         "created_from": found.created_from,
         "pages": found.pages.iter().map(|page| {
@@ -320,7 +336,7 @@ fn label(version: &str) -> String {
 
 fn show_text(here: &Here, found: &Design) -> String {
     let records = design::records::read(&here.company.path, found);
-    let mut text = format!("{} ({}) · {} · {}\n", found.name, found.id, found.project, records.status(found).label());
+    let mut text = format!("{} ({}) · {} · {}\n", found.name, found.id, found.project, records.status(&here.company.path, found).label());
     if let Some(from) = &found.created_from {
         let place = match from.kind.as_str() {
             "channel" => format!("#{}", from.id),
@@ -354,22 +370,20 @@ fn show_text(here: &Here, found: &Design) -> String {
         text.push_str("\nOpen comments\n");
         for comment in open {
             let on = match &comment.anchor {
-                design::records::Anchor::Layer { layer } => format!(" on {layer}"),
-                design::records::Anchor::Point { .. } => String::new(),
+                Some(design::records::Anchor::Layer { layer }) => format!(" on {layer}"),
+                _ => String::new(),
             };
-            let replies = match comment.replies.len() {
-                0 => String::new(),
-                1 => " (1 reply)".into(),
-                n => format!(" ({n} replies)"),
-            };
+            let version = if comment.version.is_empty() { "whole page".to_string() } else { label(&comment.version) };
             text.push_str(&format!(
-                "  {:<4} {} · {}{on}  {}: {}{replies}\n",
+                "  {:<4} {} · {version}{on}  {}: {}\n",
                 comment.id,
                 found.page(&comment.page).map_or(comment.page.as_str(), |page| page.name.as_str()),
-                label(&comment.version),
                 author_name(here, &comment.author),
                 comment.text
             ));
+            for reply in &comment.replies {
+                text.push_str(&format!("         {}: {}\n", author_name(here, &reply.author), reply.text));
+            }
         }
     }
     text
