@@ -11,7 +11,8 @@
   const PAD = 40;
   const GAP = 64;
   const LABEL = 26;
-  const UNDER = 12;
+  // Room under a frame for the selection's size before its Use button.
+  const UNDER = 36;
   const MIN_ZOOM = 0.1;
   const MAX_ZOOM = 8;
   // A frame's width when its document doesn't say (`<meta name="viewport" content="width=…">`),
@@ -523,11 +524,15 @@
     const r = selRect();
     $('sel-size').textContent = Math.round(r.width) + ' × ' + Math.round(r.height);
     const right = availW() - 8;
-    let tbTop = s.top - 56;
+    // Above the frame's name when the frame itself is selected.
+    let tbTop = s.top - 56 - (sel.el ? 0 : LABEL);
     if (tbTop < 8) tbTop = s.top + s.height + 34;
     toolbar.style.left = clamp(s.left, 8, right - toolbar.offsetWidth) + 'px';
     toolbar.style.top = tbTop + 'px';
-    const askTop = tbTop > s.top ? tbTop + 48 : s.top + s.height + 34;
+    let askTop = tbTop > s.top ? tbTop + 48 : s.top + s.height + 34;
+    // Never over the frame's own Use button below it.
+    const under = sel.frame.under.getBoundingClientRect();
+    if (under.height && askTop < under.bottom + 8 && askTop + 44 > under.top) askTop = under.bottom + 8;
     ask.style.left = clamp(s.left, 8, right - ask.offsetWidth) + 'px';
     ask.style.top = Math.min(askTop, availH() - 44 - ($('ask-who').hidden ? 0 : 22)) + 'px';
     $('ask-who').textContent = commentAnswers;
