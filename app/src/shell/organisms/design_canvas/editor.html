@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Design</title>
+<link rel="stylesheet" href="editor.css">
+</head>
+<body>
+<div id="canvas" class="canvas">
+  <div id="frames" class="frames"></div>
+  <!-- Frame names, on the screen layer so they keep their size at any zoom. -->
+  <div id="labels" class="labels"></div>
+  <!-- Selection chrome: drawn unscaled over the frames, placed from the selected layer. -->
+  <div id="sel" class="sel" hidden>
+    <div id="sel-box" class="sel-box">
+      <span class="hd tl"></span><span class="hd tr"></span><span class="hd bl"></span><span class="hd br"></span>
+      <span id="sel-size" class="size"></span>
+    </div>
+
+    <!-- A layer's toolbar: font and size, B I U, colour, alignment, link, lock, comment, Properties. -->
+    <div id="toolbar" class="tb" role="toolbar">
+      <div class="tb-group">
+        <button type="button" id="tb-size" class="b" aria-haspopup="true" aria-expanded="false" data-tt="font_size"><span id="tb-font-v">Inter</span> <span id="tb-size-v" class="dim">13</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+        <div id="pop-size" class="pop font" hidden><div id="pop-fonts" class="col"></div><div id="pop-sizes" class="col sizes"></div></div>
+      </div>
+      <button type="button" id="tb-bold" class="b" aria-pressed="false" data-tt="bold"><b>B</b></button>
+      <button type="button" id="tb-italic" class="b" aria-pressed="false" data-tt="italic"><i>I</i></button>
+      <button type="button" id="tb-underline" class="b" aria-pressed="false" data-tt="underline"><u>U</u></button>
+      <div class="tb-group">
+        <button type="button" id="tb-color" class="b" aria-haspopup="true" aria-expanded="false" data-tt="colour"><span id="tb-color-v" class="cs"></span></button>
+        <div id="pop-color" class="pop swatches" hidden></div>
+      </div>
+      <span class="dv"></span>
+      <div class="tb-group">
+        <button type="button" id="tb-align" class="b" aria-haspopup="true" aria-expanded="false" data-tt="alignment"><svg viewBox="0 0 24 24" aria-hidden="true"><path id="tb-align-i" d="M4 6h16M4 12h10M4 18h14"/></svg><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+        <div id="pop-talign" class="pop" hidden>
+          <button type="button" data-talign="left" data-t="left">Left</button>
+          <button type="button" data-talign="center" data-t="centre">Centre</button>
+          <button type="button" data-talign="right" data-t="right">Right</button>
+        </div>
+      </div>
+      <div class="tb-group">
+        <button type="button" id="tb-link" class="b" aria-haspopup="true" aria-expanded="false" data-tt="link"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg></button>
+        <form id="pop-link" class="pop link" hidden><input id="link-in" type="text" placeholder="https://" autocomplete="off" spellcheck="false"><button type="submit" class="mini" data-t="link_set">Set</button></form>
+      </div>
+      <button type="button" class="b lock" aria-pressed="false" data-tt="lock"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path class="shackle" d="M8 11V8a4 4 0 0 1 8 0v3"/></svg></button>
+      <span class="dv"></span>
+      <button type="button" class="b comment" aria-pressed="false" data-tt="comment"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg></button>
+      <button type="button" class="b props" aria-pressed="false" data-tt="properties"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg></button>
+    </div>
+
+    <!-- A frame's toolbar: fill, direction, alignment, corners, lock, comment, Properties. -->
+    <div id="frame-tb" class="tb" role="toolbar" hidden>
+      <div class="tb-group">
+        <button type="button" id="ft-fill" class="b" aria-haspopup="true" aria-expanded="false" data-tt="fill"><span id="ft-fill-v" class="cs"></span></button>
+        <div id="pop-fill" class="pop swatches" hidden></div>
+      </div>
+      <div class="tb-group">
+        <button type="button" id="ft-dir" class="b" aria-haspopup="true" aria-expanded="false" data-tt="direction"><svg viewBox="0 0 24 24" aria-hidden="true"><path id="ft-dir-i" d="M12 5v14M6 13l6 6 6-6"/></svg><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+        <div id="pop-dir" class="pop" hidden>
+          <button type="button" data-dir="column" data-t="down">Down</button>
+          <button type="button" data-dir="row" data-t="across">Across</button>
+        </div>
+      </div>
+      <div class="tb-group">
+        <button type="button" id="ft-align" class="b" aria-haspopup="true" aria-expanded="false" data-tt="alignment"><svg viewBox="0 0 24 24" aria-hidden="true"><path id="ft-align-i" d="M4 6h16M4 12h10M4 18h14"/></svg><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+        <div id="pop-align" class="pop" hidden>
+          <button type="button" data-align="flex-start" data-t="start">Start</button>
+          <button type="button" data-align="center" data-t="middle">Middle</button>
+          <button type="button" data-align="flex-end" data-t="end">End</button>
+          <button type="button" data-align="stretch" data-t="stretch">Stretch</button>
+        </div>
+      </div>
+      <div class="tb-group">
+        <button type="button" id="ft-radius" class="b" aria-haspopup="true" aria-expanded="false" data-tt="corners"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10a6 6 0 0 1 6-6h10"/></svg><span id="ft-radius-v" class="dim">0</span></button>
+        <div id="pop-radius" class="pop" hidden></div>
+      </div>
+      <span class="dv"></span>
+      <button type="button" class="b lock" aria-pressed="false" data-tt="lock"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path class="shackle" d="M8 11V8a4 4 0 0 1 8 0v3"/></svg></button>
+      <span class="dv"></span>
+      <button type="button" class="b comment" aria-pressed="false" data-tt="comment"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg></button>
+      <button type="button" class="b props" aria-pressed="false" data-tt="properties"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg></button>
+    </div>
+
+    <!-- The prompt: the main control. Enter or ↑ sends it to the bot. -->
+    <form id="ask" class="ask">
+      <img id="ask-face" class="face" alt="" hidden>
+      <span id="ask-initial" class="face initial" aria-hidden="true"></span>
+      <input id="ask-in" type="text" autocomplete="off" spellcheck="false">
+      <button type="submit" id="ask-send" class="send" data-tt="send">↑</button>
+    </form>
+  </div>
+  <div id="toast" class="toast" role="status" hidden></div>
+</div>
+
+<!-- Properties: slides in from the right; X, Esc or Properties again closes it. -->
+<aside id="props" class="po" aria-hidden="true">
+  <div class="poh"><span id="props-name"></span><button type="button" id="props-close" class="x" data-tt="close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
+  <nav id="props-path" class="pth"></nav>
+  <div id="p-place" class="alr">
+    <button type="button" data-place="left" data-tt="place_left"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16M8 8h10M8 16h6"/></svg></button>
+    <button type="button" data-place="center" data-tt="place_center"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M6 8h12M8 16h8"/></svg></button>
+    <button type="button" data-place="right" data-tt="place_right"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4v16M6 8h10M10 16h6"/></svg></button>
+    <button type="button" data-place="top" data-tt="place_top"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16M8 8v10M16 8v6"/></svg></button>
+    <button type="button" data-place="middle" data-tt="place_middle"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16M8 6v12M16 8v8"/></svg></button>
+    <button type="button" data-place="bottom" data-tt="place_bottom"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16M8 6v10M16 10v6"/></svg></button>
+  </div>
+  <div class="ep">
+    <section class="sec">
+      <div class="sh"><span data-t="size">Size</span><button type="button" id="p-limits" class="plus" aria-pressed="false" data-tt="limits">+</button></div>
+      <div class="er2"><span data-t="width">Width</span><label class="nf"><input id="p-width" data-field="width" inputmode="decimal"><u>px</u></label><select id="p-width-mode" class="nf sel-f" data-field="width_mode"></select></div>
+      <div class="er2"><span data-t="height">Height</span><label class="nf"><input id="p-height" data-field="height" inputmode="decimal"><u>px</u></label><select id="p-height-mode" class="nf sel-f" data-field="height_mode"></select></div>
+      <div id="p-limit-rows" hidden>
+        <div class="er2"><span data-t="min_width">Min width</span><label class="nf"><input id="p-min-width" data-field="min_width" inputmode="decimal"><u>px</u></label><span></span></div>
+        <div class="er2"><span data-t="max_width">Max width</span><label class="nf"><input id="p-max-width" data-field="max_width" inputmode="decimal"><u>px</u></label><span></span></div>
+        <div class="er2"><span data-t="min_height">Min height</span><label class="nf"><input id="p-min-height" data-field="min_height" inputmode="decimal"><u>px</u></label><span></span></div>
+        <div class="er2"><span data-t="max_height">Max height</span><label class="nf"><input id="p-max-height" data-field="max_height" inputmode="decimal"><u>px</u></label><span></span></div>
+      </div>
+      <div class="er"><span data-t="position">Position</span><select id="p-position" class="nf sel-f" data-field="position"></select></div>
+      <div class="er"><span data-t="grow">Grow</span><label class="nf"><input id="p-grow" data-field="grow" inputmode="decimal"></label></div>
+    </section>
+    <section class="sec">
+      <div class="sh"><span data-t="layout">Layout</span></div>
+      <div class="er"><span data-t="layout">Layout</span><select id="p-layout" class="nf sel-f" data-field="layout"></select></div>
+      <div class="er3"><span data-t="direction">Direction</span>
+        <span class="sg" id="p-dir"><button type="button" data-dir="row" data-tt="across"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button><button type="button" data-dir="column" data-tt="down"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6"/></svg></button></span>
+        <button type="button" id="p-wrap" class="ib2" aria-pressed="false" data-tt="wrap"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h12a4 4 0 0 1 0 8H8M11 12l-3 3 3 3"/></svg></button>
+      </div>
+      <div class="er3"><span data-t="align">Align</span>
+        <span class="sgs"><span class="sg" id="p-align-x"><button type="button" data-a="flex-start" data-tt="align_left"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16M8 8h10M8 16h6"/></svg></button><button type="button" data-a="center" data-tt="align_center"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M6 8h12M8 16h8"/></svg></button><button type="button" data-a="flex-end" data-tt="align_right"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4v16M6 8h10M10 16h6"/></svg></button></span><span class="sg" id="p-align-y"><button type="button" data-a="flex-start" data-tt="align_top"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16M8 8v10M16 8v6"/></svg></button><button type="button" data-a="center" data-tt="align_middle"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16M8 6v12M16 8v8"/></svg></button><button type="button" data-a="flex-end" data-tt="align_bottom"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16M8 6v10M16 10v6"/></svg></button></span></span>
+        <button type="button" id="p-spread" class="ib2" aria-pressed="false" data-tt="spread"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M5 8v8M19 8v8"/></svg></button>
+      </div>
+      <div class="er"><span data-t="gap">Gap</span><label class="nf"><input id="p-gap" data-field="gap" inputmode="decimal"><u>px</u></label></div>
+      <div class="er3"><span data-t="padding">Padding</span><label class="nf"><input id="p-padding" data-field="padding" inputmode="decimal"><u>px</u></label><button type="button" class="ib2 sides" data-sides="padding" aria-pressed="false" data-tt="sides"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4H5a1 1 0 0 0-1 1v2M17 4h2a1 1 0 0 1 1 1v2M7 20H5a1 1 0 0 1-1-1v-2M17 20h2a1 1 0 0 0 1-1v-2"/></svg></button></div>
+      <div class="four" id="padding-sides" hidden><label class="nf"><input data-field="padding_top" inputmode="decimal"><u data-t="top_short">T</u></label><label class="nf"><input data-field="padding_right" inputmode="decimal"><u data-t="right_short">R</u></label><label class="nf"><input data-field="padding_bottom" inputmode="decimal"><u data-t="bottom_short">B</u></label><label class="nf"><input data-field="padding_left" inputmode="decimal"><u data-t="left_short">L</u></label></div>
+      <div class="er3"><span data-t="margin">Margin</span><label class="nf"><input id="p-margin" data-field="margin" inputmode="decimal"><u>px</u></label><button type="button" class="ib2 sides" data-sides="margin" aria-pressed="false" data-tt="sides"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4H5a1 1 0 0 0-1 1v2M17 4h2a1 1 0 0 1 1 1v2M7 20H5a1 1 0 0 1-1-1v-2M17 20h2a1 1 0 0 0 1-1v-2"/></svg></button></div>
+      <div class="four" id="margin-sides" hidden><label class="nf"><input data-field="margin_top" inputmode="decimal"><u data-t="top_short">T</u></label><label class="nf"><input data-field="margin_right" inputmode="decimal"><u data-t="right_short">R</u></label><label class="nf"><input data-field="margin_bottom" inputmode="decimal"><u data-t="bottom_short">B</u></label><label class="nf"><input data-field="margin_left" inputmode="decimal"><u data-t="left_short">L</u></label></div>
+    </section>
+    <section class="sec">
+      <div class="sh"><span data-t="appearance">Appearance</span></div>
+      <div class="er"><span data-t="fill">Fill</span><label class="nf"><span id="p-fill-sw" class="sw"></span><input id="p-fill" data-field="fill" spellcheck="false"></label></div>
+      <div class="er2"><span data-t="opacity">Opacity</span><label class="nf"><input id="p-opacity" data-field="opacity" inputmode="decimal"><u>%</u></label><input id="p-opacity-range" class="range" type="range" min="0" max="100" step="1"></div>
+      <div class="er3"><span data-t="corners">Corners</span><label class="nf"><input id="p-radius" data-field="radius" inputmode="decimal"><u>px</u></label><button type="button" class="ib2 sides" data-sides="radius" aria-pressed="false" data-tt="corners_each"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4H5a1 1 0 0 0-1 1v2M17 4h2a1 1 0 0 1 1 1v2M7 20H5a1 1 0 0 1-1-1v-2M17 20h2a1 1 0 0 0 1-1v-2"/></svg></button></div>
+      <div class="four" id="radius-sides" hidden><label class="nf"><input data-field="radius_tl" inputmode="decimal"><u>↖</u></label><label class="nf"><input data-field="radius_tr" inputmode="decimal"><u>↗</u></label><label class="nf"><input data-field="radius_br" inputmode="decimal"><u>↘</u></label><label class="nf"><input data-field="radius_bl" inputmode="decimal"><u>↙</u></label></div>
+      <div class="er"><span data-t="border">Border</span><span class="sg" id="p-border"><button type="button" data-border="none" data-t="none">None</button><button type="button" data-border="solid" data-t="solid">Solid</button><button type="button" data-border="dashed" data-t="dashed">Dashed</button></span></div>
+      <div class="er"><span data-t="shadow">Shadow</span><select id="p-shadow" class="nf sel-f" data-field="shadow"></select></div>
+    </section>
+    <section class="sec">
+      <div class="sh"><span data-t="text">Text</span></div>
+      <div class="er"><span data-t="font">Font</span><select id="p-font" class="nf sel-f" data-field="font"></select></div>
+      <div class="er2"><span data-t="weight">Weight</span><select id="p-weight" class="nf sel-f" data-field="weight"></select><label class="nf"><input id="p-font-size" data-field="font_size" inputmode="decimal"><u>px</u></label></div>
+      <div class="er2"><span data-t="line">Line</span><label class="nf"><input id="p-line" data-field="line" inputmode="decimal"><u>px</u></label><label class="nf"><input id="p-tracking" data-field="tracking" inputmode="decimal"><u>%</u></label></div>
+      <div class="er"><span data-t="align">Align</span><span class="sg" id="p-text-align"><button type="button" data-align="left" data-tt="align_left"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h14"/></svg></button><button type="button" data-align="center" data-tt="align_center"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M5 18h14"/></svg></button><button type="button" data-align="right" data-tt="align_right"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M10 12h10M6 18h14"/></svg></button></span></div>
+      <div class="er"><span data-t="colour">Colour</span><label class="nf"><span id="p-color-sw" class="sw"></span><input id="p-color" data-field="color" spellcheck="false"></label></div>
+    </section>
+  </div>
+</aside>
+<script src="editor.js"></script>
+</body>
+</html>
