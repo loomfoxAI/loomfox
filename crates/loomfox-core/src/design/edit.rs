@@ -229,8 +229,12 @@ pub fn edit_layer(company: &Path, design: &str, page: &str, version: &str, layer
     let dir = super::version_dir(&found.path, &shown.id)?;
     let text = super::read_document(&dir.join("index.html")).ok_or_else(|| format!("{} has no document yet.", shown.label))?;
     let out = apply(&text, layer, change)?;
-    crate::write_atomic(&dir.join("index.html"), out.as_bytes()).map_err(|error| format!("Couldn't write the version: {error}"))?;
-    super::records::edited(company, &whole, &found.id, &shown.id)?;
+    // Marked edited by you first, as the version will be; the document is written only once the
+    // mark is saved, and the mark is taken back if the document can't be.
+    let digest = super::content_digest_of(&super::html::clean(&out).html, &shown.assets_dir()).ok_or_else(|| format!("{} can't be changed by hand.", shown.label))?;
+    super::records::hand_edit(company, &whole, &found.id, &shown.id, digest, || {
+        crate::write_atomic(&dir.join("index.html"), out.as_bytes()).map_err(|error| format!("Couldn't write the version: {error}"))
+    })?;
     Ok(shown.clone())
 }
 
@@ -349,7 +353,7 @@ mod tests {
         assert!(style_of(&crate::design::read_html(&a).unwrap(), "root").ends_with("gap: 12px"));
         let design = open(&company, "x").unwrap();
         let kept = records::read(&company, &design);
-        assert!(kept.edited_by_you("page-1", "a") && !kept.edited_by_you("page-1", "b"), "marked edited by you");
+        assert!(kept.edited_by_you(&design, "page-1", "a") && !kept.edited_by_you(&design, "page-1", "b"), "marked edited by you");
         records::pick(&company, &design, "page-1", "a", Author::Person(crate::fox::GOD.into()), None).unwrap();
         let before = std::fs::read(a.html_path()).unwrap();
         assert!(edit_layer(&company, "x", "page-1", "a", "root", &gap).unwrap_err().contains("picked"));
@@ -357,6 +361,78 @@ mod tests {
         set_state(&company, "x", "page-1", "b", VersionState::Drawing, None).unwrap();
         assert!(edit_layer(&company, "x", "page-1", "b", "root", &gap).unwrap_err().contains("being drawn"));
         assert!(edit_layer(&company, "x", "page-1", "z", "root", &gap).is_err());
+    }
+
+    /// "Edited by you" holds only while the version is as your hand edit left it: anything that
+    /// rewrites its file afterwards (a bot saving over it) takes the mark away.
+    #[test]
+    fn edited_by_you_ends_once_the_file_changes() {
+        use crate::design::{Author, Draft, NewDesign, Target, create, open, records, save_version};
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path().join("co");
+        std::fs::create_dir_all(company.join("projects/booking")).unwrap();
+        std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
+        create(&company, NewDesign { name: "X".into(), project: "booking".into(), created_from: None, first_page: None }).unwrap();
+        let draft = |target, html| Draft { target, html, assets: None, title: None, author: Author::Bot("fern".into()) };
+        save_version(&company, "x", "page-1", draft(Target::Next, DOC)).unwrap();
+        let gap = Change::Style(vec![("gap".into(), "12px".into())]);
+        edit_layer(&company, "x", "page-1", "a", "root", &gap).unwrap();
+        let marked = |company: &std::path::Path| {
+            let design = open(company, "x").unwrap();
+            records::read(company, &design).edited_by_you(&design, "page-1", "a")
+        };
+        assert!(marked(&company));
+        // Fern saves over A: the content isn't yours any more.
+        save_version(&company, "x", "page-1", draft(Target::Existing("a".into()), &DOC.replace("Book", "Reserve"))).unwrap();
+        assert!(!marked(&company), "a bot's rewrite isn't edited by you");
+        // Written straight to the file, too.
+        edit_layer(&company, "x", "page-1", "a", "root", &gap).unwrap();
+        assert!(marked(&company));
+        let a = open(&company, "x").unwrap().pages[0].version("a").unwrap().clone();
+        std::fs::write(a.html_path(), DOC).unwrap();
+        assert!(!marked(&company), "a file written by anything else isn't edited by you");
+    }
+
+    /// The mark and the document change together: when the mark can't be saved the document is
+    /// left alone, and when the document can't be written the mark is taken back.
+    #[cfg(unix)]
+    #[test]
+    fn a_hand_edit_is_marked_with_its_document_or_not_at_all() {
+        use std::os::unix::fs::PermissionsExt;
+        use crate::design::{Author, Draft, NewDesign, Target, create, open, records, save_version};
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path().join("co");
+        std::fs::create_dir_all(company.join("projects/booking")).unwrap();
+        std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
+        create(&company, NewDesign { name: "X".into(), project: "booking".into(), created_from: None, first_page: None }).unwrap();
+        save_version(&company, "x", "page-1", Draft { target: Target::Next, html: DOC, assets: None, title: None, author: Author::Bot("fern".into()) }).unwrap();
+        let design = open(&company, "x").unwrap();
+        let a = design.pages[0].version("a").unwrap().clone();
+        let gap = Change::Style(vec![("gap".into(), "12px".into())]);
+        let lock = |path: &std::path::Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+
+        // The records can't be written: the document stays as it was.
+        let kept = records::file(&company, &design).unwrap();
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        let before = std::fs::read(a.html_path()).unwrap();
+        lock(kept.parent().unwrap(), 0o555);
+        let refused = edit_layer(&company, "x", "page-1", "a", "root", &gap);
+        lock(kept.parent().unwrap(), 0o755);
+        assert!(refused.is_err());
+        assert_eq!(std::fs::read(a.html_path()).unwrap(), before, "no document change without its mark");
+        assert!(!records::read(&company, &design).edited_by_you(&design, "page-1", "a"));
+
+        // The document can't be written: the new mark is taken back, and the last edit's stays.
+        edit_layer(&company, "x", "page-1", "a", "root", &Change::Style(vec![("gap".into(), "8px".into())])).unwrap();
+        let (records_before, before) = (std::fs::read(&kept).unwrap(), std::fs::read(a.html_path()).unwrap());
+        let folder = a.html_path().parent().unwrap().to_path_buf();
+        lock(&folder, 0o555);
+        let failed = edit_layer(&company, "x", "page-1", "a", "root", &gap);
+        lock(&folder, 0o755);
+        assert!(failed.unwrap_err().contains("Couldn't write the version"));
+        assert_eq!(std::fs::read(a.html_path()).unwrap(), before);
+        assert_eq!(std::fs::read(&kept).unwrap(), records_before, "the records are as they were");
+        assert!(records::read(&company, &design).edited_by_you(&design, "page-1", "a"), "still as your last edit left it");
     }
 
     #[test]

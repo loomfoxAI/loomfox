@@ -756,13 +756,18 @@ fn write_saved(page: &Path, id: &str, old: Option<&Version>, cleaned: &Cleaned, 
 /// and content). None when it has no HTML, or its `assets/` holds anything a save wouldn't
 /// have made: then it can't be picked, and a pick of it is stale.
 pub fn content_digest(version: &Version) -> Option<String> {
+    content_digest_of(&read_html(version)?, &version.assets_dir())
+}
+
+/// [`content_digest`] of a version whose cleaned HTML is `html`, its files in `assets`: what a
+/// version will be, before its document is written.
+pub fn content_digest_of(html: &str, assets: &Path) -> Option<String> {
     use sha2::Digest;
     let mut hash = sha2::Sha256::new();
-    let html = read_html(version)?;
     hash.update((html.len() as u64).to_le_bytes());
     hash.update(html.as_bytes());
     let mut files = Vec::new();
-    let assets = version.assets_dir();
+    let assets = assets.to_path_buf();
     let mut stack = match std::fs::symlink_metadata(&assets) {
         Ok(meta) if meta.file_type().is_dir() => vec![(assets, String::new(), 0usize)],
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),

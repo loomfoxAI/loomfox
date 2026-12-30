@@ -105,7 +105,7 @@ impl Shell {
             };
             // Who drew it, and that you changed it by hand since (from Loomfox's own records).
             let who = drawn_by(company, &version.author);
-            let by_you = edited.is_some_and(|records| records.edited_by_you(&page.id, &version.id));
+            let by_you = edited.is_some_and(|records| records.edited_by_you(&view.design, &page.id, &version.id));
             let drew = match &version.author {
                 Author::Bot(id) => company.profile(id).and_then(|fox| fox.portrait.as_ref()),
                 _ => None,
