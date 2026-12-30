@@ -33,6 +33,8 @@ sha2 = "0.10"
 dom_query = { version = "0.30", default-features = false }
 # Their CSS, read as tokens the way a browser reads it.
 cssparser = "0.38"
+# Exported versions carry their images and fonts inline, as data: addresses.
+base64 = "0.22"
 # Review diffs of checked object bytes, made here with no git (land::seen_with_diff).
 similar = "3"
 

@@ -288,9 +288,99 @@ fn push_escaped(out: &mut String, escaped: Option<char>) {
     }
 }
 
+/// `css` with each address in it that `map` gives another for written as that one: every
+/// quoted string (as in `url("…")`, `src("…")` and `image-set("…")`) and every unquoted
+/// `url(…)`, read as tokens with their escapes decoded. Written back quoted, with `"`, `\` and
+/// line ends escaped. A sheet nested too deep to read comes back as it was. This only moves
+/// addresses: it checks nothing, so whatever it gives a version is cleaned after it.
+pub(super) fn map_addresses(css: &str, map: &mut dyn FnMut(&str) -> Option<String>) -> String {
+    let mut parser = Parser::new(css);
+    let mut swaps: Vec<(usize, usize, String)> = Vec::new();
+    if !map_level(&mut parser, &mut swaps, map, 0) {
+        return css.to_string();
+    }
+    swaps.sort_by_key(|(start, _, _)| *start);
+    let mut out = String::with_capacity(css.len());
+    let mut last = 0;
+    for (start, end, with) in swaps {
+        if start < last {
+            continue;
+        }
+        out.push_str(&css[last..start]);
+        out.push_str(&with);
+        last = end;
+    }
+    out.push_str(&css[last..]);
+    out
+}
+
+fn map_level(parser: &mut Parser, swaps: &mut Vec<(usize, usize, String)>, map: &mut dyn FnMut(&str) -> Option<String>, depth: usize) -> bool {
+    if depth > DEPTH {
+        return false;
+    }
+    loop {
+        let start = at(parser);
+        let token = match parser.next_including_whitespace_and_comments() {
+            Ok(token) => token.clone(),
+            Err(_) => return true,
+        };
+        match token {
+            Token::QuotedString(value) => {
+                if let Some(with) = map(&value) {
+                    swaps.push((start, at(parser), quoted_css(&with)));
+                }
+            },
+            Token::UnquotedUrl(value) => {
+                if let Some(with) = map(&value) {
+                    swaps.push((start, at(parser), format!("url({})", quoted_css(&with))));
+                }
+            },
+            Token::Function(_) | Token::ParenthesisBlock | Token::SquareBracketBlock | Token::CurlyBracketBlock => {
+                let read = parser.parse_nested_block(|inner| {
+                    let said = map_level(inner, swaps, map, depth + 1);
+                    while inner.next_including_whitespace_and_comments().is_ok() {}
+                    Ok::<bool, ParseError<()>>(said)
+                });
+                if read != Ok(true) {
+                    return false;
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// `text` as a CSS string in double quotes.
+fn quoted_css(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\22 "),
+            '\\' => out.push_str("\\5c "),
+            '\n' => out.push_str("\\a "),
+            '<' => out.push_str("\\3c "),
+            ch if ch.is_control() => {},
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::clean;
+    use super::{clean, map_addresses};
+
+    #[test]
+    fn addresses_are_moved_wherever_css_holds_them() {
+        let mut map = |value: &str| (value == "assets/a.png").then(|| "data:image/png;base64,AA==".to_string());
+        let css = r#"a{background:url(assets/a.png)} b{background:url("assets/a.png")} c{background-image:image-set("assets/\61 .png" 1x)} d{content:"x"}"#;
+        let out = map_addresses(css, &mut map);
+        assert_eq!(out.matches("data:image/png;base64,AA==").count(), 3, "{out}");
+        assert!(out.contains(r#"content:"x""#));
+        assert_eq!(map_addresses("a{b:url(\"x\")}", &mut |_| Some("q\"</style>".into())), "a{b:url(\"q\\22 \\3c /style>\")}");
+    }
 
     fn cleaned(css: &str) -> String {
         clean(css).0
