@@ -180,7 +180,7 @@ impl Shell {
         sources.versions = versions;
         sources.layers = layers;
         let scene = Scene {
-            key: format!("{}/{}", view.design.id, page.id),
+            key: scene_key(company, view, page),
             design: view.design.name.clone(),
             frames,
             bots,
@@ -236,9 +236,9 @@ impl Shell {
         self.ds_on_canvas(cx).is_some_and(|(_, view, page)| super::canvas_wanted(view, page))
     }
 
-    /// Whether `scene` (`design/page`) is the one shown.
+    /// Whether `scene` is the one shown.
     pub(super) fn ds_showing(&self, scene: &str, cx: &App) -> bool {
-        self.ds_on_canvas(cx).is_some_and(|(_, view, page)| format!("{}/{}", view.design.id, page.id) == scene)
+        self.ds_on_canvas(cx).is_some_and(|(company, view, page)| scene_key(company, view, page) == scene)
     }
 
     pub(super) fn ds_toast(&self, text: &str, cx: &mut Context<Self>) {
@@ -312,4 +312,13 @@ impl Shell {
         }
         cx.notify();
     }
+}
+
+/// The canvas's key for `page` of `view`: its company, design and page, so the same ids in
+/// another company are another scene. The company shows as a hash, never as its folder.
+pub(super) fn scene_key(company: &CompanyView, view: &DesignView, page: &design::Page) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    company.path.hash(&mut hasher);
+    format!("{:016x}/{}/{}", hasher.finish(), view.design.id, page.id)
 }

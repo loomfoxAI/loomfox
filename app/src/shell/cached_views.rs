@@ -608,7 +608,6 @@ fn a_design_tab_back_in_front_draws_afresh(cx: &mut TestAppContext) {
     let (dir, shell, cx, folder, _right, _left) = open(cx);
     loomfox_core::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
     loomfox_core::channel::vouch_on_this_thread();
-    crate::data::designs_on_this_thread(true);
     let company = dir.path().join("loomfox/globes/demo/companies/opn");
     let new = loomfox_core::design::NewDesign { name: "Login".into(), project: "forge".into(), created_from: None, first_page: Some("Sign in".into()) };
     loomfox_core::design::create(&company, new).unwrap();
