@@ -588,6 +588,9 @@ pub struct DesignCanvas {
     webview: Rc<RefCell<Option<wry::WebView>>>,
     /// Set by the shell while the canvas isn't on screen, or a menu or dialog is over it.
     suppressed: Rc<Cell<bool>>,
+    /// Let show again since it last drew: a cached Design tab draws afresh, so its paint places
+    /// the web view again.
+    redraw: Cell<bool>,
     /// Why the web view couldn't be embedded, if it couldn't.
     error: Rc<RefCell<Option<String>>>,
     sources: Arc<Mutex<Sources>>,
@@ -618,6 +621,7 @@ impl DesignCanvas {
         Self {
             webview: Rc::default(),
             suppressed: Rc::new(Cell::new(true)),
+            redraw: Cell::new(false),
             error: Rc::default(),
             sources: Arc::default(),
             known: Rc::default(),
@@ -756,10 +760,18 @@ impl DesignCanvas {
     }
 
     pub fn set_suppressed(&self, suppressed: bool) {
-        self.suppressed.set(suppressed);
+        // Only the canvas's paint shows the web view again.
+        if self.suppressed.replace(suppressed) && !suppressed {
+            self.redraw.set(true);
+        }
         if suppressed {
             self.hide();
         }
+    }
+
+    /// It was let show again since it last drew: a cached view holding it must draw afresh.
+    pub fn stale(&self) -> bool {
+        self.redraw.get()
     }
 
     fn place(&self, bounds: gpui::Bounds<gpui::Pixels>, window: &mut Window) {
@@ -839,6 +851,7 @@ impl Focusable for DesignCanvas {
 
 impl Render for DesignCanvas {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.redraw.set(false);
         let this = cx.entity();
         let failure = self.error.borrow().clone();
         div()

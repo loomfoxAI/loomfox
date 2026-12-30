@@ -1425,10 +1425,11 @@ impl Shell {
     /// open already (`LOOMFOX_OPEN_DESIGN`, too).
     pub fn open_design_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.close_menu(cx);
-        let Some(name) = self.current_company().and_then(|company| company.designs.iter().find(|view| view.design.id == id)).map(|view| view.design.name.clone()) else { return };
+        let Some((company, name)) = self.current_company().and_then(|company| Some((company.path.clone(), company.designs.iter().find(|view| view.design.id == id)?.design.name.clone()))) else { return };
         if let Some(set) = self.layout_mut() {
             let open = set.order().into_iter().find_map(|pane| {
-                let ix = set.panes[&pane].tabs.iter().position(|tab| tab.design().is_some_and(|view| view.read(cx).design() == id))?;
+                // The same id in another company is another design.
+                let ix = set.panes[&pane].tabs.iter().position(|tab| tab.design().is_some_and(|view| view.read(cx).design() == id && view.read(cx).company() == company))?;
                 Some((pane, ix))
             });
             if let Some((pane, ix)) = open {
@@ -1442,7 +1443,6 @@ impl Shell {
             }
         }
         let (id, shell) = (id.to_string(), cx.entity());
-        let Some(company) = self.current_company().map(|company| company.path.clone()) else { return };
         let tab = Tab::Design(cx.new(|cx| organisms::design_tab::DesignTab::new(&shell, company, id, name, cx)));
         self.open_view_tab(tab, window, cx);
     }

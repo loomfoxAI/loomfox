@@ -1701,3 +1701,29 @@ fn every_version_has_a_bot_to_ask_while_one_works(cx: &mut TestAppContext) {
     cx.run_until_parked();
     check(&shell, cx, &["reed"]);
 }
+
+/// Opening a design goes to its open tab only when that tab is the same company's: a tab
+/// holding another company's design of the same id is never reused.
+#[gpui::test]
+fn reopening_matches_company_and_id(cx: &mut TestAppContext) {
+    let (_dir, root, company) = code_root();
+    let other = company.with_file_name("other");
+    let (shell, cx) = open_code(cx, root);
+    // Another company's booking-form, in this row's tabs.
+    shell.update_in(cx, |shell, window, cx| {
+        let entity = cx.entity();
+        let foreign = gpui::AppContext::new(cx, |cx| crate::shell::organisms::design_tab::DesignTab::new(&entity, other.clone(), "booking-form".into(), "Booking form".into(), cx));
+        shell.open_view_tab(crate::tabs::Tab::Design(foreign), window, cx);
+        shell.open_design_tab("booking-form", window, cx);
+    });
+    cx.run_until_parked();
+    let companies = shell.read_with(cx, |shell, cx| {
+        let layout = shell.layout().unwrap();
+        layout.order().into_iter().flat_map(|pane| layout.panes[&pane].tabs.iter().filter_map(|tab| tab.design().map(|view| view.read(cx).company().to_path_buf())).collect::<Vec<_>>()).collect::<Vec<_>>()
+    });
+    assert_eq!(companies, [other, company.clone()], "a tab of its own, not the other company's");
+    // Opened again: this company's tab, no third.
+    shell.update_in(cx, |shell, window, cx| shell.open_design_tab("booking-form", window, cx));
+    cx.run_until_parked();
+    assert_eq!(design_tabs(&shell, cx).len(), 2);
+}

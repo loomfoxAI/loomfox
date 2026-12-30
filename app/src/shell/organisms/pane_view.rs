@@ -425,6 +425,9 @@ impl Shell {
             },
             // Its look and whether its page shows were handed over earlier in this draw.
             Some(Tab::Browser(browser)) => fresh = browser.read(cx).stale(),
+            // The design canvas let show again (back in front, a menu closed) is placed again by
+            // its paint, so the Design tab is drawn afresh.
+            Some(Tab::Design(_)) => fresh = self.ds.canvas.read(cx).stale(),
             _ => {},
         }
         let body = match tabs.active_tab() {
