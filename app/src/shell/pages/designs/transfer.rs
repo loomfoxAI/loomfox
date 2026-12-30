@@ -14,13 +14,13 @@ use super::{FG, LINE, MUTED, ORANGE, hex};
 use crate::data::DesignView;
 use crate::shell::Shell;
 use crate::shell::pages::onboarding::probed;
-use crate::shell::templates::companies::{Page, probed_wide};
+use crate::shell::templates::companies::probed_wide;
 use crate::tokens::icons::{CHECK, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::popover::{Align, Popover, Side};
 
 /// Import and Export's state on a design's page.
-#[derive(Default)]
+#[derive(Default, Hash)]
 pub(in crate::shell) struct Transfer {
     /// The Export menu is open.
     pub open: bool,
@@ -99,11 +99,11 @@ fn ready(view: &DesignView, page: &str) -> Vec<(String, String)> {
 }
 
 impl Shell {
-    /// The design on this page and the page shown of it.
-    fn ds_shown(&self) -> Option<(PathBuf, design::Design, Option<String>)> {
+    /// The design shown (its page, or its Design tab in front) and the page shown of it.
+    fn ds_shown(&self, cx: &gpui::App) -> Option<(PathBuf, design::Design, Option<String>)> {
         let company = self.current_company()?;
-        let Page::Design(id) = &self.co.page else { return None };
-        let view = company.designs.iter().find(|view| view.design.id == *id)?;
+        let id = self.shown_design_id(cx)?;
+        let view = company.designs.iter().find(|view| view.design.id == id)?;
         let page = super::shown_page(view, self.ds.page.as_deref()).map(|page| page.id.clone());
         Some((company.path.clone(), view.design.clone(), page))
     }
@@ -140,7 +140,7 @@ impl Shell {
         let state = &mut self.ds.transfer;
         state.open = open;
         if open {
-            let shown = self.ds_shown();
+            let shown = self.ds_shown(cx);
             let first = shown.as_ref().and_then(|(_, made, _)| page.and_then(|page| made.page(page))).and_then(|page| page.versions.iter().find(|version| version.state == VersionState::Ready).map(|version| (page.id.clone(), version.id.clone())));
             let state = &mut self.ds.transfer;
             state.design = shown.map(|(_, made, _)| made.id);
@@ -219,7 +219,7 @@ impl Shell {
 
     /// Exports the ticked versions: one as an HTML file, several as a zip.
     fn ds_export_ticked(&mut self, cx: &mut Context<Self>) {
-        let Some((_, made, Some(page))) = self.ds_shown() else { return };
+        let Some((_, made, Some(page))) = self.ds_shown(cx) else { return };
         let ticked: Vec<(String, String)> = self.ds.transfer.ticked.iter().filter(|(each, _)| *each == page).cloned().collect();
         match ticked.as_slice() {
             [] => {},
@@ -238,7 +238,7 @@ impl Shell {
 
     /// Save the design file: every ready version of the design, as a zip.
     fn ds_export_design(&mut self, cx: &mut Context<Self>) {
-        let Some((_, made, _)) = self.ds_shown() else { return };
+        let Some((_, made, _)) = self.ds_shown(cx) else { return };
         let name = transfer::zip_name(&made);
         self.ds_save_as(name, cx, move |out| transfer::export_design_to(&made, None, out).map(|done| done.missing));
     }
@@ -273,7 +273,7 @@ impl Shell {
 
     /// Import: picks a file and saves it as the shown page's next version.
     pub(in crate::shell) fn ds_import(&mut self, cx: &mut Context<Self>) {
-        let Some((company, made, page)) = self.ds_shown() else { return };
+        let Some((company, made, page)) = self.ds_shown(cx) else { return };
         self.ds.transfer.design = Some(made.id.clone());
         let Some(page) = page else {
             self.ds.transfer.note = Some((t!("ds.import_no_page").into(), true));

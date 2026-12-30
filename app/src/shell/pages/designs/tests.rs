@@ -1144,3 +1144,16 @@ fn the_menu_says_where_to_make_a_design(cx: &mut TestAppContext) {
     assert!(items.contains(&crate::shell::organisms::menu::Item::NoDesigns));
     assert!(shown(cx, "menu-no-designs"));
 }
+
+/// Export works from a Design tab too, on the tab's design.
+#[gpui::test]
+fn a_design_tab_exports(cx: &mut TestAppContext) {
+    let (_dir, root, _company) = code_root();
+    let (shell, cx) = open_code(cx, root);
+    shell.update_in(cx, |shell, window, cx| shell.open_design_tab("booking-form", window, cx));
+    cx.run_until_parked();
+    click(cx, "ds-export");
+    assert!(shown(cx, "ds-export-go"), "the Export menu opens in the tab");
+    let design = shell.read_with(cx, |shell, _| shell.ds.transfer.design.clone());
+    assert_eq!(design.as_deref(), Some("booking-form"));
+}

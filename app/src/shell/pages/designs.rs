@@ -548,6 +548,7 @@ impl Shell {
         self.ds.use_a = None;
         self.ds.use_menu = false;
         self.ds.use_error = None;
+        self.ds.transfer = Default::default();
         for input in [self.ds.ask.input.text.clone(), self.ds.comment.input.text.clone()] {
             input.update(cx, |input, cx| input.set_text("", window, cx));
         }
@@ -564,6 +565,7 @@ impl Shell {
         (self.loads.applied(), self.company, self.mode, front == Some(tab), &self.ds.design, &self.ds.page).hash(&mut hasher);
         self.ds.ask.stamp(&mut hasher);
         self.ds.comment.stamp(&mut hasher);
+        self.ds.transfer.hash(&mut hasher);
         (self.ds.use_a.as_ref().map(|using| (&using.design, &using.page, &using.version, &using.bot)), self.ds.use_busy, self.ds.use_menu, &self.ds.use_error).hash(&mut hasher);
         (loomfox_core::time::now_secs() / 60).hash(&mut hasher);
         hasher.finish()
