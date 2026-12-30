@@ -307,7 +307,7 @@ fn serve(path: &str, sources: &Sources) -> Response<Cow<'static, [u8]>> {
     }
     let Some(dir) = sources.versions.get(version) else { return not_found() };
     if file == "index.html" {
-        let Some(text) = loomfox_core::read_regular(&dir.join("index.html")) else { return not_found() };
+        let Some(text) = loomfox_core::design::read_document(&dir.join("index.html")) else { return not_found() };
         // Cleaned again here, whatever wrote it, and served as UTF-8 whatever it declares.
         let html = loomfox_core::design::html::clean(&text).html;
         return respond("text/html; charset=utf-8", Some(DOCUMENT_CSP), Cow::Owned(html.into_bytes()));
@@ -425,9 +425,11 @@ fn parse_message(from: &str, body: &str, known: &Known) -> Result<Message, Rejec
 pub enum CanvasEvent {
     /// A layer of a version was selected (`root`: the version's own top layer), or none.
     Selected(Option<Selection>),
-    Prompt { version: String, layer: String, text: String },
-    Comment { version: String, layer: String, text: String },
-    Edit { version: String, layer: String, change: Change },
+    /// Each names the scene it was made on (`design/page`), which the page checks is still
+    /// the one shown before acting on it.
+    Prompt { scene: String, version: String, layer: String, text: String },
+    Comment { scene: String, version: String, layer: String, text: String },
+    Edit { scene: String, version: String, layer: String, change: Change },
     /// The Properties card wants the room on the right, or gave it back.
     Properties(bool),
 }
@@ -575,9 +577,9 @@ impl DesignCanvas {
                     cx.emit(CanvasEvent::Selected(None));
                 }
             },
-            Message::Prompt { frame, layer, text, .. } => cx.emit(CanvasEvent::Prompt { version: frame, layer, text: text.trim().to_string() }),
-            Message::Comment { frame, layer, text, .. } => cx.emit(CanvasEvent::Comment { version: frame, layer, text: text.trim().to_string() }),
-            Message::Edit { frame, layer, change, .. } => cx.emit(CanvasEvent::Edit { version: frame, layer, change: change.change() }),
+            Message::Prompt { scene, frame, layer, text } => cx.emit(CanvasEvent::Prompt { scene, version: frame, layer, text: text.trim().to_string() }),
+            Message::Comment { scene, frame, layer, text } => cx.emit(CanvasEvent::Comment { scene, version: frame, layer, text: text.trim().to_string() }),
+            Message::Edit { scene, frame, layer, change } => cx.emit(CanvasEvent::Edit { scene, version: frame, layer, change: change.change() }),
             Message::Properties { open } => cx.emit(CanvasEvent::Properties(open)),
             Message::View { scene, x, y, zoom } => {
                 VIEWS.with_borrow_mut(|views| views.insert(scene, View { x, y, zoom }));

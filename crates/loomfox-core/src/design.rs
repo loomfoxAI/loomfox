@@ -795,7 +795,7 @@ pub fn content_digest(version: &Version) -> Option<String> {
 
 /// A version's HTML, cleaned again, for showing: None when it has none yet.
 pub fn read_html(version: &Version) -> Option<String> {
-    crate::read_regular(&version.html_path()).map(|text| html::clean(&text).html)
+    read_document(&version.html_path()).map(|text| html::clean(&text).html)
 }
 
 /// A version's document as a short fingerprint: it differs once the document changes.
@@ -827,6 +827,14 @@ fn remove_entry(path: &Path) {
 const ASSET_KINDS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "avif", "svg", "woff", "woff2", "ttf", "otf"];
 /// The most one asset may weigh, and all of a version's together.
 const ASSET_MAX: u64 = 20 * 1024 * 1024;
+/// The most a version's document may weigh to be shown or edited.
+pub const DOCUMENT_MAX: u64 = 5 * 1024 * 1024;
+
+/// A version's document file, when it is a regular file of at most [`DOCUMENT_MAX`].
+pub fn read_document(path: &Path) -> Option<String> {
+    std::fs::symlink_metadata(path).ok().filter(|meta| meta.file_type().is_file() && meta.len() <= DOCUMENT_MAX)?;
+    std::fs::read_to_string(path).ok()
+}
 const ASSETS_MAX: u64 = 100 * 1024 * 1024;
 const ASSET_FILES_MAX: usize = 500;
 const ASSET_DEPTH: usize = 4;

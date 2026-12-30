@@ -974,19 +974,24 @@ fn a_hand_edit_is_saved_to_the_version(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let button = layer_of(&company, "pick-a-time", "a", "button");
     let change = loomfox_core::design::edit::Change::Style(vec![("background-color".into(), "#2f7d6d".into())]);
-    let edit = CanvasEvent::Edit { version: "a".into(), layer: button.clone(), change: change.clone() };
+    let edit = CanvasEvent::Edit { scene: "booking-form/pick-a-time".into(), version: "a".into(), layer: button.clone(), change: change.clone() };
     shell.update_in(cx, |shell, _, cx| shell.ds_canvas_event(&edit, cx));
     cx.run_until_parked();
     let found = design::open(&company, "booking-form").unwrap();
     let a = found.page("pick-a-time").unwrap().version("a").unwrap();
     assert!(design::read_html(a).unwrap().contains("background-color: #2f7d6d"));
     assert_eq!(a.author, Author::Bot("fern".into()));
+    // An edit made on a page no longer shown is dropped.
+    let stale = CanvasEvent::Edit { scene: "booking-form/your-details".into(), version: "a".into(), layer: button.clone(), change: change.clone() };
+    let before = design::read_html(a).unwrap();
+    shell.update_in(cx, |shell, _, cx| shell.ds_canvas_event(&stale, cx));
+    assert_eq!(design::read_html(a).unwrap(), before);
 
     records::pick(&company, &found, "pick-a-time", "a", Author::Person(loomfox_core::fox::GOD.into()), None).unwrap();
     shell.update_in(cx, |shell, _, cx| shell.reload(cx));
     cx.run_until_parked();
     let before = design::read_html(a).unwrap();
-    let edit = CanvasEvent::Edit { version: "a".into(), layer: button, change: loomfox_core::design::edit::Change::Locked(true) };
+    let edit = CanvasEvent::Edit { scene: "booking-form/pick-a-time".into(), version: "a".into(), layer: button, change: loomfox_core::design::edit::Change::Locked(true) };
     shell.update_in(cx, |shell, _, cx| shell.ds_canvas_event(&edit, cx));
     cx.run_until_parked();
     assert_eq!(design::read_html(a).unwrap(), before, "a picked version stays as it was");
@@ -1003,7 +1008,7 @@ fn words_about_a_layer_change_its_version(cx: &mut TestAppContext) {
     shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
     cx.run_until_parked();
     let button = layer_of(&company, "pick-a-time", "a", "button");
-    let prompt = CanvasEvent::Prompt { version: "a".into(), layer: button.clone(), text: "Make it bigger".into() };
+    let prompt = CanvasEvent::Prompt { scene: "booking-form/pick-a-time".into(), version: "a".into(), layer: button.clone(), text: "Make it bigger".into() };
     shell.update_in(cx, |shell, _, cx| shell.ds_canvas_event(&prompt, cx));
     cx.run_until_parked();
     let ask = view_of(&shell, cx, "booking-form").asks[0].0.clone();
@@ -1035,7 +1040,7 @@ fn a_comment_on_a_layer_goes_to_every_bot(cx: &mut TestAppContext) {
     shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
     cx.run_until_parked();
     let heading = layer_of(&company, "pick-a-time", "b", "h1");
-    let comment = CanvasEvent::Comment { version: "b".into(), layer: heading.clone(), text: "Shorter heading".into() };
+    let comment = CanvasEvent::Comment { scene: "booking-form/pick-a-time".into(), version: "b".into(), layer: heading.clone(), text: "Shorter heading".into() };
     shell.update_in(cx, |shell, _, cx| shell.ds_canvas_event(&comment, cx));
     cx.run_until_parked();
     let kept = view_of(&shell, cx, "booking-form").records.unwrap().comments.last().cloned().unwrap();

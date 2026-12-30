@@ -188,9 +188,12 @@ impl Shell {
                 self.ds.props_open = *open;
                 cx.notify();
             },
-            CanvasEvent::Prompt { version, layer, text } => self.ds_ask_about(version, layer, text, cx),
-            CanvasEvent::Comment { version, layer, text } => self.ds_comment_on(version, layer, text, cx),
-            CanvasEvent::Edit { version, layer, change } => self.ds_edit(version, layer, change, cx),
+            // Made on a page no longer shown (you moved on before it arrived): dropped, so it never
+            // lands on another page's version of the same letter.
+            CanvasEvent::Prompt { scene, .. } | CanvasEvent::Comment { scene, .. } | CanvasEvent::Edit { scene, .. } if !self.ds_showing(scene) => {},
+            CanvasEvent::Prompt { version, layer, text, .. } => self.ds_ask_about(version, layer, text, cx),
+            CanvasEvent::Comment { version, layer, text, .. } => self.ds_comment_on(version, layer, text, cx),
+            CanvasEvent::Edit { version, layer, change, .. } => self.ds_edit(version, layer, change, cx),
         }
     }
 
@@ -207,6 +210,11 @@ impl Shell {
     /// or an ask is still to bring some.
     pub(in crate::shell) fn ds_canvas_wanted(&self) -> bool {
         self.ds_shown().is_some_and(|(_, view, page)| super::canvas_wanted(view, page))
+    }
+
+    /// Whether `scene` (`design/page`) is the one shown.
+    fn ds_showing(&self, scene: &str) -> bool {
+        self.ds_shown().is_some_and(|(_, view, page)| format!("{}/{}", view.design.id, page.id) == scene)
     }
 
     fn ds_toast(&self, text: &str, cx: &mut Context<Self>) {

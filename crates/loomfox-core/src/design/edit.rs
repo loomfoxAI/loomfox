@@ -143,9 +143,10 @@ pub fn restyle(style: &str, set: &[(String, String)]) -> String {
     let mut parser = Parser::new(style);
     let mut cuts = Vec::new();
     loop {
-        let before = parser.position().byte_index();
         match parser.next_including_whitespace_and_comments() {
-            Ok(Token::Semicolon) => cuts.push(before),
+            // Taken after the token: before it, a block skipped on the way (`rgb(…)`) would put
+            // the cut inside that block.
+            Ok(Token::Semicolon) => cuts.push(parser.position().byte_index() - 1),
             Ok(_) => {},
             Err(_) => break,
         }
@@ -153,7 +154,7 @@ pub fn restyle(style: &str, set: &[(String, String)]) -> String {
     let mut kept = Vec::new();
     let mut start = 0;
     for end in cuts.into_iter().chain(std::iter::once(style.len())) {
-        let part = style[start..end].trim();
+        let part = style.get(start..end).map(str::trim).unwrap_or_default();
         start = (end + 1).min(style.len());
         if part.is_empty() {
             continue;
@@ -221,7 +222,7 @@ pub fn edit_layer(company: &Path, design: &str, page: &str, version: &str, layer
         return Err(format!("{} is picked, so it stays as it was when picked. Ask for a new version to change it.", shown.label));
     }
     let dir = super::version_dir(&found.path, &shown.id)?;
-    let text = crate::read_regular(&dir.join("index.html")).ok_or_else(|| format!("{} has no document yet.", shown.label))?;
+    let text = super::read_document(&dir.join("index.html")).ok_or_else(|| format!("{} has no document yet.", shown.label))?;
     let out = apply(&text, layer, change)?;
     crate::write_atomic(&dir.join("index.html"), out.as_bytes()).map_err(|error| format!("Couldn't write the version: {error}"))?;
     Ok(shown.clone())
@@ -236,6 +237,26 @@ mod tests {
     fn style_of(html: &str, id: &str) -> String {
         let document = Document::from(html);
         find(&document, id).and_then(|node| node.attr("style")).map(|style| style.to_string()).unwrap_or_default()
+    }
+
+    /// A declaration holding a function (a colour, a shadow) is cut whole, whatever its
+    /// characters, and edits after it keep it as it was.
+    #[test]
+    fn restyle_keeps_functions_whole() {
+        let set = |property: &str, value: &str| vec![(property.to_string(), value.to_string())];
+        assert_eq!(restyle("color:rgb(가,0,0); gap:1px", &set("gap", "8px")), "color:rgb(가,0,0); gap: 8px");
+        let shadowed = restyle(&restyle("opacity:1", &set("box-shadow", SHADOWS[1])), &set("gap", "8px"));
+        let again = restyle(&shadowed, &set("opacity", "0.5"));
+        assert_eq!(again, format!("box-shadow: {}; gap: 8px; opacity: 0.5", SHADOWS[1]));
+    }
+
+    /// A link a bot wrote that isn't a web address, and a name that would stand in for the
+    /// document's own properties, are cleaned away.
+    #[test]
+    fn cleaning_drops_bad_links_and_clobbering_names() {
+        let cleaned = super::super::html::clean(r#"<a data-lf-link="javascript:alert(1)">x</a><b data-lf-link="https://example.com">y</b><img name="defaultView" src="assets/a.png"><form name="body"></form><input name="email">"#).html;
+        assert!(!cleaned.contains("javascript") && cleaned.contains("https://example.com"), "{cleaned}");
+        assert!(!cleaned.contains("defaultView") && !cleaned.contains("name=\"body\"") && cleaned.contains("name=\"email\""), "{cleaned}");
     }
 
     #[test]

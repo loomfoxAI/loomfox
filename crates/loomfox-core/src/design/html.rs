@@ -321,6 +321,17 @@ fn clean_attributes(node: &NodeRef, tag: &str, removed: &mut Removed) {
             },
             // Only a page's own description: a refresh or a redirect is `http-equiv`, never kept.
             "content" if tag != "meta" => continue,
+            // A name on an image or a form would stand in for the document's own properties
+            // (`document.body`) for anything reading it.
+            "name" if matches!(tag, "img" | "form") => {
+                removed.note(format!("{tag} name"));
+                continue;
+            },
+            // A layer's link is only ever a web address.
+            super::edit::LINK_ATTR if !super::edit::link_ok(&value) => {
+                removed.note(format!("{name} that isn't a web address"));
+                continue;
+            },
             _ => {},
         }
         let value = if CSS_VALUED.contains(&name.as_str()) {
