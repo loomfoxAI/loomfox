@@ -28,6 +28,9 @@ use crate::ui::tooltip::Tooltip;
 const TABS: [(&[u8], &str); 5] =
     [(FILE, "panel.files"), (LAYOUT_GRID, "panel.agents"), (GIT_BRANCH, "panel.source_control"), (LIST_CHECKS, "panel.checks"), (PLUG, "mcp.tab")];
 
+/// The tab strip's height; each tab is as tall, so its underline sits on the strip's edge.
+const RIGHT_TABS_H: f32 = 44.0;
+
 /// The MCP servers tab's place in [`TABS`].
 pub(in crate::shell) const MCP_TAB: usize = 4;
 
@@ -101,7 +104,9 @@ impl Shell {
                 format!("right-tab-{ix}"),
                 div()
                     .id(("right-tab", ix))
-                    .h_full()
+                    // The strip's height, not h_full: the tooltip's wrapper doesn't stretch, and
+                    // the underline has to sit on the strip's bottom edge.
+                    .h(px(RIGHT_TABS_H))
                     .px(px(12.0))
                     .flex()
                     .items_center()
@@ -134,7 +139,7 @@ impl Shell {
             .bg(brand::panel())
             .border_l_1()
             .border_color(theme.border)
-            .child(div().flex_none().h(px(44.0)).flex().px_2().border_b_1().border_color(theme.border).children(tabs))
+            .child(div().flex_none().h(px(RIGHT_TABS_H)).flex().px_2().border_b_1().border_color(theme.border).children(tabs))
             .child(div().flex_1().min_h_0().flex().flex_col().child(content))
     }
 
