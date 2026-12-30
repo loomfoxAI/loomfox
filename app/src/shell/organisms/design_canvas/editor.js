@@ -70,6 +70,12 @@
   const followed = new Set();
   let composing = false;
   let toastTimer = 0;
+  // Compare (compare.js): the two versions shown side by side, as "left\nright", or ''; the
+  // view before it began, put back when it ends; the frames laid out (all, or the two).
+  const compare = window.lfCompare({ root: canvas, send });
+  let pair = '';
+  let beforeCompare = null;
+  let laid = [];
 
   // Copy
 
@@ -224,7 +230,8 @@
   function followNew() {
     if (!pending) return;
     const frame = frames.get(pending.version);
-    if (!frame || !frame.doc) return;
+    // A version Compare hides is selected once Compare ends.
+    if (!frame || !frame.doc || (pair && !laid.includes(frame))) return;
     const layer = findLayer(frame.doc, pending.layer) || rootLayer(frame);
     followed.add(pending.ask);
     pending = null;
@@ -235,7 +242,7 @@
     if (viewed) return;
     const ready = order.filter((f) => f.def.state === 'ready');
     if (ready.some((f) => !f.doc)) return;
-    const saved = scene.view;
+    const saved = pair ? null : scene.view;
     if (saved) setView(saved.x, saved.y, saved.zoom);
     else fit();
     viewed = true;
@@ -277,8 +284,15 @@
       const sheet = f.iframe ? null : f.body.firstElementChild;
       if (sheet) sheet.style.height = f.h + 'px';
     }
-    let x = 0;
+    const two = compare.pair();
+    laid = two ? two.map((id) => frames.get(id)).filter(Boolean) : order;
     for (const f of order) {
+      const off = !laid.includes(f);
+      f.wrap.classList.toggle('cmp-off', off);
+      f.label.classList.toggle('cmp-off', off);
+    }
+    let x = 0;
+    for (const f of laid) {
       f.x = x;
       f.wrap.style.left = x + 'px';
       f.wrap.style.top = '0px';
@@ -295,6 +309,12 @@
     const copyChanged = JSON.stringify(next.copy) !== JSON.stringify(scene.copy);
     scene = next;
     if (copyChanged) translate();
+    compare.apply(next);
+    const nextPair = next.compare ? next.compare.left + '\n' + next.compare.right : '';
+    const comparing = nextPair && nextPair !== pair;
+    const stopped = !nextPair && pair && !fresh;
+    if (!pair && nextPair) beforeCompare = !fresh && viewed ? { x: view.x, y: view.y, zoom: view.zoom } : null;
+    pair = nextPair;
     if (fresh) {
       if (propsOpen) setProps(false, true);
       sel = null;
@@ -337,8 +357,17 @@
     // Keep the names in the frames' order.
     for (const f of order) labelsEl.append(f.label);
     layout();
-    if (sel && !frames.has(sel.frame.def.id)) deselect();
+    if (sel && (!frames.has(sel.frame.def.id) || (comparing && !laid.includes(sel.frame)))) deselect();
     else if (sel) refresh();
+    if (comparing && viewed) {
+      if (propsOpen) setProps(false);
+      fit();
+    } else if (stopped) {
+      const back = beforeCompare;
+      beforeCompare = null;
+      if (back) setView(back.x, back.y, back.zoom);
+      else fit();
+    }
     if (next.select && !followed.has(next.select.ask)) pending = next.select;
     followNew();
     settleView();
@@ -390,9 +419,10 @@
   }
 
   function fit() {
-    if (!order.length) return;
-    const last = order[order.length - 1];
-    frameRect(0, 0, last.x + last.w, Math.max(...order.map((f) => f.h)), PAD + LABEL, 120, PAD, FIT_LEAST);
+    if (!laid.length) return;
+    const last = laid[laid.length - 1];
+    // Compare fits both at any size: they are read side by side.
+    frameRect(0, 0, last.x + last.w, Math.max(...laid.map((f) => f.h)), PAD + LABEL, 120, PAD, pair ? MIN_ZOOM : FIT_LEAST);
   }
 
   function zoomToSelection() {
@@ -411,7 +441,8 @@
     }
     draw();
     clearTimeout(saveTimer);
-    if (!scene.key || !viewed) return;
+    // Compare's view is its own: the page's saved view stays as it was.
+    if (!scene.key || !viewed || pair) return;
     saveTimer = setTimeout(() => {
       const told = { kind: 'view', scene: scene.key, x: Math.round(view.x * 100) / 100, y: Math.round(view.y * 100) / 100, zoom: Math.round(view.zoom * 10000) / 10000 };
       const key = JSON.stringify(told);
@@ -1315,7 +1346,7 @@
   canvas.addEventListener('mouseleave', () => { pointer = null; });
 
   function chrome(target) {
-    return layerBar.contains(target) || frameBar.contains(target) || ask.contains(target) || labelsEl.contains(target);
+    return layerBar.contains(target) || frameBar.contains(target) || ask.contains(target) || labelsEl.contains(target) || compare.contains(target);
   }
 
   canvas.addEventListener('mousedown', (event) => {
@@ -1390,7 +1421,7 @@
   });
 
   // Esc closes the innermost thing open: a menu, a field being typed in, Properties, comment
-  // mode, then the selection.
+  // mode, the selection, then Compare.
   function escape(event) {
     event.preventDefault();
     const pops = [...document.querySelectorAll('.tb .pop, .ask .pop')].some((pop) => !pop.hidden);
@@ -1398,6 +1429,7 @@
       closePops();
       return;
     }
+    if (compare.escape()) return;
     if (typing(event.target)) {
       if (props.contains(event.target)) {
         fillProps();
@@ -1409,7 +1441,9 @@
     }
     if (propsOpen) setProps(false);
     else if (commenting) setCommenting(false);
-    else deselect();
+    else if (sel || !pair) deselect();
+    // Last of all, Esc ends Compare.
+    else compare.leave();
   }
 
   canvas.addEventListener('click', (event) => {

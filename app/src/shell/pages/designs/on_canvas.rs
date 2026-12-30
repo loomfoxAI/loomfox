@@ -33,7 +33,7 @@ const COPY: &[&str] = &[
 /// The names the font menu shows for [`FONTS`], in order.
 const FONT_NAMES: [&str; 5] = ["Inter", "System", "Helvetica", "Georgia", "Times"];
 
-fn tone(color: u32) -> &'static str {
+pub(super) fn tone(color: u32) -> &'static str {
     match color {
         BLUE => "blue",
         CREAM => "cream",
@@ -193,6 +193,7 @@ impl Shell {
                 .collect(),
             fonts: FONTS.iter().zip(FONT_NAMES).map(|(value, name)| Font { name: name.into(), value: (*value).into() }).collect(),
             shadows: SHADOWS.iter().map(|shadow| (*shadow).to_string()).collect(),
+            compare: self.compare_scene(view, page),
         };
         (scene, sources)
     }
@@ -214,6 +215,7 @@ impl Shell {
             CanvasEvent::Prompt { version, layer, text, bot, .. } => self.ds_ask_about(version, layer, text, bot, cx),
             CanvasEvent::Comment { version, layer, text, .. } => self.ds_comment_on(version, layer, text, cx),
             CanvasEvent::Edit { version, layer, change, .. } => self.ds_edit(version, layer, change, cx),
+            CanvasEvent::Compare(event) => self.ds_compare_event(event, cx),
         }
     }
 
@@ -234,11 +236,11 @@ impl Shell {
     }
 
     /// Whether `scene` (`design/page`) is the one shown.
-    fn ds_showing(&self, scene: &str, cx: &App) -> bool {
+    pub(super) fn ds_showing(&self, scene: &str, cx: &App) -> bool {
         self.ds_on_canvas(cx).is_some_and(|(_, view, page)| format!("{}/{}", view.design.id, page.id) == scene)
     }
 
-    fn ds_toast(&self, text: &str, cx: &mut Context<Self>) {
+    pub(super) fn ds_toast(&self, text: &str, cx: &mut Context<Self>) {
         self.ds.canvas.read(cx).toast(text);
     }
 

@@ -1548,3 +1548,69 @@ fn a_design_tab_exports_pictures(cx: &mut TestAppContext) {
     assert!(cx.read_from_clipboard().is_some_and(|item| item.entries().iter().any(|entry| matches!(entry, gpui::ClipboardEntry::Image(_)))));
     let _ = shell;
 }
+
+/// The canvas's Compare as the page draws it now.
+fn compare_of(shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext) -> Option<crate::shell::organisms::design_canvas::CompareScene> {
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    shell.read_with(cx, |shell, cx| shell.ds.canvas.read(cx).scene().compare.clone())
+}
+
+fn compare(shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext, event: crate::shell::organisms::design_canvas::CompareEvent) {
+    shell.update_in(cx, |shell, _, cx| shell.ds_canvas_event(&CanvasEvent::Compare(event), cx));
+    cx.run_until_parked();
+}
+
+/// Compare beside Use shows two ready versions side by side; either side changes, its Use opens
+/// the same confirm, and Done ends it. Only a page with two ready versions has it, and
+/// anything about another page is dropped.
+#[gpui::test]
+fn compare_shows_two_versions_and_uses_one(cx: &mut TestAppContext) {
+    use crate::shell::organisms::design_canvas::CompareEvent;
+    let (_dir, root, company) = root();
+    booking(&company);
+    save(&company, "booking-form", "pick-a-time", "<h1>Pick a day</h1>", "Calendar");
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    assert!(compare_of(&shell, cx).is_none());
+    click(cx, "ds-compare");
+    let shown_now = compare_of(&shell, cx).expect("comparing");
+    assert_eq!((shown_now.left.as_str(), shown_now.right.as_str()), ("b", "c"), "the newest two");
+    assert_eq!(shown_now.choices.iter().map(|choice| choice.id.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
+    assert_eq!(shown_now.choices[0].use_label.as_deref(), Some("Use A"));
+    assert!(shown_now.choices[2].name.contains("Calendar"));
+
+    let scene = "booking-form/pick-a-time".to_string();
+    compare(&shell, cx, CompareEvent::Set { scene: scene.clone(), left: "a".into(), right: "c".into() });
+    let after = compare_of(&shell, cx).unwrap();
+    assert_eq!((after.left.as_str(), after.right.as_str()), ("a", "c"));
+    compare(&shell, cx, CompareEvent::Set { scene: "booking-form/your-details".into(), left: "b".into(), right: "c".into() });
+    assert_eq!(compare_of(&shell, cx).unwrap().left, "a", "another page's is dropped");
+
+    compare(&shell, cx, CompareEvent::Use { scene: scene.clone(), version: "c".into() });
+    assert_eq!(shell.read_with(cx, |shell, _| shell.ds.use_a.as_ref().map(|using| (using.page.clone(), using.version.clone()))), Some(("pick-a-time".into(), "c".into())));
+    assert!(shown(cx, "ds-use-make"));
+    shell.update_in(cx, |shell, _, _| shell.ds.use_a = None);
+
+    compare(&shell, cx, CompareEvent::End { scene: scene.clone() });
+    assert!(compare_of(&shell, cx).is_none());
+
+    // Pressed again, it ends; a page change ends it too.
+    click(cx, "ds-compare");
+    assert!(compare_of(&shell, cx).is_some());
+    click(cx, "ds-compare");
+    assert!(compare_of(&shell, cx).is_none());
+    click(cx, "ds-compare");
+    click(cx, "ds-page-1");
+    assert!(compare_of(&shell, cx).is_none() && shell.read_with(cx, |shell, _| shell.ds.compare.is_none()));
+    assert!(!shown(cx, "ds-compare"), "one ready version: nothing to compare");
+
+    // A version that stops being ready leaves Compare.
+    shell.update_in(cx, |shell, _, _| shell.ds.page = Some("pick-a-time".into()));
+    click(cx, "ds-compare");
+    design::set_state(&company, "booking-form", "pick-a-time", "c", VersionState::Failed, None).unwrap();
+    shell.update_in(cx, |shell, _, cx| shell.reload(cx));
+    cx.run_until_parked();
+    assert!(compare_of(&shell, cx).is_none());
+}
