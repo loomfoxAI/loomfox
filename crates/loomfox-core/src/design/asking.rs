@@ -143,7 +143,7 @@ mod tests {
     }
 
     fn ask(company: &Company, design: &Design, count: u32) -> Ask {
-        records::ask(&company.path, design, NewAsk { bot: "fern".into(), text: "A pricing page".into(), pages: vec!["prices".into()], count }).unwrap()
+        records::ask(&company.path, design, NewAsk { bot: "fern".into(), text: "A pricing page".into(), pages: vec!["prices".into()], count, about: None }).unwrap()
     }
 
     /// A run of Fern's, given your message `message`, its session file started.

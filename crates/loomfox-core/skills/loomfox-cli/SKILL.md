@@ -271,6 +271,9 @@ loomfox design rename booking-form --name "Table booking"
 - HTML and CSS only: inline styles and `<style>` are kept. Scripts, event handlers
   (`onclick`…), frames and every outside address (http, https, `//`) are removed on save, and
   `save` says what it removed.
+- Say how wide the page is drawn with `<meta name="viewport" content="width=390">` (a phone)
+  or `width=1280` (a desktop page). Without one the app shows it at the width its content takes,
+  up to 1280.
 - Images and fonts go in an `assets/` folder next to the file, used as `assets/logo.png`;
   `save` copies them in (or name the folder with `--assets DIR`). Nothing loads from the
   network.

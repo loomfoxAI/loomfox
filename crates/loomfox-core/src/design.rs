@@ -378,6 +378,10 @@ pub fn ask_message(design: &Design, ask: &records::Ask) -> String {
         "{}\n\nDraw this as a Loomfox design: design {id}, {which}, {versions} of each page, one at a time. For each version run `loomfox design draw {id} --page {page} --title \"…\"`, then save it with `loomfox design save {id} --page {page} --version V --file FILE` (see \"Drawing a design\" in the loomfox-cli skill).",
         ask.text
     );
+    if let Some(about) = ask.about.as_ref().filter(|about| plain_id(&about.version)) {
+        let layer = about.layer.as_deref().filter(|layer| html::well_formed(layer)).map(|layer| format!(", layer {layer}")).unwrap_or_default();
+        out.push_str(&format!(" It is about version {}{layer}: start from that version and change what the words ask for there, keeping the rest as it is.", about.version));
+    }
     if design.name == UNTITLED {
         out.push_str(&format!(" It has no name yet: name it with `loomfox design rename {id} --name \"…\"`."));
     }
@@ -418,7 +422,7 @@ fn comment_place(comment: &records::Comment) -> String {
         return "the whole page".to_string();
     }
     match &comment.anchor {
-        Some(records::Anchor::Layer { layer }) if plain_id(layer) => format!("version {}, layer {layer}", comment.version),
+        Some(records::Anchor::Layer { layer }) if html::well_formed(layer) => format!("version {}, layer {layer}", comment.version),
         _ => format!("version {}", comment.version),
     }
 }
@@ -782,6 +786,33 @@ pub fn read_html(version: &Version) -> Option<String> {
 /// The layers of a saved version.
 pub fn layers(version: &Version) -> Vec<Layer> {
     read_html(version).map(|text| html::layers(&text)).unwrap_or_default()
+}
+
+/// A file of `version`'s `assets/` for showing it, by the address its HTML uses (`assets/a.png`,
+/// percent-escaped as a URL path): its bytes and its kind (the lowercase extension). None for an
+/// address that isn't one ([`url::asset_path`]), a link anywhere on the way, anything but a
+/// regular file, a kind a version may not use, or a file over the limit.
+pub fn read_asset(version: &Version, address: &str) -> Option<(Vec<u8>, String)> {
+    let path = url::asset_path(address)?;
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.len() > ASSET_DEPTH + 1 {
+        return None;
+    }
+    let kind = Path::new(parts.last()?).extension()?.to_str()?.to_ascii_lowercase();
+    if !ASSET_KINDS.contains(&kind.as_str()) {
+        return None;
+    }
+    let (file, dirs) = parts.split_last()?;
+    let mut dir = version.path.clone();
+    for name in dirs {
+        dir = plain_dir(&dir, name)?;
+    }
+    let target = dir.join(file);
+    let meta = std::fs::symlink_metadata(&target).ok()?;
+    if !meta.file_type().is_file() || meta.len() > ASSET_MAX {
+        return None;
+    }
+    Some((std::fs::read(&target).ok()?, kind))
 }
 
 /// Removes `path`: a link or a file as itself (never what it points to), a folder whole.
@@ -1176,5 +1207,54 @@ mod tests {
         let again = save_version(&company, "x", "page-1", Draft { target: Target::Existing("a".into()), html: "<p>x</p>", assets: Some(&source), title: None, author: Author::Bot("fern".into()) }).unwrap();
         assert!(!again.version.assets_dir().join("logo.png").exists());
         assert!(!again.version.path.join(".assets-new").exists());
+    }
+
+    /// The design canvas reads a version's images and fonts by the addresses its HTML uses:
+    /// percent-escaped names read, and nothing outside `assets/`, no link, no other kind.
+    #[cfg(unix)]
+    #[test]
+    fn reads_only_a_versions_own_plain_assets() {
+        let (dir, company) = company();
+        create(&company, new("X")).unwrap();
+        let source = dir.path().join("src");
+        std::fs::create_dir_all(source.join("img")).unwrap();
+        std::fs::write(source.join("img/로고.png"), b"png").unwrap();
+        std::fs::write(source.join("font.woff2"), b"font").unwrap();
+        let saved = save_version(&company, "x", "page-1", Draft { target: Target::Next, html: "<p>x</p>", assets: Some(&source), title: None, author: Author::Bot("fern".into()) }).unwrap();
+        let version = saved.version;
+        assert_eq!(read_asset(&version, "assets/img/%EB%A1%9C%EA%B3%A0.png"), Some((b"png".to_vec(), "png".into())));
+        assert_eq!(read_asset(&version, "assets/font.woff2").map(|(_, kind)| kind).as_deref(), Some("woff2"));
+        for refused in ["assets/../version.toml", "assets/%2e%2e/index.html", "index.html", "assets/img", "/assets/font.woff2", "assets/missing.png"] {
+            assert_eq!(read_asset(&version, refused), None, "{refused}");
+        }
+        std::fs::write(dir.path().join("outside.png"), b"x").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("outside.png"), version.assets_dir().join("link.png")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), version.assets_dir().join("up")).unwrap();
+        std::fs::write(version.assets_dir().join("page.html"), b"<p>").unwrap();
+        for refused in ["assets/link.png", "assets/up/outside.png", "assets/page.html"] {
+            assert_eq!(read_asset(&version, refused), None, "{refused}");
+        }
+    }
+
+    /// An ask made from a selection names its version and layer by id, and only a layer the
+    /// version has, on its one page.
+    #[test]
+    fn an_ask_about_a_layer_names_it_by_id() {
+        let (_dir, company) = company();
+        create(&company, new("X")).unwrap();
+        save_version(&company, "x", "page-1", Draft { target: Target::Next, html: "<button data-lf-id=\"Book-Btn\">Book</button>", assets: None, title: None, author: Author::Bot("fern".into()) }).unwrap();
+        add_page(&company, "x", "Confirm").unwrap();
+        let made = open(&company, "x").unwrap();
+        let about = |layer: &str| Some(records::About { version: "a".into(), layer: Some(layer.into()) });
+        let ask = |pages: &[&str], about| records::NewAsk { bot: "fern".into(), text: "Bigger".into(), pages: pages.iter().map(|page| page.to_string()).collect(), count: 1, about };
+        assert!(records::ask(&company, &made, ask(&["page-1"], about("nope"))).is_err());
+        assert!(records::ask(&company, &made, ask(&["page-1", "confirm"], about("Book-Btn"))).is_err());
+        assert!(records::ask(&company, &made, ask(&["page-1"], Some(records::About { version: "z".into(), layer: None }))).is_err());
+        let kept = records::ask(&company, &made, ask(&["page-1"], about("Book-Btn"))).unwrap();
+        assert_eq!(records::read(&company, &made).asks[0].about, about("Book-Btn"));
+        let message = ask_message(&made, &kept);
+        assert!(message.contains("about version a, layer Book-Btn"), "{message}");
+        let comment = records::comment(&company, &made, records::NewComment { page: "page-1".into(), version: "a".into(), anchor: Some(records::Anchor::Layer { layer: "Book-Btn".into() }), author: Author::Person(crate::fox::GOD.into()), text: "Hm".into(), to: Vec::new() }).unwrap();
+        assert!(comment_message(&made, &comment, None).contains("version a, layer Book-Btn"));
     }
 }

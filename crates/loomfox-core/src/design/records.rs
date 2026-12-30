@@ -46,6 +46,18 @@ pub struct Ask {
     /// What came of sending it, once it was sent.
     #[serde(default)]
     pub sent: Option<Sent>,
+    /// The version (and layer) it is about, when asked from a selection on the canvas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<About>,
+}
+
+/// What an [`Ask`] made from a selection points at: a version of its one page, and a layer of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct About {
+    pub version: String,
+    /// The layer, by its id (`data-lf-id`); None for the whole version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
 }
 
 /// A page an [`Ask`] is for, with the versions it had then.
@@ -450,6 +462,8 @@ pub struct NewAsk {
     pub text: String,
     pub pages: Vec<String>,
     pub count: u32,
+    /// A version of its one page, and a layer of it, the ask is about.
+    pub about: Option<About>,
 }
 
 /// The most versions one ask may be for, per page.
@@ -477,9 +491,19 @@ pub fn ask(company: &Path, design: &Design, new: NewAsk) -> Result<Ask, String> 
             pages.push(AskedPage { page: page.id.clone(), before: page.versions.iter().map(|version| version.id.clone()).collect() });
         }
     }
+    if let Some(about) = &new.about {
+        let [asked] = pages.as_slice() else { return Err("An ask about a layer is for its own page only.".into()) };
+        let page = design.page(&asked.page).ok_or_else(|| format!("No page {} in {}.", asked.page, design.id))?;
+        let version = page.version(&about.version).ok_or_else(|| format!("No version {} on page {}.", about.version, page.id))?;
+        if let Some(layer) = &about.layer
+            && !(super::html::well_formed(layer) && super::layers(version).iter().any(|each| each.id == *layer))
+        {
+            return Err(format!("Version {} has no layer {layer:?}.", version.label));
+        }
+    }
     change(company, design, |records| {
         let n = records.asks.iter().filter_map(|ask| ask.id.strip_prefix('a')?.parse::<u32>().ok()).max().unwrap_or(0) + 1;
-        let ask = Ask { id: format!("a{n}"), bot: new.bot, text, pages, count: new.count, at: crate::time::now(), sent: None };
+        let ask = Ask { id: format!("a{n}"), bot: new.bot, text, pages, count: new.count, at: crate::time::now(), sent: None, about: new.about };
         records.asks.push(ask.clone());
         Ok(ask)
     })
