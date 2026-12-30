@@ -225,7 +225,7 @@ pub(in crate::shell) fn dm_header(face: AnyElement, name: impl IntoElement, line
         .flex()
         .items_center()
         .gap_3()
-        .px_6()
+        .px(px(crate::shell::templates::companies::PAGE_X))
         .py_3()
         .border_b_1()
         .border_color(theme.border)

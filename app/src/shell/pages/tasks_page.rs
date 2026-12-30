@@ -1362,7 +1362,8 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .child(div().flex().items_center().justify_between().gap_2().child(id).child(div().flex_1()).children(unread).children(face).child(more))
+                // The face keeps the card's right edge; ⋯ shows beside it on hover.
+                .child(div().flex().items_center().justify_between().gap_2().child(id).child(div().flex_1()).children(unread).child(more).children(face))
                 .child(title.line_clamp(2).text_ellipsis().child(item.task.title.clone()))
                 .child(line)
                 .child(
@@ -1494,7 +1495,8 @@ impl Shell {
             })
             .when(!faces.is_empty(), |this| this.child(div().flex().pl(px(4.0)).children(faces)))
             .when(!done.is_empty(), |this| {
-                this.child(probed(
+                // The column's width, as drawn: the label centred in a full-width button.
+                this.child(crate::shell::templates::companies::probed_wide(
                     "tasks-done-show",
                     div()
                         .id("tasks-done-show")

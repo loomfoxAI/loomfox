@@ -878,7 +878,8 @@ impl FilesPanel {
         div()
             .flex_none()
             .h(px(30.0))
-            .pl_3()
+            // The panel heading's inset (Files), so the root, the switch and the filter line up.
+            .pl_4()
             .pr_1p5()
             .flex()
             .items_center()
@@ -933,7 +934,7 @@ impl FilesPanel {
         };
         div()
             .flex_none()
-            .mx_3()
+            .mx_4()
             .mb_2()
             .p(px(3.0))
             .flex()
@@ -989,7 +990,7 @@ impl FilesPanel {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(div().flex_none().px_3().pb_2().child(self.filter.clone()))
+            .child(div().flex_none().px_4().pb_2().child(self.filter.clone()))
             .child(
                 div()
                     .id("files-tree-area")
@@ -1024,7 +1025,8 @@ impl FilesPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let indent = |depth: usize| px(10.0 + depth as f32 * 12.0);
+        // The first level starts at the panel heading's inset (16), as the root row does.
+        let indent = |depth: usize| px(16.0 + depth as f32 * 12.0);
         let row = match line {
             Line::Input(depth) => return self.inline_field(*depth, theme, window, cx),
             Line::Row(row) => row.clone(),

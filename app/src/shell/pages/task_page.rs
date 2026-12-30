@@ -1469,7 +1469,8 @@ impl Shell {
             .flex()
             .items_center()
             .gap(px(10.0))
-            .pl(px(24.0))
+            // The body's inset, so the breadcrumb starts where the title does.
+            .pl(px(crate::shell::templates::companies::PAGE_X))
             .pr(px(16.0))
             .border_b_1()
             .border_color(gpui::rgb(0x1f1f22))
@@ -3295,6 +3296,8 @@ impl Shell {
             None => quiet_value(t!("appr.none")),
         };
         let mut goal_menu = DropdownMenu::new("tp-goal-menu", self.tp.goal_menu)
+            // A long goal truncates inside the panel instead of running to the window's edge.
+            .full_width(true)
             .side(Side::Bottom)
             .width(px(240.0))
             .trigger(probed("tp-goal", picker("tp-goal", goal_shown)))

@@ -2268,7 +2268,7 @@ impl Shell {
             .flex()
             .items_center()
             .gap_3()
-            .px_6()
+            .px(px(crate::shell::templates::companies::PAGE_X))
             .py_3()
             .border_b_1()
             .border_color(theme.border)
@@ -2559,7 +2559,7 @@ impl Shell {
             .child(
                 div()
                     .flex_none()
-                    .px_6()
+                    .px(px(crate::shell::templates::companies::PAGE_X))
                     .pb_4()
                     .flex()
                     .flex_col()
@@ -3314,7 +3314,7 @@ impl Shell {
             .child(
                 div()
                     .flex_none()
-                    .px_6()
+                    .px(px(crate::shell::templates::companies::PAGE_X))
                     .pb_4()
                     .flex()
                     .flex_col()
