@@ -157,7 +157,8 @@ impl Shell {
     /// The Comments panel for the shown page.
     pub(super) fn design_comments(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let all: Vec<&Comment> = view.records.as_ref().map(|records| records.comments.iter().filter(|comment| page.is_some_and(|page| comment.page == page.id)).collect()).unwrap_or_default();
-        // What you asked bots to draw on this page, as your words: the brief and each ask since.
+        // What you asked bots to draw on this page, as your words: the brief and each ask since,
+        // under the threads.
         let asks: Vec<AnyElement> = view
             .asks
             .iter()
@@ -222,7 +223,7 @@ impl Shell {
             .border_l_1()
             .border_color(hex(LINE))
             .child(tab)
-            .child(div().id("ds-comments").flex_1().min_h_0().overflow_y_scroll().p(px(12.0)).flex().flex_col().gap(px(10.0)).children(asks).children(list))
+            .child(div().id("ds-comments").flex_1().min_h_0().overflow_y_scroll().p(px(12.0)).flex().flex_col().gap(px(10.0)).children(list).children(asks))
             .children(page.map(|page| self.comment_box(company, view, page, theme, cx)))
             .into_any_element()
     }
