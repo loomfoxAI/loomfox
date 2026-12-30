@@ -2057,12 +2057,15 @@ notice (`dx self-update` would break the match).
   In Code mode a design opens as a **Design tab** (`tabs::Tab::Design`, a diamond and the
   design's name) beside the row's terminals: the "+" menu lists the selected row's project's
   designs under its agents (`menu-design-{id}`, five at most; searching finds the rest under
-  Designs), and opening one that is already open goes to its tab. The tab draws the same view
+  Designs; a project with none gets a line saying to make one in Companies mode,
+  `menu-no-designs`, with no link), and opening one that is already open goes to its tab. The tab draws the same view
   as the design's page (`design_view`), without the Designs › link, since modes change only from
   the top bar; the line naming a page's task is text there, not a link. The tab follows a
-  rename. The boxes, menus and Use confirm (`DesignsUi`) belong to one design at a time: before
+  rename. The boxes, menus and Use confirm (`DesignsUi`) belong to one design at a time, keyed by its company's folder and its id (ids repeat across
+  companies): before
   each draw `ds_attach` gives them to the design shown (Companies' design page, or the Design tab
   in front) and clears another design's drafts, so nothing typed for one is sent to the next. A
+  Design tab of another company than the one shown draws nothing and is never the design shown. A
   Design tab beside the one in front, in another pane, shows the design without the ask box and
   comments until you click it. Design tabs aren't restored after a restart. Dev:
   `LOOMFOX_OPEN_DESIGN=<id>` (with `LOOMFOX_DESIGNS=1`) opens one in the selected row on start.

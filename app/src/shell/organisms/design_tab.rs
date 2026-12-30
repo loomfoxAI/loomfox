@@ -73,13 +73,13 @@ impl Render for DesignTab {
         crate::render_stats::count("DesignTab");
         let theme = cx.theme().clone();
         let me = cx.entity_id();
-        let design = self.design.clone();
+        let (company, design) = (self.company.clone(), self.design.clone());
         // Drawn after the Shell's own draw has returned, so the Shell is free to lend.
         let body = self
             .shell
             .update(cx, |shell, cx| {
                 let live = shell.active_tab().and_then(|tab| tab.design()).is_some_and(|view| view.entity_id() == me);
-                shell.design_tab_body(&design, live, &theme, cx)
+                shell.design_tab_body(&company, &design, live, &theme, cx)
             })
             .ok();
         div().debug_selector(|| "design-tab".into()).track_focus(&self.focus).size_full().flex().children(body)

@@ -1080,6 +1080,67 @@ fn drafts_stay_with_their_design(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     let live = shell.read_with(cx, |shell, _| shell.ds.design.clone());
-    assert_eq!(live.as_deref(), Some("pricing"));
+    assert_eq!(live.map(|(_, id)| id).as_deref(), Some("pricing"));
     assert!(shown(cx, "ds-ask"), "the one in front asks");
+}
+
+/// Design ids repeat across companies: the Designs state is keyed by company and id, so a
+/// draft for one company's design is never kept for another company's design of the same id,
+/// and a Design tab of another company than the one shown draws and takes nothing.
+#[gpui::test]
+fn the_same_id_in_another_company_starts_afresh(cx: &mut TestAppContext) {
+    let (_dir, root, company) = code_root();
+    // A second company with its own booking-form.
+    let other = company.with_file_name("other");
+    std::fs::create_dir_all(other.join("projects/booking")).unwrap();
+    std::fs::write(other.join("company.toml"), "name = \"Other Studio\"\n").unwrap();
+    std::fs::write(other.join("projects/booking/project.toml"), "name = \"Booking\"\nkind = \"folder\"\n").unwrap();
+    booking(&other);
+    let (shell, cx) = open_code(cx, root);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.open_design_tab("booking-form", window, cx);
+        shell.dsc_compose("Only for Kitsune", window, cx);
+    });
+    cx.run_until_parked();
+    let kitsune = shell.read_with(cx, |shell, _| shell.ds.design.clone());
+    assert_eq!(kitsune, Some((company.clone(), "booking-form".to_string())));
+
+    // The other company's design of the same id, in Companies mode: nothing carried over.
+    shell.update_in(cx, |shell, window, cx| {
+        let ix = shell.companies.iter().position(|each| each.path == other).unwrap();
+        shell.select_company(ix, window, cx);
+        shell.set_mode(crate::shell::COMPANIES_MODE, window, cx);
+        shell.open_design("booking-form".into(), cx);
+    });
+    cx.run_until_parked();
+    let (key, draft) = shell.read_with(cx, |shell, cx| (shell.ds.design.clone(), shell.ds.comment.input.text.read(cx).text().to_string()));
+    assert_eq!(key, Some((other.clone(), "booking-form".to_string())));
+    assert_eq!(draft, "", "Kitsune's draft isn't kept for Other Studio's design");
+
+    // Kitsune's tab, met while Other Studio is shown, is no design of Other Studio's.
+    let (shown, body) = shell.update_in(cx, |shell, _, cx| {
+        let tab = shell.tab_sets.values().flat_map(|set| set.panes.values()).flat_map(|pane| pane.tabs.iter()).find_map(|tab| tab.design().cloned()).unwrap();
+        shell.mode = crate::shell::CODE_MODE;
+        let theme = crate::tokens::theme::ActiveTheme::theme(&**cx).clone();
+        let shown = shell.shown_design_key(cx);
+        let tab_company = tab.read(cx).company().to_path_buf();
+        let _ = shell.design_tab_body(&tab_company, "booking-form", true, &theme, cx);
+        (shown, tab_company)
+    });
+    assert_eq!(body, company);
+    assert_ne!(shown.map(|(path, _)| path), Some(other), "never keyed to the company shown");
+}
+
+/// A project with no designs: the + menu says where to make one, with no link.
+#[gpui::test]
+fn the_menu_says_where_to_make_a_design(cx: &mut TestAppContext) {
+    let (_dir, root, company) = code_root();
+    std::fs::remove_dir_all(company.join("designs")).unwrap();
+    let (shell, cx) = open_code(cx, root);
+    let items = shell.update_in(cx, |shell, window, cx| {
+        shell.open_menu(window, cx);
+        shell.menu_items(cx)
+    });
+    assert!(items.contains(&crate::shell::organisms::menu::Item::NoDesigns));
+    assert!(shown(cx, "menu-no-designs"));
 }

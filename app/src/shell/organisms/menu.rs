@@ -186,6 +186,9 @@ pub(in crate::shell) enum Item {
     Agent(String),
     /// One of the selected project's designs, by id: opens it as a Design tab.
     Design(String),
+    /// The project has no designs: a line saying where to make one (no link: modes change only
+    /// from the top bar).
+    NoDesigns,
     Settings,
     /// Set up Loomfox…: the first-run setup flow.
     Setup,
@@ -427,7 +430,11 @@ impl Shell {
         let query = self.query(cx);
         if query.is_empty() {
             let mut items: Vec<Item> = self.agents.available().into_iter().map(|spec| Item::Agent(spec.id)).collect();
-            items.extend(self.menu_designs().into_iter().take(MENU_DESIGNS).map(|(id, _)| Item::Design(id)));
+            let designs = self.menu_designs();
+            if designs.is_empty() && crate::data::designs_on() && self.selected_row().is_some() {
+                items.push(Item::NoDesigns);
+            }
+            items.extend(designs.into_iter().take(MENU_DESIGNS).map(|(id, _)| Item::Design(id)));
             items.push(Item::Settings);
             return items;
         }
@@ -534,6 +541,7 @@ impl Shell {
                 self.start_agent(spec, fox, path, window, cx);
             },
             Item::Settings => self.open_agent_settings(cx),
+            Item::NoDesigns => {},
             Item::Setup => self.open_setup(0, window, cx),
             Item::Tab(path, pane, ix) => {
                 self.close_menu(cx);
@@ -850,9 +858,27 @@ impl Shell {
                     }
                     rows.push(self.design_row(SharedString::from(format!("menu-design-{id}")), id, highlighted, theme, cx).into_any_element());
                 },
+                Item::NoDesigns => {
+                    rows.extend(self.missing_rows(theme, cx));
+                    rows.push(div().my_1().h(px(1.0)).bg(theme.border).into_any_element());
+                    rows.push(
+                        div()
+                            .debug_selector(|| "menu-no-designs".into())
+                            .min_h(px(ROW))
+                            .mx_1()
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_color(theme.muted_foreground)
+                            .child(div().size(px(18.0)).flex_none().flex().items_center().justify_center().child(icon(DIAMOND).size(px(14.0)).text_color(theme.muted_foreground)))
+                            .child(div().flex_1().min_w_0().child(t!("plus.no_designs")))
+                            .into_any_element(),
+                    );
+                },
                 Item::Settings => {
                     // Agents not installed come with the agents, above any designs.
-                    if !matches!(items.get(ix.wrapping_sub(1)), Some(Item::Design(_))) {
+                    if !matches!(items.get(ix.wrapping_sub(1)), Some(Item::Design(_) | Item::NoDesigns)) {
                         rows.extend(self.missing_rows(theme, cx));
                     }
                     rows.push(div().my_1().h(px(1.0)).bg(theme.border).into_any_element());
@@ -1069,7 +1095,7 @@ impl Shell {
                 Item::Run(text) => row
                     .child(icon(TERMINAL).size(px(14.0)).text_color(brand::apricot()))
                     .child(div().flex_1().min_w_0().truncate().child(t!("plus.run_in_terminal", command = text))),
-                Item::Settings => row,
+                Item::Settings | Item::NoDesigns => row,
                 Item::Setup => row
                     .child(icon(SPARKLES).size(px(14.0)).text_color(brand::apricot()))
                     .child(div().flex_1().child(t!("plus.set_up_loomfox")))

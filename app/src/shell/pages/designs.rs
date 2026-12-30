@@ -78,8 +78,9 @@ pub(in crate::shell) struct DesignsUi {
     project: Option<String>,
     /// The status filter; None: any status.
     status: Option<Status>,
-    /// The design what follows belongs to: drafts, menus and the Use confirm are one design's.
-    design: Option<String>,
+    /// The design what follows belongs to, by its company's folder and its id (ids repeat
+    /// across companies): drafts, menus and the Use confirm are one design's.
+    design: Option<(PathBuf, String)>,
     /// The page open on a design's page, by its id; None (or one that is gone): the first.
     pub page: Option<String>,
     /// The prompt box: on New design, and under a design's versions.
@@ -529,7 +530,7 @@ impl Shell {
         self.ds.ask.reset();
         self.ds.comment.reset();
         self.ds.use_a = None;
-        self.ds.design = Some(id.clone());
+        self.ds.design = self.current_company().map(|company| (company.path.clone(), id.clone()));
         self.go(Page::Design(id), cx);
     }
 
@@ -537,8 +538,8 @@ impl Shell {
     /// gets the boxes, menus and Use confirm to itself. Another design's drafts are cleared, so
     /// nothing typed for one is sent to the next.
     pub(in crate::shell) fn ds_attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.shown_design_id(cx) else { return };
-        if self.ds.design.as_deref() == Some(id.as_str()) {
+        let Some(key) = self.shown_design_key(cx) else { return };
+        if self.ds.design.as_ref() == Some(&key) {
             return;
         }
         self.ds.page = None;
@@ -550,7 +551,7 @@ impl Shell {
         for input in [self.ds.ask.input.text.clone(), self.ds.comment.input.text.clone()] {
             input.update(cx, |input, cx| input.set_text("", window, cx));
         }
-        self.ds.design = Some(id);
+        self.ds.design = Some(key);
     }
 
     /// What a Design tab of `tab` shows, as a number that changes when that does: what was read,
@@ -593,20 +594,30 @@ impl Shell {
     /// change only from the top bar).
     /// `live`: the tab in front, which has the ask box, comments and Use; a Design tab showing
     /// beside it in another pane shows the design alone until you click it.
-    pub(in crate::shell) fn design_tab_body(&self, id: &str, live: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        match self.current_company() {
-            Some(company) => self.design_view(company, id, None, live, theme, cx),
+    /// A tab drawn for another company than the one shown (its row moved, say) draws nothing:
+    /// it never shows this company's design of the same id, nor its drafts.
+    pub(in crate::shell) fn design_tab_body(&self, company: &std::path::Path, id: &str, live: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        match self.current_company().filter(|current| current.path == company) {
+            Some(current) => self.design_view(current, id, None, live, theme, cx),
             None => div().into_any_element(),
         }
     }
 
     /// The design that is open: the Design tab in front in Code mode, else Companies' design page.
+    /// Only ever one of the company shown: a Design tab of another company is none.
     pub(in crate::shell) fn shown_design_id(&self, cx: &App) -> Option<String> {
+        self.shown_design_key(cx).map(|(_, id)| id)
+    }
+
+    /// [`Self::shown_design_id`] with its company's folder: what the Designs state is keyed by.
+    pub(in crate::shell) fn shown_design_key(&self, cx: &App) -> Option<(PathBuf, String)> {
+        let company = self.current_company()?.path.clone();
         if self.mode == crate::shell::CODE_MODE {
-            return self.active_tab()?.design().map(|view| view.read(cx).design().to_string());
+            let view = self.active_tab()?.design()?.read(cx);
+            return (view.company() == company).then(|| (company, view.design().to_string()));
         }
         match &self.co.page {
-            Page::Design(id) => Some(id.clone()),
+            Page::Design(id) => Some((company, id.clone())),
             _ => None,
         }
     }
