@@ -165,7 +165,8 @@ impl Shell {
         self.ds.canvas.read(cx).show(&key, &scene, served, known);
         area.children(note)
             .children(changed)
-            .child(probed("ds-canvas", div().flex_1().min_h_0().w_full().child(self.ds.canvas.clone())))
+            // The web view takes the space left under the notes: absolute, so its size comes from here.
+            .child(div().flex_1().min_h_0().w_full().relative().child(div().absolute().top_0().left_0().size_full().child(self.ds.canvas.clone())))
             .into_any_element()
     }
 
