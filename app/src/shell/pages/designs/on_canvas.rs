@@ -15,12 +15,12 @@ use loomfox_core::design::{self, Author, Version, VersionState};
 use super::{BLUE, CREAM, ORANGE, comments, drawn_by, prompt, shown_page, stalled};
 use crate::data::{CompanyView, DesignView};
 use crate::shell::Shell;
-use crate::shell::organisms::design_canvas::{CanvasEvent, Font, Frame, FrameState, Scene, Sources, Tag, document_src};
+use crate::shell::organisms::design_canvas::{Bot, CanvasEvent, Font, Frame, FrameState, Scene, SelectNew, Sources, Tag, document_src};
 
 /// The words the canvas's editor uses, by key: `dse.<key>` in the locales.
 const COPY: &[&str] = &[
     "across", "align", "align_bottom", "align_center", "align_left", "align_middle", "align_right", "align_top", "alignment", "appearance", "bold", "border",
-    "bottom_short", "centre", "close", "colour", "comment", "corners", "corners_each", "dashed", "direction", "down", "end", "fill", "font", "font_size", "gap",
+    "bottom_short", "centre", "choose_bot", "close", "colour", "comment", "corners", "corners_each", "dashed", "direction", "down", "end", "fill", "font", "font_size", "gap",
     "grow", "height", "italic", "layout", "left", "left_short", "limits", "line", "link", "link_set", "lock", "margin", "max_height", "max_width", "middle",
     "min_height", "min_width", "none", "opacity", "padding", "place_bottom", "place_center", "place_left", "place_middle", "place_right", "place_top", "position",
     "properties", "right", "right_short", "send", "shadow", "sides", "size", "solid", "spread", "start", "stretch", "text", "top_short", "underline", "weight",
@@ -46,14 +46,14 @@ fn stamp(version: &Version) -> u128 {
     std::fs::metadata(version.html_path()).and_then(|meta| meta.modified()).ok().and_then(|at| at.duration_since(UNIX_EPOCH).ok()).map_or(0, |at| at.as_nanos())
 }
 
-/// Who words about `version` go to: the bot that drew it, while it is hired and not paused,
-/// else who draws unless you choose.
-fn asked_bot(company: &CompanyView, view: &DesignView, version: Option<&Version>) -> Option<String> {
-    let drew = version.and_then(|version| match &version.author {
-        Author::Bot(id) => Some(id.clone()),
-        _ => None,
-    });
-    drew.filter(|id| prompt::hired(company).iter().any(|fox| fox.id == *id && fox.paused_reason.is_none())).or_else(|| prompt::default_bot(company, Some(&view.design.project)))
+/// Who a prompt about `version` of `page` asks first: the bot whose ask (in Loomfox's own
+/// records) brought that version, while hired and working; else the bot that draws unless you
+/// choose. Never the name in the version's own file, which anyone could have written.
+fn asked_bot(company: &CompanyView, view: &DesignView, page: &str, version: &Version) -> Option<String> {
+    let working = |id: &str| prompt::hired(company).iter().any(|fox| fox.id == id && fox.paused_reason.is_none());
+    // The latest ask the version is new to: an earlier ask's versions are in a later one's `before`.
+    let brought = view.asks.iter().rev().find(|(ask, _)| design::asking::new_versions(&view.design, ask, page).iter().any(|each| each.id == version.id));
+    brought.map(|(ask, _)| ask.bot.clone()).filter(|id| working(id)).or_else(|| prompt::default_bot(company, Some(&view.design.project)))
 }
 
 impl Shell {
@@ -75,6 +75,7 @@ impl Shell {
         let picked = view.picked.get(&page.id);
         let stale = view.stale.get(&page.id);
         let now = loomfox_core::time::now_secs();
+        let edited = view.records.as_ref().ok();
         let mut frames = Vec::new();
         let mut versions = HashMap::new();
         let mut layers = HashMap::new();
@@ -101,12 +102,14 @@ impl Shell {
                     (FrameState::Failed, Some(why))
                 },
             };
+            // Who drew it, and that you changed it by hand since (from Loomfox's own records).
             let who = drawn_by(company, &version.author);
+            let by_you = edited.is_some_and(|records| records.edited_by_you(&page.id, &version.id));
             let drew = match &version.author {
                 Author::Bot(id) => company.profile(id).and_then(|fox| fox.portrait.as_ref()),
                 _ => None,
             };
-            let bot = asked_bot(company, view, Some(version));
+            let bot = asked_bot(company, view, &page.id, version);
             let src = (state == FrameState::Ready).then(|| {
                 versions.insert(version.id.clone(), version.path.clone());
                 layers.insert(version.id.clone(), self.outline(version).iter().map(|layer| layer.id.clone()).collect());
@@ -120,14 +123,17 @@ impl Shell {
                 },
                 short: version.label.clone(),
                 who_tip: who.as_ref().filter(|(_, unverified)| *unverified).map(|_| t!("ds.unverified_tip").to_string()),
-                who: who.map(|(name, _)| name),
+                who: match (who, by_you) {
+                    (Some((name, _)), true) => Some(t!("ds.edited_by_you_after", who = name).to_string()),
+                    (None, true) => Some(t!("ds.edited_by_you").to_string()),
+                    (who, false) => who.map(|(name, _)| name),
+                },
                 face: face(drew),
                 tag: tag.map(|(text, color)| Tag { text, tone: tone(color) }),
                 state,
                 note,
                 src,
-                bot_face: face(bot.as_deref().and_then(|id| company.profile(id)).and_then(|fox| fox.portrait.as_ref())),
-                bot: bot.map(|id| prompt::bot_name(company, &id)),
+                bot,
                 refusal: (picked == Some(&version.id)).then(|| t!("ds.picked_refusal", version = version.label.clone()).to_string()),
             });
         }
@@ -137,7 +143,7 @@ impl Shell {
             let new = design::asking::new_versions(&view.design, ask, &page.id);
             let drawing = new.iter().filter(|version| version.state == VersionState::Drawing).count();
             let more = (ask.count as usize).saturating_sub(design::asking::came(&view.design, ask, &page.id) + drawing);
-            for _ in 0..if ask.target.is_some() { 0 } else { more } {
+            for _ in 0..more {
                 let name = prompt::bot_name(company, &ask.bot);
                 frames.push(Frame {
                     id: format!("waiting-{waiting}"),
@@ -151,18 +157,31 @@ impl Shell {
                     note: None,
                     src: None,
                     bot: None,
-                    bot_face: None,
                     refusal: None,
                 });
                 waiting += 1;
             }
         }
+        // The bots a prompt may go to, each with their picture.
+        let bots = prompt::hired(company)
+            .into_iter()
+            .filter(|fox| fox.paused_reason.is_none())
+            .map(|fox| Bot { id: fox.id.clone(), name: fox.name.clone(), face: face(fox.portrait.as_ref()) })
+            .collect();
+        // Words you sent about a layer: their new version, once it is ready.
+        let select = self.ds.follow.as_ref().and_then(|(id, layer)| {
+            let (ask, _) = view.asks.iter().find(|(ask, _)| ask.id == *id && ask.pages.iter().any(|asked| asked.page == page.id))?;
+            let new = design::asking::new_versions(&view.design, ask, &page.id).into_iter().find(|version| version.state == VersionState::Ready)?;
+            Some(SelectNew { ask: ask.id.clone(), version: new.id.clone(), layer: layer.clone() })
+        });
         sources.versions = versions;
         sources.layers = layers;
         let scene = Scene {
             key: format!("{}/{}", view.design.id, page.id),
             design: view.design.name.clone(),
             frames,
+            bots,
+            select,
             copy: COPY
                 .iter()
                 .map(|key| {
@@ -190,7 +209,7 @@ impl Shell {
             // Made on a page no longer shown (you moved on before it arrived): dropped, so it never
             // lands on another page's version of the same letter.
             CanvasEvent::Prompt { scene, .. } | CanvasEvent::Comment { scene, .. } | CanvasEvent::Edit { scene, .. } if !self.ds_showing(scene, cx) => {},
-            CanvasEvent::Prompt { version, layer, text, .. } => self.ds_ask_about(version, layer, text, cx),
+            CanvasEvent::Prompt { version, layer, text, bot, .. } => self.ds_ask_about(version, layer, text, bot, cx),
             CanvasEvent::Comment { version, layer, text, .. } => self.ds_comment_on(version, layer, text, cx),
             CanvasEvent::Edit { version, layer, change, .. } => self.ds_edit(version, layer, change, cx),
         }
@@ -221,21 +240,21 @@ impl Shell {
         self.ds.canvas.read(cx).toast(text);
     }
 
-    /// Words for a bot about `layer` of `version`: it changes the version where it is, or, when
-    /// the version is picked, draws a new one.
-    pub(in crate::shell) fn ds_ask_about(&mut self, version: &str, layer: &str, text: &str, cx: &mut Context<Self>) {
+    /// Words for `bot` about `layer` of `version`: it draws one new version from that version,
+    /// which stays as it is; the new one is selected once it shows.
+    pub(in crate::shell) fn ds_ask_about(&mut self, version: &str, layer: &str, text: &str, bot: &str, cx: &mut Context<Self>) {
         let Some((company, view, page)) = self.ds_on_canvas(cx) else { return };
         let Some(found) = page.version(version) else { return };
-        let Some(bot) = asked_bot(company, view, Some(found)) else {
+        // The bot you chose on the canvas, only while it is hired and working.
+        if !prompt::hired(company).iter().any(|fox| fox.id == bot && fox.paused_reason.is_none()) {
             let why = t!("ds.no_bots").to_string();
             return self.ds_toast(&why, cx);
-        };
-        let picked = view.picked.get(&page.id) == Some(&found.id);
-        let target = (!picked).then(|| (found.id.clone(), layer.to_string()));
-        let new = NewAsk { bot: bot.clone(), text: text.to_string(), pages: vec![page.id.clone()], count: 1, target };
-        let (path, made, name) = (company.path.clone(), view.design.clone(), prompt::bot_name(company, &bot));
+        }
+        let new = NewAsk { bot: bot.to_string(), text: text.to_string(), pages: vec![page.id.clone()], count: 1, based_on: Some((found.id.clone(), layer.to_string())) };
+        let (path, made, name) = (company.path.clone(), view.design.clone(), prompt::bot_name(company, bot));
         match records::ask(&path, &made, new) {
             Ok(ask) => {
+                self.ds.follow = Some((ask.id.clone(), layer.to_string()));
                 self.send_ask(path, made, ask, cx);
                 self.ds_toast(&t!("ds.sent_to", bot = name), cx);
             },

@@ -100,6 +100,9 @@ pub(in crate::shell) struct DesignsUi {
     pub selection: Option<Selection>,
     /// The canvas's Properties card is open: the Comments column makes room for it.
     pub props_open: bool,
+    /// Words you sent about a layer, by ask id with that layer: its new version is selected
+    /// once it shows.
+    pub follow: Option<(String, String)>,
     _search: Subscription,
     _canvas: Subscription,
 }
@@ -132,6 +135,7 @@ impl DesignsUi {
             canvas,
             selection: None,
             props_open: false,
+            follow: None,
             _search,
             _canvas,
         }
@@ -548,6 +552,7 @@ impl Shell {
         self.ds.design = self.current_company().map(|company| (company.path.clone(), id.clone()));
         self.ds.selection = None;
         self.ds.props_open = false;
+        self.ds.follow = None;
         self.go(Page::Design(id), cx);
     }
 
@@ -568,6 +573,7 @@ impl Shell {
         self.ds.transfer = Default::default();
         self.ds.selection = None;
         self.ds.props_open = false;
+        self.ds.follow = None;
         for input in [self.ds.ask.input.text.clone(), self.ds.comment.input.text.clone()] {
             input.update(cx, |input, cx| input.set_text("", window, cx));
         }
@@ -609,7 +615,7 @@ impl Shell {
     /// and that page's comments.
     pub(in crate::shell) fn design_page(&self, company: &CompanyView, id: &str, theme: &Theme, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let back = back_link(cx);
-        self.design_view(company, id, Some(back), true, theme, cx)
+        self.design_view(company, id, Some(back), None, theme, cx)
     }
 
     /// A Design tab in Code mode: the same view, with no way back to Companies › Designs (modes
@@ -618,9 +624,10 @@ impl Shell {
     /// beside it in another pane shows the design alone until you click it.
     /// A tab drawn for another company than the one shown (its row moved, say) draws nothing:
     /// it never shows this company's design of the same id, nor its drafts.
-    pub(in crate::shell) fn design_tab_body(&self, company: &std::path::Path, id: &str, live: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// `tab` is the Design tab's own view, brought to the front when its design is clicked.
+    pub(in crate::shell) fn design_tab_body(&self, company: &std::path::Path, id: &str, live: bool, tab: gpui::EntityId, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         match self.current_company().filter(|current| current.path == company) {
-            Some(current) => self.design_view(current, id, None, live, theme, cx),
+            Some(current) => self.design_view(current, id, None, (!live).then_some(tab), theme, cx),
             None => div().into_any_element(),
         }
     }
@@ -644,7 +651,10 @@ impl Shell {
         }
     }
 
-    fn design_view(&self, company: &CompanyView, id: &str, back: Option<AnyElement>, live: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// `beside`: a Design tab showing beside the one in front (by its view), which shows the design
+    /// alone; None for the design in front.
+    fn design_view(&self, company: &CompanyView, id: &str, back: Option<AnyElement>, beside: Option<gpui::EntityId>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let live = beside.is_none();
         let Some(view) = company.designs.iter().find(|view| view.design.id == id) else {
             return div()
                 .flex_1()
@@ -713,7 +723,7 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .bg(hex(FIELD))
-                            .child(self.design_versions(company, view, page, live, cx))
+                            .child(self.design_versions(company, view, page, beside, cx))
                             .when(live, |this| this.child(div().flex_none().flex().justify_center().px(px(24.0)).pb(px(18.0)).child(div().w_full().max_w(px(680.0)).child(self.design_ask_box(company, Some(view), page, theme, cx))))),
                     )
                     .when(live && !self.ds.props_open, |this| this.child(self.design_comments(company, view, page, theme, cx))),
@@ -812,8 +822,9 @@ impl Shell {
 
     /// The shown page's versions side by side on the canvas, with a waiting frame for each version
     /// still to come; above them what the latest ask on the page came to. The canvas is one view,
-    /// so only the design in front (`live`) holds it: a Design tab beside it shows it once clicked.
-    fn design_versions(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>, live: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// so only the design in front holds it: a Design tab beside it (`beside`) says so, and a
+    /// click anywhere on it brings that tab to the front.
+    fn design_versions(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>, beside: Option<gpui::EntityId>, cx: &mut Context<Self>) -> AnyElement {
         let area = div().id("ds-versions").flex_1().min_h_0().w_full();
         let Some(page) = page else { return area.into_any_element() };
         let latest = view.asks.iter().rev().find(|(ask, _)| ask.pages.iter().any(|asked| asked.page == page.id));
@@ -843,12 +854,30 @@ impl Shell {
             probed("ds-pick-changed", div().px(px(24.0)).pt(px(18.0)).text_size(px(13.5)).text_color(hex(ORANGE)).child(t!("ds.picked_changed", version = version.label.clone()).to_string()))
         });
         let area = area.flex().flex_col().children(note).children(changed);
-        if !live {
-            return area.into_any_element();
+        if let Some(tab) = beside {
+            let area = area.child(
+                probed(
+                    "ds-show-tab",
+                    div().flex_1().min_h_0().flex().items_center().justify_center().text_size(px(13.5)).text_color(hex(MUTED)).child(t!("ds.show_tab").to_string()),
+                ),
+            );
+            return area.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| this.ds_bring_to_front(tab, window, cx))).into_any_element();
         }
         let (scene, sources) = self.design_scene(company, view, page);
         self.ds.canvas.update(cx, |canvas, cx| canvas.set_scene(scene, sources, cx));
         area.child(probed("ds-canvas", div().flex_1().min_h_0().w_full().child(self.ds.canvas.clone()))).into_any_element()
+    }
+
+    /// Brings Design tab `tab` to the front of the selected row's panes, its pane focused.
+    pub(in crate::shell) fn ds_bring_to_front(&mut self, tab: gpui::EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(layout) = self.layout() else { return };
+        let found = layout.order().into_iter().find_map(|pane| {
+            let ix = layout.pane(pane)?.tabs.iter().position(|open| open.design().is_some_and(|view| view.entity_id() == tab))?;
+            Some((pane, ix))
+        });
+        if let Some((pane, ix)) = found {
+            self.activate_in(pane, ix, window, cx);
+        }
     }
 
     /// The header's Use: the picked version's task (or Make the task), else Use for the version
@@ -940,7 +969,7 @@ pub(in crate::shell) fn page_line(company: &CompanyView, view: &DesignView, page
 
 /// Whether `page` shows the canvas: it has versions, or an ask is still to bring some.
 fn canvas_wanted(view: &DesignView, page: &design::Page) -> bool {
-    !page.versions.is_empty() || view.live_on(&page.id).any(|(ask, _)| ask.target.is_none())
+    !page.versions.is_empty() || view.live_on(&page.id).next().is_some()
 }
 
 /// Whether `version` on `page` was left drawing: no ask going is drawing it, and an ask that

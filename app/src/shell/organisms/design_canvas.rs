@@ -115,11 +115,29 @@ pub struct Frame {
     pub note: Option<String>,
     /// Its document's address on the canvas; changes when the document does.
     pub src: Option<String>,
-    /// The bot its prompt asks, by name.
+    /// The bot its prompt asks unless you choose another: one of the scene's `bots`, by id.
     pub bot: Option<String>,
-    pub bot_face: Option<String>,
     /// Why it can't be changed by hand, when it can't (it is picked).
     pub refusal: Option<String>,
+}
+
+/// The version an ask about a layer brought, to select once it shows (once per ask).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SelectNew {
+    /// The ask's id.
+    pub ask: String,
+    pub version: String,
+    /// The layer the words were about, selected when the new version has it.
+    pub layer: String,
+}
+
+/// A bot the prompt may ask.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Bot {
+    pub id: String,
+    pub name: String,
+    /// Their picture, as an address on the canvas (`/face/N`).
+    pub face: Option<String>,
 }
 
 /// A font a layer may be set in: its name and the CSS that sets it.
@@ -137,6 +155,10 @@ pub struct Scene {
     /// The design's name, for the Properties path.
     pub design: String,
     pub frames: Vec<Frame>,
+    /// The bots a prompt may go to: hired and working.
+    pub bots: Vec<Bot>,
+    /// A version to select once it shows: the one drawn for words you sent about a layer.
+    pub select: Option<SelectNew>,
     /// The words the editor page uses, in the app's language.
     pub copy: HashMap<&'static str, String>,
     pub fonts: Vec<Font>,
@@ -161,6 +183,7 @@ pub struct Sources {
 struct Known {
     key: String,
     layers: HashMap<String, HashSet<String>>,
+    bots: HashSet<String>,
 }
 
 impl Known {
@@ -349,7 +372,7 @@ enum Message {
     Select { scene: String, frame: String, layer: String },
     Deselect { scene: String },
     /// Words for the bot about the selected layer (or the frame, when it is the frame's own).
-    Prompt { scene: String, frame: String, layer: String, text: String },
+    Prompt { scene: String, frame: String, layer: String, text: String, bot: String },
     /// A comment on the selected layer.
     Comment { scene: String, frame: String, layer: String, text: String },
     Edit { scene: String, frame: String, layer: String, change: EditMessage },
@@ -371,6 +394,8 @@ pub enum Rejected {
     Stale,
     UnknownFrame,
     UnknownLayer,
+    /// A prompt for a bot the scene doesn't offer.
+    UnknownBot,
     BadEdit,
     BadText,
     BadView,
@@ -395,7 +420,16 @@ fn parse_message(from: &str, body: &str, known: &Known) -> Result<Message, Rejec
                 return Err(Rejected::Stale);
             }
         },
-        Message::Prompt { scene, frame, layer, text } | Message::Comment { scene, frame, layer, text } => {
+        Message::Prompt { scene, frame, layer, text, bot } => {
+            known.layer(scene, frame, layer)?;
+            if !text_ok(text) {
+                return Err(Rejected::BadText);
+            }
+            if !known.bots.contains(bot) {
+                return Err(Rejected::UnknownBot);
+            }
+        },
+        Message::Comment { scene, frame, layer, text } => {
             known.layer(scene, frame, layer)?;
             if !text_ok(text) {
                 return Err(Rejected::BadText);
@@ -427,7 +461,7 @@ pub enum CanvasEvent {
     Selected(Option<Selection>),
     /// Each names the scene it was made on (`design/page`), which the page checks is still
     /// the one shown before acting on it.
-    Prompt { scene: String, version: String, layer: String, text: String },
+    Prompt { scene: String, version: String, layer: String, text: String, bot: String },
     Comment { scene: String, version: String, layer: String, text: String },
     Edit { scene: String, version: String, layer: String, change: Change },
     /// The Properties card wants the room on the right, or gave it back.
@@ -506,7 +540,8 @@ impl DesignCanvas {
             self.selection = None;
             cx.emit(CanvasEvent::Selected(None));
         }
-        *self.known.borrow_mut() = Known { key: scene.key.clone(), layers: sources.layers.clone() };
+        let bots = scene.bots.iter().map(|bot| bot.id.clone()).collect();
+        *self.known.borrow_mut() = Known { key: scene.key.clone(), layers: sources.layers.clone(), bots };
         if let Ok(mut served) = self.sources.lock() {
             *served = sources;
         }
@@ -578,7 +613,7 @@ impl DesignCanvas {
                     cx.emit(CanvasEvent::Selected(None));
                 }
             },
-            Message::Prompt { scene, frame, layer, text } => cx.emit(CanvasEvent::Prompt { scene, version: frame, layer, text: text.trim().to_string() }),
+            Message::Prompt { scene, frame, layer, text, bot } => cx.emit(CanvasEvent::Prompt { scene, version: frame, layer, text: text.trim().to_string(), bot }),
             Message::Comment { scene, frame, layer, text } => cx.emit(CanvasEvent::Comment { scene, version: frame, layer, text: text.trim().to_string() }),
             Message::Edit { scene, frame, layer, change } => cx.emit(CanvasEvent::Edit { scene, version: frame, layer, change: change.change() }),
             Message::Properties { open } => cx.emit(CanvasEvent::Properties(open)),
@@ -717,7 +752,11 @@ mod tests {
     use super::*;
 
     fn known() -> Known {
-        Known { key: "booking/pick".into(), layers: HashMap::from([("a".to_string(), HashSet::from(["root".to_string(), "cta".to_string()]))]) }
+        Known {
+            key: "booking/pick".into(),
+            layers: HashMap::from([("a".to_string(), HashSet::from(["root".to_string(), "cta".to_string()]))]),
+            bots: HashSet::from(["fern".to_string()]),
+        }
     }
 
     fn parse(body: &str) -> Result<Message, Rejected> {
@@ -736,15 +775,19 @@ mod tests {
         assert!(matches!(parse("not json"), Err(Rejected::Malformed(_))));
         assert_eq!(parse_message("https://evil.example/editor.html", r#"{"kind":"hello"}"#, &known()), Err(Rejected::Origin));
         assert_eq!(parse_message(&format!("{}/doc/pick/a/index.html", origin()), r#"{"kind":"hello"}"#, &known()), Err(Rejected::Origin));
-        let long = format!(r#"{{"kind":"prompt","scene":"booking/pick","frame":"a","layer":"cta","text":"{}"}}"#, "x".repeat(MAX_MESSAGE));
+        let long = format!(r#"{{"kind":"prompt","scene":"booking/pick","frame":"a","layer":"cta","text":"{}","bot":"fern"}}"#, "x".repeat(MAX_MESSAGE));
         assert_eq!(parse(&long), Err(Rejected::TooLarge));
     }
 
     #[test]
     fn prompts_and_comments_need_words() {
-        assert!(parse(r#"{"kind":"prompt","scene":"booking/pick","frame":"a","layer":"cta","text":"bigger"}"#).is_ok());
+        assert!(parse(r#"{"kind":"prompt","scene":"booking/pick","frame":"a","layer":"cta","text":"bigger","bot":"fern"}"#).is_ok());
+        // Only a bot the scene offers; a comment names none.
+        assert_eq!(parse(r#"{"kind":"prompt","scene":"booking/pick","frame":"a","layer":"cta","text":"bigger","bot":"wren"}"#), Err(Rejected::UnknownBot));
+        assert!(matches!(parse(r#"{"kind":"prompt","scene":"booking/pick","frame":"a","layer":"cta","text":"bigger"}"#), Err(Rejected::Malformed(_))));
+        assert!(matches!(parse(r#"{"kind":"comment","scene":"booking/pick","frame":"a","layer":"cta","text":"x","bot":"fern"}"#), Err(Rejected::Malformed(_))));
         assert!(parse(r#"{"kind":"comment","scene":"booking/pick","frame":"a","layer":"cta","text":"버튼을 더 크게"}"#).is_ok());
-        assert_eq!(parse(r#"{"kind":"prompt","scene":"booking/pick","frame":"a","layer":"cta","text":"   "}"#), Err(Rejected::BadText));
+        assert_eq!(parse(r#"{"kind":"prompt","scene":"booking/pick","frame":"a","layer":"cta","text":"   ","bot":"fern"}"#), Err(Rejected::BadText));
         let many = format!(r#"{{"kind":"comment","scene":"booking/pick","frame":"a","layer":"cta","text":"{}"}}"#, "가".repeat(MAX_TEXT + 1));
         assert_eq!(parse(&many), Err(Rejected::BadText));
     }

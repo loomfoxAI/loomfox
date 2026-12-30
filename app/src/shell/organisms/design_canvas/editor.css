@@ -80,13 +80,20 @@ svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-l
 .pop.link input{flex:1;min-width:0;height:28px;border-radius:7px;background:var(--field);border:1px solid #2a2a2d;padding:0 8px;outline:none;user-select:text;-webkit-user-select:text}
 .mini{height:28px;padding:0 10px;border-radius:7px;border:0;background:var(--accent);color:var(--on-accent);font:600 12px Inter,sans-serif}
 
-.ask{position:absolute;display:flex;align-items:center;gap:6px;width:250px;height:32px;padding:0 6px 0 10px;border-radius:9px;
+.ask{position:absolute;display:flex;align-items:center;gap:6px;width:310px;height:32px;padding:0 6px 0 10px;border-radius:9px;
   background:#17171a;border:1px solid #303032;box-shadow:0 10px 26px rgba(0,0,0,.55);pointer-events:auto;box-sizing:border-box;z-index:4}
 .ask:focus-within{border-color:#4a4a4e}
 .ask input{flex:1;min-width:0;border:0;background:none;outline:none;font:400 12.5px Inter,sans-serif;color:var(--fg);user-select:text;-webkit-user-select:text}
 .ask input::placeholder{color:var(--muted)}
 .face{width:16px;height:16px;border-radius:50%;flex:none;object-fit:cover}
 .face.initial{display:grid;place-items:center;background:#FFF5DF;color:#1a1410;font:600 9px Inter,sans-serif}
+.who-b{border:0;background:none;padding:2px 6px 2px 2px;margin-left:-2px;display:flex;align-items:center;gap:6px;border-radius:11px;flex:none;cursor:pointer;
+  font:500 12px/16px Inter,sans-serif;color:var(--soft);white-space:nowrap}
+.who-b:not(:disabled):hover{background:#2a2a2e;color:var(--fg)}
+.who-b:disabled{cursor:default}
+.who-b:focus-visible{outline:2px solid var(--accent-soft);outline-offset:2px}
+.pop.bots{top:auto;bottom:38px;left:-1px;max-height:220px;overflow:auto}
+.pop.bots button{display:flex;align-items:center;gap:8px}
 .send{width:22px;height:22px;border-radius:6px;border:0;background:#2a2a2e;color:var(--soft);font-size:12px;flex:none;display:grid;place-items:center;padding:0}
 .send:hover{background:#3a3a3e;color:#fff}
 
