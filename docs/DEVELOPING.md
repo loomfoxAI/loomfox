@@ -1956,6 +1956,7 @@ Comments panel and the prompt box under the canvas while its card is open. Debug
 `LOOMFOX_DEV_DESIGN_STEPS=<file>` drives it without real input, and its window then doesn't take
 focus: each time the file appears it is read and removed; `@design ID` opens that design of the
 current company in Companies, `@page ID` one of its pages, `@thread ID` opens a comment's thread,
+`@export on|off` opens or closes the Export menu, `@use off` closes Use's confirm,
 `@overlay on|off` opens or closes the shortcuts sheet, and anything else runs as JavaScript in
 the canvas's editor page (its result is printed to stderr).
 

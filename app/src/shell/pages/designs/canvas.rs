@@ -420,7 +420,7 @@ impl Shell {
     /// Debug builds: drives the canvas from a file without real input (`LOOMFOX_DEV_DESIGN_STEPS`).
     /// Each time the file appears it is read and removed: `@design ID` opens that design of the
     /// current company, `@page ID` one of its pages, `@thread ID` opens a comment's thread from
-    /// the Comments panel, `@overlay on|off` opens or closes the shortcuts sheet over it; any
+    /// the Comments panel, `@export on|off` opens or closes the Export menu, `@use off` closes Use's confirm, `@overlay on|off` opens or closes the shortcuts sheet over it; any
     /// other text runs in the canvas page.
     #[cfg(debug_assertions)]
     pub fn design_steps(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -445,6 +445,13 @@ impl Shell {
                             this.ds.canvas_reset(cx);
                         },
                         ("@thread", id) => this.ds.comment.open = Some(id.to_string()),
+                        ("@export", open) => {
+                            this.ds.transfer.open = open == "on";
+                            if let Page::Design(id) = &this.co.page {
+                                this.ds.transfer.design = Some(id.clone());
+                            }
+                        },
+                        ("@use", "off") => this.ds.use_a = None,
                         ("@overlay", "on") => this.bar.shortcuts = true,
                         ("@overlay", "off") => this.bar.shortcuts = false,
                         _ => this.ds.canvas.read(cx).eval(text),
