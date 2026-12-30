@@ -334,6 +334,7 @@
 
   function applyScene(next) {
     const fresh = next.key !== scene.key;
+    if (fresh) wanted = null;
     const copyChanged = JSON.stringify(next.copy) !== JSON.stringify(scene.copy);
     scene = next;
     if (copyChanged) translate();
@@ -491,6 +492,11 @@
 
   function pickWanted() {
     if (!wanted) return;
+    // Asked for on a page since replaced: version and layer ids repeat across pages.
+    if (wanted.scene !== scene.key) {
+      wanted = null;
+      return;
+    }
     const f = frames.get(wanted.frame);
     if (!f) {
       wanted = null;
@@ -1876,17 +1882,18 @@
     },
     toast: (text) => toast(text),
     // Select a layer the app names, as a click on it would, and bring it into view.
-    pick: (frame, layer) => {
-      wanted = { frame, layer, lock: false };
+    pick: (key, frame, layer) => {
+      wanted = { scene: key, frame, layer, lock: false };
       pickWanted();
     },
     // Lock or unlock a layer the app names, as its Lock button would.
-    lock: (frame, layer) => {
-      wanted = { frame, layer, lock: true };
+    lock: (key, frame, layer) => {
+      wanted = { scene: key, frame, layer, lock: true };
       pickWanted();
     },
     // Bring a version into view.
-    reveal: (frame) => {
+    reveal: (key, frame) => {
+      if (key !== scene.key) return;
       const f = frames.get(frame);
       if (f) showFrame(f);
     },

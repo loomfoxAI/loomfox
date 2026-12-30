@@ -709,7 +709,7 @@ impl DesignCanvas {
             self.selection = Some(selection.clone());
             cx.emit(CanvasEvent::Selected(Some(selection)));
         }
-        self.script(&format!("window.lf&&window.lf.pick({},{})", js_string(version), js_string(layer)));
+        self.script(&format!("window.lf&&window.lf.pick({},{},{})", js_string(scene), js_string(version), js_string(layer)));
         true
     }
 
@@ -719,7 +719,7 @@ impl DesignCanvas {
         if !self.select_layer(scene, version, layer, cx) {
             return false;
         }
-        self.script(&format!("window.lf&&window.lf.lock({},{})", js_string(version), js_string(layer)));
+        self.script(&format!("window.lf&&window.lf.lock({},{},{})", js_string(scene), js_string(version), js_string(layer)));
         true
     }
 
@@ -734,7 +734,7 @@ impl DesignCanvas {
         {
             return true;
         }
-        self.script(&format!("window.lf&&window.lf.reveal({})", js_string(version)));
+        self.script(&format!("window.lf&&window.lf.reveal({},{})", js_string(scene), js_string(version)));
         true
     }
 

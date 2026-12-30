@@ -1847,4 +1847,20 @@ fn versions_list_who_drew_them_and_show_one_pressed(cx: &mut TestAppContext) {
     let a = view.design.page("pick-a-time").unwrap().version("a").unwrap();
     assert_eq!(a.author, Author::Bot("fern".into()), "an edit keeps who drew it");
     assert_eq!(super::side::byline(Some("Fern".into()), true, String::new()), "Fern, edited by you");
+
+    // Locked on the canvas: the Layers tree reads it locked once saved.
+    let heading = layer_of(&company, "pick-a-time", "a", "h1");
+    let lock = CanvasEvent::Edit { scene: "booking-form/pick-a-time".into(), version: "a".into(), layer: heading.clone(), change: loomfox_core::design::edit::Change::Locked(true) };
+    let before = shell.read_with(cx, |shell, _| super::side::tree(&shell.outline(&view_of_version(shell, "a"))));
+    assert!(before.iter().all(|row| !row.locked), "nothing locked yet");
+    shell.update_in(cx, |shell, _, cx| shell.ds_canvas_event(&lock, cx));
+    cx.run_until_parked();
+    let rows = shell.read_with(cx, |shell, _| super::side::tree(&shell.outline(&view_of_version(shell, "a"))));
+    assert!(rows.iter().any(|row| row.id == heading && row.locked), "the tree shows the lock: {rows:?}");
+}
+
+/// Version `id` of Pick a time, as the page has it now.
+fn view_of_version(shell: &Shell, id: &str) -> design::Version {
+    let view = shell.current_company().unwrap().designs.iter().find(|view| view.design.id == "booking-form").unwrap();
+    view.design.page("pick-a-time").unwrap().version(id).unwrap().clone()
 }

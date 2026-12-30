@@ -16,7 +16,7 @@ use crate::data::{CompanyView, DesignView};
 use crate::shell::Shell;
 use crate::shell::pages::onboarding::probed;
 use crate::shell::templates::companies::probed_wide;
-use crate::tokens::icons::{LOCK, icon};
+use crate::tokens::icons::{CHEVRON_DOWN, CHEVRON_RIGHT, HASH, HEADING, IMAGE, LAYOUT, LOCK, RECTANGLE_HORIZONTAL, TEXT_CURSOR_INPUT, TYPE, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::tooltip::Tooltip;
 
@@ -29,17 +29,17 @@ pub(in crate::shell) enum SideTab {
     Versions,
 }
 
-/// What a layer is, in the canvas's words (`dse.kind_*`), by its tag.
-fn kind(tag: &str) -> String {
-    match tag {
-        "button" => t!("dse.kind_button"),
-        "input" | "textarea" | "select" => t!("dse.kind_field"),
-        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => t!("dse.kind_heading"),
-        "img" | "svg" | "picture" => t!("dse.kind_image"),
-        "p" | "span" | "label" | "li" | "strong" | "em" | "small" | "b" | "i" | "blockquote" | "figcaption" | "a" => t!("dse.kind_text"),
-        _ => t!("dse.kind_group"),
-    }
-    .to_string()
+/// What a layer is, in the canvas's words (`dse.kind_*`), by its tag, with its icon.
+fn kind(tag: &str) -> (String, &'static [u8]) {
+    let (word, glyph) = match tag {
+        "button" => (t!("dse.kind_button"), RECTANGLE_HORIZONTAL),
+        "input" | "textarea" | "select" => (t!("dse.kind_field"), TEXT_CURSOR_INPUT),
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => (t!("dse.kind_heading"), HEADING),
+        "img" | "svg" | "picture" => (t!("dse.kind_image"), IMAGE),
+        "p" | "span" | "label" | "li" | "strong" | "em" | "small" | "b" | "i" | "blockquote" | "figcaption" | "a" => (t!("dse.kind_text"), TYPE),
+        _ => (t!("dse.kind_group"), LAYOUT),
+    };
+    (word.to_string(), glyph)
 }
 
 /// One row of the Layers tree.
@@ -50,6 +50,7 @@ pub(in crate::shell) struct Row {
     /// Its text, else what it is.
     pub name: String,
     pub kind: String,
+    pub glyph: &'static [u8],
     /// Locked itself.
     pub locked: bool,
     /// In a locked layer.
@@ -68,8 +69,8 @@ pub(in crate::shell) fn tree(layers: &[Layer]) -> Vec<Row> {
             let inside = parent.and_then(|id| locked.get(id)).copied().unwrap_or(false);
             depth.insert(&layer.id, at);
             locked.insert(&layer.id, inside || layer.locked);
-            let kind = kind(&layer.tag);
-            Row { id: layer.id.clone(), depth: at, name: if layer.text.is_empty() { kind.clone() } else { layer.text.clone() }, kind, locked: layer.locked, inside_locked: inside }
+            let (kind, glyph) = kind(&layer.tag);
+            Row { id: layer.id.clone(), depth: at, name: if layer.text.is_empty() { kind.clone() } else { layer.text.clone() }, kind, glyph, locked: layer.locked, inside_locked: inside }
         })
         .collect()
 }
@@ -128,7 +129,7 @@ impl Shell {
     pub(super) fn design_side(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let body = match (self.ds.side, page) {
             (SideTab::Comments, _) | (_, None) => return self.design_comments(company, view, page, theme, cx),
-            (SideTab::Layers, Some(page)) => self.design_layers(view, page, cx),
+            (SideTab::Layers, Some(page)) => self.design_layers(company, view, page, cx),
             (SideTab::Versions, Some(page)) => self.design_version_list(company, view, page, cx),
         };
         div()
@@ -144,76 +145,67 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Layers: the shown version's layers as a tree, with a chip per ready version to show
-    /// another's.
-    fn design_layers(&self, view: &DesignView, page: &design::Page, cx: &mut Context<Self>) -> AnyElement {
-        let selected = self.ds.selection.as_ref().filter(|selection| page.version(&selection.version).is_some());
-        let Some(version) = layers_version(view, page, selected.map(|selection| selection.version.as_str())) else {
+    /// Layers: each version of the page as a root, newest last as on the canvas; the shown one
+    /// (selected on the canvas, else picked, else the newest ready one) open with its layers as a
+    /// tree under it. Pressing a root shows that version.
+    fn design_layers(&self, company: &CompanyView, view: &DesignView, page: &design::Page, cx: &mut Context<Self>) -> AnyElement {
+        if page.versions.is_empty() {
             return div()
                 .flex_1()
                 .p(px(12.0))
                 .child(probed_wide("ds-layers-none", div().w_full().text_size(px(13.0)).line_height(px(19.0)).text_color(hex(MUTED)).child(t!("ds.layers_none").to_string())))
                 .into_any_element();
-        };
+        }
+        let selected = self.ds.selection.as_ref().filter(|selection| page.version(&selection.version).is_some());
+        let shown = layers_version(view, page, selected.map(|selection| selection.version.as_str()));
         let scene = scene_key(view, page);
-        let chips: Vec<AnyElement> = page
-            .versions
-            .iter()
-            .enumerate()
-            .filter(|(_, each)| each.state == VersionState::Ready)
-            .map(|(ix, each)| {
-                let on = each.id == version.id;
-                let (scene, id) = (scene.clone(), each.id.clone());
-                probed(
-                    format!("ds-layers-version-{ix}"),
-                    div()
-                        .id(("ds-layers-version", ix))
-                        .px(px(9.0))
-                        .h(px(24.0))
-                        .flex()
-                        .items_center()
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(if on { hex(FG) } else { hex(LINE) })
-                        .bg(if on { hex(SEG_ON) } else { gpui::transparent_black() })
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if on { hex(FG) } else { hex(MUTED) })
-                        .cursor_pointer()
-                        .hover(|style| style.bg(hex(HOVER)))
-                        .child(each.label.clone())
-                        .on_click(cx.listener(move |this, _, _, cx| this.ds_show_version(&scene, &id, cx))),
-                )
-            })
-            .collect();
-        let title = match &version.title {
-            Some(title) => format!("{} · {title}", version.label),
-            None => version.label.clone(),
-        };
-        let layers = self.outline(version);
-        let rows = tree(&layers);
-        let lit = selected.filter(|selection| selection.version == version.id).map(|selection| selection.layer.clone());
-        let list: Vec<AnyElement> = rows.iter().enumerate().map(|(ix, row)| self.layer_row(&scene, &version.id, row, ix, lit.as_deref() == Some(row.id.as_str()), cx)).collect();
-        let empty = rows.is_empty().then(|| probed_wide("ds-layers-empty", div().w_full().px(px(4.0)).text_size(px(13.0)).text_color(hex(MUTED)).child(t!("ds.layers_empty").to_string())));
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(
+        let now = loomfox_core::time::now_secs();
+        let mut list: Vec<AnyElement> = Vec::new();
+        for (ix, version) in page.versions.iter().enumerate() {
+            let open = shown.is_some_and(|shown| shown.id == version.id);
+            let title = match &version.title {
+                Some(title) => format!("{} · {title}", version.label),
+                None => version.label.clone(),
+            };
+            let (aside, tone) = match version.state {
+                VersionState::Drawing if stalled(view, &page.id, version, now) => (t!("ds.stopped_short").to_string(), ORANGE),
+                VersionState::Drawing => (t!("ds.drawing_now").to_string(), ORANGE),
+                VersionState::Failed => (t!("ds.failed").to_string(), ORANGE),
+                VersionState::Ready => (drawn_by(company, &version.author).map(|(name, _)| name).unwrap_or_default(), DIM),
+            };
+            let (pick_scene, id) = (scene.clone(), version.id.clone());
+            list.push(probed_wide(
+                format!("ds-layers-version-{ix}"),
                 div()
-                    .flex_none()
+                    .id(("ds-layers-version", ix))
+                    .w_full()
+                    .h(px(28.0))
                     .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .px(px(12.0))
-                    .pt(px(12.0))
-                    .pb(px(8.0))
-                    .child(div().flex().flex_wrap().gap(px(6.0)).children(chips))
-                    .child(div().truncate().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(hex(FG)).child(title)),
-            )
-            .child(div().id("ds-layers").flex_1().min_h_0().overflow_y_scroll().px(px(8.0)).pb(px(12.0)).flex().flex_col().children(list).children(empty))
-            .into_any_element()
+                    .items_center()
+                    .gap(px(6.0))
+                    .pl(px(4.0))
+                    .pr(px(8.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(hex(HOVER)))
+                    .child(icon(if open { CHEVRON_DOWN } else { CHEVRON_RIGHT }).size(px(12.0)).text_color(hex(DIM)))
+                    .child(icon(HASH).size(px(13.0)).text_color(hex(DIM)))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(hex(FG)).child(title))
+                    .when(!aside.is_empty(), |this| this.child(div().flex_none().text_size(px(12.0)).text_color(hex(tone)).child(aside)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.ds_show_version(&pick_scene, &id, cx))),
+            ));
+            if !open {
+                continue;
+            }
+            let layers = self.outline(version);
+            let rows = tree(&layers);
+            let lit = selected.filter(|selection| selection.version == version.id).map(|selection| selection.layer.clone());
+            list.extend(rows.iter().enumerate().map(|(ix, row)| self.layer_row(&scene, &version.id, row, ix, lit.as_deref() == Some(row.id.as_str()), cx)));
+            if rows.is_empty() {
+                list.push(probed_wide("ds-layers-empty", div().w_full().pl(px(40.0)).py(px(6.0)).text_size(px(13.0)).text_color(hex(MUTED)).child(t!("ds.layers_empty").to_string())));
+            }
+        }
+        div().id("ds-layers").flex_1().min_h_0().overflow_y_scroll().p(px(8.0)).flex().flex_col().children(list).into_any_element()
     }
 
     /// One layer: its name and kind, indented under its parent, and its lock.
@@ -257,14 +249,14 @@ impl Shell {
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .pl(px(8.0 + 14.0 * row.depth.min(12) as f32))
+                .pl(px(26.0 + 14.0 * row.depth.min(12) as f32))
                 .pr(px(4.0))
                 .rounded(px(6.0))
                 .when(lit, |this| this.bg(hex(SEG_ON)))
                 .when(!lit, |this| this.hover(|style| style.bg(hex(HOVER))))
                 .cursor_pointer()
+                .child(icon(row.glyph).size(px(13.0)).text_color(hex(DIM)))
                 .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).text_color(if lit { hex(FG) } else { hex(CREAM) }).child(row.name.clone()))
-                .when(row.name != row.kind, |this| this.child(div().flex_none().text_size(px(12.0)).text_color(hex(DIM)).child(row.kind.clone())))
                 .child(lock)
                 .on_click(cx.listener(move |this, _, _, cx| this.ds_pick_layer(&pick_scene, &pick_version, &pick_layer, cx))),
         )
@@ -341,6 +333,7 @@ impl Shell {
                                     .children((!facts.is_empty()).then(|| div().truncate().text_color(hex(DIM)).child(facts.join(" · ")))),
                             )
                         })
+                        .children(version.note.as_ref().filter(|note| !note.trim().is_empty()).map(|note| div().truncate().text_size(px(12.0)).line_height(px(17.0)).text_color(hex(MUTED)).child(note.trim().to_string())))
                         .on_click(cx.listener(move |this, _, _, cx| this.ds_show_version(&scene, &id, cx))),
                 )
             })
