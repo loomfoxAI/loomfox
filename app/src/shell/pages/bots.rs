@@ -121,7 +121,7 @@ pub(in crate::shell) struct BotsUi {
 impl BotsUi {
     pub fn new(cx: &mut Context<Shell>) -> Self {
         Self {
-            search: cx.new(|cx| TextInput::new(cx).placeholder(t!("bots.search").to_string())),
+            search: cx.new(|cx| TextInput::new(cx).placeholder(t!("bots.search").to_string()).bare()),
             filter: BotFilter::All,
             group: BotGroup::Team,
             group_open: false,
@@ -418,6 +418,10 @@ fn row_icon(id: SharedString, glyph: &'static [u8], theme: &Theme) -> gpui::Stat
         .child(icon(glyph).size(px(14.0)).text_color(theme.muted_foreground))
 }
 
+/// The header's and the toolbar's controls share one height: Org chart, Hire a bot, the
+/// search field and Group.
+const CONTROL_H: f32 = 32.0;
+
 /// An outline pill: Org chart, Group, Assign.
 fn ghost_pill(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, small: bool, theme: &Theme) -> gpui::Stateful<Div> {
     div()
@@ -461,13 +465,13 @@ impl Shell {
             .child(div().flex_1())
             .child(probed(
                 "bots-org",
-                ghost_pill("bots-org", t!("co.org_chart").to_string(), false, theme).on_click(cx.listener(|this, _, _, cx| this.go(Page::Org, cx))),
+                ghost_pill("bots-org", t!("co.org_chart").to_string(), false, theme).h(px(CONTROL_H)).on_click(cx.listener(|this, _, _, cx| this.go(Page::Org, cx))),
             ))
             // An empty team has Hire bot in its empty state instead.
             .when(!company.profiles.is_empty(), |this| this.child(probed(
                 "bots-hire",
                 chalk_button("bots-hire", "", cx.listener(|this, _, window, cx| this.open_hire(None, window, cx)))
-                    .h(px(30.0))
+                    .h(px(CONTROL_H))
                     .gap(px(6.0))
                     .child(icon(PLUS).size(px(14.0)).text_color(hex(0x0b0b0c)))
                     .child(t!("bots.hire").to_string()),
@@ -552,11 +556,17 @@ impl Shell {
         }));
         let search = probed(
             "bots-search",
+            // One field: the glyph sits inside the box, as tall as the pills beside it.
             div()
                 .w(px(240.0))
+                .h(px(CONTROL_H))
                 .flex()
                 .items_center()
                 .gap_2()
+                .px(px(12.0))
+                .rounded_full()
+                .border_1()
+                .border_color(theme.border)
                 .child(icon(SEARCH).size(px(14.0)).text_color(brand::idle()))
                 .child(div().flex_1().min_w_0().child(self.bots.search.clone())),
         );
@@ -568,6 +578,7 @@ impl Shell {
                 .trigger(probed(
                     "bots-group",
                     ghost_pill("bots-group-trigger", t!("bots.group_by", group = self.bots.group.label()).to_string(), false, theme)
+                        .h(px(CONTROL_H))
                         .child(icon(CHEVRON_DOWN).size(px(12.0)).text_color(theme.muted_foreground)),
                 ))
                 .on_open_change(cx.listener(|this, open: &bool, _, cx| {
