@@ -425,6 +425,8 @@ impl Shell {
             },
             // Its look and whether its page shows were handed over earlier in this draw.
             Some(Tab::Browser(browser)) => fresh = browser.read(cx).stale(),
+            // Its web view shows again only when its canvas paints: never drawn from the cache.
+            Some(Tab::Design(_)) => fresh = true,
             _ => {},
         }
         let body = match tabs.active_tab() {
@@ -1276,6 +1278,7 @@ impl TabCard {
             Tab::Viewer(view) => (t!("tabs.kind_file").into(), Some(crate::shell::display_path(view.read(cx).path()))),
             Tab::Markdown(view) => (t!("tabs.kind_markdown").into(), Some(crate::shell::display_path(view.read(cx).path()))),
             Tab::Diff(_) => (t!("tabs.kind_changes").into(), None),
+            Tab::Design(_) => ("Design".into(), None),
             Tab::Browser(_) => (t!("plus.browser").into(), None),
             Tab::Simulator(_) => (t!("tabs.kind_mobile").into(), None),
         };

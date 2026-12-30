@@ -1928,6 +1928,23 @@ view". To check pages, run the normal build with `LOOMFOX_OPEN_URL=<url>` (opens
 on start) and `LOOMFOX_LOG_PAGES=1` (prints where the web view was placed and each page's
 address and title).
 
+Design canvas prototype (debug builds only, not shown to users): `LOOMFOX_DEV_DESIGN=1` opens a
+Design tab in Code mode's first row. It is one wry web view showing an editor page served from the
+`loomfox-design` custom protocol (`app/src/shell/organisms/design_canvas/`), with three fixture
+versions in iframes sandboxed without `allow-scripts`. The editor reads the frames' DOM (same
+origin) and hit-tests clicks itself through a transparent layer over each frame: WebKit doesn't
+run listeners the parent attaches inside a frame that may not run scripts. Selection, prompts,
+comments and edits reach the app over IPC as typed JSON, checked by `design_canvas::parse_message`
+and printed to stderr. The canvas pans (two-finger scroll, space or middle-button drag, or a drag
+with the hand tool, H; V selects) and zooms toward the pointer from 10% to 800% (pinch, ⌘/Ctrl+scroll,
+⌘+ ⌘− ⌘0, ⇧1 to fit, ⇧2 to the selection, and the control at the bottom right). Frames scale as
+one board; names, selection, toolbar and prompt keep their screen size. Each design page's view is
+reported over IPC and remembered for the run, so a canvas opened again starts there.
+`LOOMFOX_DEV_DESIGN_STEPS=<file>` drives it without real input, and its window then doesn't take
+focus: each time the file appears it is read and removed; `@overlay on|off` opens or closes the
+shortcuts sheet over it, `@open` opens another canvas, anything else runs as JavaScript in the
+showing canvas's editor page.
+
 `LOOMFOX_RENDER_STATS=1` counts how often each view renders and prints the rates to stderr
 (`loomfox: renders/s over 1.0s Shell=12.0 TerminalView=3.0`), at most once a second and only
 while something draws. The Shell is never cached, so every frame renders it: its count is the

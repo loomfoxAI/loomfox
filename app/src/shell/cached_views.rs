@@ -467,6 +467,24 @@ fn a_browser_page_shows_again_when_a_menu_closes(cx: &mut TestAppContext) {
     assert_eq!(drawn("BrowserView"), browsers, "cached again once nothing changed");
 }
 
+/// Setup covers the whole window, so a page under it stays hidden like under a menu.
+#[gpui::test]
+fn a_browser_page_stays_hidden_under_setup(cx: &mut TestAppContext) {
+    let (_dir, shell, cx, _folder, _printing, browser, _simulator) = open_web(cx);
+    shell.update(cx, |shell, cx| {
+        shell.onboarding.open = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(browser.read_with(cx, |browser, _| browser.is_suppressed()), "hidden while setup shows");
+    shell.update(cx, |shell, cx| {
+        shell.onboarding.open = false;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(!browser.read_with(cx, |browser, _| browser.is_suppressed()), "shows again after setup");
+}
+
 /// The native page follows its pane when the pane changes size.
 #[gpui::test]
 fn a_resized_browser_tab_places_its_page_again(cx: &mut TestAppContext) {
