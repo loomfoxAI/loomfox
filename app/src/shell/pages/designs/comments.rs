@@ -493,7 +493,7 @@ impl Shell {
 
     /// Sends `message` (comment or reply `id`) to each of `bots` off the UI thread, noting what
     /// came of each: one that can't be reached doesn't keep it from the others.
-    fn send_comment(&mut self, company: std::path::PathBuf, made: Design, id: String, message: String, bots: Vec<String>, cx: &mut Context<Self>) {
+    pub(super) fn send_comment(&mut self, company: std::path::PathBuf, made: Design, id: String, message: String, bots: Vec<String>, cx: &mut Context<Self>) {
         if bots.is_empty() {
             return;
         }

@@ -1,0 +1,837 @@
+//! The design canvas: one wry web view showing an editor page with the versions of one page of
+//! a design side by side. A web view is a native child view drawn above GPUI, so the canvas and
+//! everything floating over it (selection, toolbars, the prompt, the Properties card) live in
+//! the editor page; GPUI only places the view and hides it under menus and dialogs, as it does
+//! a Browser tab.
+//!
+//! The editor page and the version documents come from one custom protocol, so they share an
+//! origin: the editor reads each version's DOM to hit-test and edit it. Versions render in
+//! iframes sandboxed without `allow-scripts`, cleaned again as they are read
+//! ([`loomfox_core::design::read_html`]) and served with a policy that allows only inline styles
+//! and the version's own images and fonts. Nothing here touches the network, and the view never
+//! leaves its own origin.
+//!
+//! What the canvas shows is a [`Scene`] the page hands it; the editor page reports selection,
+//! prompts, comments and edits through wry's IPC as typed JSON, and [`parse_message`] checks each
+//! against the scene before the page hears of it ([`CanvasEvent`]).
+
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use gpui::{App, Context, EventEmitter, FocusHandle, Focusable, Task, Window, canvas, div, prelude::*};
+use loomfox_core::design::edit::Change;
+use serde::{Deserialize, Serialize};
+use wry::http::{Request, Response, StatusCode, header};
+
+const SCHEME: &str = "loomfox-design";
+/// The largest IPC message the editor page may send.
+const MAX_MESSAGE: usize = 16 * 1024;
+/// The longest prompt or comment.
+const MAX_TEXT: usize = 4000;
+const MIN_ZOOM: f64 = 0.1;
+const MAX_ZOOM: f64 = 8.0;
+/// How far a view may be panned, in screen pixels.
+const MAX_PAN: f64 = 1_000_000.0;
+/// The most one served file may weigh.
+const ASSET_MAX: u64 = 20 * 1024 * 1024;
+
+thread_local! {
+    /// Each design page's last view (pan and zoom), for this run: a canvas showing it again
+    /// starts there.
+    static VIEWS: RefCell<HashMap<String, View>> = RefCell::new(HashMap::new());
+}
+
+/// Where a page's canvas is panned and zoomed: screen = board × zoom + (x, y).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct View {
+    pub x: f64,
+    pub y: f64,
+    pub zoom: f64,
+}
+
+const EDITOR_HTML: &str = include_str!("design_canvas/editor.html");
+const EDITOR_CSS: &str = include_str!("design_canvas/editor.css");
+const EDITOR_JS: &str = include_str!("design_canvas/editor.js");
+const FONTS: [(&str, &[u8]); 3] = [
+    ("Inter-400.ttf", include_bytes!("../../../assets/fonts/Inter-400.ttf")),
+    ("Inter-500.ttf", include_bytes!("../../../assets/fonts/Inter-500.ttf")),
+    ("Inter-600.ttf", include_bytes!("../../../assets/fonts/Inter-600.ttf")),
+];
+
+/// The editor page may run its own script and load this origin's styles, fonts, images and
+/// frames; nothing else, and nothing from the network.
+const EDITOR_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; \
+     img-src 'self' data:; frame-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'";
+/// A version document: inline styles and this origin's images and fonts only. `sandbox` keeps
+/// scripts off even if the document were opened outside its iframe.
+const DOCUMENT_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; \
+     font-src 'self'; base-uri 'none'; form-action 'none'; sandbox allow-same-origin";
+/// What an image or a font of a version may do: nothing (an SVG can hold scripts).
+const ASSET_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+
+/// How a version on the canvas stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameState {
+    Ready,
+    Drawing,
+    /// Left drawing: its bot won't finish it.
+    Stopped,
+    Failed,
+    /// Still to come from an ask.
+    Waiting,
+}
+
+/// A word after a frame's name: Picked, Built, Drawing…
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Tag {
+    pub text: String,
+    /// `orange`, `blue` or `cream`.
+    pub tone: &'static str,
+}
+
+/// One version on the canvas, as the editor page draws it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Frame {
+    /// The version's id (`original`, `a`…); `waiting-N` for one still to come.
+    pub id: String,
+    /// "A · Calmer, two columns".
+    pub name: String,
+    /// "A", for the Properties path.
+    pub short: String,
+    /// Who drew it.
+    pub who: Option<String>,
+    /// Said when hovering the name: that Loomfox can't confirm who drew it.
+    pub who_tip: Option<String>,
+    /// Their picture, as an address on the canvas (`/face/N`).
+    pub face: Option<String>,
+    pub tag: Option<Tag>,
+    pub state: FrameState,
+    /// Why it stopped or failed.
+    pub note: Option<String>,
+    /// Its document's address on the canvas; changes when the document does.
+    pub src: Option<String>,
+    /// The bot its prompt asks, by name.
+    pub bot: Option<String>,
+    pub bot_face: Option<String>,
+    /// Why it can't be changed by hand, when it can't (it is picked).
+    pub refusal: Option<String>,
+}
+
+/// A font a layer may be set in: its name and the CSS that sets it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Font {
+    pub name: String,
+    pub value: String,
+}
+
+/// What the canvas shows: one page of a design.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Scene {
+    /// `design/page`: messages about anything else are refused.
+    pub key: String,
+    /// The design's name, for the Properties path.
+    pub design: String,
+    pub frames: Vec<Frame>,
+    /// The words the editor page uses, in the app's language.
+    pub copy: HashMap<&'static str, String>,
+    pub fonts: Vec<Font>,
+    pub shadows: Vec<String>,
+}
+
+/// What may be read for a scene: its versions' folders and the pictures of who drew them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sources {
+    /// The page id in the scene's addresses.
+    pub page: String,
+    /// Each ready version's folder, by version id.
+    pub versions: HashMap<String, PathBuf>,
+    /// Pictures, by their number in `/face/N`.
+    pub faces: Vec<PathBuf>,
+    /// The layers of each ready version, by version id: what messages may name.
+    pub layers: HashMap<String, HashSet<String>>,
+}
+
+/// What a message names, checked against the scene showing.
+#[derive(Clone, Debug, Default)]
+struct Known {
+    key: String,
+    layers: HashMap<String, HashSet<String>>,
+}
+
+impl Known {
+    fn layer(&self, scene: &str, frame: &str, layer: &str) -> Result<(), Rejected> {
+        if scene != self.key {
+            return Err(Rejected::Stale);
+        }
+        let layers = self.layers.get(frame).ok_or(Rejected::UnknownFrame)?;
+        if layers.contains(layer) { Ok(()) } else { Err(Rejected::UnknownLayer) }
+    }
+}
+
+/// Where the editor page is. WebView2 (and Android) serve a custom scheme as
+/// `http://<scheme>.<host>`; WebKit keeps `<scheme>://<host>`.
+fn origin() -> String {
+    if cfg!(any(target_os = "windows", target_os = "android")) { format!("http://{SCHEME}.localhost") } else { format!("{SCHEME}://localhost") }
+}
+
+fn editor_url() -> String {
+    format!("{}/editor.html", origin())
+}
+
+/// Whether the web view may go to `url`: this origin only (the editor and its frames).
+fn may_load(url: &str) -> bool {
+    let origin = origin();
+    url == "about:blank" || url.strip_prefix(&origin).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The address of version `version`'s document on page `page`, changing with `stamp`.
+pub fn document_src(page: &str, version: &str, stamp: u128) -> String {
+    format!("/doc/{page}/{version}/index.html?r={stamp}")
+}
+
+/// What a response is served as, by file kind. Images and fonts only.
+fn asset_type(name: &str) -> Option<&'static str> {
+    let ext = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "svg" => "image/svg+xml",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        _ => return None,
+    })
+}
+
+/// A regular file under `dir` by the `/`-separated `rest`: no link anywhere on the way, no
+/// hidden or climbing step, at most [`ASSET_MAX`].
+fn plain_file(dir: &Path, rest: &str) -> Option<Vec<u8>> {
+    let mut path = dir.to_path_buf();
+    if !std::fs::symlink_metadata(&path).ok()?.is_dir() {
+        return None;
+    }
+    let steps: Vec<&str> = rest.split('/').collect();
+    if steps.is_empty() || steps.len() > 5 {
+        return None;
+    }
+    for (n, step) in steps.iter().enumerate() {
+        let step = percent_decode(step)?;
+        if step.is_empty() || step.starts_with('.') || step.contains(['\\', '/', ':', '\0']) {
+            return None;
+        }
+        path.push(&step);
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        let last = n + 1 == steps.len();
+        if (last && !meta.is_file()) || (!last && !meta.is_dir()) || meta.file_type().is_symlink() {
+            return None;
+        }
+        if last && meta.len() > ASSET_MAX {
+            return None;
+        }
+    }
+    std::fs::read(&path).ok()
+}
+
+fn percent_decode(step: &str) -> Option<String> {
+    let bytes = step.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(at + 1..at + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn respond(kind: &str, csp: Option<&str>, body: Cow<'static, [u8]>) -> Response<Cow<'static, [u8]>> {
+    let mut response = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, kind)
+        .header("X-Content-Type-Options", "nosniff")
+        .header(header::CACHE_CONTROL, "no-store");
+    if let Some(csp) = csp {
+        response = response.header("Content-Security-Policy", csp);
+    }
+    response.body(body).unwrap_or_else(|_| not_found())
+}
+
+fn not_found() -> Response<Cow<'static, [u8]>> {
+    let mut response = Response::new(Cow::Borrowed(&b""[..]));
+    *response.status_mut() = StatusCode::NOT_FOUND;
+    response
+}
+
+/// Answers the custom protocol: the editor page and its files, the shown page's version
+/// documents (cleaned as they are read) and their images and fonts, and the pictures of who drew
+/// them. Anything else is a 404.
+fn serve(path: &str, sources: &Sources) -> Response<Cow<'static, [u8]>> {
+    match path {
+        "/editor.html" => return respond("text/html; charset=utf-8", Some(EDITOR_CSP), Cow::Borrowed(EDITOR_HTML.as_bytes())),
+        "/editor.css" => return respond("text/css; charset=utf-8", None, Cow::Borrowed(EDITOR_CSS.as_bytes())),
+        "/editor.js" => return respond("text/javascript; charset=utf-8", None, Cow::Borrowed(EDITOR_JS.as_bytes())),
+        _ => {},
+    }
+    if let Some(name) = path.strip_prefix("/fonts/")
+        && let Some((_, bytes)) = FONTS.iter().find(|(file, _)| *file == name)
+    {
+        return respond("font/ttf", None, Cow::Borrowed(bytes));
+    }
+    if let Some(n) = path.strip_prefix("/face/").and_then(|n| n.parse::<usize>().ok())
+        && let Some(file) = sources.faces.get(n)
+        && let Some(kind) = file.file_name().and_then(|name| name.to_str()).and_then(asset_type).filter(|kind| kind.starts_with("image/"))
+        && let (Some(dir), Some(name)) = (file.parent(), file.file_name().and_then(|name| name.to_str()))
+        && let Some(bytes) = plain_file(dir, name)
+    {
+        return respond(kind, Some(ASSET_CSP), Cow::Owned(bytes));
+    }
+    let Some(rest) = path.strip_prefix("/doc/") else { return not_found() };
+    let mut parts = rest.splitn(3, '/');
+    let (Some(page), Some(version), Some(file)) = (parts.next(), parts.next(), parts.next()) else { return not_found() };
+    if page != sources.page {
+        return not_found();
+    }
+    let Some(dir) = sources.versions.get(version) else { return not_found() };
+    if file == "index.html" {
+        let Some(text) = loomfox_core::design::read_document(&dir.join("index.html")) else { return not_found() };
+        // Cleaned again here, whatever wrote it, and served as UTF-8 whatever it declares.
+        let html = loomfox_core::design::html::clean(&text).html;
+        return respond("text/html; charset=utf-8", Some(DOCUMENT_CSP), Cow::Owned(html.into_bytes()));
+    }
+    if let Some(asset) = file.strip_prefix("assets/")
+        && let Some(kind) = asset_type(asset)
+        && let Some(bytes) = plain_file(&dir.join("assets"), asset)
+    {
+        return respond(kind, Some(ASSET_CSP), Cow::Owned(bytes));
+    }
+    not_found()
+}
+
+/// A hand edit as the editor page sends it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum EditMessage {
+    Style(Vec<(String, String)>),
+    Link(Option<String>),
+    Locked(bool),
+}
+
+impl EditMessage {
+    fn change(self) -> Change {
+        match self {
+            EditMessage::Style(set) => Change::Style(set),
+            EditMessage::Link(link) => Change::Link(link),
+            EditMessage::Locked(locked) => Change::Locked(locked),
+        }
+    }
+}
+
+/// What the editor page tells the app.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Message {
+    /// The page loaded and wants its scene.
+    Hello,
+    Select { scene: String, frame: String, layer: String },
+    Deselect { scene: String },
+    /// Words for the bot about the selected layer (or the frame, when it is the frame's own).
+    Prompt { scene: String, frame: String, layer: String, text: String },
+    /// A comment on the selected layer.
+    Comment { scene: String, frame: String, layer: String, text: String },
+    Edit { scene: String, frame: String, layer: String, change: EditMessage },
+    /// The Properties card opened, or closed and slid out.
+    Properties { open: bool },
+    /// The canvas was panned or zoomed.
+    View { scene: String, x: f64, y: f64, zoom: f64 },
+}
+
+/// Why a message from the editor page was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Rejected {
+    /// Not from the editor page.
+    Origin,
+    TooLarge,
+    /// Not JSON, an unknown kind, a missing or extra field.
+    Malformed(String),
+    /// About a page no longer shown.
+    Stale,
+    UnknownFrame,
+    UnknownLayer,
+    BadEdit,
+    BadText,
+    BadView,
+}
+
+/// Checks one IPC message: from the editor page, small, well formed, naming only the shown
+/// page and layers its ready versions have, with edits a hand edit may make.
+fn parse_message(from: &str, body: &str, known: &Known) -> Result<Message, Rejected> {
+    if from.split(['?', '#']).next() != Some(editor_url().as_str()) {
+        return Err(Rejected::Origin);
+    }
+    if body.len() > MAX_MESSAGE {
+        return Err(Rejected::TooLarge);
+    }
+    let message: Message = serde_json::from_str(body).map_err(|error| Rejected::Malformed(error.to_string()))?;
+    let text_ok = |text: &str| !text.trim().is_empty() && text.chars().count() <= MAX_TEXT;
+    match &message {
+        Message::Hello | Message::Properties { .. } => {},
+        Message::Select { scene, frame, layer } => known.layer(scene, frame, layer)?,
+        Message::Deselect { scene } => {
+            if *scene != known.key {
+                return Err(Rejected::Stale);
+            }
+        },
+        Message::Prompt { scene, frame, layer, text } | Message::Comment { scene, frame, layer, text } => {
+            known.layer(scene, frame, layer)?;
+            if !text_ok(text) {
+                return Err(Rejected::BadText);
+            }
+        },
+        Message::Edit { scene, frame, layer, change } => {
+            known.layer(scene, frame, layer)?;
+            if !change.clone().change().valid() {
+                return Err(Rejected::BadEdit);
+            }
+        },
+        Message::View { scene, x, y, zoom } => {
+            if *scene != known.key {
+                return Err(Rejected::Stale);
+            }
+            let pan_ok = |v: &f64| v.is_finite() && v.abs() <= MAX_PAN;
+            if !pan_ok(x) || !pan_ok(y) || !zoom.is_finite() || !(MIN_ZOOM..=MAX_ZOOM).contains(zoom) {
+                return Err(Rejected::BadView);
+            }
+        },
+    }
+    Ok(message)
+}
+
+/// What happened on the canvas that the page acts on.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CanvasEvent {
+    /// A layer of a version was selected (`root`: the version's own top layer), or none.
+    Selected(Option<Selection>),
+    /// Each names the scene it was made on (`design/page`), which the page checks is still
+    /// the one shown before acting on it.
+    Prompt { scene: String, version: String, layer: String, text: String },
+    Comment { scene: String, version: String, layer: String, text: String },
+    Edit { scene: String, version: String, layer: String, change: Change },
+    /// The Properties card wants the room on the right, or gave it back.
+    Properties(bool),
+}
+
+/// A selected layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub version: String,
+    pub layer: String,
+}
+
+/// The canvas: the editor page in a web view over the area it is drawn in.
+pub struct DesignCanvas {
+    webview: Rc<RefCell<Option<wry::WebView>>>,
+    /// Set by the shell while the canvas isn't on screen, or a menu or dialog is over it.
+    suppressed: Rc<Cell<bool>>,
+    /// Why the web view couldn't be embedded, if it couldn't.
+    error: Rc<RefCell<Option<String>>>,
+    sources: Arc<Mutex<Sources>>,
+    known: Rc<RefCell<Known>>,
+    scene: Scene,
+    /// The editor page asked for its scene since it last loaded.
+    hello: Rc<Cell<bool>>,
+    /// What was last handed to the editor page.
+    pushed: RefCell<Option<String>>,
+    inbox: async_channel::Sender<Message>,
+    selection: Option<Selection>,
+    focus: FocusHandle,
+    _listen: Task<()>,
+}
+
+impl EventEmitter<CanvasEvent> for DesignCanvas {}
+
+impl DesignCanvas {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let (inbox, messages) = async_channel::unbounded::<Message>();
+        let listen = cx.spawn(async move |this, cx| {
+            while let Ok(message) = messages.recv().await {
+                if this.update(cx, |this, cx| this.receive(message, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            webview: Rc::default(),
+            suppressed: Rc::new(Cell::new(true)),
+            error: Rc::default(),
+            sources: Arc::default(),
+            known: Rc::default(),
+            scene: Scene::default(),
+            hello: Rc::default(),
+            pushed: RefCell::new(None),
+            inbox,
+            selection: None,
+            focus: cx.focus_handle(),
+            _listen: listen,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn scene(&self) -> &Scene {
+        &self.scene
+    }
+
+    /// Shows `scene`, reading from `sources`. The editor page gets only what changed.
+    pub fn set_scene(&mut self, scene: Scene, sources: Sources, cx: &mut Context<Self>) {
+        if scene.key != self.scene.key && self.selection.take().is_some() {
+            cx.emit(CanvasEvent::Selected(None));
+        }
+        // A selection whose layer is gone goes too.
+        if let Some(selection) = &self.selection
+            && !sources.layers.get(&selection.version).is_some_and(|layers| layers.contains(&selection.layer))
+        {
+            self.selection = None;
+            cx.emit(CanvasEvent::Selected(None));
+        }
+        *self.known.borrow_mut() = Known { key: scene.key.clone(), layers: sources.layers.clone() };
+        if let Ok(mut served) = self.sources.lock() {
+            *served = sources;
+        }
+        self.scene = scene;
+        self.push(false);
+    }
+
+    /// Hands the scene to the editor page, with the view it last had; only when it changed,
+    /// unless `force`.
+    fn push(&self, force: bool) {
+        if !self.hello.get() {
+            return;
+        }
+        let view = VIEWS.with_borrow(|views| views.get(&self.scene.key).copied());
+        let payload = serde_json::json!({
+            "key": self.scene.key,
+            "design": self.scene.design,
+            "frames": self.scene.frames,
+            "copy": self.scene.copy,
+            "fonts": self.scene.fonts,
+            "shadows": self.scene.shadows,
+            "view": view,
+        });
+        let Ok(json) = serde_json::to_string(&payload) else { return };
+        if !force && self.pushed.borrow().as_deref() == Some(json.as_str()) {
+            return;
+        }
+        // Handed over as a string the page parses, never as script.
+        self.script(&format!("window.lf&&window.lf.scene(JSON.parse({}))", js_string(&json)));
+        *self.pushed.borrow_mut() = Some(json);
+    }
+
+    /// An edit to `version` was saved: its document is now at `src`, which the page already shows.
+    pub fn saved(&self, version: &str, src: &str) {
+        self.script(&format!("window.lf&&window.lf.saved({},{})", js_string(version), js_string(src)));
+    }
+
+    /// An edit to `version` wasn't saved: says why, and shows the version as it is.
+    pub fn refused(&self, version: &str, why: &str) {
+        self.script(&format!("window.lf&&window.lf.refused({},{})", js_string(version), js_string(why)));
+    }
+
+    /// A short note at the bottom of the canvas.
+    pub fn toast(&self, text: &str) {
+        self.script(&format!("window.lf&&window.lf.toast({})", js_string(text)));
+    }
+
+    fn script(&self, js: &str) {
+        if let Some(webview) = self.webview.borrow().as_ref() {
+            let _ = webview.evaluate_script(js);
+        }
+    }
+
+    fn receive(&mut self, message: Message, cx: &mut Context<Self>) {
+        match message {
+            Message::Hello => {
+                self.hello.set(true);
+                self.push(true);
+            },
+            Message::Select { frame, layer, .. } => {
+                let selection = Selection { version: frame, layer };
+                if self.selection.as_ref() != Some(&selection) {
+                    self.selection = Some(selection.clone());
+                    cx.emit(CanvasEvent::Selected(Some(selection)));
+                }
+            },
+            Message::Deselect { .. } => {
+                if self.selection.take().is_some() {
+                    cx.emit(CanvasEvent::Selected(None));
+                }
+            },
+            Message::Prompt { scene, frame, layer, text } => cx.emit(CanvasEvent::Prompt { scene, version: frame, layer, text: text.trim().to_string() }),
+            Message::Comment { scene, frame, layer, text } => cx.emit(CanvasEvent::Comment { scene, version: frame, layer, text: text.trim().to_string() }),
+            Message::Edit { scene, frame, layer, change } => cx.emit(CanvasEvent::Edit { scene, version: frame, layer, change: change.change() }),
+            Message::Properties { open } => cx.emit(CanvasEvent::Properties(open)),
+            Message::View { scene, x, y, zoom } => {
+                VIEWS.with_borrow_mut(|views| views.insert(scene, View { x, y, zoom }));
+            },
+        }
+    }
+
+    /// Hides the native view. The canvas shows it again when it next paints.
+    pub fn hide(&self) {
+        if let Some(webview) = self.webview.borrow().as_ref() {
+            let _ = webview.set_visible(false);
+        }
+    }
+
+    /// Whether the shell keeps the canvas off screen.
+    #[cfg(test)]
+    pub fn suppressed(&self) -> bool {
+        self.suppressed.get()
+    }
+
+    pub fn set_suppressed(&self, suppressed: bool) {
+        self.suppressed.set(suppressed);
+        if suppressed {
+            self.hide();
+        }
+    }
+
+    fn place(&self, bounds: gpui::Bounds<gpui::Pixels>, window: &mut Window) {
+        let rect = wry::Rect {
+            position: wry::dpi::LogicalPosition::new(f64::from(bounds.origin.x), f64::from(bounds.origin.y)).into(),
+            size: wry::dpi::LogicalSize::new(f64::from(bounds.size.width), f64::from(bounds.size.height)).into(),
+        };
+        if let Some(webview) = self.webview.borrow().as_ref() {
+            let _ = webview.set_bounds(rect);
+            let _ = webview.set_visible(true);
+            return;
+        }
+        if self.error.borrow().is_some() || cfg!(any(test, feature = "screenshot")) {
+            return;
+        }
+        let known = self.known.clone();
+        let inbox = self.inbox.clone();
+        let hello = self.hello.clone();
+        let sources = self.sources.clone();
+        let built = wry::WebViewBuilder::new()
+            .with_url(editor_url())
+            .with_bounds(rect)
+            .with_background_color((14, 14, 16, 255))
+            .with_custom_protocol(SCHEME.into(), move |_, request: Request<Vec<u8>>| {
+                let path = request.uri().path().to_string();
+                match sources.lock() {
+                    Ok(sources) => serve(&path, &sources),
+                    Err(_) => not_found(),
+                }
+            })
+            .with_navigation_handler(|url| may_load(&url))
+            .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+            .with_on_page_load_handler(move |event, _| {
+                // A page loading again asks for its scene again.
+                if matches!(event, wry::PageLoadEvent::Started) {
+                    hello.set(false);
+                }
+            })
+            .with_ipc_handler(move |request: Request<String>| {
+                let from = request.uri().to_string();
+                match parse_message(&from, request.body(), &known.borrow()) {
+                    Ok(message) => {
+                        let _ = inbox.try_send(message);
+                    },
+                    Err(why) => {
+                        if cfg!(debug_assertions) {
+                            eprintln!("loomfox: design message refused ({why:?})");
+                        }
+                    },
+                }
+            })
+            .build_as_child(window);
+        match built {
+            Ok(webview) => *self.webview.borrow_mut() = Some(webview),
+            Err(failure) => *self.error.borrow_mut() = Some(t!("ds.canvas_failed", error = failure.to_string()).to_string()),
+        }
+    }
+}
+
+/// `text` as a JavaScript string literal.
+fn js_string(text: &str) -> String {
+    // JSON strings are JavaScript strings; the two line separators JSON leaves bare are escaped too.
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into()).replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029")
+}
+
+impl Drop for DesignCanvas {
+    fn drop(&mut self) {
+        self.hide();
+    }
+}
+
+impl Focusable for DesignCanvas {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for DesignCanvas {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity();
+        let failure = self.error.borrow().clone();
+        div()
+            .track_focus(&self.focus)
+            .size_full()
+            .relative()
+            .bg(gpui::rgb(0x0E0E10))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        let canvas = this.read(cx);
+                        if canvas.suppressed.get() {
+                            canvas.hide();
+                            return;
+                        }
+                        canvas.place(bounds, window);
+                    },
+                )
+                .size_full(),
+            )
+            .when_some(failure, |this, failure| {
+                this.child(div().absolute().inset_0().p_8().text_sm().text_color(gpui::rgb(0xAAA9AD)).child(failure))
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn known() -> Known {
+        Known { key: "booking/pick".into(), layers: HashMap::from([("a".to_string(), HashSet::from(["root".to_string(), "cta".to_string()]))]) }
+    }
+
+    fn parse(body: &str) -> Result<Message, Rejected> {
+        parse_message(&editor_url(), body, &known())
+    }
+
+    #[test]
+    fn messages_name_only_the_shown_page_and_its_layers() {
+        assert_eq!(parse(r#"{"kind":"hello"}"#), Ok(Message::Hello));
+        assert!(parse(r#"{"kind":"select","scene":"booking/pick","frame":"a","layer":"cta"}"#).is_ok());
+        assert_eq!(parse(r#"{"kind":"select","scene":"booking/other","frame":"a","layer":"cta"}"#), Err(Rejected::Stale));
+        assert_eq!(parse(r#"{"kind":"select","scene":"booking/pick","frame":"b","layer":"cta"}"#), Err(Rejected::UnknownFrame));
+        assert_eq!(parse(r#"{"kind":"select","scene":"booking/pick","frame":"a","layer":"nope"}"#), Err(Rejected::UnknownLayer));
+        assert!(matches!(parse(r#"{"kind":"select","scene":"booking/pick","frame":"a","layer":"cta","x":1}"#), Err(Rejected::Malformed(_))));
+        assert!(matches!(parse(r#"{"kind":"navigate","url":"https://e"}"#), Err(Rejected::Malformed(_))));
+        assert!(matches!(parse("not json"), Err(Rejected::Malformed(_))));
+        assert_eq!(parse_message("https://evil.example/editor.html", r#"{"kind":"hello"}"#, &known()), Err(Rejected::Origin));
+        assert_eq!(parse_message(&format!("{}/doc/pick/a/index.html", origin()), r#"{"kind":"hello"}"#, &known()), Err(Rejected::Origin));
+        let long = format!(r#"{{"kind":"prompt","scene":"booking/pick","frame":"a","layer":"cta","text":"{}"}}"#, "x".repeat(MAX_MESSAGE));
+        assert_eq!(parse(&long), Err(Rejected::TooLarge));
+    }
+
+    #[test]
+    fn prompts_and_comments_need_words() {
+        assert!(parse(r#"{"kind":"prompt","scene":"booking/pick","frame":"a","layer":"cta","text":"bigger"}"#).is_ok());
+        assert!(parse(r#"{"kind":"comment","scene":"booking/pick","frame":"a","layer":"cta","text":"버튼을 더 크게"}"#).is_ok());
+        assert_eq!(parse(r#"{"kind":"prompt","scene":"booking/pick","frame":"a","layer":"cta","text":"   "}"#), Err(Rejected::BadText));
+        let many = format!(r#"{{"kind":"comment","scene":"booking/pick","frame":"a","layer":"cta","text":"{}"}}"#, "가".repeat(MAX_TEXT + 1));
+        assert_eq!(parse(&many), Err(Rejected::BadText));
+    }
+
+    #[test]
+    fn edits_carry_only_what_a_hand_edit_may_make() {
+        let edit = |change: &str| parse(&format!(r#"{{"kind":"edit","scene":"booking/pick","frame":"a","layer":"cta","change":{change}}}"#));
+        assert!(edit(r##"{"style":[["background-color","#2f7d6d"],["font-weight","700"]]}"##).is_ok());
+        assert!(edit(r#"{"locked":true}"#).is_ok());
+        assert!(edit(r#"{"link":"https://example.com"}"#).is_ok());
+        assert!(edit(r#"{"link":null}"#).is_ok());
+        assert_eq!(edit(r#"{"style":[["background","url(https://e/x.png)"]]}"#), Err(Rejected::BadEdit));
+        assert_eq!(edit(r#"{"style":[["width","calc(100% - 1px)"]]}"#), Err(Rejected::BadEdit));
+        assert_eq!(edit(r#"{"link":"javascript:alert(1)"}"#), Err(Rejected::BadEdit));
+        assert!(matches!(edit(r#"{"html":"<img src=x>"}"#), Err(Rejected::Malformed(_))));
+        assert!(matches!(edit(r#"{"style":[["a","b"]],"locked":true}"#), Err(Rejected::Malformed(_))));
+    }
+
+    #[test]
+    fn views_stay_in_bounds() {
+        assert!(parse(r#"{"kind":"view","scene":"booking/pick","x":10.5,"y":-3,"zoom":1.5}"#).is_ok());
+        assert_eq!(parse(r#"{"kind":"view","scene":"booking/pick","x":10,"y":0,"zoom":9}"#), Err(Rejected::BadView));
+        assert_eq!(parse(r#"{"kind":"view","scene":"booking/pick","x":1e300,"y":0,"zoom":1}"#), Err(Rejected::BadView));
+        assert_eq!(parse(r#"{"kind":"view","scene":"other/x","x":1,"y":0,"zoom":1}"#), Err(Rejected::Stale));
+    }
+
+    #[test]
+    fn the_view_stays_on_its_own_origin() {
+        assert!(may_load(&editor_url()));
+        assert!(may_load(&format!("{}/doc/pick/a/index.html?r=1", origin())));
+        assert!(may_load("about:blank"));
+        for url in ["https://example.com", "file:///etc/passwd", "loomfox-design://localhostevil/x", "javascript:alert(1)", "data:text/html,x"] {
+            assert!(!may_load(url), "{url}");
+        }
+    }
+
+    fn sources(dir: &Path) -> Sources {
+        let version = dir.join("a");
+        std::fs::create_dir_all(version.join("assets/img")).unwrap();
+        std::fs::write(version.join("index.html"), "<p data-lf-id=\"p\" onclick=\"x()\">Hi<script>alert(1)</script></p>").unwrap();
+        std::fs::write(version.join("assets/img/a.png"), b"png").unwrap();
+        std::fs::write(version.join("assets/notes.txt"), b"text").unwrap();
+        std::fs::write(dir.join("secret.png"), b"secret").unwrap();
+        std::os::unix::fs::symlink(dir.join("secret.png"), version.join("assets/link.png")).unwrap();
+        Sources { page: "pick".into(), versions: HashMap::from([("a".to_string(), version)]), faces: vec![dir.join("secret.png")], layers: HashMap::new() }
+    }
+
+    fn header(response: &Response<Cow<'static, [u8]>>, name: &str) -> String {
+        response.headers().get(name).and_then(|value| value.to_str().ok()).unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn documents_are_served_clean_under_their_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = sources(dir.path());
+        let doc = serve("/doc/pick/a/index.html", &sources);
+        assert_eq!(doc.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(doc.body()).to_string();
+        assert!(body.contains("Hi") && !body.contains("<script") && !body.contains("onclick"), "{body}");
+        assert_eq!(header(&doc, "content-type"), "text/html; charset=utf-8");
+        assert!(header(&doc, "content-security-policy").contains("sandbox allow-same-origin"));
+        assert!(!header(&doc, "content-security-policy").contains("script-src"));
+        let image = serve("/doc/pick/a/assets/img/a.png", &sources);
+        assert_eq!((image.status(), header(&image, "content-type").as_str()), (StatusCode::OK, "image/png"));
+        assert!(header(&image, "content-security-policy").contains("sandbox"));
+        for path in [
+            "/doc/other/a/index.html",
+            "/doc/pick/b/index.html",
+            "/doc/pick/a/assets/notes.txt",
+            "/doc/pick/a/assets/link.png",
+            "/doc/pick/a/assets/../../secret.png",
+            "/doc/pick/a/assets/%2e%2e/%2e%2e/secret.png",
+            "/doc/pick/a/version.toml",
+            "/doc/pick/a/assets/.hidden.png",
+            "/face/9",
+            "/etc/passwd",
+            "/editor.html/../x",
+        ] {
+            assert_eq!(serve(path, &sources).status(), StatusCode::NOT_FOUND, "{path}");
+        }
+        assert_eq!(serve("/face/0", &sources).status(), StatusCode::OK, "a picture named in the scene");
+        let editor = serve("/editor.html", &sources);
+        assert!(header(&editor, "content-security-policy").contains("connect-src 'none'"));
+    }
+
+    #[test]
+    fn strings_reach_the_page_as_strings() {
+        assert_eq!(js_string("a\"b</script>\u{2028}"), "\"a\\\"b</script>\\u2028\"");
+    }
+}

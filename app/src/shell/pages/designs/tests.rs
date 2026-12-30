@@ -9,6 +9,7 @@ use loomfox_core::design::{self, Author, Draft, Target, VersionState};
 use super::{card_facts, card_when, drawn_by};
 use crate::data::CompanyView;
 use crate::shell::Shell;
+use crate::shell::organisms::design_canvas::{CanvasEvent, Frame, FrameState, Selection};
 use crate::shell::templates::companies::Page;
 
 /// A company with a project and a bot, its records kept in the scratch folder on this thread.
@@ -83,6 +84,29 @@ fn shown(cx: &mut VisualTestContext, name: &'static str) -> bool {
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
     cx.debug_bounds(name).is_some()
+}
+
+/// The canvas's frames as the page draws them now.
+fn frames(shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext) -> Vec<Frame> {
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    shell.read_with(cx, |shell, cx| shell.ds.canvas.read(cx).scene().frames.clone())
+}
+
+/// The frames' ids and states.
+fn states(shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext) -> Vec<(String, FrameState)> {
+    frames(shell, cx).into_iter().map(|frame| (frame.id, frame.state)).collect()
+}
+
+fn ids(list: &[(&str, FrameState)]) -> Vec<(String, FrameState)> {
+    list.iter().map(|(id, state)| (id.to_string(), *state)).collect()
+}
+
+/// As if `layer` of `version` were clicked on the canvas.
+fn select(shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext, version: &str, layer: &str) {
+    let selection = Selection { version: version.into(), layer: layer.into() };
+    shell.update_in(cx, |shell, _, cx| shell.ds_canvas_event(&CanvasEvent::Selected(Some(selection)), cx));
+    cx.run_until_parked();
 }
 
 fn page(shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext) -> Page {
@@ -231,7 +255,8 @@ fn versions_arrive_while_the_bot_draws(cx: &mut TestAppContext) {
     assert!(shown(cx, "ds-scope"), "a design with pages asks which");
     send(&shell, cx, "Bigger slots");
     assert!(shown(cx, "ds-ask-note") && !shown(cx, "ds-retry"));
-    assert!(shown(cx, "ds-waiting-0") && shown(cx, "ds-waiting-2"), "three to come");
+    assert!(shown(cx, "ds-canvas"));
+    assert_eq!(states(&shell, cx), ids(&[("a", FrameState::Ready), ("b", FrameState::Ready), ("waiting-0", FrameState::Waiting), ("waiting-1", FrameState::Waiting), ("waiting-2", FrameState::Waiting)]), "three to come");
     let line = shell.read_with(cx, |shell, _| {
         let company = shell.current_company().unwrap();
         company.designs.iter().find(|view| view.design.id == "booking-form").unwrap().asks[0].1.clone()
@@ -242,14 +267,15 @@ fn versions_arrive_while_the_bot_draws(cx: &mut TestAppContext) {
     design::start_version(&company, "booking-form", "pick-a-time", None, Author::Bot("fern".into())).unwrap();
     shell.update_in(cx, |shell, _, cx| shell.reload(cx));
     cx.run_until_parked();
-    assert!(shown(cx, "ds-version-2") && shown(cx, "ds-waiting-1") && !shown(cx, "ds-waiting-2"), "C being drawn, two to come");
+    assert_eq!(states(&shell, cx), ids(&[("a", FrameState::Ready), ("b", FrameState::Ready), ("c", FrameState::Drawing), ("waiting-0", FrameState::Waiting), ("waiting-1", FrameState::Waiting)]), "C being drawn, two to come");
     let draft = Draft { target: Target::Existing("c".into()), html: "<h1>Slots</h1>", assets: None, title: None, author: Author::Bot("fern".into()) };
     design::save_version(&company, "booking-form", "pick-a-time", draft).unwrap();
     save(&company, "booking-form", "pick-a-time", "<h1>Slots</h1>", "D");
     save(&company, "booking-form", "pick-a-time", "<h1>Slots</h1>", "E");
     shell.update_in(cx, |shell, _, cx| shell.reload(cx));
     cx.run_until_parked();
-    assert!(shown(cx, "ds-version-4") && !shown(cx, "ds-waiting-0") && !shown(cx, "ds-ask-note"), "all came");
+    assert_eq!(states(&shell, cx), ids(&[("a", FrameState::Ready), ("b", FrameState::Ready), ("c", FrameState::Ready), ("d", FrameState::Ready), ("e", FrameState::Ready)]), "all came");
+    assert!(!shown(cx, "ds-ask-note"));
 }
 
 /// A bot that stopped short says so with Retry, which asks again for what is missing only;
@@ -266,7 +292,8 @@ fn a_bot_that_stopped_short_can_be_asked_again(cx: &mut TestAppContext) {
     save(&company, "booking-form", "pick-a-time", "<h1>Slots</h1>", "C");
     shell.update_in(cx, |shell, _, cx| shell.reload(cx));
     cx.run_until_parked();
-    assert!(shown(cx, "ds-ask-note") && shown(cx, "ds-retry") && !shown(cx, "ds-waiting-0"), "run 99 is gone: stopped with one of three");
+    assert!(shown(cx, "ds-ask-note") && shown(cx, "ds-retry"), "run 99 is gone: stopped with one of three");
+    assert!(states(&shell, cx).iter().all(|(_, state)| *state == FrameState::Ready), "nothing more to come");
     // The count is this ask's: A and B were there before it.
     let note = shell.read_with(cx, |shell, _| {
         let company = shell.current_company().unwrap();
@@ -318,15 +345,17 @@ fn a_design_shows_its_pages_versions_and_comments(cx: &mut TestAppContext) {
     click(cx, "ds-card-0");
     assert_eq!(page(&shell, cx), Page::Design("booking-form".into()));
     assert!(shown(cx, "ds-page-0") && shown(cx, "ds-page-1") && shown(cx, "ds-page-2"));
-    assert!(shown(cx, "ds-version-0") && shown(cx, "ds-version-1"), "Pick a time's A and B");
+    assert_eq!(states(&shell, cx), ids(&[("a", FrameState::Ready), ("b", FrameState::Ready)]), "Pick a time's A and B");
     assert!(shown(cx, "ds-no-comments"), "its comments are on another page");
 
     click(cx, "ds-page-1");
-    assert!(shown(cx, "ds-version-0") && !shown(cx, "ds-version-1"), "Your details has A only");
+    assert_eq!(states(&shell, cx), ids(&[("a", FrameState::Ready)]), "Your details has A only");
     assert!(shown(cx, "ds-comment-0") && !shown(cx, "ds-no-comments"));
 
     click(cx, "ds-page-2");
-    assert!(shown(cx, "ds-version-0") && shown(cx, "ds-version-1") && shown(cx, "ds-no-comments"));
+    assert_eq!(states(&shell, cx), ids(&[("a", FrameState::Drawing), ("b", FrameState::Failed)]), "Done: one being drawn, one that failed");
+    assert_eq!(frames(&shell, cx)[1].note.as_deref(), Some("This version couldn't be drawn: No brief for this page"));
+    assert!(shown(cx, "ds-no-comments"));
 }
 
 /// The library's search and filters narrow the cards, and say when none match.
@@ -470,7 +499,9 @@ fn a_file_naming_you_never_shows_you(cx: &mut TestAppContext) {
     assert!(!line.contains("You"), "{line}");
     assert!(shown(cx, "ds-card-who-0"), "the card names who drew it");
     click(cx, "ds-card-0");
-    assert!(shown(cx, "ds-version-who-0"), "the version names who drew it");
+    let frame = frames(&shell, cx).remove(0);
+    assert_eq!(frame.who.as_deref(), Some("Someone in Terminal"), "the version names who drew it");
+    assert!(frame.who_tip.is_some(), "with a tooltip saying Loomfox can't confirm it");
     assert!(shown(cx, "ds-no-comments"), "no comment, so nothing on the page may say You");
 }
 
@@ -748,6 +779,8 @@ fn use_a_refuses_a_version_changed_since_shown(cx: &mut TestAppContext) {
     let (shell, cx) = open_big(cx, root);
     shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
     cx.run_until_parked();
+    assert!(shown(cx, "ds-use-1") && !shown(cx, "ds-use-0"), "Use is for the newest version until one is selected");
+    select(&shell, cx, "a", "");
     click(cx, "ds-use-0");
     let found = design::open(&company, "booking-form").unwrap();
     std::fs::write(found.page("pick-a-time").unwrap().version("a").unwrap().html_path(), "<h1>Changed</h1>").unwrap();
@@ -895,7 +928,160 @@ fn export_and_import_from_the_design_page(cx: &mut TestAppContext) {
     assert_eq!((new.author.clone(), new.title.as_deref()), (Author::Imported, Some("Mockup")));
     let saved = design::read_html(new).unwrap();
     assert!(saved.contains("Brought in") && !saved.contains("script") && !saved.contains("onclick") && !saved.contains("example.com"), "{saved}");
-    assert!(shown(cx, "ds-transfer-note") && shown(cx, "ds-version-2"));
+    assert!(shown(cx, "ds-transfer-note"));
+    assert!(frames(&shell, cx).iter().any(|frame| frame.id == "c"), "C is on the canvas");
+}
+
+/// The id of the first layer of `version` on `page` with tag `tag`.
+fn layer_of(company: &Path, page: &str, version: &str, tag: &str) -> String {
+    let found = design::open(company, "booking-form").unwrap();
+    design::layers(found.page(page).unwrap().version(version).unwrap()).into_iter().find(|layer| layer.tag == tag).unwrap().id
+}
+
+/// The canvas's scene: each ready version with its document and layers to name, who drew it
+/// with their face, the bot its prompt asks, a picked one that can't be changed by hand, and
+/// every word the editor shows in the app's language.
+#[gpui::test]
+fn the_canvas_shows_the_pages_versions(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    let found = design::open(&company, "booking-form").unwrap();
+    records::pick(&company, &found, "pick-a-time", "b", Author::Person(loomfox_core::fox::GOD.into()), None).unwrap();
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    let list = frames(&shell, cx);
+    assert_eq!(list[0].name, "A · Calmer, two columns");
+    assert_eq!((list[0].who.as_deref(), list[0].bot.as_deref()), (Some("Fern"), Some("Fern")));
+    assert!(list[0].src.as_deref().is_some_and(|src| src.starts_with("/doc/pick-a-time/a/index.html?r=")));
+    assert_eq!(list[0].refusal, None);
+    assert_eq!(list[1].tag.as_ref().map(|tag| (tag.text.as_str(), tag.tone)), Some(("Picked", "blue")));
+    assert!(list[1].refusal.as_deref().is_some_and(|why| why.starts_with("B is picked")));
+    let scene = shell.read_with(cx, |shell, cx| shell.ds.canvas.read(cx).scene().clone());
+    assert_eq!(scene.key, "booking-form/pick-a-time");
+    for (key, text) in &scene.copy {
+        assert!(!text.is_empty() && text != &format!("dse.{key}"), "{key} has words");
+    }
+    assert_eq!(scene.fonts.len(), loomfox_core::design::edit::FONTS.len());
+}
+
+/// A hand edit is written to the version at once and keeps who drew it; a picked version
+/// refuses it and stays as it was.
+#[gpui::test]
+fn a_hand_edit_is_saved_to_the_version(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    let button = layer_of(&company, "pick-a-time", "a", "button");
+    let change = loomfox_core::design::edit::Change::Style(vec![("background-color".into(), "#2f7d6d".into())]);
+    let edit = CanvasEvent::Edit { scene: "booking-form/pick-a-time".into(), version: "a".into(), layer: button.clone(), change: change.clone() };
+    shell.update_in(cx, |shell, _, cx| shell.ds_canvas_event(&edit, cx));
+    cx.run_until_parked();
+    let found = design::open(&company, "booking-form").unwrap();
+    let a = found.page("pick-a-time").unwrap().version("a").unwrap();
+    assert!(design::read_html(a).unwrap().contains("background-color: #2f7d6d"));
+    assert_eq!(a.author, Author::Bot("fern".into()));
+    // An edit made on a page no longer shown is dropped.
+    let stale = CanvasEvent::Edit { scene: "booking-form/your-details".into(), version: "a".into(), layer: button.clone(), change: change.clone() };
+    let before = design::read_html(a).unwrap();
+    shell.update_in(cx, |shell, _, cx| shell.ds_canvas_event(&stale, cx));
+    assert_eq!(design::read_html(a).unwrap(), before);
+
+    records::pick(&company, &found, "pick-a-time", "a", Author::Person(loomfox_core::fox::GOD.into()), None).unwrap();
+    shell.update_in(cx, |shell, _, cx| shell.reload(cx));
+    cx.run_until_parked();
+    let before = design::read_html(a).unwrap();
+    let edit = CanvasEvent::Edit { scene: "booking-form/pick-a-time".into(), version: "a".into(), layer: button, change: loomfox_core::design::edit::Change::Locked(true) };
+    shell.update_in(cx, |shell, _, cx| shell.ds_canvas_event(&edit, cx));
+    cx.run_until_parked();
+    assert_eq!(design::read_html(a).unwrap(), before, "a picked version stays as it was");
+}
+
+/// Words about a layer go to the bot that drew its version, as a change to that version where
+/// it is, naming the layer; about a picked version they ask for a new version instead.
+#[gpui::test]
+fn words_about_a_layer_change_its_version(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    let messages = deliver_as(|company| Sent::Run { run: going_run(company, "k1"), message: Some("k1".into()) });
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    let button = layer_of(&company, "pick-a-time", "a", "button");
+    let prompt = CanvasEvent::Prompt { scene: "booking-form/pick-a-time".into(), version: "a".into(), layer: button.clone(), text: "Make it bigger".into() };
+    shell.update_in(cx, |shell, _, cx| shell.ds_canvas_event(&prompt, cx));
+    cx.run_until_parked();
+    let ask = view_of(&shell, cx, "booking-form").asks[0].0.clone();
+    assert_eq!(ask.target.as_ref().map(|target| (target.version.as_str(), target.layer.as_str())), Some(("a", button.as_str())));
+    let (bot, message) = messages.borrow()[0].clone();
+    assert_eq!(bot, "fern");
+    assert!(message.starts_with("Make it bigger") && message.contains(&format!("data-lf-id=\"{button}\"")) && message.contains("--version a"), "{message}");
+    assert!(shown(cx, "ds-ask-note"), "the page says Fern is changing A");
+    assert_eq!(states(&shell, cx).len(), 2, "no version is waited for");
+
+    let found = design::open(&company, "booking-form").unwrap();
+    records::pick(&company, &found, "pick-a-time", "a", Author::Person(loomfox_core::fox::GOD.into()), None).unwrap();
+    shell.update_in(cx, |shell, _, cx| shell.reload(cx));
+    cx.run_until_parked();
+    shell.update_in(cx, |shell, _, cx| shell.ds_canvas_event(&prompt, cx));
+    cx.run_until_parked();
+    let asks = view_of(&shell, cx, "booking-form").asks;
+    assert_eq!((asks[1].0.target.clone(), asks[1].0.count), (None, 1), "a picked version gets a new one");
+}
+
+/// A comment on a layer is kept on it and, naming nobody, goes to every bot that can answer.
+#[gpui::test]
+fn a_comment_on_a_layer_goes_to_every_bot(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    more_bots(&company);
+    let messages = deliver_as(|_| Sent::Run { run: 1, message: None });
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    let heading = layer_of(&company, "pick-a-time", "b", "h1");
+    let comment = CanvasEvent::Comment { scene: "booking-form/pick-a-time".into(), version: "b".into(), layer: heading.clone(), text: "Shorter heading".into() };
+    shell.update_in(cx, |shell, _, cx| shell.ds_canvas_event(&comment, cx));
+    cx.run_until_parked();
+    let kept = view_of(&shell, cx, "booking-form").records.unwrap().comments.last().cloned().unwrap();
+    assert_eq!((kept.version.as_str(), kept.anchor), ("b", Some(records::Anchor::Layer { layer: heading })));
+    let mut to: Vec<&str> = kept.to.iter().map(|delivery| delivery.bot.as_str()).collect();
+    to.sort_unstable();
+    assert_eq!(to, ["fern", "reed"], "Wren is paused");
+    assert_eq!(messages.borrow().len(), 2);
+}
+
+/// Properties takes the Comments column's room while it is open; the canvas is only on screen on
+/// a design's page with versions, and hides under the Use dialog.
+#[gpui::test]
+fn the_canvas_makes_room_and_hides_under_dialogs(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    let (shell, cx) = open_big(cx, root);
+    let wanted = |shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext| {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, cx| !shell.ds.canvas.read(cx).suppressed())
+    };
+    assert!(!wanted(&shell, cx), "not on the library");
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    assert!(wanted(&shell, cx) && shown(cx, "ds-no-comments"));
+    shell.update_in(cx, |shell, _, cx| shell.ds_canvas_event(&CanvasEvent::Properties(true), cx));
+    assert!(!shown(cx, "ds-no-comments"), "Properties takes the Comments column's room");
+    shell.update_in(cx, |shell, _, cx| shell.ds_canvas_event(&CanvasEvent::Properties(false), cx));
+    assert!(shown(cx, "ds-no-comments"));
+    shell.update_in(cx, |shell, _, cx| shell.ds_use_open("pick-a-time", "a", cx));
+    assert!(!wanted(&shell, cx), "under the Use dialog");
+    shell.update_in(cx, |shell, _, _| shell.ds.use_a = None);
+    assert!(wanted(&shell, cx));
+    click(cx, "ds-export");
+    assert!(!wanted(&shell, cx), "under the Export menu");
+    shell.update_in(cx, |shell, _, _| shell.ds.transfer.open = false);
+    assert!(wanted(&shell, cx));
+    shell.update_in(cx, |shell, _, cx| shell.go(Page::Designs, cx));
+    assert!(!wanted(&shell, cx), "back on the library");
+    let _ = company;
 }
 
 /// [`root`], with Booking a code project (so Code mode has a row for it) and its design.
@@ -951,7 +1137,7 @@ fn a_design_opens_as_a_tab_in_code_mode(cx: &mut TestAppContext) {
     assert_eq!(design_tabs(&shell, cx), [("booking-form".to_string(), "Booking form".to_string())]);
     assert_eq!(shell.read_with(cx, |shell, _| shell.mode), crate::shell::CODE_MODE, "still in Code mode");
     assert_eq!(page(&shell, cx), Page::Designs, "Companies mode's page is left as it was");
-    assert!(shown(cx, "ds-name") && shown(cx, "ds-ask") && shown(cx, "ds-version-who-0"), "the design's own view");
+    assert!(shown(cx, "ds-name") && shown(cx, "ds-ask") && shown(cx, "ds-canvas"), "the design's own view");
     assert!(!shown(cx, "ds-back"), "no link back to Companies");
 
     // Opened again: the same tab, not a second one.
@@ -1055,7 +1241,7 @@ fn drafts_stay_with_their_design(cx: &mut TestAppContext) {
         shell.ds_compose("Bigger slots", window, cx);
     });
     cx.run_until_parked();
-    click(cx, "ds-use-0");
+    click(cx, "ds-use-1");
     assert!(shown(cx, "ds-use-line"), "Use is open on the booking form");
     shell.update_in(cx, |shell, window, cx| shell.open_design_tab("pricing", window, cx));
     cx.run_until_parked();
@@ -1082,6 +1268,13 @@ fn drafts_stay_with_their_design(cx: &mut TestAppContext) {
     let live = shell.read_with(cx, |shell, _| shell.ds.design.clone());
     assert_eq!(live.map(|(_, id)| id).as_deref(), Some("pricing"));
     assert!(shown(cx, "ds-ask"), "the one in front asks");
+    // One canvas, in the tab in front, showing that design; on screen in Code mode.
+    let (key, frames, on) = shell.read_with(cx, |shell, cx| {
+        let canvas = shell.ds.canvas.read(cx);
+        (canvas.scene().key.clone(), canvas.scene().frames.len(), !canvas.suppressed())
+    });
+    assert_eq!((key.as_str(), frames), ("pricing/page-1", 1));
+    assert!(on, "the front Design tab shows its canvas");
 }
 
 /// Design ids repeat across companies: the Designs state is keyed by company and id, so a

@@ -6,8 +6,8 @@
 //! versions ask a bot to draw ([`prompt`]); pages it is drawing show it, and an ask that stopped
 //! short says so with Retry.
 //!
-//! Versions show as a read-only outline of their layers (headings, text, fields, buttons), not
-//! rendered: the design canvas is a later step. Who drew a version is what its own file says,
+//! Versions show rendered on the design canvas ([`on_canvas`]): click a layer for its toolbar,
+//! the prompt about it and its Properties. Who drew a version is what its own file says,
 //! so a name there carries a tooltip saying Loomfox can't confirm it, and a person is never shown
 //! as you; only comments, which are Loomfox's own records, can say "You". Shown only while [`crate::data::designs_on`].
 
@@ -23,6 +23,7 @@ use loomfox_core::design::{self, Author, Layer, Status, Version, VersionState};
 
 use crate::data::{CompanyView, DesignView};
 use crate::shell::Shell;
+use crate::shell::organisms::design_canvas::{CanvasEvent, DesignCanvas, Selection};
 use crate::shell::molecules::foxes::{fox_badge, you_avatar};
 use crate::shell::pages::onboarding::probed;
 use crate::ui::tooltip::Tooltip;
@@ -35,6 +36,7 @@ use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::input::{InputEvent, TextInput};
 
 mod comments;
+mod on_canvas;
 mod prompt;
 mod transfer;
 mod use_a;
@@ -51,18 +53,11 @@ const SEG_ON: u32 = 0x2A2A2D;
 const HOVER: u32 = 0x1A1A1C;
 const PAPER: u32 = 0xFBF8F2;
 const INK: u32 = 0x1A1A1C;
-const INK_SOFT: u32 = 0x6F6E72;
 const PAPER_LINE: u32 = 0xDEDAD2;
 const GREEN: u32 = 0x2F7A64;
 const ORANGE: u32 = 0xFF9A4B;
 const BLUE: u32 = 0x8AB4FF;
 const CREAM: u32 = 0xFFF5DF;
-const SKELETON: u32 = 0x232326;
-const DASH: u32 = 0x3A3A3D;
-/// How many layers a version's outline shows.
-const OUTLINE_ROWS: usize = 14;
-/// A version column's width on a design's page.
-const VERSION_W: f32 = 260.0;
 
 fn hex(value: u32) -> Hsla {
     gpui::rgb(value).into()
@@ -99,7 +94,14 @@ pub(in crate::shell) struct DesignsUi {
     seen_marked: RefCell<Option<(String, String, Vec<String>)>>,
     /// Each shown version's layers, by its document, with the document's time when read.
     outlines: RefCell<HashMap<PathBuf, Outline>>,
+    /// The canvas showing the open page's versions.
+    pub canvas: Entity<DesignCanvas>,
+    /// The layer selected on the canvas, if one is.
+    pub selection: Option<Selection>,
+    /// The canvas's Properties card is open: the Comments column makes room for it.
+    pub props_open: bool,
     _search: Subscription,
+    _canvas: Subscription,
 }
 
 impl DesignsUi {
@@ -110,6 +112,8 @@ impl DesignsUi {
                 cx.notify();
             }
         });
+        let canvas = cx.new(DesignCanvas::new);
+        let _canvas = cx.subscribe(&canvas, |this, _, event: &CanvasEvent, cx| this.ds_canvas_event(event, cx));
         Self {
             search,
             project: None,
@@ -125,8 +129,19 @@ impl DesignsUi {
             transfer: transfer::Transfer::default(),
             seen_marked: RefCell::new(None),
             outlines: RefCell::new(HashMap::new()),
+            canvas,
+            selection: None,
+            props_open: false,
             _search,
+            _canvas,
         }
+    }
+}
+
+impl DesignsUi {
+    /// The Use dialog or a prompt menu is open: the canvas hides under it.
+    pub(in crate::shell) fn overlay_open(&self) -> bool {
+        self.use_a.is_some() || self.ask.menu_open() || self.transfer.open
     }
 }
 
@@ -531,6 +546,8 @@ impl Shell {
         self.ds.comment.reset();
         self.ds.use_a = None;
         self.ds.design = self.current_company().map(|company| (company.path.clone(), id.clone()));
+        self.ds.selection = None;
+        self.ds.props_open = false;
         self.go(Page::Design(id), cx);
     }
 
@@ -549,6 +566,8 @@ impl Shell {
         self.ds.use_menu = false;
         self.ds.use_error = None;
         self.ds.transfer = Default::default();
+        self.ds.selection = None;
+        self.ds.props_open = false;
         for input in [self.ds.ask.input.text.clone(), self.ds.comment.input.text.clone()] {
             input.update(cx, |input, cx| input.set_text("", window, cx));
         }
@@ -566,6 +585,7 @@ impl Shell {
         self.ds.ask.stamp(&mut hasher);
         self.ds.comment.stamp(&mut hasher);
         self.ds.transfer.hash(&mut hasher);
+        (self.ds.selection.as_ref().map(|selection| (&selection.version, &selection.layer)), self.ds.props_open).hash(&mut hasher);
         (self.ds.use_a.as_ref().map(|using| (&using.design, &using.page, &using.version, &using.bot)), self.ds.use_busy, self.ds.use_menu, &self.ds.use_error).hash(&mut hasher);
         (loomfox_core::time::now_secs() / 60).hash(&mut hasher);
         hasher.finish()
@@ -664,7 +684,8 @@ impl Shell {
                     .child(probed("ds-name", div().flex_none().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(hex(FG)).child(view.design.name.clone())))
                     .children(view.status.map(status_pill))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).text_color(hex(MUTED)).child(facts.join(" · ")))
-                    .child(self.ds_transfer_buttons(view, page, cx)),
+                    .child(self.ds_transfer_buttons(view, page, cx))
+                    .children(page.and_then(|page| self.header_use(company, view, page, cx))),
             );
         let records_error = view.records.as_ref().err().map(|error| {
             probed("ds-records-error", div().px(px(PAGE_X)).py(px(8.0)).text_sm().text_color(theme.destructive).child(t!("ds.records_error", error = error).to_string()))
@@ -692,10 +713,10 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .bg(hex(FIELD))
-                            .child(self.design_versions(company, view, page, cx))
+                            .child(self.design_versions(company, view, page, live, cx))
                             .when(live, |this| this.child(div().flex_none().flex().justify_center().px(px(24.0)).pb(px(18.0)).child(div().w_full().max_w(px(680.0)).child(self.design_ask_box(company, Some(view), page, theme, cx))))),
                     )
-                    .when(live, |this| this.child(self.design_comments(company, view, page, theme, cx))),
+                    .when(live && !self.ds.props_open, |this| this.child(self.design_comments(company, view, page, theme, cx))),
             )
             // Only over the design it is for.
             .children(self.ds.use_a.as_ref().filter(|using| live && using.design == id).and_then(|_| self.use_dialog(company, theme, cx)))
@@ -766,6 +787,8 @@ impl Shell {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.ds.page = Some(id.clone());
                             this.ds.comment.reset();
+                            this.ds.selection = None;
+                            this.ds.props_open = false;
                             cx.notify();
                         })),
                 )
@@ -787,10 +810,11 @@ impl Shell {
             .into_any_element()
     }
 
-    /// The shown page's versions side by side, each as an outline of its layers; above them what
-    /// the latest ask on the page came to, and a waiting column for each version still to come.
-    fn design_versions(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>, cx: &mut Context<Self>) -> AnyElement {
-        let area = div().id("ds-versions").flex_1().min_h_0().w_full().overflow_scroll();
+    /// The shown page's versions side by side on the canvas, with a waiting frame for each version
+    /// still to come; above them what the latest ask on the page came to. The canvas is one view,
+    /// so only the design in front (`live`) holds it: a Design tab beside it shows it once clicked.
+    fn design_versions(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>, live: bool, cx: &mut Context<Self>) -> AnyElement {
+        let area = div().id("ds-versions").flex_1().min_h_0().w_full();
         let Some(page) = page else { return area.into_any_element() };
         let latest = view.asks.iter().rev().find(|(ask, _)| ask.pages.iter().any(|asked| asked.page == page.id));
         let note = latest.and_then(|(ask, state)| {
@@ -808,105 +832,33 @@ impl Shell {
                     .children(retry.then(|| prompt::retry_button(view.design.id.clone(), ask.id.clone(), cx))),
             ))
         });
-        // The versions live asks are drawing, with who, and how many more each is to bring.
-        let mut drawing_by: HashMap<&str, &str> = HashMap::new();
-        let mut waiting: Vec<&str> = Vec::new();
-        for (ask, _) in view.live_on(&page.id) {
-            let new = asking::new_versions(&view.design, ask, &page.id);
-            let drawing: Vec<&Version> = new.iter().copied().filter(|version| version.state == VersionState::Drawing).collect();
-            for version in &drawing {
-                drawing_by.insert(version.id.as_str(), ask.bot.as_str());
-            }
-            let more = (ask.count as usize).saturating_sub(asking::came(&view.design, ask, &page.id) + drawing.len());
-            waiting.extend(std::iter::repeat_n(ask.bot.as_str(), more));
-        }
-        if page.versions.is_empty() && waiting.is_empty() {
+        if !canvas_wanted(view, page) {
             return area
                 .children(note)
                 .child(probed("ds-page-empty", div().p(px(24.0)).max_w(px(460.0)).text_size(px(14.0)).line_height(px(22.0)).text_color(hex(MUTED)).child(t!("ds.page_empty").to_string())))
                 .into_any_element();
         }
-        let picked = view.picked.get(&page.id);
-        let stale = view.stale.get(&page.id);
-        let now = loomfox_core::time::now_secs();
-        let mut columns: Vec<AnyElement> = page
-            .versions
-            .iter()
-            .enumerate()
-            .map(|(ix, version)| {
-                let title = match &version.title {
-                    Some(title) => format!("{} · {title}", version.label),
-                    None => version.label.clone(),
-                };
-                let stalled = stalled(view, &page.id, version, now);
-                let built = picked == Some(&version.id) && view.tasks.get(&page.id).is_some_and(|(_, done)| *done);
-                let tag = if built {
-                    Some((t!("ds.built").to_string(), CREAM))
-                } else if picked == Some(&version.id) {
-                    Some((t!("ds.picked").to_string(), BLUE))
-                } else if stale == Some(&version.id) {
-                    Some((t!("ds.changed_since").to_string(), ORANGE))
-                } else if version.state == VersionState::Drawing && !stalled {
-                    Some((t!("ds.drawing_tag").to_string(), ORANGE))
-                } else {
-                    None
-                };
-                let who = drawn_by(company, &version.author);
-                probed(
-                    format!("ds-version-{ix}"),
-                    div()
-                        .flex_none()
-                        .w(px(VERSION_W))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .min_w_0()
-                                .child(div().flex_none().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(hex(FG)).child(title))
-                                .children(who.map(|(name, unverified)| {
-                                    let name = div().min_w_0().truncate().text_size(px(12.5)).text_color(hex(MUTED)).child(name);
-                                    div().flex_1().min_w_0().flex().child(probed(format!("ds-version-who-{ix}"), unverified_name(("ds-version-who", ix), name, unverified)))
-                                }))
-                                .children(tag.map(|(word, color)| {
-                                    div().flex_none().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(hex(color)).child(word)
-                                })),
-                        )
-                        .child(self.version_sheet(version, picked == Some(&version.id), stalled))
-                        .children(self.use_row(company, view, &page.id, version, ix, cx)),
-                )
-            })
-            .collect();
-        columns.extend(waiting.into_iter().enumerate().map(|(ix, bot)| {
-            let fox = company.profile(bot);
-            let name = prompt::bot_name(company, bot);
-            probed(
-                format!("ds-waiting-{ix}"),
-                div()
-                    .flex_none()
-                    .w(px(VERSION_W))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(fox_badge(&name, fox.and_then(|fox| fox.portrait.as_ref()), 16.0))
-                            .child(div().text_size(px(12.5)).text_color(hex(MUTED)).child(t!("ds.waiting", bot = name).to_string())),
-                    )
-                    .child(skeleton(false)),
-            )
-        }));
         // A pick whose version changed since: said, with Use to pick it again as it is now.
         let changed = view.stale.get(&page.id).and_then(|id| page.version(id)).map(|version| {
             probed("ds-pick-changed", div().px(px(24.0)).pt(px(18.0)).text_size(px(13.5)).text_color(hex(ORANGE)).child(t!("ds.picked_changed", version = version.label.clone()).to_string()))
         });
-        area.children(note).children(changed).child(div().flex().items_start().gap(px(16.0)).p(px(24.0)).children(columns)).into_any_element()
+        let area = area.flex().flex_col().children(note).children(changed);
+        if !live {
+            return area.into_any_element();
+        }
+        let (scene, sources) = self.design_scene(company, view, page);
+        self.ds.canvas.update(cx, |canvas, cx| canvas.set_scene(scene, sources, cx));
+        area.child(probed("ds-canvas", div().flex_1().min_h_0().w_full().child(self.ds.canvas.clone()))).into_any_element()
+    }
+
+    /// The header's Use: the picked version's task (or Make the task), else Use for the version
+    /// selected on the canvas, else for the newest ready one.
+    fn header_use(&self, company: &CompanyView, view: &DesignView, page: &design::Page, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let ready = |id: &str| page.version(id).filter(|version| version.state == VersionState::Ready);
+        let selected = self.ds.selection.as_ref().and_then(|selection| ready(&selection.version));
+        let version = view.picked.get(&page.id).and_then(|id| ready(id)).or(selected).or_else(|| page.versions.iter().rev().find(|version| version.state == VersionState::Ready))?;
+        let ix = page.versions.iter().position(|each| each.id == version.id)?;
+        self.use_row(company, view, &page.id, version, ix, cx)
     }
 
     /// Under a ready version: Use A; once picked, the task building it (a link to it, with its
@@ -956,38 +908,6 @@ impl Shell {
         )).into_any_element())
     }
 
-    /// A version as a sheet: being drawn (a skeleton), stopped without saving, failed with why,
-    /// or an outline of its layers.
-    fn version_sheet(&self, version: &Version, picked: bool, stalled: bool) -> AnyElement {
-        let sheet = div()
-            .w_full()
-            .min_h(px(220.0))
-            .rounded(px(8.0))
-            .border_2()
-            .border_color(if picked { hex(ORANGE) } else { hex(FIELD) })
-            .bg(hex(PAPER))
-            .p(px(16.0))
-            .flex()
-            .flex_col()
-            .gap(px(8.0));
-        let note = |text: String| div().text_size(px(13.0)).line_height(px(19.0)).text_color(hex(INK_SOFT)).child(text);
-        match version.state {
-            VersionState::Drawing if stalled => return sheet.child(note(t!("ds.stopped_unsaved").into())).into_any_element(),
-            VersionState::Drawing => return skeleton(true).into_any_element(),
-            VersionState::Failed => {
-                let why = version.note.clone().map(|why| t!("ds.failed_why", why = why).to_string()).unwrap_or_else(|| t!("ds.failed").into());
-                return sheet.child(note(why)).into_any_element();
-            },
-            VersionState::Ready => {},
-        }
-        let layers = self.outline(version);
-        let rows: Vec<AnyElement> = layers.iter().filter_map(outline_row).take(OUTLINE_ROWS).collect();
-        if rows.is_empty() {
-            return sheet.child(note(t!("ds.nothing_to_show").into())).into_any_element();
-        }
-        sheet.children(rows).into_any_element()
-    }
-
     /// `version`'s layers, read once and again only when its document changes.
     fn outline(&self, version: &Version) -> Rc<Vec<Layer>> {
         let path = version.html_path();
@@ -1016,6 +936,11 @@ pub(in crate::shell) fn page_line(company: &CompanyView, view: &DesignView, page
         _ if page.versions.is_empty() => t!("ds.no_versions").into(),
         _ => crate::i18n::count(page.versions.len(), "ds.versions"),
     }
+}
+
+/// Whether `page` shows the canvas: it has versions, or an ask is still to bring some.
+fn canvas_wanted(view: &DesignView, page: &design::Page) -> bool {
+    !page.versions.is_empty() || view.live_on(&page.id).any(|(ask, _)| ask.target.is_none())
 }
 
 /// Whether `version` on `page` was left drawing: no ask going is drawing it, and an ask that
@@ -1053,81 +978,6 @@ fn back_link(cx: &mut Context<Shell>) -> AnyElement {
             .child(icon(CHEVRON_RIGHT).size(px(12.0)).text_color(hex(DIM)))
             .on_click(cx.listener(|this, _, _, cx| this.go(Page::Designs, cx))),
     )
-}
-
-/// A version still to come, as the drawing board shows it: grey bars in a dashed frame, with an
-/// orange bar under them while it is being drawn.
-fn skeleton(drawing: bool) -> Div {
-    let bar = |width: f32, height: f32| div().w(relative(width)).h(px(height)).rounded(px(4.0)).bg(hex(SKELETON));
-    div()
-        .w_full()
-        .min_h(px(220.0))
-        .rounded(px(8.0))
-        .border_1()
-        .border_dashed()
-        .border_color(hex(DASH))
-        .bg(hex(CARD))
-        .p(px(16.0))
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .child(bar(0.6, 14.0))
-        .child(bar(0.85, 8.0))
-        .child(bar(0.7, 8.0))
-        .child(div().w_full().h(px(80.0)).rounded(px(6.0)).bg(hex(SKELETON)))
-        .child(bar(1.0, 20.0))
-        .child(
-            div()
-                .mt(px(6.0))
-                .w_full()
-                .h(px(3.0))
-                .rounded_full()
-                .bg(hex(SKELETON))
-                .when(drawing, |this| this.child(div().w(relative(0.6)).h_full().rounded_full().bg(hex(ORANGE)))),
-        )
-}
-
-/// A layer as one line of a version's outline: a heading bold, a field as an empty box, a
-/// button green, a picture grey; None for a layer with nothing to show.
-fn outline_row(layer: &Layer) -> Option<AnyElement> {
-    let text = layer.text.clone();
-    let row = match layer.tag.as_str() {
-        "h1" | "h2" => div().text_size(px(16.0)).line_height(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(hex(INK)).child(text),
-        "h3" | "h4" | "h5" | "h6" | "label" | "legend" => {
-            if text.is_empty() {
-                return None;
-            }
-            div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(hex(INK)).child(text)
-        },
-        "input" | "textarea" | "select" => div()
-            .h(px(26.0))
-            .px(px(8.0))
-            .flex()
-            .items_center()
-            .rounded(px(5.0))
-            .border_1()
-            .border_color(hex(PAPER_LINE))
-            .bg(gpui::white())
-            .text_size(px(11.5))
-            .text_color(hex(INK_SOFT))
-            .child(text),
-        "button" => div()
-            .h(px(28.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.0))
-            .bg(hex(GREEN))
-            .text_size(px(12.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(gpui::white())
-            .child(text),
-        "img" | "svg" | "picture" | "video" => div().h(px(56.0)).rounded(px(6.0)).bg(hex(PAPER_LINE)),
-        "a" if !text.is_empty() => div().text_size(px(12.5)).text_color(hex(GREEN)).child(text),
-        _ if !text.is_empty() => div().text_size(px(12.5)).line_height(px(17.0)).text_color(hex(INK_SOFT)).child(text),
-        _ => return None,
-    };
-    Some(row.into_any_element())
 }
 
 /// A card's picture: a sheet per version (three at most) on the boards' dotted dark, plain

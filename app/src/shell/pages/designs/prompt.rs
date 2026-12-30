@@ -86,13 +86,18 @@ impl Asking {
         }
     }
 
-    /// Back to the defaults (the text stays), for another design.
     /// What the box shows besides its text (which redraws on its own), for a cached Design tab.
     pub fn stamp(&self, hasher: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
         (&self.bot, self.count, &self.scope, &self.project, self.menu, self.choosing, &self.error).hash(hasher);
     }
 
+    /// One of the box's menus is open (the canvas hides under it).
+    pub fn menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
+
+    /// Back to the defaults (the text stays), for another design.
     pub fn reset(&mut self) {
         self.bot = None;
         self.count = VERSIONS;
@@ -142,6 +147,20 @@ pub(in crate::shell) fn bot_name(company: &CompanyView, id: &str) -> String {
 /// for your OK, or fallen short ("Fern stopped with 1 of 3 versions saved."); None once done.
 pub(in crate::shell) fn ask_note(company: &CompanyView, ask: &Ask, state: &State) -> Option<(String, bool)> {
     let bot = bot_name(company, &ask.bot);
+    // Words about one layer: the version it changes, by its letter.
+    if let Some(target) = &ask.target {
+        let version = design::version_label(&target.version).unwrap_or_else(|| target.version.clone());
+        return Some(match state {
+            State::Sending => (t!("ds.sending", bot = bot).into(), false),
+            State::Drawing { .. } => (t!("ds.changing", bot = bot, version = version).into(), false),
+            State::Held => (t!("ds.held", bot = bot).into(), false),
+            State::Stopped { why: Stop::Quiet, .. } => (t!("ds.change_quiet", bot = bot, version = version).into(), true),
+            State::Stopped { why: Stop::SetAside, .. } => (t!("ds.set_aside", bot = bot).into(), true),
+            State::Stopped { .. } => (t!("ds.change_stopped", bot = bot, version = version).into(), true),
+            State::NotStarted(why) => (t!("ds.not_started", bot = bot, why = why).into(), true),
+            State::Done => return None,
+        });
+    }
     Some(match state {
         State::Sending => (t!("ds.sending", bot = bot).into(), false),
         State::Drawing { done, wanted } => (t!("ds.drawing_so_far", bot = bot, done = done, wanted = wanted).into(), false),
@@ -410,7 +429,7 @@ impl Shell {
             let shown = shown_page(view, self.ds.page.as_deref());
             (view.design.clone(), scope_pages(&self.ds.ask.scope, view, shown))
         };
-        let asked = records::ask(&path, &made, NewAsk { bot, text, pages, count: self.ds.ask.count });
+        let asked = records::ask(&path, &made, NewAsk { bot, text, pages, count: self.ds.ask.count, target: None });
         self.ds.ask.menu = None;
         self.ds.ask.error = None;
         match asked {
@@ -447,9 +466,11 @@ impl Shell {
         counts.sort_unstable();
         counts.dedup();
         let (bot, text, made) = (old.bot.clone(), old.text.clone(), view.design.clone());
+        // Words about one layer are asked again about the same layer, as the version is now.
+        let target = old.target.as_ref().map(|target| (target.version.clone(), target.layer.clone()));
         for count in counts {
             let pages = short.iter().filter(|(_, missing)| *missing == count).map(|(page, _)| page.clone()).collect();
-            match records::ask(&path, &made, NewAsk { bot: bot.clone(), text: text.clone(), pages, count }) {
+            match records::ask(&path, &made, NewAsk { bot: bot.clone(), text: text.clone(), pages, count, target: target.clone() }) {
                 Ok(ask) => self.send_ask(path.clone(), made.clone(), ask, cx),
                 Err(error) => self.ds.ask.error = Some(error),
             }
@@ -459,7 +480,7 @@ impl Shell {
     }
 
     /// Sends `ask` off the UI thread (starting a bot takes seconds) and records how it went.
-    fn send_ask(&mut self, company: PathBuf, made: Design, ask: Ask, cx: &mut Context<Self>) {
+    pub(super) fn send_ask(&mut self, company: PathBuf, made: Design, ask: Ask, cx: &mut Context<Self>) {
         let message = design::ask_message(&made, &ask);
         let job = cx.background_executor().spawn(async move {
             let sent = deliver(&company, &ask.bot, &message);

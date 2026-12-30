@@ -12,6 +12,7 @@ pub(super) mod github_connect;
 pub(super) mod project_forms;
 pub(super) mod code_sidebar;
 pub(crate) mod browser;
+pub(crate) mod design_canvas;
 pub(crate) mod browser_bridge;
 #[cfg(target_os = "macos")]
 mod browser_frames;
