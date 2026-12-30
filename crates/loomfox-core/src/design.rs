@@ -27,9 +27,10 @@
 
 pub mod asking;
 mod css;
-pub mod transfer;
+pub mod edit;
 pub mod html;
 pub mod records;
+pub mod transfer;
 mod url;
 
 use std::path::{Path, PathBuf};
