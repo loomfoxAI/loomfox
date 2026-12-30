@@ -500,6 +500,13 @@ mod tests {
         assert_eq!(token_name("--"), "");
     }
 
+    #[test]
+    fn colour_tokens_survive_cleaning() {
+        let saved = clean("<style>:root{--green-600:#2f7d6d;--paper:#fbf8f3}</style><button style=\"background:var(--green-600)\">Book</button>").html;
+        let names: Vec<String> = colour_tokens(&saved).into_iter().map(|token| token.name).collect();
+        assert_eq!(names, ["Green 600", "Paper"]);
+    }
+
     fn body(html: &str) -> String {
         let out = clean(html).html;
         let start = out.find("<body>").map_or(0, |at| at + "<body>".len());

@@ -335,6 +335,19 @@ fn an_ask_that_never_started_says_why(cx: &mut TestAppContext) {
 }
 
 /// A card opens its design; each page shows its own versions and comments; drawing and failed
+/// A version's own colour names reach the canvas, so Properties can show "Green 600".
+#[gpui::test]
+fn a_version_brings_the_colours_it_names(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    let new = design::NewDesign { name: "Palette".into(), project: "booking".into(), created_from: None, first_page: Some("Home".into()) };
+    design::create(&company, new).unwrap();
+    save(&company, "palette", "home", "<style>:root{--green-600:#2f7d6d;--fade:#00000080}</style><button>Book</button>", "Green");
+    let (shell, cx) = open(cx, root);
+    click(cx, "ds-card-0");
+    let tokens: Vec<(String, String)> = frames(&shell, cx).into_iter().flat_map(|frame| frame.tokens).map(|token| (token.name, token.hex)).collect();
+    assert_eq!(tokens, [("Green 600".to_string(), "#2f7d6d".to_string())], "see-through colours are left out");
+}
+
 /// versions say so.
 #[gpui::test]
 fn a_design_shows_its_pages_versions_and_comments(cx: &mut TestAppContext) {
