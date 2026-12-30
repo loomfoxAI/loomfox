@@ -549,3 +549,55 @@ fn a_mobile_tabs_step_times_move_on(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(drawn("SimulatorView") - simulators, 1, "\u{201c}3m\u{201d} now");
 }
+
+/// A Design tab is cached like the rest: a terminal printing beside it doesn't draw it again;
+/// a reload, choosing another page and Use do.
+#[gpui::test]
+fn a_design_tab_draws_only_when_its_design_changes(cx: &mut TestAppContext) {
+    let (dir, shell, cx, _folder, _right, mut printing) = open(cx);
+    loomfox_core::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+    loomfox_core::channel::vouch_on_this_thread();
+    crate::data::designs_on_this_thread(true);
+    let company = dir.path().join("loomfox/globes/demo/companies/opn");
+    let new = loomfox_core::design::NewDesign { name: "Login".into(), project: "forge".into(), created_from: None, first_page: Some("Sign in".into()) };
+    loomfox_core::design::create(&company, new).unwrap();
+    loomfox_core::design::add_page(&company, "login", "Reset").unwrap();
+    let draft = |html: &'static str| loomfox_core::design::Draft {
+        target: loomfox_core::design::Target::Next,
+        html,
+        assets: None,
+        title: Some("Plain".into()),
+        author: loomfox_core::design::Author::Bot("fern".into()),
+    };
+    loomfox_core::design::save_version(&company, "login", "sign-in", draft("<h1>Sign in</h1>")).unwrap();
+    shell.update_in(cx, |shell, _, cx| shell.reload(cx));
+    cx.run_until_parked();
+    // Opened in the focused pane, on the right; the left terminal prints.
+    shell.update_in(cx, |shell, window, cx| shell.open_design_tab("login", window, cx));
+    settle(&shell, cx);
+    let before = drawn("DesignTab");
+    assert!(before > 0, "it shows");
+    for n in 0..20 {
+        print(&mut printing, &format!("line {n}"), cx);
+    }
+    assert_eq!(drawn("DesignTab"), before, "a terminal printing doesn't draw it");
+
+    shell.update_in(cx, |shell, _, cx| shell.reload(cx));
+    settle(&shell, cx);
+    assert!(drawn("DesignTab") > before, "a reload does");
+    let before = drawn("DesignTab");
+    shell.update_in(cx, |shell, _, cx| {
+        shell.ds.page = Some("reset".into());
+        cx.notify();
+    });
+    settle(&shell, cx);
+    assert!(drawn("DesignTab") > before, "another page does");
+    let before = drawn("DesignTab");
+    shell.update_in(cx, |shell, _, cx| {
+        shell.ds.page = Some("sign-in".into());
+        shell.ds_use_open("sign-in", "a", cx);
+    });
+    settle(&shell, cx);
+    // No bot here to build it: Use says so, in the tab.
+    assert!(drawn("DesignTab") > before, "Use does");
+}

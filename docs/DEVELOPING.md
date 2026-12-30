@@ -1942,7 +1942,7 @@ while something draws. The Shell is never cached, so every frame renders it: its
 frame count. Use it to find input that redraws the window without changing anything on screen.
 Off, it costs one atomic load per render.
 
-Code mode's tabs (terminal, file, Markdown, diff, Browser and Mobile) and the Files panel are
+Code mode's tabs (terminal, file, Markdown, diff, Browser, Mobile and Design) and the Files panel are
 cached views (`AnyView::cached`): a frame reuses what they drew last unless they were notified,
 their bounds changed or the window was refreshed. So a terminal printing in one pane doesn't
 render the other panes or Files again. A Browser tab's native page is placed from its canvas's
@@ -1950,7 +1950,9 @@ paint, which runs again whenever the tab's bounds change; a page the Shell lets 
 a menu or dialog, a new Code chrome, or new recent addresses on a blank page draw the tab uncached
 for that frame, and an embed failure found while painting comes back through the page's poll. A
 Mobile tab notifies on each new screen picture, and checks its steps' times ("now", "2m") on a
-timer. Anything that changes what a cached
+timer. A Design tab draws the Shell's design view from its own render, and watches the Shell
+for a change to `Shell::design_stamp` (what was read, where you are, the design's boxes, menus
+and Use confirm, and the minute); a terminal printing changes none of that. Anything that changes what a cached
 view shows must reach it as a notify on that view (or on a view it renders as a child); a model it
 only reads, a value pushed in without `cx.notify()`, a file it checks while drawing, or a rem size
 change that keeps its bounds leaves it stale. A notify sent while the window draws (from a prepaint
@@ -2052,6 +2054,21 @@ notice (`dx self-update` would break the match).
   `ds-ask-note`, `ds-retry`, `ds-waiting-N`, `ds-import`, `ds-export`,
   `ds-export-version-N`, `ds-export-go`, `ds-export-design`, `ds-export-none`,
   `ds-transfer-note`. Tests swap the wake for `prompt::DELIVER`.
+  In Code mode a design opens as a **Design tab** (`tabs::Tab::Design`, a diamond and the
+  design's name) beside the row's terminals: the "+" menu lists the selected row's project's
+  designs under its agents (`menu-design-{id}`, five at most; searching finds the rest under
+  Designs; a project with none gets a line saying to make one in Companies mode,
+  `menu-no-designs`, with no link), and opening one that is already open goes to its tab. The tab draws the same view
+  as the design's page (`design_view`), without the Designs › link, since modes change only from
+  the top bar; the line naming a page's task is text there, not a link. The tab follows a
+  rename. The boxes, menus and Use confirm (`DesignsUi`) belong to one design at a time, keyed by its company's folder and its id (ids repeat across
+  companies): before
+  each draw `ds_attach` gives them to the design shown (Companies' design page, or the Design tab
+  in front) and clears another design's drafts, so nothing typed for one is sent to the next. A
+  Design tab of another company than the one shown draws nothing and is never the design shown. A
+  Design tab beside the one in front, in another pane, shows the design without the ask box and
+  comments until you click it. Design tabs aren't restored after a restart. Dev:
+  `LOOMFOX_OPEN_DESIGN=<id>` (with `LOOMFOX_DESIGNS=1`) opens one in the selected row on start.
 - **Who started the session host**: on macOS and Linux a release host vouches only with its
   starter's one-time ticket (`loomfox_core::host_start`, `client::start_host`) and a living parent
   that runs the same file. A ticket is issued only when the starter may start a vouching host

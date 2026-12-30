@@ -1278,6 +1278,7 @@ impl TabCard {
             Tab::Diff(_) => (t!("tabs.kind_changes").into(), None),
             Tab::Browser(_) => (t!("plus.browser").into(), None),
             Tab::Simulator(_) => (t!("tabs.kind_mobile").into(), None),
+            Tab::Design(_) => (t!("tabs.kind_design").into(), None),
         };
         let program = match who {
             Some(who) => format!("{program} · {who}"),

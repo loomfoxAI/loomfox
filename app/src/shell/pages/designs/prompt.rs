@@ -44,7 +44,7 @@ pub(in crate::shell) struct Asking {
 }
 
 /// Which of a design's pages an ask is for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(in crate::shell) enum Scope {
     This,
     All,
@@ -53,7 +53,7 @@ pub(in crate::shell) enum Scope {
 }
 
 /// The box's menus.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::shell) enum Menu {
     Bot,
     Count,
@@ -87,6 +87,12 @@ impl Asking {
     }
 
     /// Back to the defaults (the text stays), for another design.
+    /// What the box shows besides its text (which redraws on its own), for a cached Design tab.
+    pub fn stamp(&self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        (&self.bot, self.count, &self.scope, &self.project, self.menu, self.choosing, &self.error).hash(hasher);
+    }
+
     pub fn reset(&mut self) {
         self.bot = None;
         self.count = VERSIONS;
@@ -368,10 +374,11 @@ impl Shell {
         if text.is_empty() {
             return;
         }
-        let new = self.co.page == Page::NewDesign;
-        let project = match &self.co.page {
-            Page::Design(id) => company.designs.iter().find(|view| view.design.id == *id).map(|view| view.design.project.clone()),
-            _ => self.ds.ask.project.clone().filter(|id| company.projects.iter().any(|each| each.id == *id && !each.hidden)),
+        let shown = self.shown_design_id(cx);
+        let new = shown.is_none() && self.mode == crate::shell::COMPANIES_MODE && self.co.page == Page::NewDesign;
+        let project = match &shown {
+            Some(id) => company.designs.iter().find(|view| view.design.id == *id).map(|view| view.design.project.clone()),
+            None => self.ds.ask.project.clone().filter(|id| company.projects.iter().any(|each| each.id == *id && !each.hidden)),
         };
         let bot = self.ds.ask.bot.clone().filter(|id| hired(company).iter().any(|fox| fox.id == *id)).or_else(|| default_bot(company, project.as_deref()));
         let Some(bot) = bot else {
@@ -398,7 +405,7 @@ impl Shell {
                 },
             }
         } else {
-            let Page::Design(id) = &self.co.page else { return };
+            let Some(id) = &shown else { return };
             let Some(view) = company.designs.iter().find(|view| view.design.id == *id) else { return };
             let shown = shown_page(view, self.ds.page.as_deref());
             (view.design.clone(), scope_pages(&self.ds.ask.scope, view, shown))

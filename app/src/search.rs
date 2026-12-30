@@ -5,6 +5,8 @@
 pub enum Group {
     Tabs,
     Agents,
+    /// The project's designs, to open as a Design tab.
+    Designs,
     /// Menu bar commands that apply now.
     Commands,
     Files,
@@ -15,6 +17,7 @@ impl Group {
         match self {
             Group::Tabs => "Open tabs",
             Group::Agents => "Agents",
+            Group::Designs => "Designs",
             Group::Commands => "Commands",
             Group::Files => "Files",
         }
@@ -25,6 +28,7 @@ impl Group {
         match self {
             Group::Tabs => 5,
             Group::Agents => 6,
+            Group::Designs => 5,
             Group::Commands => 6,
             Group::Files => 8,
         }

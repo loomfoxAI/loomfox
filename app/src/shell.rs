@@ -41,7 +41,7 @@ use crate::tabs::{Mark, OpenTab, Tab};
 use crate::tokens::brand;
 use crate::tokens::fonts;
 use crate::tokens::icons::{
-    CIRCLE_CHECK, FILE_CODE, FILE_TEXT, GLOBE, LOADER_CIRCLE, SMARTPHONE, SQUARE_TERMINAL, icon,
+    CIRCLE_CHECK, DIAMOND, FILE_CODE, FILE_TEXT, GLOBE, LOADER_CIRCLE, SMARTPHONE, SQUARE_TERMINAL, icon,
 };
 use crate::tokens::theme::{ActiveTheme, Theme};
 use crate::ui::input::{InputEvent, TextInput};
@@ -803,6 +803,7 @@ impl Shell {
             return false;
         }
         self.apply(read.companies, read.git, cx);
+        self.rename_design_tabs(cx);
         cx.notify();
         // A move from the command line on Needs you that changed waits the settle delay again.
         if self.mode == COMPANIES_MODE && self.co.page == templates::companies::Page::Inbox {
@@ -1374,7 +1375,7 @@ impl Shell {
             Tab::Viewer(view) => cx.observe(view, |_, _, cx| cx.notify()).detach(),
             Tab::Simulator(view) => cx.observe(view, |_, _, cx| cx.notify()).detach(),
             Tab::Browser(view) => cx.observe(view, |_, _, cx| cx.notify()).detach(),
-            Tab::Diff(_) => {},
+            Tab::Diff(_) | Tab::Design(_) => {},
         }
         let fox = self.selected_row().and_then(|row| row.fox.clone());
         self.push_tab(&path, OpenTab { tab, fox, name: None }, cx);
@@ -1418,6 +1419,51 @@ impl Shell {
             },
         };
         self.open_view_tab(tab, window, cx);
+    }
+
+    /// Opens design `id` as a Design tab in the selected row, or goes to its tab there if it is
+    /// open already (`LOOMFOX_OPEN_DESIGN`, too). Only while Designs is on.
+    pub fn open_design_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_menu(cx);
+        if !data::designs_on() {
+            return;
+        }
+        let Some(name) = self.current_company().and_then(|company| company.designs.iter().find(|view| view.design.id == id)).map(|view| view.design.name.clone()) else { return };
+        if let Some(set) = self.layout_mut() {
+            let open = set.order().into_iter().find_map(|pane| {
+                let ix = set.panes[&pane].tabs.iter().position(|tab| tab.design().is_some_and(|view| view.read(cx).design() == id))?;
+                Some((pane, ix))
+            });
+            if let Some((pane, ix)) = open {
+                if let Some(tabs) = set.pane_mut(pane) {
+                    tabs.active = ix;
+                }
+                set.focused = pane;
+                self.focus_active(window, cx);
+                cx.notify();
+                return;
+            }
+        }
+        let (id, shell) = (id.to_string(), cx.entity());
+        let Some(company) = self.current_company().map(|company| company.path.clone()) else { return };
+        let tab = Tab::Design(cx.new(|cx| organisms::design_tab::DesignTab::new(&shell, company, id, name, cx)));
+        self.open_view_tab(tab, window, cx);
+    }
+
+    /// Design tabs take their design's name as just read: a bot may have renamed it.
+    fn rename_design_tabs(&mut self, cx: &mut Context<Self>) {
+        for set in self.tab_sets.values() {
+            for pane in set.panes.values() {
+                for tab in &pane.tabs {
+                    let Some(view) = tab.design() else { continue };
+                    let (company, id) = view.read_with(cx, |view, _| (view.company().to_path_buf(), view.design().to_string()));
+                    let found = self.companies.iter().find(|each| each.path == company).and_then(|company| company.designs.iter().find(|each| each.design.id == id));
+                    if let Some(found) = found {
+                        view.update(cx, |view, _| view.rename(&found.design.name));
+                    }
+                }
+            }
+        }
     }
 
     /// Opens a Browser tab at `url` in the selected row (`LOOMFOX_OPEN_URL`, for checking pages).
@@ -2378,6 +2424,8 @@ impl Render for Shell {
         self.save_layouts(cx);
         self.save_open_sessions(cx);
         self.save_last_place();
+        // The design shown has the Designs boxes to itself.
+        self.ds_attach(window, cx);
         if std::mem::take(&mut self.refocus) {
             if self.mode == CODE_MODE && self.active_tab().is_some() {
                 self.focus_active(window, cx);
@@ -2689,6 +2737,7 @@ fn tab_mark(mark: &Mark, theme: &Theme) -> Div {
         Mark::File => FILE_CODE,
         Mark::Mobile => SMARTPHONE,
         Mark::Browser => GLOBE,
+        Mark::Design => DIAMOND,
     };
     div().flex_none().child(icon(glyph).size(px(14.0)).text_color(theme.muted_foreground))
 }
