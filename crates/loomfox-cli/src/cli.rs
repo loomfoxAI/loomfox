@@ -787,6 +787,26 @@ pub enum DesignCommand {
         #[arg(long)]
         version: String,
     },
+    /// Answer in a design comment's thread.
+    Comment {
+        #[command(subcommand)]
+        command: DesignCommentCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DesignCommentCommand {
+    /// Reply in a comment's thread, as your bot (only from a bot's own session). Comments,
+    /// resolving them and picking a version are the app's.
+    Reply {
+        /// The design's id.
+        design: String,
+        /// The comment's id (c1, c2…, from `design show`).
+        comment: String,
+        /// Your answer.
+        #[arg(long)]
+        text: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]

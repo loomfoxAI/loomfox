@@ -281,8 +281,14 @@ loomfox design rename booking-form --name "Table booking"
 - One file per version. A new idea is a new version (`draw`, then `save`), not an edit of
   someone else's. Run `loomfox design show booking-form` for its pages, versions and the open
   comments to answer.
-- Picking a version (Use A) and building it is the user's, in the app. A picked version
-  can't be saved over: save your change as a new version.
+- A comment sent to you comes as a direct message naming the design, the page, the version and
+  the comment's id. Answer in its thread, from your own session:
+  `loomfox design comment reply booking-form c1 --text "Made the slots 34 px tall in A."`. If
+  it asks for a change, draw it as a new version first, then say so in the thread. Resolving
+  comments is the user's.
+- Picking a version (Use A) and building it is the user's, in the app: picking makes a task for
+  the bot that drew it, with the design and its comments. A picked version can't be saved
+  over: save your change as a new version.
 
 ## Rules
 

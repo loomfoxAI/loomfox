@@ -1,5 +1,5 @@
 //! Changes made outside the app show up in it: the Loomfox folder is watched (tasks, foxes,
-//! projects, companies), and the session host is asked for new sessions, so a task created and
+//! projects, companies, and designs' records in the state folder), and the session host is asked for new sessions, so a task created and
 //! an agent launched from the `loomfox` CLI appear as a sidebar row and a tab in it.
 
 use std::path::Path;
@@ -61,16 +61,30 @@ impl Shell {
         if let Some(root) = self.root.clone() {
             let flag = dirty.clone();
             let watch_root = root.clone();
+            // Designs' records (comments, a bot's reply the session host wrote) are kept in the
+            // state folder, not under the root: watched too, by their real path as events say it.
+            let records = crate::data::designs_on().then(loomfox_core::design::records::dir).flatten().and_then(|dir| {
+                std::fs::create_dir_all(&dir).ok()?;
+                std::fs::canonicalize(&dir).ok()
+            });
+            let watch_records = records.clone();
             let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
                 if let Ok(event) = event
-                    && event.paths.iter().any(|path| relevant(&watch_root, path))
+                    && event.paths.iter().any(|path| relevant(&watch_root, path) || watch_records.as_ref().is_some_and(|dir| path.starts_with(dir)))
                 {
                     flag.store(true, Ordering::Relaxed);
                 }
             });
             match watcher {
                 Ok(mut watcher) => match watcher.watch(&root, RecursiveMode::Recursive) {
-                    Ok(()) => self._watcher = Some(watcher),
+                    Ok(()) => {
+                        if let Some(dir) = &records
+                            && let Err(error) = watcher.watch(dir, RecursiveMode::Recursive)
+                        {
+                            eprintln!("loomfox: not watching {} ({error})", dir.display());
+                        }
+                        self._watcher = Some(watcher);
+                    },
                     Err(error) => eprintln!("loomfox: not watching {} ({error})", root.display()),
                 },
                 Err(error) => eprintln!("loomfox: no folder watcher ({error})"),

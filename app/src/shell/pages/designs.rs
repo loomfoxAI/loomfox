@@ -19,7 +19,6 @@ use std::time::SystemTime;
 
 use gpui::{AnyElement, Context, Div, Entity, FontWeight, Hsla, Subscription, Window, div, prelude::*, px, relative};
 use loomfox_core::design::asking::{self, State};
-use loomfox_core::design::records::{Anchor, Comment};
 use loomfox_core::design::{self, Author, Layer, Status, Version, VersionState};
 
 use crate::data::{CompanyView, DesignView};
@@ -32,9 +31,12 @@ use crate::tokens::brand;
 use crate::tokens::fonts;
 use crate::tokens::icons::{CHEVRON_RIGHT, PLUS, SEARCH, icon};
 use crate::tokens::theme::Theme;
+use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::input::{InputEvent, TextInput};
 
+mod comments;
 mod prompt;
+mod use_a;
 
 // The boards' colors that the theme has no slot for.
 const FG: u32 = 0xF6F5F4;
@@ -79,6 +81,16 @@ pub(in crate::shell) struct DesignsUi {
     pub page: Option<String>,
     /// The prompt box: on New design, and under a design's versions.
     ask: prompt::Asking,
+    /// The Comments panel: the new comment's box, the open reply box, resolved threads shown.
+    comment: comments::Commenting,
+    /// The Use confirm, while open; whether its task is being made; why it failed.
+    use_a: Option<use_a::UseA>,
+    use_busy: bool,
+    /// The Use confirm's bot menu is open.
+    use_menu: bool,
+    use_error: Option<String>,
+    /// What was last marked seen (design, page, ids), so a page is marked once per change.
+    seen_marked: RefCell<Option<(String, String, Vec<String>)>>,
     /// Each shown version's layers, by its document, with the document's time when read.
     outlines: RefCell<HashMap<PathBuf, Outline>>,
     _search: Subscription,
@@ -92,7 +104,21 @@ impl DesignsUi {
                 cx.notify();
             }
         });
-        Self { search, project: None, status: None, page: None, ask: prompt::Asking::new(cx), outlines: RefCell::new(HashMap::new()), _search }
+        Self {
+            search,
+            project: None,
+            status: None,
+            page: None,
+            ask: prompt::Asking::new(cx),
+            comment: comments::Commenting::new(cx),
+            use_a: None,
+            use_busy: false,
+            use_menu: false,
+            use_error: None,
+            seen_marked: RefCell::new(None),
+            outlines: RefCell::new(HashMap::new()),
+            _search,
+        }
     }
 }
 
@@ -169,6 +195,17 @@ fn unverified_name(id: impl Into<gpui::ElementId>, name: Div, unverified: bool) 
     }
 }
 
+/// Who wrote a comment or a reply, by name, from Loomfox's own records: you are "You".
+fn author_name(company: &CompanyView, author: &Author) -> String {
+    match author {
+        Author::Person(id) if id == loomfox_core::fox::GOD => t!("ds.you").into(),
+        Author::Bot(id) => company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.clone()),
+        Author::Person(id) => id.clone(),
+        Author::Imported => t!("ds.imported").into(),
+        Author::Unknown => t!("ds.someone").into(),
+    }
+}
+
 /// Who wrote a comment or a reply, from Loomfox's own records: you are "You".
 fn comment_author(company: &CompanyView, author: &Author, theme: &Theme) -> (String, AnyElement) {
     match author {
@@ -222,6 +259,12 @@ pub(in crate::shell) fn card_when(company: &CompanyView, view: &DesignView) -> (
         },
         None => (t!("ds.made", ago = ago(&view.design.created)).into(), None, String::new()),
     }
+}
+
+/// The task a design's card links to: the first page's (in order) whose current pick has one,
+/// with whether it is done.
+fn card_task(view: &DesignView) -> Option<(loomfox_core::design::records::TaskLink, bool)> {
+    view.design.pages.iter().find_map(|page| view.tasks.get(&page.id).cloned())
 }
 
 /// "from #general": where the design was asked for, when it says.
@@ -449,7 +492,25 @@ impl Shell {
                                     probed(format!("ds-card-who-{ix}"), unverified_name(("ds-card-who", ix), div().min_w_0().truncate().child(name), unverified))
                                 }))
                                 .child(div().flex_none().whitespace_nowrap().child(after))
-                        }),
+                        })
+                        .children(card_task(view).map(|(link, done)| {
+                            let name = link.id.clone().unwrap_or_else(|| format!("#{}", link.key));
+                            let text = if done { t!("ds.built_in", task = name) } else { t!("ds.card_task", task = name) };
+                            div().flex().child(probed(
+                                format!("ds-card-task-{ix}"),
+                                div()
+                                    .id(("ds-card-task", ix))
+                                    .text_size(px(12.5))
+                                    .text_color(hex(BLUE))
+                                    .cursor_pointer()
+                                    .hover(|style| style.underline())
+                                    .child(text.to_string())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.ds_open_task(&link, window, cx);
+                                    })),
+                            ))
+                        })),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.open_design(id.clone(), cx))),
         )
@@ -459,6 +520,8 @@ impl Shell {
     pub(in crate::shell) fn open_design(&mut self, id: String, cx: &mut Context<Self>) {
         self.ds.page = None;
         self.ds.ask.reset();
+        self.ds.comment.reset();
+        self.ds.use_a = None;
         self.go(Page::Design(id), cx);
     }
 
@@ -493,6 +556,7 @@ impl Shell {
                 .into_any_element();
         };
         let page = shown_page(view, self.ds.page.as_deref());
+        self.mark_seen(company, view, page, cx);
         let mut facts = vec![project_name(company, &view.design.project)];
         if view.design.pages.len() > 1 {
             facts.push(crate::i18n::count(view.design.pages.len(), "ds.pages"));
@@ -547,9 +611,28 @@ impl Shell {
                             .child(self.design_versions(company, view, page, cx))
                             .child(div().flex_none().flex().justify_center().px(px(24.0)).pb(px(18.0)).child(div().w_full().max_w(px(680.0)).child(self.design_ask_box(company, Some(view), page, theme, cx)))),
                     )
-                    .child(self.design_comments(company, view, page, theme)),
+                    .child(self.design_comments(company, view, page, theme, cx)),
             )
+            .children(self.use_dialog(company, theme, cx))
             .into_any_element()
+    }
+
+    /// Marks what is new on the shown page seen, once per change, after this frame.
+    fn mark_seen(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>, cx: &mut Context<Self>) {
+        let Some(page) = page else { return };
+        let Some(new) = view.unseen.get(&page.id) else { return };
+        let key = (view.design.id.clone(), page.id.clone(), new.clone());
+        if self.ds.seen_marked.borrow().as_ref() == Some(&key) {
+            return;
+        }
+        *self.ds.seen_marked.borrow_mut() = Some(key);
+        let (path, made, page, ids) = (company.path.clone(), view.design.clone(), page.id.clone(), new.clone());
+        cx.spawn(async move |this, cx| {
+            if loomfox_core::design::records::mark_seen(&path, &made, &page, &ids).is_ok() {
+                let _ = this.update(cx, |this, cx| this.reload(cx));
+            }
+        })
+        .detach();
     }
 
     /// The design's pages, in order: a picture, the name and its versions; the shown one lit.
@@ -564,6 +647,8 @@ impl Shell {
                 let on = shown.is_some_and(|shown| shown.id == page.id);
                 let line = page_line(company, view, page);
                 let open = comments.iter().filter(|comment| comment.page == page.id).count();
+                // New to you: an orange dot until you open the page.
+                let new = !on && view.unseen.contains_key(&page.id);
                 let id = page.id.clone();
                 probed(
                     format!("ds-page-{ix}"),
@@ -592,8 +677,10 @@ impl Shell {
                         .children((open > 0).then(|| {
                             div().flex_none().text_size(px(12.0)).font_features(fonts::numeric()).text_color(hex(MUTED)).child(open.to_string())
                         }))
+                        .children(new.then(|| probed(format!("ds-page-new-{ix}"), div().flex_none().size(px(8.0)).rounded_full().bg(hex(ORANGE)))))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.ds.page = Some(id.clone());
+                            this.ds.comment.reset();
                             cx.notify();
                         })),
                 )
@@ -667,7 +754,10 @@ impl Shell {
                     None => version.label.clone(),
                 };
                 let stalled = stalled(view, &page.id, version, now);
-                let tag = if picked == Some(&version.id) {
+                let built = picked == Some(&version.id) && view.tasks.get(&page.id).is_some_and(|(_, done)| *done);
+                let tag = if built {
+                    Some((t!("ds.built").to_string(), CREAM))
+                } else if picked == Some(&version.id) {
                     Some((t!("ds.picked").to_string(), BLUE))
                 } else if stale == Some(&version.id) {
                     Some((t!("ds.changed_since").to_string(), ORANGE))
@@ -700,7 +790,8 @@ impl Shell {
                                     div().flex_none().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(hex(color)).child(word)
                                 })),
                         )
-                        .child(self.version_sheet(version, picked == Some(&version.id), stalled)),
+                        .child(self.version_sheet(version, picked == Some(&version.id), stalled))
+                        .children(self.use_row(company, view, &page.id, version, ix, cx)),
                 )
             })
             .collect();
@@ -726,7 +817,53 @@ impl Shell {
                     .child(skeleton(false)),
             )
         }));
-        area.children(note).child(div().flex().items_start().gap(px(16.0)).p(px(24.0)).children(columns)).into_any_element()
+        // A pick whose version changed since: said, with Use to pick it again as it is now.
+        let changed = view.stale.get(&page.id).and_then(|id| page.version(id)).map(|version| {
+            probed("ds-pick-changed", div().px(px(24.0)).pt(px(18.0)).text_size(px(13.5)).text_color(hex(ORANGE)).child(t!("ds.picked_changed", version = version.label.clone()).to_string()))
+        });
+        area.children(note).children(changed).child(div().flex().items_start().gap(px(16.0)).p(px(24.0)).children(columns)).into_any_element()
+    }
+
+    /// Under a ready version: Use A; once picked, the task building it (a link to it, with its
+    /// status), or Make the task when it couldn't be made.
+    fn use_row(&self, company: &CompanyView, view: &DesignView, page: &str, version: &Version, ix: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if version.state != VersionState::Ready || view.records.is_err() {
+            return None;
+        }
+        let (page_id, version_id) = (page.to_string(), version.id.clone());
+        let open = cx.listener(move |this, _, _, cx| this.ds_use_open(&page_id, &version_id, cx));
+        if view.picked.get(page) != Some(&version.id) {
+            let label = t!("ds.use", version = version.label.clone()).to_string();
+            return Some(div().flex().child(probed(format!("ds-use-{ix}"), Button::new(("ds-use", ix), label).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(open))).into_any_element());
+        }
+        let Some((link, done)) = view.tasks.get(page) else {
+            return Some(div().flex().child(probed(format!("ds-make-task-{ix}"), Button::new(("ds-make-task", ix), t!("ds.make_task").to_string()).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(open))).into_any_element());
+        };
+        let name = link.id.clone().unwrap_or_else(|| format!("#{}", link.key));
+        let status = company
+            .projects
+            .iter()
+            .position(|project| project.id == link.project)
+            .and_then(|at| company.task_rows().chain(company.cancelled_rows.iter()).find(|row| row.project == at && row.task.as_ref().is_some_and(|task| task.key == link.key)))
+            .and_then(|row| row.task.as_ref())
+            .map(|task| crate::shell::pages::tasks_page::status_title(task.status));
+        let text = match (done, status) {
+            (true, _) => t!("ds.built_in", task = name).to_string(),
+            (false, Some(status)) => t!("ds.building_in", task = name, status = status).to_string(),
+            (false, None) => t!("ds.building_in_bare", task = name).to_string(),
+        };
+        let link = link.clone();
+        Some(div().flex().child(probed(
+            format!("ds-task-{ix}"),
+            div()
+                .id(("ds-task", ix))
+                .text_size(px(13.0))
+                .text_color(hex(BLUE))
+                .cursor_pointer()
+                .hover(|style| style.underline())
+                .child(text)
+                .on_click(cx.listener(move |this, _, window, cx| this.ds_open_task(&link, window, cx))),
+        )).into_any_element())
     }
 
     /// A version as a sheet: being drawn (a skeleton), stopped without saving, failed with why,
@@ -773,145 +910,6 @@ impl Shell {
         let layers = Rc::new(design::layers(version));
         self.ds.outlines.borrow_mut().insert(path, (stamp, layers.clone()));
         layers
-    }
-
-    /// The shown page's open comments: who, when, on which version and layer, and replies.
-    fn design_comments(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>, theme: &Theme) -> AnyElement {
-        let comments: Vec<&Comment> = view.comments().into_iter().filter(|comment| page.is_some_and(|page| comment.page == page.id)).collect();
-        // What you asked bots to draw on this page, as your words: the brief and each ask since.
-        let asks: Vec<AnyElement> = view
-            .asks
-            .iter()
-            .filter(|(ask, _)| page.is_some_and(|page| ask.pages.iter().any(|asked| asked.page == page.id)))
-            .enumerate()
-            .map(|(ix, (ask, _))| {
-                let bot = prompt::bot_name(company, &ask.bot);
-                let place = t!("ds.asked", bot = bot, versions = crate::i18n::count(ask.count as usize, "ds.versions")).to_string();
-                probed_wide(
-                    format!("ds-asked-{ix}"),
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .p(px(12.0))
-                        .rounded(px(10.0))
-                        .border_1()
-                        .border_color(hex(LINE))
-                        .bg(hex(CARD))
-                        .child(div().truncate().text_size(px(12.5)).text_color(hex(MUTED)).child(place))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(you_avatar(16.0, theme))
-                                .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(hex(FG)).child(t!("ds.you").to_string()))
-                                .child(div().text_size(px(12.0)).text_color(hex(DIM)).child(ago(&ask.at))),
-                        )
-                        .child(div().w_full().text_size(px(13.0)).line_height(px(19.0)).text_color(hex(FG)).child(ask.text.clone())),
-                )
-            })
-            .collect();
-        let tab = div()
-            .flex_none()
-            .px(px(12.0))
-            .pt(px(12.0))
-            .border_b_1()
-            .border_color(hex(LINE))
-            .child(
-                div()
-                    .pb(px(9.0))
-                    .border_b_2()
-                    .border_color(hex(ORANGE))
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hex(FG))
-                    .w_auto()
-                    .flex()
-                    .child(t!("ds.comments_tab").to_string()),
-            );
-        let list: Vec<AnyElement> = if comments.is_empty() && !asks.is_empty() {
-            Vec::new()
-        } else if comments.is_empty() {
-            vec![probed_wide("ds-no-comments", div().w_full().text_size(px(13.0)).line_height(px(19.0)).text_color(hex(MUTED)).child(t!("ds.no_comments").to_string()))]
-        } else {
-            comments
-                .iter()
-                .enumerate()
-                .map(|(ix, comment)| {
-                    let version = page.and_then(|page| page.version(&comment.version));
-                    let label = version.map(|version| version.label.clone()).unwrap_or_else(|| comment.version.clone());
-                    let place = match (&comment.anchor, version) {
-                        (Anchor::Layer { layer }, Some(version)) => {
-                            let named = self.outline(version).iter().find(|each| each.id == *layer).map(|each| if each.text.is_empty() { each.tag.clone() } else { each.text.clone() });
-                            match named {
-                                Some(named) => t!("ds.on_layer", version = label, layer = named).to_string(),
-                                None => t!("ds.on_version", version = label).to_string(),
-                            }
-                        },
-                        _ => t!("ds.on_version", version = label).to_string(),
-                    };
-                    let entry = |author: &Author, text: &str, created: &str| {
-                        let (name, face) = comment_author(company, author, theme);
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(face)
-                                    .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(hex(FG)).child(name))
-                                    .child(div().text_size(px(12.0)).text_color(hex(DIM)).child(ago(created))),
-                            )
-                            .child(div().w_full().text_size(px(13.0)).line_height(px(19.0)).text_color(hex(FG)).child(text.to_string()))
-                    };
-                    let replies = comment.replies.len();
-                    probed_wide(
-                        format!("ds-comment-{ix}"),
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .p(px(12.0))
-                            .rounded(px(10.0))
-                            .border_1()
-                            .border_color(hex(LINE))
-                            .bg(hex(CARD))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(hex(MUTED)).child(place))
-                                    .children((replies > 0).then(|| div().flex_none().text_size(px(12.5)).text_color(hex(MUTED)).child(crate::i18n::count(replies, "ds.replies")))),
-                            )
-                            .child(entry(&comment.author, &comment.text, &comment.created))
-                            .children(comment.replies.iter().map(|reply| entry(&reply.author, &reply.text, &reply.created))),
-                    )
-                })
-                .collect()
-        };
-        div()
-            .flex_none()
-            .w(px(300.0))
-            .h_full()
-            .flex()
-            .flex_col()
-            .border_l_1()
-            .border_color(hex(LINE))
-            .child(tab)
-            .child(div().id("ds-comments").flex_1().min_h_0().overflow_y_scroll().p(px(12.0)).flex().flex_col().gap(px(10.0)).children(asks).children(list))
-            .into_any_element()
     }
 }
 

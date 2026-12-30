@@ -192,6 +192,7 @@ pub(in crate::shell) fn prompt_input(
         match id {
             "dm" => "dm-send",
             "ds" => "ds-send",
+            "dsc" => "dsc-send",
             _ => "wf-describe-send",
         },
         can_send,

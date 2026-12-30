@@ -165,7 +165,7 @@ thread_local! {
 
 /// Sends `message` to `bot` as your direct message, keeping it in the DM first, and says how it
 /// went.
-fn deliver(company: &Path, bot: &str, message: &str) -> Sent {
+pub(super) fn deliver(company: &Path, bot: &str, message: &str) -> Sent {
     #[cfg(test)]
     if let Some(deliver) = DELIVER.with(|deliver| deliver.borrow().clone()) {
         return deliver(company, bot, message);
