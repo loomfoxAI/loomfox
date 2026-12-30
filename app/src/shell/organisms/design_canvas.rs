@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{App, Context, EventEmitter, FocusHandle, Focusable, Task, Window, canvas, div, prelude::*};
 use loomfox_core::design::edit::Change;
+use loomfox_core::design::html::ColourToken;
 use serde::{Deserialize, Serialize};
 use wry::http::{Request, Response, StatusCode, header};
 
@@ -119,6 +120,8 @@ pub struct Frame {
     pub bot: Option<String>,
     /// Why it can't be changed by hand, when it can't (it is picked).
     pub refusal: Option<String>,
+    /// The colours its document names, so Properties can say "Green 600" for `#2f7d6d`.
+    pub tokens: Vec<ColourToken>,
 }
 
 /// The version an ask about a layer brought, to select once it shows (once per ask).

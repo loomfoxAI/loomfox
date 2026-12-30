@@ -25,7 +25,7 @@ const COPY: &[&str] = &[
     "min_height", "min_width", "none", "opacity", "padding", "place_bottom", "place_center", "place_left", "place_middle", "place_right", "place_top", "position",
     "properties", "right", "right_short", "send", "shadow", "sides", "size", "solid", "spread", "start", "stretch", "text", "top_short", "underline", "weight",
     "width", "wrap", "absolute", "block", "grid", "stack", "in_flow", "fixed", "fill_parent", "fit_content", "small", "medium", "large", "ask_layer",
-    "ask_version", "ask_no_bot", "comment_layer", "comment_version", "kind_button", "kind_field", "kind_group", "kind_heading", "kind_image", "kind_text",
+    "ask_version", "ask_no_bot", "comment_layer", "comment_version", "comment_hint", "kind_button", "kind_field", "kind_group", "kind_heading", "kind_image", "kind_text",
     "link_bad", "locked_layer", "locked_parent", "locked_now", "unlocked_now", "unlock", "weight_100", "weight_200", "weight_300", "weight_400", "weight_500",
     "weight_600", "weight_700", "weight_800", "weight_900",
 ];
@@ -135,6 +135,7 @@ impl Shell {
                 src,
                 bot,
                 refusal: (picked == Some(&version.id)).then(|| t!("ds.picked_refusal", version = version.label.clone()).to_string()),
+                tokens: if state == FrameState::Ready { self.colour_tokens(version).to_vec() } else { Vec::new() },
             });
         }
         // The versions live asks are still to bring.
@@ -158,6 +159,7 @@ impl Shell {
                     src: None,
                     bot: None,
                     refusal: None,
+                    tokens: Vec::new(),
                 });
                 waiting += 1;
             }

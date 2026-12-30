@@ -61,6 +61,7 @@
   let sel = null;
   let propsOpen = false;
   let propsTimer = 0;
+  // Comment mode: words in the prompt become a comment. It stays on as you pick other layers.
   let commenting = false;
   // Who the prompt asks: the frame's bot until you choose another.
   let askBot = null;
@@ -297,7 +298,7 @@
       if (propsOpen) setProps(false, true);
       sel = null;
       selEl.hidden = true;
-      commenting = false;
+      setCommenting(false);
       askIn.value = '';
       for (const f of frames.values()) {
         f.wrap.remove();
@@ -432,6 +433,7 @@
     const layer = (hit && hit.closest('[data-lf-id]')) || rootLayer(frame);
     if (layer) select(frame, layer);
     else deselect();
+    if (layer && commenting) askIn.focus();
   }
 
   function select(frame, el) {
@@ -441,7 +443,6 @@
     const same = sel && sel.frame === frame && sel.id === id;
     sel = { frame, el, id, root: el === rootLayer(frame) };
     if (!same) {
-      commenting = false;
       askIn.value = '';
       askBot = frame.def.bot || null;
     }
@@ -452,12 +453,19 @@
 
   function deselect() {
     if (!sel) return;
+    setCommenting(false);
     if (propsOpen) setProps(false);
     sel = null;
     selEl.hidden = true;
     closePops();
     for (const f of order) f.label.classList.remove('on');
     send({ kind: 'deselect', scene: scene.key });
+  }
+
+  function setCommenting(on) {
+    commenting = on;
+    $('chint').hidden = !on;
+    if (sel) syncBars();
   }
 
   function layerLocked() {
@@ -610,6 +618,28 @@
     return '#' + [m[1], m[2], m[3]].map((n) => Math.round(Number(n)).toString(16).padStart(2, '0')).join('');
   }
 
+  // The design's own name for a colour ("Green 600" for --green-600), when it is opaque and the
+  // selected version names it.
+  function tokenOf(color) {
+    const m = /rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)/.exec(color || '');
+    if (!m || (m[4] !== undefined && Number(m[4]) !== 1)) return null;
+    const value = hex(color);
+    return ((sel && sel.frame.def.tokens) || []).find((token) => token.hex === value) || null;
+  }
+
+  // A colour as Properties and the toolbars name it: its token, else its hex.
+  function colourName(color) {
+    const token = tokenOf(color);
+    return token ? token.name : hex(color);
+  }
+
+  // What a colour field's text means: a token's name, else a hex colour.
+  function typedColour(text) {
+    const want = text.trim().toLowerCase();
+    const token = ((sel && sel.frame.def.tokens) || []).find((each) => each.name.toLowerCase() === want);
+    return token ? token.hex : colorValue(text);
+  }
+
   function num(value) {
     const n = parseFloat(value);
     return Number.isFinite(n) ? Math.round(n * 10) / 10 : 0;
@@ -646,6 +676,17 @@
       $(id).disabled = off;
       $(id).title = off ? frameRefusal() || t('locked_layer') : t($(id).dataset.tt);
     }
+    // The colour swatches say the design's name for their colour.
+    if (!off) {
+      $('tb-color').title = t('colour') + ': ' + (colourName(style.color) || t('none'));
+      $('ft-fill').title = t('fill') + ': ' + (colourName(style.backgroundColor) || t('none'));
+    }
+    for (const id of ['tb-color', 'ft-fill']) $(id).setAttribute('aria-label', $(id).title);
+    for (const b of document.querySelectorAll('.pop.swatches button')) {
+      const token = tokenOf(b.style.backgroundColor);
+      b.title = token ? token.name : b.dataset.hex;
+      b.setAttribute('aria-label', b.title);
+    }
     // The frame's own look.
     $('ft-fill-v').style.background = hex(style.backgroundColor) || 'transparent';
     const column = !style.display.includes('flex') || style.flexDirection.startsWith('column');
@@ -657,7 +698,6 @@
       lock.title = own ? t('unlock') : t('lock');
       lock.setAttribute('aria-label', lock.title);
       lock.disabled = refused;
-      lock.querySelector('.shackle').setAttribute('d', own ? 'M8 11V8a4 4 0 0 1 8 0v3' : 'M8 11V8a4 4 0 0 1 7.5-2');
     }
     for (const b of document.querySelectorAll('.tb .comment')) b.setAttribute('aria-pressed', String(commenting));
     for (const b of document.querySelectorAll('.tb .props')) b.setAttribute('aria-pressed', String(propsOpen));
@@ -709,6 +749,7 @@
     for (const color of SWATCHES) {
       const b = menuButton('', () => restyle([[property, color]]));
       b.title = color;
+      b.dataset.hex = color;
       b.setAttribute('aria-label', color);
       b.style.background = color;
       pop.append(b);
@@ -786,8 +827,7 @@
   for (const b of document.querySelectorAll('.tb .lock')) b.addEventListener('click', toggleLock);
   for (const b of document.querySelectorAll('.tb .comment')) {
     b.addEventListener('click', () => {
-      commenting = !commenting;
-      syncBars();
+      setCommenting(!commenting);
       askIn.focus();
     });
   }
@@ -970,13 +1010,13 @@
     gap: { read: (s) => (s.columnGap === 'normal' ? '0' : String(num(s.columnGap))), write: (tx) => { const n = number(tx, 0, 2000); return n === null ? null : [['gap', px(n)]]; } },
     padding: { read: (s) => sidesText(SIDES.map((d) => s['padding' + cap(d)])), write: (tx) => { const v = sidesValue(tx, 0, 2000); return v && SIDES.map((d, n) => ['padding-' + d, px(v[n])]); } },
     margin: { read: (s) => sidesText(SIDES.map((d) => s['margin' + cap(d)])), write: (tx) => { const v = sidesValue(tx, -2000, 2000); return v && SIDES.map((d, n) => ['margin-' + d, px(v[n])]); } },
-    fill: { read: (s) => hex(s.backgroundColor) || t('none'), write: (tx) => (tx.trim().toLowerCase() === t('none').toLowerCase() || !tx.trim() ? [['background-color', 'transparent']] : (colorValue(tx) ? [['background-color', colorValue(tx)]] : null)), live: true },
+    fill: { read: (s) => colourName(s.backgroundColor) || t('none'), write: (tx) => (tx.trim().toLowerCase() === t('none').toLowerCase() || !tx.trim() ? [['background-color', 'transparent']] : (typedColour(tx) ? [['background-color', typedColour(tx)]] : null)), live: true },
     opacity: { read: (s) => String(Math.round(Number(s.opacity) * 100)), write: (tx) => { const n = number(tx, 0, 100); return n === null ? null : [['opacity', String(Math.round(n) / 100)]]; } },
     radius: { read: (s) => String(num(s.borderTopLeftRadius)), write: (tx) => { const n = number(tx, 0, 2000); return n === null ? null : CORNERS.map((c) => ['border-' + c + '-radius', px(n)]); } },
     font_size: { read: (s) => String(num(s.fontSize)), write: (tx) => { const n = number(tx, 1, 400); return n === null ? null : [['font-size', n + 'px']]; } },
     line: { read: (s) => (s.lineHeight === 'normal' ? '' : String(num(s.lineHeight))), write: (tx) => { if (!tx.trim()) return [['line-height', 'normal']]; const n = number(tx, 1, 1000); return n === null ? null : [['line-height', n + 'px']]; } },
     tracking: { read: (s, r, el) => tracking(s), write: (tx) => { const n = number(tx, -100, 200); return n === null ? null : [['letter-spacing', n === 0 ? '0' : Math.round(n * 10) / 1000 + 'em']]; } },
-    color: { read: (s) => hex(s.color) || t('none'), write: (tx) => (colorValue(tx) ? [['color', colorValue(tx)]] : null), live: true },
+    color: { read: (s) => colourName(s.color) || t('none'), write: (tx) => (typedColour(tx) ? [['color', typedColour(tx)]] : null), live: true },
   };
   for (const [n, d] of SIDES.entries()) {
     FIELDS['padding_' + d] = { read: (s) => String(num(s['padding' + cap(d)])), write: (tx) => { const v = number(tx, 0, 2000); return v === null ? null : [['padding-' + d, px(v)]]; } };
@@ -1021,7 +1061,8 @@
     const s = cs();
     const r = el.getBoundingClientRect();
     const off = !!frameRefusal() || layerLocked();
-    $('props-name').textContent = sel.root ? sel.frame.def.name : el.getAttribute('aria-label') || layerName(el);
+    // The title is the path's last step: the layer, or for a whole version its letter.
+    $('props-name').textContent = sel.root ? sel.frame.def.short : el.getAttribute('aria-label') || layerName(el);
     // The path from the design down to the layer; each step selects that layer.
     const path = $('props-path');
     path.textContent = '';
@@ -1059,6 +1100,7 @@
     $('p-fill-sw').style.background = hex(s.backgroundColor) || 'transparent';
     $('p-color-sw').style.background = hex(s.color) || 'transparent';
     $('p-opacity-range').value = String(Math.round(Number(s.opacity) * 100));
+    rangeFill();
     $('p-opacity-range').disabled = off;
     $('p-width-mode').value = widthMode(el, s, 'width');
     $('p-height-mode').value = widthMode(el, s, 'height');
@@ -1167,7 +1209,13 @@
     if (!sel || frameRefusal() || layerLocked()) return;
     sel.el.style.setProperty('opacity', String(Number($('p-opacity-range').value) / 100));
     $('p-opacity').value = $('p-opacity-range').value;
+    rangeFill();
   });
+
+  // The slider's track is filled up to its thumb.
+  function rangeFill() {
+    $('p-opacity-range').style.setProperty('--fill', String(Number($('p-opacity-range').value) / 100));
+  }
   $('p-opacity-range').addEventListener('change', () => restyle([['opacity', String(Number($('p-opacity-range').value) / 100)]]));
 
   $('p-width-mode').addEventListener('change', (event) => {
@@ -1359,10 +1407,8 @@
       if (event.target === askIn && askIn.value) return;
     }
     if (propsOpen) setProps(false);
-    else if (commenting) {
-      commenting = false;
-      syncBars();
-    } else deselect();
+    else if (commenting) setCommenting(false);
+    else deselect();
   }
 
   canvas.addEventListener('click', (event) => {
