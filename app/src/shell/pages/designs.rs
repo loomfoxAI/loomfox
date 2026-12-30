@@ -40,6 +40,7 @@ mod comments;
 mod compare;
 mod on_canvas;
 mod prompt;
+mod side;
 mod transfer;
 mod use_a;
 
@@ -107,6 +108,8 @@ pub(in crate::shell) struct DesignsUi {
     pub follow: Option<(String, String)>,
     /// Two versions side by side on the canvas, while comparing.
     compare: Option<compare::Comparing>,
+    /// The right column's tab.
+    side: side::SideTab,
     _search: Subscription,
     _canvas: Subscription,
 }
@@ -141,6 +144,7 @@ impl DesignsUi {
             props_open: false,
             follow: None,
             compare: None,
+            side: side::SideTab::default(),
             _search,
             _canvas,
         }
@@ -598,7 +602,7 @@ impl Shell {
         self.ds.ask.stamp(&mut hasher);
         self.ds.comment.stamp(&mut hasher);
         self.ds.transfer.hash(&mut hasher);
-        (self.ds.selection.as_ref().map(|selection| (&selection.version, &selection.layer)), self.ds.props_open, &self.ds.compare).hash(&mut hasher);
+        (self.ds.selection.as_ref().map(|selection| (&selection.version, &selection.layer)), self.ds.props_open, &self.ds.compare, self.ds.side).hash(&mut hasher);
         (self.ds.use_a.as_ref().map(|using| (&using.design, &using.page, &using.version, &using.bot)), self.ds.use_busy, self.ds.use_menu, &self.ds.use_error).hash(&mut hasher);
         (loomfox_core::time::now_secs() / 60).hash(&mut hasher);
         hasher.finish()
@@ -734,7 +738,7 @@ impl Shell {
                             .child(self.design_versions(company, view, page, beside, cx))
                             .when(live, |this| this.child(div().flex_none().flex().justify_center().px(px(24.0)).pb(px(18.0)).child(div().w_full().max_w(px(680.0)).child(self.design_ask_box(company, Some(view), page, theme, cx))))),
                     )
-                    .when(live && !self.ds.props_open, |this| this.child(self.design_comments(company, view, page, theme, cx))),
+                    .when(live && !self.ds.props_open, |this| this.child(self.design_side(company, view, page, theme, cx))),
             )
             // Only over the design it is for.
             .children(self.ds.use_a.as_ref().filter(|using| live && using.design == id).and_then(|_| self.use_dialog(company, theme, cx)))

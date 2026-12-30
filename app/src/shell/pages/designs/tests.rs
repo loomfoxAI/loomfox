@@ -1777,3 +1777,74 @@ fn a_canvas_edit_stays_with_its_company(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(design::read_html(&a).unwrap().contains("background-color: #2f7d6d"), "its own edit lands");
 }
+
+/// What is selected on the canvas, as the page knows it.
+fn selected(shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext) -> Option<(String, String)> {
+    shell.read_with(cx, |shell, _| shell.ds.selection.as_ref().map(|selection| (selection.version.clone(), selection.layer.clone())))
+}
+
+/// Layers: a chip shows another version's tree, a row selects its layer on the canvas, a layer
+/// selected there is the tree's version, and a row for a page no longer shown does nothing.
+#[gpui::test]
+fn layers_select_on_the_canvas_and_follow_it(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    click(cx, "ds-tab-layers");
+    assert!(shown(cx, "ds-layer-0") && shown(cx, "ds-layer-1"), "B's heading and field");
+    assert!(!shown(cx, "ds-no-comments"), "Comments is behind its tab");
+
+    // A's chip: A in view with its top layer selected.
+    click(cx, "ds-layers-version-0");
+    let heading = layer_of(&company, "pick-a-time", "a", "h1");
+    assert_eq!(selected(&shell, cx), Some(("a".into(), heading)));
+    click(cx, "ds-layer-1");
+    let button = layer_of(&company, "pick-a-time", "a", "button");
+    assert_eq!(selected(&shell, cx), Some(("a".into(), button.clone())));
+
+    // Selected on the canvas: the tree is that version's.
+    let field = layer_of(&company, "pick-a-time", "b", "input");
+    select(&shell, cx, "b", &field);
+    let shown_version = shell.read_with(cx, |shell, _| {
+        let view = shell.current_company().unwrap().designs.iter().find(|view| view.design.id == "booking-form").unwrap();
+        let page = view.design.page("pick-a-time").unwrap();
+        super::side::layers_version(view, page, shell.ds.selection.as_ref().map(|selection| selection.version.as_str())).map(|version| version.id.clone())
+    });
+    assert_eq!(shown_version.as_deref(), Some("b"));
+
+    // A page no longer shown, or a layer it doesn't have: nothing changes.
+    shell.update_in(cx, |shell, _, cx| shell.ds_pick_layer("booking-form/your-details", "a", &button, cx));
+    shell.update_in(cx, |shell, _, cx| shell.ds_pick_layer("booking-form/pick-a-time", "a", "lf-nothing", cx));
+    shell.update_in(cx, |shell, _, cx| shell.ds_show_version("booking-form/pick-a-time", "zz", cx));
+    cx.run_until_parked();
+    assert_eq!(selected(&shell, cx), Some(("b".into(), field)));
+}
+
+/// Versions: each version with who drew it, a hand edit saying "edited by you", and one
+/// pressed selected on the canvas.
+#[gpui::test]
+fn versions_list_who_drew_them_and_show_one_pressed(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    click(cx, "ds-tab-versions");
+    assert!(shown(cx, "ds-version-row-0") && shown(cx, "ds-version-row-1") && shown(cx, "ds-versions-note"));
+    click(cx, "ds-version-row-1");
+    assert_eq!(selected(&shell, cx), Some(("b".into(), layer_of(&company, "pick-a-time", "b", "h1"))));
+
+    let button = layer_of(&company, "pick-a-time", "a", "button");
+    let change = loomfox_core::design::edit::Change::Style(vec![("color".into(), "#ffffff".into())]);
+    let edit = CanvasEvent::Edit { scene: "booking-form/pick-a-time".into(), version: "a".into(), layer: button, change };
+    shell.update_in(cx, |shell, _, cx| shell.ds_canvas_event(&edit, cx));
+    cx.run_until_parked();
+    let view = view_of(&shell, cx, "booking-form");
+    let records = view.records.as_ref().unwrap();
+    assert!(records.edited_by_you("pick-a-time", "a") && !records.edited_by_you("pick-a-time", "b"));
+    let a = view.design.page("pick-a-time").unwrap().version("a").unwrap();
+    assert_eq!(a.author, Author::Bot("fern".into()), "an edit keeps who drew it");
+    assert_eq!(super::side::byline(Some("Fern".into()), true, String::new()), "Fern, edited by you");
+}
