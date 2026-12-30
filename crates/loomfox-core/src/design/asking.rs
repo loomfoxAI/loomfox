@@ -51,10 +51,6 @@ impl State {
 
 /// The versions on `page` made since `ask` was, finished or still being drawn.
 pub fn new_versions<'a>(design: &'a Design, ask: &Ask, page: &str) -> Vec<&'a super::Version> {
-    // Words about one layer change a version where it is: none are new.
-    if ask.target.is_some() {
-        return Vec::new();
-    }
     let Some(page) = design.page(page) else { return Vec::new() };
     let new = ask.new_on(&page.id, page.versions.iter().map(|version| version.id.as_str()));
     page.versions.iter().filter(|version| new.contains(&version.id.as_str())).collect()
@@ -63,10 +59,6 @@ pub fn new_versions<'a>(design: &'a Design, ask: &Ask, page: &str) -> Vec<&'a su
 /// How many of the versions `ask` wanted on `page` came: finished since (saved, or failed with
 /// a reason), at most the number asked for.
 pub fn came(design: &Design, ask: &Ask, page: &str) -> usize {
-    if let Some(target) = &ask.target {
-        let changed = design.page(page).and_then(|each| each.version(&target.version)).is_some_and(|version| version.state == super::VersionState::Ready && super::digest(version) != target.digest);
-        return usize::from(changed && ask.pages.iter().any(|asked| asked.page == page));
-    }
     new_versions(design, ask, page).iter().filter(|version| version.state != super::VersionState::Drawing).count().min(ask.count as usize)
 }
 
@@ -151,7 +143,7 @@ mod tests {
     }
 
     fn ask(company: &Company, design: &Design, count: u32) -> Ask {
-        records::ask(&company.path, design, NewAsk { bot: "fern".into(), text: "A pricing page".into(), pages: vec!["prices".into()], count, target: None }).unwrap()
+        records::ask(&company.path, design, NewAsk { bot: "fern".into(), text: "A pricing page".into(), pages: vec!["prices".into()], count, based_on: None }).unwrap()
     }
 
     /// A run of Fern's, given your message `message`, its session file started.
@@ -186,27 +178,31 @@ mod tests {
         state(company, &design, &ask, crate::time::now_secs())
     }
 
-    /// Words about one layer change that version where it is: no version is waited for, the ask
-    /// is done once the document changes, and a picked or unknown layer is refused.
+    /// Words about one layer draw one new version from that version, which stays as it was;
+    /// an unknown layer is refused, and a picked version may be drawn from.
     #[test]
-    fn words_about_a_layer_change_its_version_in_place() {
+    fn words_about_a_layer_draw_a_new_version_from_it() {
         let (_dir, company, made) = company();
         save(&company, &made);
         let made = design::open(&company.path, &made.id).unwrap();
+        let before = design::read_html(made.page("prices").unwrap().version("a").unwrap()).unwrap();
         let layer = design::layers(made.page("prices").unwrap().version("a").unwrap()).remove(0).id;
-        let about = |layer: &str| NewAsk { bot: "fern".into(), text: "Bigger".into(), pages: vec!["prices".into()], count: 3, target: Some(("a".into(), layer.into())) };
+        let about = |layer: &str| NewAsk { bot: "fern".into(), text: "Bigger".into(), pages: vec!["prices".into()], count: 3, based_on: Some(("a".into(), layer.into())) };
         assert!(records::ask(&company.path, &made, about("nope")).is_err());
+        records::pick(&company.path, &made, "prices", "a", Author::Person("you".into()), None).unwrap();
         let asked = records::ask(&company.path, &made, about(&layer)).unwrap();
-        assert_eq!((asked.count, asked.target.as_ref().map(|target| target.version.as_str())), (1, Some("a")));
-        assert!(design::ask_message(&made, &asked).contains(&format!("data-lf-id=\"{layer}\"")));
-        assert!(new_versions(&made, &asked, "prices").is_empty());
-        assert_eq!(came(&made, &asked, "prices"), 0);
+        assert_eq!((asked.count, asked.based_on.as_ref().map(|from| from.version.as_str())), (1, Some("a")));
+        let message = design::ask_message(&made, &asked);
+        assert!(message.contains(&format!("data-lf-id=\"{layer}\"")) && message.contains("loomfox design draw") && !message.contains("--version a "), "{message}");
         let run = run(&company, "t#1");
         records::sent(&company.path, &made, &asked.id, Sent::Run { run: run.n, message: Some("t#1".into()) }).unwrap();
         assert_eq!(state_now(&company, &made.id), State::Drawing { done: 0, wanted: 1 });
-        let draft = Draft { target: Target::Existing("a".into()), html: "<h1>Plans, bigger</h1>", assets: None, title: None, author: Author::Bot("fern".into()) };
-        design::save_version(&company.path, &made.id, "prices", draft).unwrap();
+        let draft = Draft { target: Target::Next, html: "<h1>Plans, bigger</h1>", assets: None, title: None, author: Author::Bot("fern".into()) };
+        let saved = design::save_version(&company.path, &made.id, "prices", draft).unwrap();
         assert_eq!(state_now(&company, &made.id), State::Done);
+        let made = design::open(&company.path, &made.id).unwrap();
+        assert_eq!(new_versions(&made, &asked, "prices").iter().map(|version| version.id.clone()).collect::<Vec<_>>(), [saved.version.id]);
+        assert_eq!(design::read_html(made.page("prices").unwrap().version("a").unwrap()).unwrap(), before, "A stays as it was");
     }
 
     /// Sent to a run that is going: drawing until the versions come, done once they all have.

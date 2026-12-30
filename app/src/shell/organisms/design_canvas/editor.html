@@ -84,8 +84,13 @@
 
     <!-- The prompt: the main control. Enter or ↑ sends it to the bot. -->
     <form id="ask" class="ask">
-      <img id="ask-face" class="face" alt="" hidden>
-      <span id="ask-initial" class="face initial" aria-hidden="true"></span>
+      <!-- Who the words go to: click to choose another bot. -->
+      <button type="button" id="ask-who" class="who-b" aria-haspopup="menu" aria-expanded="false" data-tt="choose_bot">
+        <img id="ask-face" class="face" alt="" hidden>
+        <span id="ask-initial" class="face initial" aria-hidden="true"></span>
+        <span id="ask-name"></span>
+      </button>
+      <div id="pop-bots" class="pop bots" role="menu" hidden></div>
       <input id="ask-in" type="text" autocomplete="off" spellcheck="false">
       <button type="submit" id="ask-send" class="send" data-tt="send">↑</button>
     </form>

@@ -24,6 +24,10 @@ pub struct Records {
     /// ids. Anything else on the page is new to you ([`Records::unseen`]).
     #[serde(default)]
     pub seen: std::collections::BTreeMap<String, Vec<String>>,
+    /// The versions you changed by hand, by page id. Kept here, not in the version's own file,
+    /// so a bot can't claim or hide it.
+    #[serde(default)]
+    pub edited: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// You asked a bot to draw versions of some pages, from the app. The bot was sent your words in
@@ -46,21 +50,18 @@ pub struct Ask {
     /// What came of sending it, once it was sent.
     #[serde(default)]
     pub sent: Option<Sent>,
-    /// For words about one layer of a version: that version is changed where it is, and no new
-    /// version is drawn.
+    /// For words about one layer of a version: the new version is drawn from that one, which
+    /// stays as it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<Target>,
+    pub based_on: Option<BasedOn>,
 }
 
-/// The layer an [`Ask`] is about, and its version as it was when asked: the ask is done once
-/// the version's document changes.
+/// The version an [`Ask`]'s new version starts from, and the layer the words are about.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Target {
+pub struct BasedOn {
     pub version: String,
     /// The layer's id (`data-lf-id`).
     pub layer: String,
-    /// The version's document then ([`super::digest`]).
-    pub digest: String,
 }
 
 /// A page an [`Ask`] is for, with the versions it had then.
@@ -177,6 +178,11 @@ pub struct Reply {
 }
 
 impl Records {
+    /// Whether you changed `version` of `page` by hand.
+    pub fn edited_by_you(&self, page: &str, version: &str) -> bool {
+        self.edited.get(page).is_some_and(|versions| versions.iter().any(|each| each == version))
+    }
+
     /// Exploring until a version is picked; Picked while a pick is current (its version as it
     /// was picked); Built once the task made for a current pick is done (`done` says, by link).
     pub fn status_with(&self, design: &Design, done: impl Fn(&TaskLink) -> bool) -> Status {
@@ -465,8 +471,9 @@ pub struct NewAsk {
     pub text: String,
     pub pages: Vec<String>,
     pub count: u32,
-    /// Words about one layer: (version, layer). The ask is then for that one page and version.
-    pub target: Option<(String, String)>,
+    /// Words about one layer: (version, layer). The ask is then for one new version of that
+    /// page, drawn from that version.
+    pub based_on: Option<(String, String)>,
 }
 
 /// The most versions one ask may be for, per page.
@@ -494,30 +501,38 @@ pub fn ask(company: &Path, design: &Design, new: NewAsk) -> Result<Ask, String> 
             pages.push(AskedPage { page: page.id.clone(), before: page.versions.iter().map(|version| version.id.clone()).collect() });
         }
     }
-    let target = match new.target {
+    let based_on = match new.based_on {
         None => None,
         Some((version, layer)) => {
             let [asked] = pages.as_slice() else { return Err("Words about one layer are for one page.".into()) };
             let page = design.page(&asked.page).ok_or_else(|| format!("No page {} in {}.", asked.page, design.id))?;
             let found = page.version(&version).ok_or_else(|| format!("No version {version} on page {}.", page.id))?;
             if found.state != super::VersionState::Ready {
-                return Err(format!("Version {} isn't ready to change.", found.label));
+                return Err(format!("Version {} isn't ready to draw from.", found.label));
             }
             if !super::html::well_formed(&layer) || !super::layers(found).iter().any(|each| each.id == layer) {
                 return Err(format!("Version {} has no layer {layer}.", found.label));
             }
-            if read(company, design).picked_for(&page.id).is_some_and(|pick| pick.version == found.id) {
-                return Err(format!("Version {} is picked, so it stays as it was.", found.label));
-            }
-            Some(Target { version: found.id.clone(), layer, digest: super::digest(found) })
+            Some(BasedOn { version: found.id.clone(), layer })
         },
     };
-    let count = if target.is_some() { 1 } else { new.count };
+    let count = if based_on.is_some() { 1 } else { new.count };
     change(company, design, |records| {
         let n = records.asks.iter().filter_map(|ask| ask.id.strip_prefix('a')?.parse::<u32>().ok()).max().unwrap_or(0) + 1;
-        let ask = Ask { id: format!("a{n}"), bot: new.bot, text, pages, count, at: crate::time::now(), sent: None, target };
+        let ask = Ask { id: format!("a{n}"), bot: new.bot, text, pages, count, at: crate::time::now(), sent: None, based_on };
         records.asks.push(ask.clone());
         Ok(ask)
+    })
+}
+
+/// Notes that you changed `version` of `page` by hand.
+pub fn edited(company: &Path, design: &Design, page: &str, version: &str) -> Result<(), String> {
+    change(company, design, |records| {
+        let versions = records.edited.entry(page.to_string()).or_default();
+        if !versions.iter().any(|each| each == version) {
+            versions.push(version.to_string());
+        }
+        Ok(())
     })
 }
 

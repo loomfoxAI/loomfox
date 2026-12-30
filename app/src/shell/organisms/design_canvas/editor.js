@@ -44,7 +44,7 @@
   };
 
   // What the app gave: { key, frames, copy, fonts, shadows, view }.
-  let scene = { key: '', frames: [], copy: {}, fonts: [], shadows: [] };
+  let scene = { key: '', frames: [], bots: [], copy: {}, fonts: [], shadows: [] };
   // Per frame id: { def, wrap, label, body, iframe, doc, w, h, x }; `order` as the scene lists them.
   const frames = new Map();
   let order = [];
@@ -62,6 +62,11 @@
   let propsOpen = false;
   let propsTimer = 0;
   let commenting = false;
+  // Who the prompt asks: the frame's bot until you choose another.
+  let askBot = null;
+  // The new version to select once it shows, and the asks already followed.
+  let pending = null;
+  const followed = new Set();
   let composing = false;
   let toastTimer = 0;
 
@@ -208,7 +213,20 @@
         deselect();
       }
     }
+    followNew();
     settleView();
+  }
+
+  // Selects the version an ask about a layer brought, once its document is in: the same layer
+  // when it kept it, else the version itself. Once per ask.
+  function followNew() {
+    if (!pending) return;
+    const frame = frames.get(pending.version);
+    if (!frame || !frame.doc) return;
+    const layer = findLayer(frame.doc, pending.layer) || rootLayer(frame);
+    followed.add(pending.ask);
+    pending = null;
+    if (layer) select(frame, layer);
   }
 
   function settleView() {
@@ -319,6 +337,8 @@
     layout();
     if (sel && !frames.has(sel.frame.def.id)) deselect();
     else if (sel) refresh();
+    if (next.select && !followed.has(next.select.ask)) pending = next.select;
+    followNew();
     settleView();
   }
 
@@ -423,6 +443,7 @@
     if (!same) {
       commenting = false;
       askIn.value = '';
+      askBot = frame.def.bot || null;
     }
     selEl.hidden = false;
     refresh();
@@ -640,20 +661,25 @@
     }
     for (const b of document.querySelectorAll('.tb .comment')) b.setAttribute('aria-pressed', String(commenting));
     for (const b of document.querySelectorAll('.tb .props')) b.setAttribute('aria-pressed', String(propsOpen));
-    const bot = sel.frame.def.bot;
-    const face = sel.frame.def.bot_face;
-    $('ask-face').hidden = !face;
+    const chosen = (scene.bots || []).find((b) => b.id === askBot);
+    const bot = chosen ? chosen.name : null;
+    const face = chosen ? chosen.face : null;
+    $('ask-face').hidden = !face || commenting;
     if (face) $('ask-face').src = face;
-    $('ask-initial').hidden = !!face || !bot;
+    $('ask-initial').hidden = !!face || !bot || commenting;
     $('ask-initial').textContent = bot ? bot.slice(0, 1).toUpperCase() : '';
+    $('ask-name').textContent = bot || '';
+    // A comment goes to who it names, not to one bot: nothing to choose then.
+    $('ask-who').hidden = commenting || !bot;
+    $('ask-who').disabled = (scene.bots || []).length < 2;
     if (commenting) askIn.placeholder = sel.root ? t('comment_version') : t('comment_layer', { kind: kindWord() });
     else if (!bot) askIn.placeholder = t('ask_no_bot');
     else askIn.placeholder = sel.root ? t('ask_version', { bot }) : t('ask_layer', { bot, kind: kindWord() });
   }
 
   function closePops() {
-    for (const pop of document.querySelectorAll('.tb .pop')) pop.hidden = true;
-    for (const b of document.querySelectorAll('.tb [aria-haspopup]')) b.setAttribute('aria-expanded', 'false');
+    for (const pop of document.querySelectorAll('.tb .pop, .ask .pop')) pop.hidden = true;
+    for (const b of document.querySelectorAll('.tb [aria-haspopup], .ask [aria-haspopup]')) b.setAttribute('aria-expanded', 'false');
   }
 
   function togglePop(button, pop) {
@@ -772,7 +798,7 @@
     });
   }
   // Arrow keys move along a menu's items.
-  for (const pop of document.querySelectorAll('.tb .pop')) {
+  for (const pop of document.querySelectorAll('.tb .pop, .ask .pop')) {
     pop.addEventListener('keydown', (event) => {
       if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
       const items = [...pop.querySelectorAll('button')];
@@ -784,6 +810,31 @@
   }
 
   // Prompt
+
+  $('ask-who').addEventListener('click', (event) => {
+    const pop = $('pop-bots');
+    pop.textContent = '';
+    for (const bot of scene.bots || []) {
+      const b = menuButton('', () => {
+        askBot = bot.id;
+        refresh();
+        askIn.focus();
+      });
+      b.setAttribute('role', 'menuitem');
+      if (bot.id === askBot) b.classList.add('on');
+      const face = document.createElement(bot.face ? 'img' : 'span');
+      face.className = bot.face ? 'face' : 'face initial';
+      if (bot.face) {
+        face.src = bot.face;
+        face.alt = '';
+      } else face.textContent = bot.name.slice(0, 1).toUpperCase();
+      const name = document.createElement('span');
+      name.textContent = bot.name;
+      b.append(face, name);
+      pop.append(b);
+    }
+    togglePop(event.currentTarget, pop);
+  });
 
   askIn.addEventListener('compositionstart', () => { composing = true; });
   askIn.addEventListener('compositionend', () => { setTimeout(() => { composing = false; }, 0); });
@@ -799,7 +850,11 @@
       askIn.focus();
       return;
     }
-    send({ kind: commenting ? 'comment' : 'prompt', scene: scene.key, frame: sel.frame.def.id, layer: sel.id, text });
+    if (commenting) send({ kind: 'comment', scene: scene.key, frame: sel.frame.def.id, layer: sel.id, text });
+    else if (!askBot) {
+      toast(t('ask_no_bot'));
+      return;
+    } else send({ kind: 'prompt', scene: scene.key, frame: sel.frame.def.id, layer: sel.id, text, bot: askBot });
     askIn.value = '';
   });
 
@@ -1265,7 +1320,9 @@
     if (command && (event.key === '=' || event.key === '+')) zoomBy(2);
     else if (command && (event.key === '-' || event.key === '_')) zoomBy(0.5);
     else if (command && event.key === '0') zoomTo(1);
+    // A focused button takes its own Enter and Space (a menu item, a toolbar button).
     else if (typing(event.target) || command || event.altKey) return;
+    else if ((event.key === 'Enter' || event.key === ' ') && event.target instanceof HTMLButtonElement) return;
     else if (event.shiftKey && event.code === 'Digit1') fit();
     else if (event.shiftKey && event.code === 'Digit2') zoomToSelection();
     else if (event.key === 'h' || event.key === 'H') setTool('hand');
@@ -1287,7 +1344,7 @@
   // mode, then the selection.
   function escape(event) {
     event.preventDefault();
-    const pops = [...document.querySelectorAll('.tb .pop')].some((pop) => !pop.hidden);
+    const pops = [...document.querySelectorAll('.tb .pop, .ask .pop')].some((pop) => !pop.hidden);
     if (pops) {
       closePops();
       return;

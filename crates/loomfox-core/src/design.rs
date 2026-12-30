@@ -369,10 +369,10 @@ pub fn rename(company: &Path, id: &str, name: &str) -> Result<Design, String> {
 /// Only ids name the design and its pages: their names come from files anything can write, and
 /// this goes to the bot as yours.
 pub fn ask_message(design: &Design, ask: &records::Ask) -> String {
-    if let Some(target) = &ask.target
+    if let Some(from) = &ask.based_on
         && let Some(asked) = ask.pages.first()
     {
-        return change_message(design, ask, &asked.page, target);
+        return change_message(design, ask, &asked.page, from);
     }
     let pages: Vec<&str> = ask.pages.iter().map(|asked| asked.page.as_str()).collect();
     let id = &design.id;
@@ -392,15 +392,16 @@ pub fn ask_message(design: &Design, ask: &records::Ask) -> String {
     out
 }
 
-/// The message for words about one layer: change that version where it is, keeping its layer ids.
-fn change_message(design: &Design, ask: &records::Ask, page: &str, target: &records::Target) -> String {
+/// The message for words about one layer: draw one new version from that version, keeping its
+/// layer ids, and leave that version as it is.
+fn change_message(design: &Design, ask: &records::Ask, page: &str, from: &records::BasedOn) -> String {
     let id = &design.id;
-    let label = design.page(page).and_then(|each| each.version(&target.version)).map(|version| version.label.clone()).unwrap_or_else(|| target.version.clone());
+    let label = design.page(page).and_then(|each| each.version(&from.version)).map(|version| version.label.clone()).unwrap_or_else(|| from.version.clone());
     let mut out = format!(
-        "{}\n\nThis is about one layer of a Loomfox design: design {id}, page {page}, version {label}, the element with data-lf-id=\"{}\". Change that version where it is: edit its saved file (`loomfox design show {id}` prints it), keep every data-lf-id, and save it back with `loomfox design save {id} --page {page} --version {} --file FILE`. Don't draw a new version.",
-        ask.text, target.layer, target.version
+        "{}\n\nThis is about one layer of a Loomfox design: design {id}, page {page}, version {label}, the element with data-lf-id=\"{}\". Draw one new version from it: run `loomfox design draw {id} --page {page} --title \"…\"`, start from version {label}'s saved file (`loomfox design show {id}` prints it), change that element as asked, keep every data-lf-id, and save it as the new version with `loomfox design save {id} --page {page} --version V --file FILE` (with `--assets` set to version {label}'s assets folder when it has one). Leave version {label} as it is.",
+        ask.text, from.layer
     );
-    out.push_str(" Do it yourself in this conversation; don't make a task for it. Reply here when you're done.");
+    out.push_str(" Draw it yourself in this conversation; don't make a task for it. Reply here when you're done.");
     out
 }
 
@@ -796,13 +797,6 @@ pub fn content_digest(version: &Version) -> Option<String> {
 /// A version's HTML, cleaned again, for showing: None when it has none yet.
 pub fn read_html(version: &Version) -> Option<String> {
     read_document(&version.html_path()).map(|text| html::clean(&text).html)
-}
-
-/// A version's document as a short fingerprint: it differs once the document changes.
-pub fn digest(version: &Version) -> String {
-    use sha2::Digest;
-    let bytes = crate::read_regular(&version.html_path()).unwrap_or_default();
-    sha2::Sha256::digest(bytes.as_bytes()).iter().take(16).map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The layers of a saved version.

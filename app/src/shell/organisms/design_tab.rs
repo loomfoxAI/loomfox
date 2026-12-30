@@ -79,7 +79,7 @@ impl Render for DesignTab {
             .shell
             .update(cx, |shell, cx| {
                 let live = shell.active_tab().and_then(|tab| tab.design()).is_some_and(|view| view.entity_id() == me);
-                shell.design_tab_body(&company, &design, live, &theme, cx)
+                shell.design_tab_body(&company, &design, live, me, &theme, cx)
             })
             .ok();
         div().debug_selector(|| "design-tab".into()).track_focus(&self.focus).size_full().flex().children(body)

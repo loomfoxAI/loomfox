@@ -225,6 +225,7 @@ pub fn edit_layer(company: &Path, design: &str, page: &str, version: &str, layer
     let text = super::read_document(&dir.join("index.html")).ok_or_else(|| format!("{} has no document yet.", shown.label))?;
     let out = apply(&text, layer, change)?;
     crate::write_atomic(&dir.join("index.html"), out.as_bytes()).map_err(|error| format!("Couldn't write the version: {error}"))?;
+    super::records::edited(company, &whole, &found.id, &shown.id)?;
     Ok(shown.clone())
 }
 
@@ -342,6 +343,8 @@ mod tests {
         assert_eq!((a.author.clone(), a.title.as_deref(), a.state), (Author::Bot("fern".into()), Some("Calmer"), VersionState::Ready));
         assert!(style_of(&crate::design::read_html(&a).unwrap(), "root").ends_with("gap: 12px"));
         let design = open(&company, "x").unwrap();
+        let kept = records::read(&company, &design);
+        assert!(kept.edited_by_you("page-1", "a") && !kept.edited_by_you("page-1", "b"), "marked edited by you");
         records::pick(&company, &design, "page-1", "a", Author::Person(crate::fox::GOD.into()), None).unwrap();
         let before = std::fs::read(a.html_path()).unwrap();
         assert!(edit_layer(&company, "x", "page-1", "a", "root", &gap).unwrap_err().contains("picked"));
