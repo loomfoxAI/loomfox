@@ -491,10 +491,6 @@ impl DesignCanvas {
         &self.scene
     }
 
-    pub fn selection(&self) -> Option<&Selection> {
-        self.selection.as_ref()
-    }
-
     /// Shows `scene`, reading from `sources`. The editor page gets only what changed.
     pub fn set_scene(&mut self, scene: Scene, sources: Sources, cx: &mut Context<Self>) {
         if scene.key != self.scene.key && self.selection.take().is_some() {
@@ -596,7 +592,8 @@ impl DesignCanvas {
         }
     }
 
-    pub fn is_suppressed(&self) -> bool {
+    /// Whether the shell keeps the canvas off screen.
+    pub fn suppressed(&self) -> bool {
         self.suppressed.get()
     }
 
@@ -604,19 +601,6 @@ impl DesignCanvas {
         self.suppressed.set(suppressed);
         if suppressed {
             self.hide();
-        }
-    }
-
-    /// Why the canvas couldn't be shown, if it couldn't.
-    pub fn embed_error(&self) -> Option<String> {
-        self.error.borrow().clone()
-    }
-
-    /// Runs `js` in the editor page: for development checks only.
-    #[cfg(debug_assertions)]
-    pub fn eval(&self, js: &str) {
-        if let Some(webview) = self.webview.borrow().as_ref() {
-            let _ = webview.evaluate_script_with_callback(js, |result| eprintln!("loomfox: design eval -> {result}"));
         }
     }
 
@@ -630,7 +614,7 @@ impl DesignCanvas {
             let _ = webview.set_visible(true);
             return;
         }
-        if self.error.borrow().is_some() || cfg!(test) {
+        if self.error.borrow().is_some() || cfg!(any(test, feature = "screenshot")) {
             return;
         }
         let known = self.known.clone();

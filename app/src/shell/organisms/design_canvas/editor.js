@@ -13,6 +13,8 @@
   const PAD = 40;
   const MIN_ZOOM = 0.1;
   const MAX_ZOOM = 8;
+  // Fitting every version never shrinks them past this: a page stays readable.
+  const FIT_LEAST = 0.5;
   const SIZES = [10, 11, 12, 13, 14, 15, 16, 18, 20, 24, 28, 32, 40, 48, 64];
   const RADII = [0, 2, 4, 6, 8, 12, 16, 24];
   const SWATCHES = ['#1d1b19', '#5b5650', '#ffffff', '#fbf8f3', '#2f7d6d', '#2563eb', '#7c3aed', '#c2410c', '#ff9a4b', '#f2c94c'];
@@ -54,6 +56,7 @@
   let suppressClick = false;
   let pointer = null;
   let saveTimer = 0;
+  let lastView = '';
   // The selection: { frame, el, root } (root: the frame's own top layer) or null.
   let sel = null;
   let propsOpen = false;
@@ -221,11 +224,18 @@
   function measure(frame) {
     const doc = frame.doc;
     if (!doc || !doc.body) return;
-    // The root layer's own box: the iframe's height would pad the document's scroll height.
-    const root = rootLayer(frame) || doc.body;
-    const rect = root.getBoundingClientRect();
-    frame.w = Math.max(40, Math.ceil(Math.max(rect.right, rect.width)));
-    frame.h = Math.max(40, Math.ceil(Math.max(rect.bottom, doc.body.scrollHeight)));
+    // The content's own box, never the iframe's: a body stretched to the iframe would keep a
+    // frame as tall as it was.
+    let right = 0;
+    let bottom = 0;
+    for (const child of doc.body.children) {
+      const rect = child.getBoundingClientRect();
+      right = Math.max(right, rect.right);
+      bottom = Math.max(bottom, rect.bottom);
+    }
+    const body = doc.defaultView.getComputedStyle(doc.body);
+    frame.w = Math.max(40, Math.ceil(right + (parseFloat(body.marginRight) || 0)));
+    frame.h = Math.max(40, Math.ceil(bottom + (parseFloat(body.marginBottom) || 0)));
     frame.iframe.style.width = frame.w + 'px';
   }
 
@@ -240,6 +250,13 @@
   }
 
   function layout() {
+    // A sheet for a version still to come is as tall as the drawn ones beside it.
+    const drawn = Math.max(0, ...order.filter((f) => f.iframe).map((f) => f.h));
+    for (const f of order) {
+      if (!f.iframe && drawn > 0) f.h = Math.max(220, drawn);
+      const sheet = f.iframe ? null : f.body.firstElementChild;
+      if (sheet) sheet.style.height = f.h + 'px';
+    }
     let x = 0;
     for (const f of order) {
       f.x = x;
@@ -338,19 +355,22 @@
     setView(view.x + dx, view.y + dy, view.zoom);
   }
 
-  function frameRect(x, y, w, h, top, bottom, side) {
+  function frameRect(x, y, w, h, top, bottom, side, least) {
     const right = propsOpen ? PROPS_WIDTH : 0;
     const width = Math.max(1, canvas.clientWidth - right - side * 2);
     const height = Math.max(1, canvas.clientHeight - top - bottom);
-    // Never blow a small page up past its own size when fitting.
-    const zoom = clampZoom(Math.min(width / w, height / h, 1));
-    setView(side + (width - w * zoom) / 2 - x * zoom, top + (height - h * zoom) / 2 - y * zoom, zoom);
+    // Never blow a small page up past its own size when fitting, nor shrink it past reading.
+    const zoom = clampZoom(Math.max(Math.min(width / w, height / h, 1), least || MIN_ZOOM));
+    // What doesn't fit starts at the left, the rest a pan away.
+    const left = w * zoom > width ? side : side + (width - w * zoom) / 2;
+    const down = h * zoom > height ? top : top + (height - h * zoom) / 2;
+    setView(left - x * zoom, down - y * zoom, zoom);
   }
 
   function fit() {
     if (!order.length) return;
     const last = order[order.length - 1];
-    frameRect(0, 0, last.x + last.w, Math.max(...order.map((f) => f.h)), PAD + LABEL, 120, PAD);
+    frameRect(0, 0, last.x + last.w, Math.max(...order.map((f) => f.h)), PAD + LABEL, 120, PAD, FIT_LEAST);
   }
 
   function zoomToSelection() {
@@ -371,7 +391,11 @@
     clearTimeout(saveTimer);
     if (!scene.key || !viewed) return;
     saveTimer = setTimeout(() => {
-      send({ kind: 'view', scene: scene.key, x: Math.round(view.x * 100) / 100, y: Math.round(view.y * 100) / 100, zoom: Math.round(view.zoom * 10000) / 10000 });
+      const told = { kind: 'view', scene: scene.key, x: Math.round(view.x * 100) / 100, y: Math.round(view.y * 100) / 100, zoom: Math.round(view.zoom * 10000) / 10000 };
+      const key = JSON.stringify(told);
+      if (key === lastView) return;
+      lastView = key;
+      send(told);
     }, 400);
   }
 
@@ -572,6 +596,10 @@
 
   function fontName(family) {
     const first = (family || '').split(',')[0].replace(/["']/g, '').trim().toLowerCase();
+    if (['system-ui', '-apple-system', 'blinkmacsystemfont'].includes(first)) {
+      const system = (scene.fonts || [])[1];
+      if (system) return system.name;
+    }
     const known = (scene.fonts || []).find((font) => font.value.split(',')[0].replace(/["']/g, '').trim().toLowerCase() === first);
     if (known) return known.name;
     return (family || '').split(',')[0].replace(/["']/g, '').trim() || 'Inter';

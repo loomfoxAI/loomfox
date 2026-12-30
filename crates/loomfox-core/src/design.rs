@@ -369,6 +369,11 @@ pub fn rename(company: &Path, id: &str, name: &str) -> Result<Design, String> {
 /// Only ids name the design and its pages: their names come from files anything can write, and
 /// this goes to the bot as yours.
 pub fn ask_message(design: &Design, ask: &records::Ask) -> String {
+    if let Some(target) = &ask.target
+        && let Some(asked) = ask.pages.first()
+    {
+        return change_message(design, ask, &asked.page, target);
+    }
     let pages: Vec<&str> = ask.pages.iter().map(|asked| asked.page.as_str()).collect();
     let id = &design.id;
     let (which, page) = match pages.as_slice() {
@@ -384,6 +389,18 @@ pub fn ask_message(design: &Design, ask: &records::Ask) -> String {
         out.push_str(&format!(" It has no name yet: name it with `loomfox design rename {id} --name \"…\"`."));
     }
     out.push_str(" Draw it yourself in this conversation; don't make a task for it. Reply here when you're done.");
+    out
+}
+
+/// The message for words about one layer: change that version where it is, keeping its layer ids.
+fn change_message(design: &Design, ask: &records::Ask, page: &str, target: &records::Target) -> String {
+    let id = &design.id;
+    let label = design.page(page).and_then(|each| each.version(&target.version)).map(|version| version.label.clone()).unwrap_or_else(|| target.version.clone());
+    let mut out = format!(
+        "{}\n\nThis is about one layer of a Loomfox design: design {id}, page {page}, version {label}, the element with data-lf-id=\"{}\". Change that version where it is: edit its saved file (`loomfox design show {id}` prints it), keep every data-lf-id, and save it back with `loomfox design save {id} --page {page} --version {} --file FILE`. Don't draw a new version.",
+        ask.text, target.layer, target.version
+    );
+    out.push_str(" Do it yourself in this conversation; don't make a task for it. Reply here when you're done.");
     out
 }
 
@@ -779,6 +796,13 @@ pub fn content_digest(version: &Version) -> Option<String> {
 /// A version's HTML, cleaned again, for showing: None when it has none yet.
 pub fn read_html(version: &Version) -> Option<String> {
     crate::read_regular(&version.html_path()).map(|text| html::clean(&text).html)
+}
+
+/// A version's document as a short fingerprint: it differs once the document changes.
+pub fn digest(version: &Version) -> String {
+    use sha2::Digest;
+    let bytes = crate::read_regular(&version.html_path()).unwrap_or_default();
+    sha2::Sha256::digest(bytes.as_bytes()).iter().take(16).map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The layers of a saved version.

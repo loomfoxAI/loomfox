@@ -1577,6 +1577,11 @@ impl Shell {
                 browser.set_suppressed(true);
             }
         }
+        // A design's page shows its canvas, under nothing: the task page's menus and dialogs, the
+        // company search and globe menus, and the page's own Use dialog and prompt menus hide it.
+        let design_overlay = task_overlay || self.company_find.open || self.company_search.open || self.globe_menu.open || self.ds.overlay_open();
+        let design = self.mode == COMPANIES_MODE && self.ds_canvas_wanted() && !design_overlay;
+        self.ds.canvas.read(cx).set_suppressed(!design);
     }
 
     /// The selected row's focused pane.

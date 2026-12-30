@@ -46,6 +46,21 @@ pub struct Ask {
     /// What came of sending it, once it was sent.
     #[serde(default)]
     pub sent: Option<Sent>,
+    /// For words about one layer of a version: that version is changed where it is, and no new
+    /// version is drawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<Target>,
+}
+
+/// The layer an [`Ask`] is about, and its version as it was when asked: the ask is done once
+/// the version's document changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Target {
+    pub version: String,
+    /// The layer's id (`data-lf-id`).
+    pub layer: String,
+    /// The version's document then ([`super::digest`]).
+    pub digest: String,
 }
 
 /// A page an [`Ask`] is for, with the versions it had then.
@@ -450,6 +465,8 @@ pub struct NewAsk {
     pub text: String,
     pub pages: Vec<String>,
     pub count: u32,
+    /// Words about one layer: (version, layer). The ask is then for that one page and version.
+    pub target: Option<(String, String)>,
 }
 
 /// The most versions one ask may be for, per page.
@@ -477,9 +494,28 @@ pub fn ask(company: &Path, design: &Design, new: NewAsk) -> Result<Ask, String> 
             pages.push(AskedPage { page: page.id.clone(), before: page.versions.iter().map(|version| version.id.clone()).collect() });
         }
     }
+    let target = match new.target {
+        None => None,
+        Some((version, layer)) => {
+            let [asked] = pages.as_slice() else { return Err("Words about one layer are for one page.".into()) };
+            let page = design.page(&asked.page).ok_or_else(|| format!("No page {} in {}.", asked.page, design.id))?;
+            let found = page.version(&version).ok_or_else(|| format!("No version {version} on page {}.", page.id))?;
+            if found.state != super::VersionState::Ready {
+                return Err(format!("Version {} isn't ready to change.", found.label));
+            }
+            if !super::html::well_formed(&layer) || !super::layers(found).iter().any(|each| each.id == layer) {
+                return Err(format!("Version {} has no layer {layer}.", found.label));
+            }
+            if read(company, design).picked_for(&page.id).is_some_and(|pick| pick.version == found.id) {
+                return Err(format!("Version {} is picked, so it stays as it was.", found.label));
+            }
+            Some(Target { version: found.id.clone(), layer, digest: super::digest(found) })
+        },
+    };
+    let count = if target.is_some() { 1 } else { new.count };
     change(company, design, |records| {
         let n = records.asks.iter().filter_map(|ask| ask.id.strip_prefix('a')?.parse::<u32>().ok()).max().unwrap_or(0) + 1;
-        let ask = Ask { id: format!("a{n}"), bot: new.bot, text, pages, count: new.count, at: crate::time::now(), sent: None };
+        let ask = Ask { id: format!("a{n}"), bot: new.bot, text, pages, count, at: crate::time::now(), sent: None, target };
         records.asks.push(ask.clone());
         Ok(ask)
     })

@@ -40,11 +40,11 @@ svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-l
 .fbody iframe{display:block;border:0;pointer-events:none;background:var(--paper)}
 .hit{position:absolute;inset:0;cursor:default}
 /* A version still to come or that didn't come: a sheet with grey bars, or a note. */
-.sheet{width:360px;min-height:480px;border-radius:6px;box-sizing:border-box;padding:20px;display:flex;flex-direction:column;gap:12px}
+.sheet{width:360px;min-height:220px;overflow:hidden;border-radius:6px;box-sizing:border-box;padding:20px;display:flex;flex-direction:column;gap:12px}
 .sheet.wait{border:1px dashed #3A3A3D;background:#161618}
 .sheet.note{background:var(--paper);color:#6F6E72;font:400 13px/19px Inter,sans-serif}
 .bar{height:10px;border-radius:4px;background:#232326}
-.bar.big{height:16px}.bar.block{height:120px;border-radius:6px}.bar.cta{height:24px}
+.bar{flex:none}.bar.big{height:16px}.bar.block{flex:1 1 auto;min-height:24px;height:auto;border-radius:6px}.bar.cta{height:24px}
 .progress{height:3px;border-radius:2px;background:#232326;margin-top:6px;overflow:hidden}
 .progress i{display:block;width:60%;height:100%;border-radius:2px;background:var(--accent)}
 
