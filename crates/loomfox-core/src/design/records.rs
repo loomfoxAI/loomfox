@@ -227,6 +227,12 @@ pub fn task_done(company: &Path, link: &TaskLink) -> bool {
     crate::task::get(&project, &[], &link.key).is_ok_and(|task| task.status == crate::task::TaskStatus::Done)
 }
 
+/// The folder every design's records are in (see [`file`]): what the app watches for a bot's
+/// reply the session host wrote.
+pub fn dir() -> Option<PathBuf> {
+    crate::git::state_file("designs")
+}
+
 /// Where `design`'s records are for the company in folder `company`: `designs/` in the state
 /// folder, by a hash of the company folder's path (so a company restored at its path keeps
 /// them), then the design's id and uid (so a design made again under its id starts afresh).

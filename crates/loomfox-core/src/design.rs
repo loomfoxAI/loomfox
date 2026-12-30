@@ -411,6 +411,28 @@ pub fn comment_message(design: &Design, comment: &records::Comment, reply: Optio
     out
 }
 
+/// A task's description for building version `version` of page `page` of `design` (Use A): what
+/// to build, how to read it, and `comments` on it with their threads, each by who wrote it
+/// (`name` says, from Loomfox's records).
+pub fn build_brief(design: &Design, page: &Page, version: &Version, comments: &[&records::Comment], name: impl Fn(&Author) -> String) -> String {
+    let id = &design.id;
+    let title = version.title.as_deref().map(|title| format!(" ({title})")).unwrap_or_default();
+    let mut out = format!(
+        "Build page {} of the design {} as version {}{title} shows it.\n\nSee the design with `loomfox design show {id}` and this version's layers with `loomfox design layers {id} --page {} --version {}`. Read sizes, colours and text from the version's HTML file, not from a picture. Don't change the design itself.\n",
+        page.name, design.name, version.label, page.id, version.id
+    );
+    if !comments.is_empty() {
+        out.push_str("\nComments on it:\n");
+        for comment in comments {
+            out.push_str(&format!("- {}: {}\n", name(&comment.author), comment.text.replace('\n', " ")));
+            for reply in &comment.replies {
+                out.push_str(&format!("  - {}: {}\n", name(&reply.author), reply.text.replace('\n', " ")));
+            }
+        }
+    }
+    out
+}
+
 /// What a new design is.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NewDesign {

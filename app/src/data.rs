@@ -92,6 +92,10 @@ pub struct DesignView {
     pub picked: HashMap<String, String>,
     /// The version picked for each page that has changed since, by page id.
     pub stale: HashMap<String, String>,
+    /// The task made to build each page's current pick, by page id, with whether it is done.
+    pub tasks: HashMap<String, (loomfox_core::design::records::TaskLink, bool)>,
+    /// What is new to you on each page (versions, comments, replies), by page id: ids, none for a page with nothing new.
+    pub unseen: HashMap<String, Vec<String>>,
     /// What you asked bots to draw here, oldest first, each with what came of it so far.
     pub asks: Vec<(loomfox_core::design::records::Ask, loomfox_core::design::asking::State)>,
 }
@@ -99,21 +103,23 @@ pub struct DesignView {
 impl DesignView {
     pub fn read(company: &std::path::Path, design: loomfox_core::design::Design) -> Self {
         let records = loomfox_core::design::records::try_read(company, &design);
-        let (mut picked, mut stale) = (HashMap::new(), HashMap::new());
+        let (mut picked, mut stale, mut tasks, mut unseen) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
         let status = records.as_ref().ok().map(|records| {
             for page in &design.pages {
                 if let Some(pick) = records.picked_for(&page.id) {
                     let current = records.current_pick(&design, &page.id).is_some();
                     (if current { &mut picked } else { &mut stale }).insert(page.id.clone(), pick.version.clone());
+                    if let (true, Some(link)) = (current, &pick.task) {
+                        tasks.insert(page.id.clone(), (link.clone(), loomfox_core::design::records::task_done(company, link)));
+                    }
+                }
+                let new = records.unseen(&design, &page.id);
+                if !new.is_empty() {
+                    unseen.insert(page.id.clone(), new);
                 }
             }
-            if !records.built.is_empty() {
-                loomfox_core::design::Status::Built
-            } else if picked.is_empty() {
-                loomfox_core::design::Status::Exploring
-            } else {
-                loomfox_core::design::Status::Picked
-            }
+            // Read each task once: the status from what was read above.
+            records.status_with(&design, |link| tasks.values().any(|(each, done)| each == link && *done))
         });
         let asks = match (&records, loomfox_core::Company::open(company)) {
             (Ok(records), Some(open)) => {
@@ -122,7 +128,7 @@ impl DesignView {
             },
             _ => Vec::new(),
         };
-        DesignView { design, records, status, picked, stale, asks }
+        DesignView { design, records, status, picked, stale, tasks, unseen, asks }
     }
 
     /// The asks still drawing (or waiting to) on `page`.

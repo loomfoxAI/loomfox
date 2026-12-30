@@ -51,12 +51,13 @@ fn booking(company: &Path) {
     let comment = NewComment {
         page: "your-details".into(),
         version: "a".into(),
-        anchor: records::Anchor::Layer { layer },
+        anchor: Some(records::Anchor::Layer { layer }),
         author: Author::Person(loomfox_core::fox::GOD.into()),
         text: "Make the email field bigger".into(),
+        to: vec!["fern".into()],
     };
     let made = records::comment(company, &found, comment).unwrap();
-    records::reply(company, &found, &made.id, Author::Bot("fern".into()), "Done in A").unwrap();
+    records::reply(company, &found, &made.id, Author::Bot("fern".into()), "Done in A", Vec::new()).unwrap();
 }
 
 fn open(cx: &mut TestAppContext, root: PathBuf) -> (gpui::Entity<Shell>, &mut VisualTestContext) {
@@ -359,7 +360,7 @@ fn a_changed_pick_is_no_longer_picked(cx: &mut TestAppContext) {
     let (_dir, root, company) = root();
     booking(&company);
     let found = design::open(&company, "booking-form").unwrap();
-    records::pick(&company, &found, "pick-a-time", "a", Author::Person(loomfox_core::fox::GOD.into())).unwrap();
+    records::pick(&company, &found, "pick-a-time", "a", Author::Person(loomfox_core::fox::GOD.into()), None).unwrap();
     let (shell, cx) = open(cx, root);
     let view = |shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext| shell.read_with(cx, |shell, _| shell.current_company().unwrap().designs[0].clone());
     let picked = view(&shell, cx);
@@ -557,4 +558,221 @@ fn a_stop_before_any_new_version_says_so(cx: &mut TestAppContext) {
         super::prompt::ask_note(company, ask, state).unwrap()
     });
     assert_eq!(note, ("Fern stopped before drawing the 3 new versions you asked for.".to_string(), true));
+}
+
+/// [`open`], in a window tall and wide enough for a page's versions, their buttons and the
+/// Comments panel's threads to be in view.
+fn open_big(cx: &mut TestAppContext, root: PathBuf) -> (gpui::Entity<Shell>, &mut VisualTestContext) {
+    let (shell, cx) = open(cx, root);
+    cx.simulate_resize(gpui::size(gpui::px(1800.0), gpui::px(1400.0)));
+    cx.run_until_parked();
+    (shell, cx)
+}
+
+/// Reed and Wren join Fern; Wren is paused.
+fn more_bots(company: &Path) {
+    for (id, name, extra) in [("reed", "Reed", ""), ("wren", "Wren", "paused_reason = \"budget\"\n")] {
+        std::fs::create_dir_all(company.join(format!("foxes/{id}/memories"))).unwrap();
+        std::fs::write(company.join(format!("foxes/{id}/fox.toml")), format!("name = \"{name}\"\nrole = \"\"\nreports_to = \"GOD\"\nmodel = \"\"\n{extra}")).unwrap();
+    }
+}
+
+fn view_of(shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext, id: &str) -> crate::data::DesignView {
+    shell.read_with(cx, |shell, _| shell.current_company().unwrap().designs.iter().find(|view| view.design.id == id).unwrap().clone())
+}
+
+/// A comment naming nobody goes to every hired, unpaused bot, the box saying so; an @-name sends
+/// it to that bot alone; a reply goes to the thread's bots. Never "Nobody answers".
+#[gpui::test]
+fn comments_go_where_a_channel_post_would(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    more_bots(&company);
+    let messages = deliver_as(|_| Sent::Run { run: 7, message: None });
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    let (all, named, line, named_line) = shell.read_with(cx, |shell, _| {
+        let company = shell.current_company().unwrap();
+        let all = super::comments::comment_to(company, "Bigger slots", None);
+        let named = super::comments::comment_to(company, "@reed bigger slots", None);
+        (all.clone(), named.clone(), super::comments::who_answers(company, &all), super::comments::who_answers(company, &named))
+    });
+    assert_eq!(all, ["fern", "reed"], "Wren is paused");
+    assert_eq!((line.as_str(), named.as_slice(), named_line.as_str()), ("Fern and Reed answer", &["reed".to_string()][..], "Reed answers"));
+    assert!(shown(cx, "dsc-who"));
+
+    // Sent: kept with who it went to, one message each, on the version chosen.
+    shell.update_in(cx, |shell, window, cx| {
+        shell.dsc_target(Some("b"), cx);
+        shell.dsc_compose("Slots are hard to tap on a phone", window, cx);
+        shell.dsc_send(window, cx);
+    });
+    cx.run_until_parked();
+    let found = design::open(&company, "booking-form").unwrap();
+    let kept = records::read(&company, &found);
+    let comment = kept.comments.iter().find(|comment| comment.text == "Slots are hard to tap on a phone").unwrap();
+    assert_eq!((comment.page.as_str(), comment.version.as_str()), ("pick-a-time", "b"));
+    assert_eq!(comment.to.iter().map(|each| (each.bot.as_str(), each.sent.clone())).collect::<Vec<_>>(), [("fern", Some(Sent::Run { run: 7, message: None })), ("reed", Some(Sent::Run { run: 7, message: None }))]);
+    let sent: Vec<String> = messages.borrow().iter().map(|(bot, _)| bot.clone()).collect();
+    assert_eq!(sent, ["fern", "reed"]);
+    assert!(messages.borrow()[0].1.contains(&format!("loomfox design comment reply booking-form {} --text", comment.id)), "{}", messages.borrow()[0].1);
+
+    // A reply with no name goes to the thread's bots.
+    let thread = comment.clone();
+    let to = shell.read_with(cx, |shell, _| super::comments::comment_to(shell.current_company().unwrap(), "Thanks", Some(&thread)));
+    assert_eq!(to, ["fern", "reed"]);
+}
+
+/// One bot that can't be reached is said under the comment; the others still get it.
+#[gpui::test]
+fn a_bot_that_cant_be_reached_doesnt_stop_the_others(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    more_bots(&company);
+    let calls = Rc::new(std::cell::Cell::new(0));
+    let count = calls.clone();
+    deliver_as(move |_| {
+        count.set(count.get() + 1);
+        if count.get() == 1 { Sent::Failed { why: "Fern's folder is gone".into() } } else { Sent::Held { message: None } }
+    });
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    shell.update_in(cx, |shell, window, cx| {
+        shell.dsc_compose("Try a darker green", window, cx);
+        shell.dsc_send(window, cx);
+    });
+    cx.run_until_parked();
+    let found = design::open(&company, "booking-form").unwrap();
+    let comment = records::read(&company, &found).comments.into_iter().find(|comment| comment.text == "Try a darker green").unwrap();
+    assert!(matches!(comment.to[0].sent, Some(Sent::Failed { .. })) && comment.to[1].sent == Some(Sent::Held { message: None }));
+    assert_eq!(calls.get(), 2);
+    assert!(shown(cx, "ds-comment-0"));
+}
+
+/// A bot's reply (written by the session host) shows in the thread as the bot's once the app
+/// reads the design again; Resolve folds the thread to a line with Reopen, and it opens again.
+#[gpui::test]
+fn replies_show_and_threads_resolve_without_going(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    deliver_as(|_| Sent::Run { run: 7, message: None });
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, _, cx| {
+        shell.open_design("booking-form".into(), cx);
+        shell.ds.page = Some("your-details".into());
+    });
+    cx.run_until_parked();
+    assert!(shown(cx, "ds-comment-0") && shown(cx, "ds-reply-0") && !shown(cx, "ds-resolved-0"));
+    let found = design::open(&company, "booking-form").unwrap();
+    records::reply(&company, &found, "c1", Author::Bot("fern".into()), "Made it 40 px tall", Vec::new()).unwrap();
+    shell.update_in(cx, |shell, _, cx| shell.reload(cx));
+    cx.run_until_parked();
+    let replies = view_of(&shell, cx, "booking-form").records.unwrap().comments[0].replies.clone();
+    assert_eq!((replies[1].author.clone(), replies[1].text.as_str()), (Author::Bot("fern".into()), "Made it 40 px tall"));
+
+    // Your reply, from the thread's box: to the thread's bot.
+    click(cx, "ds-reply-0");
+    assert!(shown(cx, "ds-reply-box-0") && shown(cx, "ds-reply-who-0"));
+    shell.update_in(cx, |shell, window, cx| {
+        let input = shell.ds.comment.reply_input().unwrap();
+        input.update(cx, |input, cx| input.set_text("Looks right".to_string(), window, cx));
+        shell.dsc_reply_send("c1", window, cx);
+    });
+    cx.run_until_parked();
+    let thread = view_of(&shell, cx, "booking-form").records.unwrap().comments[0].clone();
+    assert_eq!((thread.replies[2].text.as_str(), thread.replies[2].to[0].bot.as_str()), ("Looks right", "fern"));
+
+    click(cx, "ds-resolve-0");
+    assert!(view_of(&shell, cx, "booking-form").records.unwrap().comments[0].resolved);
+    assert!(!shown(cx, "ds-comment-0") && shown(cx, "ds-resolved-0") && shown(cx, "ds-reopen-0"));
+    click(cx, "ds-resolved-line-0");
+    click(cx, "ds-reopen-0");
+    assert!(!view_of(&shell, cx, "booking-form").records.unwrap().comments[0].resolved);
+    assert!(shown(cx, "ds-comment-0"));
+}
+
+/// Use A: one confirm picks the version and makes a task for the bot that drew it, with the
+/// design and its comments; the version links to the task, and the design is Built once the
+/// task is done.
+#[gpui::test]
+fn use_a_picks_and_makes_a_task_built_when_done(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, _, cx| {
+        shell.open_design("booking-form".into(), cx);
+        shell.ds.page = Some("your-details".into());
+    });
+    cx.run_until_parked();
+    click(cx, "ds-use-0");
+    assert!(shown(cx, "ds-use-line") && shown(cx, "ds-use-make"));
+    click(cx, "ds-use-make");
+    cx.run_until_parked();
+    let view = view_of(&shell, cx, "booking-form");
+    assert_eq!(view.status, Some(design::Status::Picked));
+    let (link, done) = view.tasks.get("your-details").cloned().unwrap();
+    assert!(!done && link.project == "booking");
+    let project = loomfox_core::Project::open(company.join("projects/booking"));
+    let task = loomfox_core::task::get(&project, &[], &link.key).unwrap();
+    assert_eq!((task.fox.as_deref(), task.title.as_str()), (Some("fern"), "Build Booking form: Your details, version A"));
+    assert!(task.body.contains("loomfox design layers booking-form --page your-details --version a") && task.body.contains("- You: Make the email field bigger") && task.body.contains("  - Fern: Done in A"), "{}", task.body);
+    assert!(!task.body.contains(company.to_str().unwrap()), "no file paths");
+    assert!(shown(cx, "ds-task-0") && !shown(cx, "ds-use-0") && !shown(cx, "ds-use-line"));
+    assert!(shell.read_with(cx, |shell, _| shell.current_company().unwrap().designs.iter().any(|view| view.tasks.contains_key("your-details"))));
+
+    loomfox_core::task::set_status(&project, &task, loomfox_core::task::TaskStatus::Done).unwrap();
+    shell.update_in(cx, |shell, _, cx| shell.reload(cx));
+    cx.run_until_parked();
+    assert_eq!(view_of(&shell, cx, "booking-form").status, Some(design::Status::Built));
+
+    // The card links to it too; the links open the task in Companies mode.
+    shell.update_in(cx, |shell, _, cx| shell.go(Page::Designs, cx));
+    assert!(shown(cx, "ds-card-task-0"));
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    shell.update_in(cx, |shell, _, _| shell.ds.page = Some("your-details".into()));
+    click(cx, "ds-task-0");
+    assert_eq!(page(&shell, cx), Page::Task);
+    assert_eq!(shell.read_with(cx, |shell, _| shell.mode), crate::shell::COMPANIES_MODE);
+}
+
+/// A version changed while its confirm was open isn't picked: Use is as you saw it.
+#[gpui::test]
+fn use_a_refuses_a_version_changed_since_shown(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    click(cx, "ds-use-0");
+    let found = design::open(&company, "booking-form").unwrap();
+    std::fs::write(found.page("pick-a-time").unwrap().version("a").unwrap().html_path(), "<h1>Changed</h1>").unwrap();
+    click(cx, "ds-use-make");
+    cx.run_until_parked();
+    assert!(shown(cx, "ds-use-error"));
+    assert!(view_of(&shell, cx, "booking-form").picked.is_empty());
+}
+
+/// A page with versions or comments you haven't seen has an orange dot until you open it.
+#[gpui::test]
+fn pages_with_something_new_have_a_dot_until_opened(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    // Pick a time is open (seen); Your details has A and Fern's reply, new to you.
+    assert!(!shown(cx, "ds-page-new-0") && shown(cx, "ds-page-new-1"));
+    click(cx, "ds-page-1");
+    cx.run_until_parked();
+    click(cx, "ds-page-0");
+    cx.run_until_parked();
+    assert!(!shown(cx, "ds-page-new-1"), "seen once opened");
+    // A new reply on it is new again.
+    let found = design::open(&company, "booking-form").unwrap();
+    records::reply(&company, &found, "c1", Author::Bot("fern".into()), "And B too", Vec::new()).unwrap();
+    shell.update_in(cx, |shell, _, cx| shell.reload(cx));
+    cx.run_until_parked();
+    assert!(shown(cx, "ds-page-new-1"));
 }

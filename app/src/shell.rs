@@ -1955,7 +1955,8 @@ impl Shell {
                     // `design:<id>` opens a design; `design:<id>:<page>` one of its pages. With
                     // `new-design` too, LOOMFOX_SCREENSHOT_COMPOSE types into the prompt box, and
                     // LOOMFOX_SCREENSHOT_DS opens one of its menus (`scope`, `count`, `bot`,
-                    // `project`) or sends it (`send`).
+                    // `project`) or sends it (`send`); LOOMFOX_SCREENSHOT_COMMENT types into the
+                    // comment box.
                     "designs" => Page::Designs,
                     "design" | "new-design" => {
                         let page = if kind == "design" {
@@ -1975,6 +1976,14 @@ impl Shell {
                             Ok("send") => self.ds_send(window, cx),
                             Ok(menu) => self.ds_open_menu(menu, cx),
                             Err(_) => {},
+                        }
+                        // The comment box: LOOMFOX_SCREENSHOT_COMMENT typed in, on the version
+                        // LOOMFOX_SCREENSHOT_COMMENT_ON names.
+                        if let Ok(version) = std::env::var("LOOMFOX_SCREENSHOT_COMMENT_ON") {
+                            self.dsc_target(Some(&version), cx);
+                        }
+                        if let Ok(text) = std::env::var("LOOMFOX_SCREENSHOT_COMMENT") {
+                            self.dsc_compose(&text, window, cx);
                         }
                         return;
                     },
