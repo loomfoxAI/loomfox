@@ -4272,6 +4272,7 @@ dependencies = [
 name = "loomfox-core"
 version = "0.1.7"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "cssparser",
  "ctor",

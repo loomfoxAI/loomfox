@@ -951,3 +951,61 @@ fn the_canvas_hides_off_its_page_and_under_menus(cx: &mut TestAppContext) {
     shell.update_in(cx, |shell, window, cx| shell.set_mode(crate::shell::CODE_MODE, window, cx));
     assert!(hidden(&shell, cx), "Code mode");
 }
+
+/// Export saves the ticked version as one HTML file, two ticked as a zip, and Save the design
+/// file every ready version; Import saves a file as the page's next version, cleaned like a
+/// bot's draft and marked imported.
+#[gpui::test]
+fn export_and_import_from_the_design_page(cx: &mut TestAppContext) {
+    let (dir, root, company) = root();
+    booking(&company);
+    let (shell, cx) = open(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    assert!(shown(cx, "ds-import") && shown(cx, "ds-export"));
+
+    click(cx, "ds-export");
+    assert!(shown(cx, "ds-export-version-0") && shown(cx, "ds-export-version-1") && shown(cx, "ds-export-design"));
+    let one = dir.path().join("a.html");
+    click(cx, "ds-export-go");
+    let target = one.clone();
+    cx.simulate_new_path_selection(move |_| Some(target));
+    cx.run_until_parked();
+    let html = std::fs::read_to_string(&one).unwrap();
+    assert!(html.contains("When suits you?") && html.contains("data-lf-id"), "{html}");
+    assert!(shown(cx, "ds-transfer-note"));
+
+    click(cx, "ds-export");
+    assert!(shown(cx, "ds-export-version-1"));
+    click(cx, "ds-export-version-1");
+    let both = dir.path().join("two.zip");
+    click(cx, "ds-export-go");
+    let target = both.clone();
+    cx.simulate_new_path_selection(move |_| Some(target));
+    cx.run_until_parked();
+    let zip = std::fs::read(&both).unwrap();
+    assert!(zip.starts_with(b"PK\x03\x04"));
+    let names = String::from_utf8_lossy(&zip).to_string();
+    assert!(names.contains("booking-form/pick-a-time/a.html") && names.contains("booking-form/pick-a-time/b.html") && !names.contains("your-details"));
+
+    click(cx, "ds-export");
+    assert!(shown(cx, "ds-export-design"));
+    let all = dir.path().join("all.zip");
+    click(cx, "ds-export-design");
+    let target = all.clone();
+    cx.simulate_new_path_selection(move |_| Some(target));
+    cx.run_until_parked();
+    assert!(String::from_utf8_lossy(&std::fs::read(&all).unwrap()).contains("booking-form/your-details/a.html"));
+
+    let file = dir.path().join("Mockup.html");
+    std::fs::write(&file, "<html><body><script>alert(1)</script><h1 onclick=\"x()\">Brought in</h1><img src=\"https://example.com/x.png\"></body></html>").unwrap();
+    click(cx, "ds-import");
+    cx.simulate_path_prompt_response(move |_| Some(vec![file]));
+    cx.run_until_parked();
+    let found = design::open(&company, "booking-form").unwrap();
+    let new = found.page("pick-a-time").unwrap().version("c").expect("imported as C");
+    assert_eq!((new.author.clone(), new.title.as_deref()), (Author::Imported, Some("Mockup")));
+    let saved = design::read_html(new).unwrap();
+    assert!(saved.contains("Brought in") && !saved.contains("script") && !saved.contains("onclick") && !saved.contains("example.com"), "{saved}");
+    assert!(shown(cx, "ds-transfer-note") && shown(cx, "ds-version-2"));
+}

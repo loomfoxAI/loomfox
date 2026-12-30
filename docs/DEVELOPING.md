@@ -587,8 +587,16 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
   (saved, or failed with a reason); drawing while its run is going and the turn on its message
   hasn't ended; stopped when the run or that turn ended short, or after 15 minutes with no new
   version; held while the bot's folder waits for your OK (stopped once set aside); not started
-  with why. `design::ask_message` is what the bot gets: your words, then the design and page ids,
-  the count, `loomfox design draw/save` and, for an untitled design, `rename`.
+  with why. `design::transfer` exports a version as one HTML file, cleaned again, with each
+  `assets/` file it uses (regular files reached through plain folders only, images and fonts,
+  within the asset limits) inline as a `data:` address, and a design as a stored zip of those
+  files at `{design}/{page}/{version}.html`, named by ids only. Import saves through
+  `save_version` (so it is cleaned like any draft, author `imported`, titled by the file name)
+  after writing its `data:` images and fonts out as `assets/import-N.ext` (a base64 address's
+  `#fragment` kept), so an export comes back whole; its HTML may then be at most 5 MB, as for
+  `save`, and `missing_assets` lists `assets/` files it names but lacks; an image file becomes
+  a version showing it (checked by its first bytes) and an SVG is cleaned inline.
+  `design::ask_message` is what the bot gets: your words, then the design and page ids, the count, `loomfox design draw/save` and, for an untitled design, `rename`.
 
 ### Session records (loomfox-agents)
 
@@ -2058,13 +2066,22 @@ notice (`dx self-update` would break the match).
   Properties shows the layer's path and its Text, Size, Layout and Appearance values, read
   from the version's computed styles; it changes nothing (hand editing is a later step). Tests
   and a web view that couldn't be made show a read-only outline of the layers
-  (`design::layers`) instead. Cards show a placeholder strip, not a thumbnail. Not built yet:
-  editing by hand, adding pages, Compare, Import and Export. Probes: `ds-new`,
+  (`design::layers`) instead. Cards show a placeholder strip, not a thumbnail. Import and
+  Export sit in its header (`designs/transfer.rs`, over `design::transfer`): Export lists the
+  shown page's ready versions with the first ticked; one ticked saves a self-contained
+  `.html`, several a `.zip` of them, and Save the design file a zip of every ready version.
+  Import picks an HTML file or a PNG, JPEG, GIF, WebP or SVG and saves it as the shown page's
+  next version, naming any `assets/` files its page uses that didn't come with it. File work
+  runs off the UI thread and a line under the header says what it did. PNG/JPG/SVG/PDF
+  formats, sizes, Copy as image, Copy link and the Figma and web page imports are not built
+  yet. Not built yet either: editing by hand, adding pages, Compare. Probes: `ds-new`,
   `ds-empty`, `ds-search`, `ds-project-N`, `ds-status-N`, `ds-no-match`, `ds-card-N`,
   `ds-back`, `ds-gone`, `ds-name`, `ds-page-N`, `ds-versions`, `ds-version-N`,
   `ds-page-empty`, `ds-no-comments`, `ds-comment-N`, `ds-pin-N` (a thread's pin number), `ds-asked-N`, `ds-ask`, `ds-ask-title`,
   `ds-ask-line`, `ds-ask-error`, `ds-send`, `ds-project`, `ds-scope`, `ds-count`, `ds-bot`,
-  `ds-ask-note`, `ds-retry`, `ds-waiting-N`. Tests swap the wake for `prompt::DELIVER`.
+  `ds-ask-note`, `ds-retry`, `ds-waiting-N`, `ds-import`, `ds-export`,
+  `ds-export-version-N`, `ds-export-go`, `ds-export-design`, `ds-export-none`,
+  `ds-transfer-note`. Tests swap the wake for `prompt::DELIVER`.
 - **Who started the session host**: on macOS and Linux a release host vouches only with its
   starter's one-time ticket (`loomfox_core::host_start`, `client::start_host`) and a living parent
   that runs the same file. A ticket is issued only when the starter may start a vouching host
@@ -3047,6 +3064,8 @@ loomfox design draw ID [--page P] [--title T]    # the next letter, marked drawi
 loomfox design save ID [--page P] --file F [--version V | --original] [--assets DIR] [--title T]
 loomfox design mark ID [--page P] --version V --state drawing|failed [--note S]
 loomfox design layers ID [--page P] --version V
+loomfox design export ID [--page P] [--version V] --out F [--force]   # a version: one .html; else a .zip
+loomfox design import ID [--page P] --file F     # .html or an image, as a new version marked imported
 loomfox approval request --kind publish|budget|decision --title T [--summary S] [--on-approval S]
        [--risks S] [--file PATH]... [--decide-by TIME] [--channel C] [--project P] [--task N] [--from W]
 loomfox approval list [--all] | show N

@@ -65,7 +65,7 @@ const ATTRIBUTES: &[&str] = &[
 ];
 
 /// Attributes read as CSS (a paint server: `fill="url(#g)"`), so their addresses are checked.
-const CSS_VALUED: &[&str] = &["style", "fill", "stroke", "clip-path", "mask", "filter", "marker-start", "marker-mid", "marker-end"];
+pub(super) const CSS_VALUED: &[&str] = &["style", "fill", "stroke", "clip-path", "mask", "filter", "marker-start", "marker-mid", "marker-end"];
 
 /// Elements that are no layer: nothing to see or select.
 const NOT_LAYERS: &[&str] = &["br", "wbr", "style", "title", "meta"];
@@ -164,7 +164,7 @@ impl Removed {
     }
 }
 
-fn tag_of(node: &NodeRef) -> String {
+pub(super) fn tag_of(node: &NodeRef) -> String {
     node.qual_name_ref().map(|name| name.local.to_ascii_lowercase()).map(|local| local.to_string()).unwrap_or_default()
 }
 

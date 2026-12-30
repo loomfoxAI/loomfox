@@ -787,6 +787,37 @@ pub enum DesignCommand {
         #[arg(long)]
         version: String,
     },
+    /// Export a version as one HTML file with its images and fonts inside it, or (without
+    /// --version) every ready version of the design, or of --page, as a zip of those files.
+    Export {
+        /// The design's id.
+        design: String,
+        /// The page's id. With --version, default: the design's only page.
+        #[arg(long)]
+        page: Option<String>,
+        /// The version's letter, or original.
+        #[arg(long)]
+        version: Option<String>,
+        /// Where to write it: an .html file for a version, a .zip for more.
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+        /// Replace a file already at --out.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Import an HTML file, or a PNG, JPEG, GIF, WebP or SVG image, as a new version of a page,
+    /// marked imported. It is cleaned exactly like a saved version; images and fonts inside it
+    /// as data: addresses become files of its assets/ folder.
+    Import {
+        /// The design's id.
+        design: String,
+        /// The page's id. Default: the design's only page.
+        #[arg(long)]
+        page: Option<String>,
+        /// The file to import.
+        #[arg(long, value_name = "FILE")]
+        file: PathBuf,
+    },
     /// Answer in a design comment's thread.
     Comment {
         #[command(subcommand)]
