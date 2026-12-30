@@ -1533,10 +1533,9 @@ impl Shell {
                 browser.set_suppressed(true);
             }
         }
-        // A design's canvas is a web view too: it shows on a design's page in Companies only, and
+        // A design's canvas is a web view too: it shows on a design page with versions in Companies only, and
         // hides under Companies' menus and dialogs and the design page's own menus.
-        let design_page = self.mode == COMPANIES_MODE
-            && matches!(&self.co.page, templates::companies::Page::Design(id) if self.current_company().is_some_and(|company| company.designs.iter().any(|view| view.design.id == *id)));
+        let design_page = self.mode == COMPANIES_MODE && self.canvas_has_frames();
         self.ds.canvas().read(cx).set_suppressed(!design_page || task_overlay || self.company_find.open || self.ds.covers_canvas());
     }
 

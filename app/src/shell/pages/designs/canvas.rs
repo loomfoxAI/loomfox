@@ -117,6 +117,15 @@ impl Shell {
         canvas_on() && !self.ds.canvas.read(cx).failed()
     }
 
+    /// Whether the shown design page has something for the canvas to show: a version, or one
+    /// an ask is still to bring (the canvas hides otherwise, over the page's empty line).
+    pub(in crate::shell) fn canvas_has_frames(&self) -> bool {
+        let Some(company) = self.current_company() else { return false };
+        let Page::Design(id) = &self.co.page else { return false };
+        let Some(view) = company.designs.iter().find(|view| view.design.id == *id) else { return false };
+        shown_page(view, self.ds.page.as_deref()).is_some_and(|page| !page.versions.is_empty() || !live_drawing(view, page).1.is_empty())
+    }
+
     /// The layer selected on the canvas, while it is a layer of a ready version of the shown
     /// page: its version and its id.
     pub(super) fn ds_selected_layer(&self) -> Option<(String, String)> {
@@ -433,7 +442,7 @@ impl Shell {
                         ("@page", id) => {
                             this.ds.page = Some(id.to_string());
                             this.ds.comment.reset();
-                            this.ds.canvas_reset();
+                            this.ds.canvas_reset(cx);
                         },
                         ("@thread", id) => this.ds.comment.open = Some(id.to_string()),
                         ("@overlay", "on") => this.bar.shortcuts = true,

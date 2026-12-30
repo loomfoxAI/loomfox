@@ -87,6 +87,10 @@
   let lastNotice = -1;
   let toastTimer = 0;
   let draftTimer = 0;
+  // The thread the app last said was open, so one it closes (from the Comments panel) closes here.
+  let appThread = null;
+  // Whether a view change is the person's own, kept for this page (not the first fit).
+  let saving = true;
 
   const availW = () => (area ? area.w : canvas.clientWidth);
   const availH = () => (area ? area.h : canvas.clientHeight);
@@ -112,6 +116,8 @@
       // A thread opened from the Comments panel opens here too; one whose pin went (resolved)
       // closes.
       if (thread) threadOpen = thread.id;
+      else if (appThread !== null) threadOpen = null;
+      appThread = thread ? thread.id : null;
       if (threadOpen && !pins.some((pin) => pin.id === threadOpen)) threadOpen = null;
       commentAnswers = scene.comment_answers || '';
       if (scene.notice && scene.notice[0] !== lastNotice) {
@@ -325,12 +331,16 @@
     applyView(false);
   }
 
+  // Fits the frames until the view is set: by the person, or by a fit that had a version loaded
+  // to fit around. The fit itself isn't kept as the page's view; only the person's moves are.
   function maybeFit() {
     if (viewed) return;
     const ready = order.map((id) => frames.get(id)).filter((f) => f.def.state === 'ready');
     if (ready.some((f) => !f.doc)) return;
+    saving = false;
     fit();
-    viewed = true;
+    saving = true;
+    if (ready.length) viewed = true;
   }
 
   // View: pan and zoom
@@ -398,15 +408,22 @@
     drawPins();
     drawWorking();
     draw();
-    if (!moved || gen < 0) return;
+    if (!moved || gen < 0 || !saving) return;
+    viewed = true;
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
       send({ kind: 'view', x: Math.round(view.x * 100) / 100, y: Math.round(view.y * 100) / 100, zoom: Math.round(view.zoom * 10000) / 10000 });
     }, 400);
   }
 
+  // The zoom control stays at the canvas's own corner while the view also covers the panel.
+  function placeZoom() {
+    $('zoom').style.right = area ? Math.max(12, window.innerWidth - area.w + 12) + 'px' : '';
+  }
+
   window.addEventListener('resize', () => {
     if (propsOpen && !props.classList.contains('open')) props.classList.add('open');
+    placeZoom();
     applyView(false);
   });
 
@@ -732,7 +749,7 @@
     propsOpen = true;
     area = { w: canvas.clientWidth, h: canvas.clientHeight };
     document.documentElement.style.setProperty('--area-w', area.w + 'px');
-    $('zoom').style.right = '12px';
+    placeZoom();
     props.setAttribute('aria-hidden', 'false');
     props.classList.remove('leaving');
     fillProps();
@@ -753,7 +770,7 @@
       props.classList.remove('leaving');
       canvas.classList.remove('closing');
       area = null;
-      $('zoom').style.right = '';
+      placeZoom();
       send({ kind: 'properties', open: false });
       applyView(false);
     };

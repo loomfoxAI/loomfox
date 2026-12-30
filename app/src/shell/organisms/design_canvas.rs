@@ -599,6 +599,19 @@ impl DesignCanvasView {
         self.push();
     }
 
+    /// Forgets what it showed: the next scene is a new load, and nothing the page sends until
+    /// then is taken (another design or page is about to show, or nothing).
+    pub fn forget(&self) {
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.generation += 1;
+            shared.served.clear();
+            shared.known = Known::default();
+        }
+        self.key.borrow_mut().clear();
+        self.sent.borrow_mut().clear();
+        self.props.set(false);
+    }
+
     /// Sends the scene last shown to the page, with the view kept for its page.
     fn push(&self) {
         let body = self.sent.borrow().clone();

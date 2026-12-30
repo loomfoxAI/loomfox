@@ -948,8 +948,52 @@ fn the_canvas_hides_off_its_page_and_under_menus(cx: &mut TestAppContext) {
         cx.notify();
     });
     assert!(!hidden(&shell, cx));
+    shell.update_in(cx, |shell, _, cx| {
+        shell.ds.transfer.open = true;
+        cx.notify();
+    });
+    assert!(hidden(&shell, cx), "under the Export menu");
+    shell.update_in(cx, |shell, _, cx| {
+        shell.ds.transfer.open = false;
+        cx.notify();
+    });
+    assert!(!hidden(&shell, cx));
+    design::add_page(&company, "booking-form", "Empty").unwrap();
+    shell.update_in(cx, |shell, _, cx| {
+        shell.reload(cx);
+        shell.ds.page = Some("empty".into());
+        cx.notify();
+    });
+    assert!(hidden(&shell, cx), "a page with nothing to show");
+    shell.update_in(cx, |shell, _, cx| {
+        shell.ds.page = Some("pick-a-time".into());
+        cx.notify();
+    });
+    assert!(!hidden(&shell, cx));
     shell.update_in(cx, |shell, window, cx| shell.set_mode(crate::shell::CODE_MODE, window, cx));
     assert!(hidden(&shell, cx), "Code mode");
+}
+
+/// What the canvas sent for one page is never taken once another page shows, even where the
+/// new page has a version and layer by the same names.
+#[gpui::test]
+fn a_message_from_the_page_before_is_dropped(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    deliver_as(|_| Sent::Failed { why: "No agent".into() });
+    let (shell, cx) = open(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    let before = shell.read_with(cx, |shell, cx| shell.ds.canvas().read(cx).generation());
+    shell.update_in(cx, |shell, _, cx| {
+        shell.ds.page = Some("your-details".into());
+        shell.ds.canvas_reset(cx);
+    });
+    let label = layer_of(&company, "your-details", "a", "label");
+    canvas_says(&shell, cx, serde_json::json!({"kind": "prompt", "gen": before, "frame": "a", "layer": label, "text": "Bigger"}));
+    canvas_says(&shell, cx, serde_json::json!({"kind": "select", "gen": before, "frame": "a", "layer": label}));
+    assert!(asks(&company, "booking-form").is_empty());
+    assert_eq!(shell.read_with(cx, |shell, _| shell.ds_selected_layer()), None);
 }
 
 /// Export saves the ticked version as one HTML file, two ticked as a zip, and Save the design

@@ -149,7 +149,8 @@ impl DesignsUi {
     }
 
     /// Clears what the canvas had selected and open, for another design or page.
-    fn canvas_reset(&mut self) {
+    fn canvas_reset(&mut self, cx: &gpui::App) {
+        self.canvas.read(cx).forget();
         self.selection = None;
         self.props = false;
         self.draft = (None, String::new());
@@ -159,7 +160,7 @@ impl DesignsUi {
     /// Whether something of the page's own is open over the canvas (a menu of the prompt or
     /// comment box, or the Use confirm), so it hides.
     pub(in crate::shell) fn covers_canvas(&self) -> bool {
-        self.use_a.is_some() || self.ask.menu_open() || self.comment.menu_open()
+        self.use_a.is_some() || self.ask.menu_open() || self.comment.menu_open() || self.transfer.open
     }
 
     pub(in crate::shell) fn canvas(&self) -> &Entity<DesignCanvasView> {
@@ -566,7 +567,7 @@ impl Shell {
         self.ds.page = None;
         self.ds.ask.reset();
         self.ds.comment.reset();
-        self.ds.canvas_reset();
+        self.ds.canvas_reset(cx);
         self.ds.use_a = None;
         self.go(Page::Design(id), cx);
     }
@@ -739,7 +740,7 @@ impl Shell {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.ds.page = Some(id.clone());
                             this.ds.comment.reset();
-                            this.ds.canvas_reset();
+                            this.ds.canvas_reset(cx);
                             cx.notify();
                         })),
                 )
