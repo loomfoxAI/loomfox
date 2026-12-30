@@ -31,6 +31,104 @@ const PASSES: usize = 4;
 /// Byte ranges to replace, and with what.
 type Cuts = Vec<(usize, usize, &'static str)>;
 
+/// The colours a sheet names as custom properties on `:root` or `html` (`--green-600: #2f7d6d`),
+/// in the order written: each property's name and its colour as `#rrggbb`. A value that is no
+/// plain colour (`var(--x)`, a gradient, a see-through colour) is skipped.
+pub(super) fn root_colours(css: &str) -> Vec<(String, String)> {
+    let mut parser = Parser::new(css);
+    let mut out = Vec::new();
+    loop {
+        let start = parser.position();
+        // A rule's selectors run to its block; a statement at-rule (`@charset`) to its `;`.
+        let block = loop {
+            match parser.next() {
+                Ok(Token::CurlyBracketBlock) => break true,
+                Ok(Token::Semicolon) => break false,
+                Ok(_) => {},
+                Err(_) => return out,
+            }
+        };
+        if !block {
+            continue;
+        }
+        let mut prelude = parser.slice_from(start).trim_end_matches('{').to_ascii_lowercase();
+        while let Some(open) = prelude.find("/*") {
+            let close = prelude[open..].find("*/").map_or(prelude.len(), |at| open + at + 2);
+            prelude.replace_range(open..close, " ");
+        }
+        let root = !prelude.trim_start().starts_with('@')
+            && prelude.split(',').any(|selector| matches!(selector.trim(), ":root" | "html"));
+        if !root {
+            continue;
+        }
+        let _ = parser.parse_nested_block(|block| -> Result<(), ParseError<()>> {
+            while !block.is_exhausted() {
+                let declaration = block.parse_until_after(cssparser::Delimiter::Semicolon, |each| -> Result<_, ParseError<()>> {
+                    let name = match each.next()? {
+                        Token::Ident(name) if name.starts_with("--") => name.to_string(),
+                        _ => return Err(ParseError::unexpected_token()),
+                    };
+                    each.expect_colon()?;
+                    let value = each.position();
+                    while each.next().is_ok() {}
+                    Ok((name, each.slice_from(value).trim().to_string()))
+                });
+                if let Ok((name, value)) = declaration
+                    && let Some(hex) = plain_colour(&value)
+                {
+                    out.push((name, hex));
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// `value` as `#rrggbb` when it is an opaque colour written as hex, `rgb()`, `white` or `black`.
+fn plain_colour(value: &str) -> Option<String> {
+    let value = value.trim().to_ascii_lowercase();
+    let value = value.strip_suffix("!important").map(str::trim).unwrap_or(&value);
+    if let Some(digits) = value.strip_prefix('#') {
+        if !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let long: String = match digits.len() {
+            3 | 4 => digits.chars().flat_map(|c| [c, c]).collect(),
+            6 | 8 => digits.to_string(),
+            _ => return None,
+        };
+        return (long.len() == 6 || long.ends_with("ff")).then(|| format!("#{}", &long[..6]));
+    }
+    match value {
+        "white" => return Some("#ffffff".into()),
+        "black" => return Some("#000000".into()),
+        _ => {},
+    }
+    let inner = value.strip_prefix("rgba(").or_else(|| value.strip_prefix("rgb("))?.strip_suffix(')')?;
+    let parts: Vec<&str> = inner.split(|c: char| c == ',' || c == '/' || c.is_whitespace()).filter(|part| !part.is_empty()).collect();
+    if !(3..=4).contains(&parts.len()) {
+        return None;
+    }
+    if let Some(alpha) = parts.get(3) {
+        let opaque = match alpha.strip_suffix('%') {
+            Some(percent) => percent.parse::<f32>().ok() == Some(100.0),
+            None => alpha.parse::<f32>().ok() == Some(1.0),
+        };
+        if !opaque {
+            return None;
+        }
+    }
+    let mut hex = String::from("#");
+    for part in &parts[..3] {
+        let n: f32 = part.parse().ok()?;
+        if !(0.0..=255.0).contains(&n) {
+            return None;
+        }
+        hex.push_str(&format!("{:02x}", n.round() as u8));
+    }
+    Some(hex)
+}
+
 /// `css` with every reference outside the version replaced by `none` and every `@import`
 /// removed. Line ends are made `\n` and NUL `U+FFFD` first, as CSS reads them, and that text is
 /// what is written. A `<` that could start a tag (`</style>`, `<img`) is written apart so the

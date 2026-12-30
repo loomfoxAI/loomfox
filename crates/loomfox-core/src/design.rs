@@ -804,6 +804,11 @@ pub fn layers(version: &Version) -> Vec<Layer> {
     read_html(version).map(|text| html::layers(&text)).unwrap_or_default()
 }
 
+/// The colours a version's document names, for Properties and the toolbars.
+pub fn colour_tokens(version: &Version) -> Vec<html::ColourToken> {
+    read_html(version).map(|text| html::colour_tokens(&text)).unwrap_or_default()
+}
+
 /// Removes `path`: a link or a file as itself (never what it points to), a folder whole.
 fn remove_entry(path: &Path) {
     match std::fs::symlink_metadata(path) {

@@ -135,6 +135,45 @@ pub fn layers(html: &str) -> Vec<Layer> {
     out
 }
 
+/// A colour the design names (a custom property on `:root`), as Properties shows it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ColourToken {
+    /// "Green 600", for `--green-600`.
+    pub name: String,
+    /// `#rrggbb`, lowercase.
+    pub hex: String,
+}
+
+/// The colours `html` (a saved version) names in its `<style>` sheets, first name first for a
+/// colour named twice.
+pub fn colour_tokens(html: &str) -> Vec<ColourToken> {
+    let document = Document::from(html);
+    let mut out: Vec<ColourToken> = Vec::new();
+    for sheet in document.select("style").nodes() {
+        for (property, hex) in css::root_colours(&sheet.text()) {
+            let name = token_name(&property);
+            if !name.is_empty() && !out.iter().any(|token| token.hex == hex) {
+                out.push(ColourToken { name, hex });
+            }
+        }
+    }
+    out
+}
+
+/// A custom property's name in words: `--green-600` is "Green 600", `--color-brand_ink` is
+/// "Brand ink".
+pub fn token_name(property: &str) -> String {
+    let bare = property.trim_start_matches('-');
+    let lower = bare.to_ascii_lowercase();
+    let bare = ["color-", "colour-", "clr-"].iter().find(|prefix| lower.starts_with(*prefix)).map_or(bare, |prefix| &bare[prefix.len()..]);
+    let words: Vec<&str> = bare.split(['-', '_']).filter(|word| !word.is_empty()).collect();
+    let mut name = words.join(" ");
+    if let Some(first) = name.get(..1) {
+        name = first.to_uppercase() + &name[1..];
+    }
+    name
+}
+
 fn snippet(text: &str) -> String {
     let folded = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if folded.chars().count() <= SNIPPET {
@@ -443,6 +482,23 @@ fn place_hash(node: &NodeRef) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colour_tokens_are_named_from_the_root_sheet() {
+        let html = "<html><head><style>/* palette */\n:root{--green-600:#2F7D6D;--ink:rgb(29, 27, 25);--paper:#fbf8f3ff;--fade:#00000080;--accent:var(--green-600);--color-brand_ink:#fff}\n.card{--not-root:#123456}\n@media (min-width:1px){:root{--wide:#abcdef}}</style></head><body><p>x</p></body></html>";
+        let tokens = colour_tokens(html);
+        let names: Vec<(&str, &str)> = tokens.iter().map(|token| (token.name.as_str(), token.hex.as_str())).collect();
+        assert_eq!(names, [("Green 600", "#2f7d6d"), ("Ink", "#1d1b19"), ("Paper", "#fbf8f3"), ("Brand ink", "#ffffff")]);
+    }
+
+    #[test]
+    fn a_colour_named_twice_keeps_its_first_name() {
+        let tokens = colour_tokens("<style>html{--surface:#fff;--white:white} :root, .x {--Brand: rgb(47 125 109 / 100%)}</style>");
+        assert_eq!(tokens, [ColourToken { name: "Surface".into(), hex: "#ffffff".into() }, ColourToken { name: "Brand".into(), hex: "#2f7d6d".into() }]);
+        assert_eq!(token_name("--green-600"), "Green 600");
+        assert_eq!(token_name("--colour-text-muted"), "Text muted");
+        assert_eq!(token_name("--"), "");
+    }
 
     fn body(html: &str) -> String {
         let out = clean(html).html;

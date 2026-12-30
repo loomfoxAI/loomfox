@@ -19,6 +19,7 @@ use std::time::SystemTime;
 
 use gpui::{AnyElement, App, Context, Div, Entity, FontWeight, Hsla, Subscription, Window, div, prelude::*, px, relative};
 use loomfox_core::design::asking::{self, State};
+use loomfox_core::design::html::ColourToken;
 use loomfox_core::design::{self, Author, Layer, Status, Version, VersionState};
 
 use crate::data::{CompanyView, DesignView};
@@ -63,8 +64,8 @@ fn hex(value: u32) -> Hsla {
     gpui::rgb(value).into()
 }
 
-/// A version's layers, with its document's time when they were read.
-type Outline = (Option<SystemTime>, Rc<Vec<Layer>>);
+/// A version's layers and the colours it names, with its document's time when they were read.
+type Outline = (Option<SystemTime>, Rc<Vec<Layer>>, Rc<Vec<ColourToken>>);
 
 /// Companies › Designs' state.
 pub(in crate::shell) struct DesignsUi {
@@ -939,16 +940,25 @@ impl Shell {
 
     /// `version`'s layers, read once and again only when its document changes.
     fn outline(&self, version: &Version) -> Rc<Vec<Layer>> {
+        self.read_outline(version).1
+    }
+
+    /// The colours `version` names (`--green-600` on `:root`), cached as its layers are.
+    fn colour_tokens(&self, version: &Version) -> Rc<Vec<ColourToken>> {
+        self.read_outline(version).2
+    }
+
+    fn read_outline(&self, version: &Version) -> Outline {
         let path = version.html_path();
         let stamp = std::fs::metadata(&path).and_then(|meta| meta.modified()).ok();
-        if let Some((seen, layers)) = self.ds.outlines.borrow().get(&path)
-            && *seen == stamp
+        if let Some(outline) = self.ds.outlines.borrow().get(&path)
+            && outline.0 == stamp
         {
-            return layers.clone();
+            return outline.clone();
         }
-        let layers = Rc::new(design::layers(version));
-        self.ds.outlines.borrow_mut().insert(path, (stamp, layers.clone()));
-        layers
+        let outline = (stamp, Rc::new(design::layers(version)), Rc::new(design::colour_tokens(version)));
+        self.ds.outlines.borrow_mut().insert(path, outline.clone());
+        outline
     }
 }
 
