@@ -444,7 +444,7 @@ impl Shell {
             bot_card: organisms::bot_card::BotCardUi::new(cx),
             skills_sheet: organisms::skills_sheet::SkillsSheet::new(cx),
             skl: pages::skills_library::SkillsUi::new(cx),
-            ds: pages::designs::DesignsUi::new(cx),
+            ds: pages::designs::DesignsUi::new(window, cx),
             bots: pages::bots::BotsUi::new(cx),
             tk: pages::tasks_page::TasksUi::new(cx),
             tasks: organisms::tasks::TaskUi::new(cx),
@@ -1533,6 +1533,11 @@ impl Shell {
                 browser.set_suppressed(true);
             }
         }
+        // A design's canvas is a web view too: it shows on a design's page in Companies only, and
+        // hides under Companies' menus and dialogs and the design page's own menus.
+        let design_page = self.mode == COMPANIES_MODE
+            && matches!(&self.co.page, templates::companies::Page::Design(id) if self.current_company().is_some_and(|company| company.designs.iter().any(|view| view.design.id == *id)));
+        self.ds.canvas().read(cx).set_suppressed(!design_page || task_overlay || self.company_find.open || self.ds.covers_canvas());
     }
 
     /// The selected row's focused pane.

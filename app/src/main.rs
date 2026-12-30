@@ -195,6 +195,11 @@ fn main() {
         if let Some(url) = std::env::var("LOOMFOX_OPEN_URL").ok().and_then(|url| shell::organisms::browser::normalize_url(&url)) {
             let _ = window.update(cx, |shell, window, cx| shell.open_url(url, window, cx));
         }
+        // Debug builds: `LOOMFOX_DEV_DESIGN_STEPS` drives the design canvas from a file.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("LOOMFOX_DEV_DESIGN_STEPS").is_some() {
+            let _ = window.update(cx, |shell, window, cx| shell.design_steps(window, cx));
+        }
         #[cfg(feature = "screenshot")]
         screenshot::schedule(window, cx);
     });

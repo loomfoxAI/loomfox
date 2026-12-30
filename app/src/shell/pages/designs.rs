@@ -23,6 +23,7 @@ use loomfox_core::design::{self, Author, Layer, Status, Version, VersionState};
 
 use crate::data::{CompanyView, DesignView};
 use crate::shell::Shell;
+use crate::shell::organisms::design_canvas::{DesignCanvasView, DesignMessage};
 use crate::shell::molecules::foxes::{fox_badge, you_avatar};
 use crate::shell::pages::onboarding::probed;
 use crate::ui::tooltip::Tooltip;
@@ -34,6 +35,7 @@ use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::input::{InputEvent, TextInput};
 
+mod canvas;
 mod comments;
 mod prompt;
 mod use_a;
@@ -93,17 +95,31 @@ pub(in crate::shell) struct DesignsUi {
     seen_marked: RefCell<Option<(String, String, Vec<String>)>>,
     /// Each shown version's layers, by its document, with the document's time when read.
     outlines: RefCell<HashMap<PathBuf, Outline>>,
+    /// The shown page's versions on a canvas ([`canvas`]), and what it last said.
+    canvas: Entity<DesignCanvasView>,
+    /// The canvas's selection: a version, and a layer of it (None: the version as a whole).
+    selection: Option<(String, Option<String>)>,
+    /// The canvas's Properties card is open.
+    props: bool,
+    /// What a comment box on the canvas says so far (with the thread, for a reply), for who
+    /// answers it.
+    draft: (Option<String>, String),
+    /// Something that went wrong with what the canvas last sent, numbered so it shows once.
+    notice: Option<(u64, String)>,
+    _canvas: Subscription,
     _search: Subscription,
 }
 
 impl DesignsUi {
-    pub(in crate::shell) fn new(cx: &mut Context<Shell>) -> Self {
+    pub(in crate::shell) fn new(window: &mut Window, cx: &mut Context<Shell>) -> Self {
         let search = cx.new(|cx| TextInput::new(cx).placeholder(t!("ds.search").to_string()).bare());
         let _search = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
             if let InputEvent::Change(_) = event {
                 cx.notify();
             }
         });
+        let canvas = cx.new(DesignCanvasView::new);
+        let _canvas = cx.subscribe_in(&canvas, window, |this, _, message: &DesignMessage, window, cx| this.ds_canvas_message(message, window, cx));
         Self {
             search,
             project: None,
@@ -117,8 +133,32 @@ impl DesignsUi {
             use_error: None,
             seen_marked: RefCell::new(None),
             outlines: RefCell::new(HashMap::new()),
+            canvas,
+            selection: None,
+            props: false,
+            draft: (None, String::new()),
+            notice: None,
+            _canvas,
             _search,
         }
+    }
+
+    /// Clears what the canvas had selected and open, for another design or page.
+    fn canvas_reset(&mut self) {
+        self.selection = None;
+        self.props = false;
+        self.draft = (None, String::new());
+        self.notice = None;
+    }
+
+    /// Whether something of the page's own is open over the canvas (a menu of the prompt or
+    /// comment box, or the Use confirm), so it hides.
+    pub(in crate::shell) fn covers_canvas(&self) -> bool {
+        self.use_a.is_some() || self.ask.menu_open() || self.comment.menu_open()
+    }
+
+    pub(in crate::shell) fn canvas(&self) -> &Entity<DesignCanvasView> {
+        &self.canvas
     }
 }
 
@@ -521,6 +561,7 @@ impl Shell {
         self.ds.page = None;
         self.ds.ask.reset();
         self.ds.comment.reset();
+        self.ds.canvas_reset();
         self.ds.use_a = None;
         self.go(Page::Design(id), cx);
     }
@@ -605,13 +646,23 @@ impl Shell {
                             .flex_1()
                             .min_w_0()
                             .h_full()
+                            .relative()
                             .flex()
-                            .flex_col()
-                            .bg(hex(FIELD))
-                            .child(self.design_versions(company, view, page, cx))
-                            .child(div().flex_none().flex().justify_center().px(px(24.0)).pb(px(18.0)).child(div().w_full().max_w(px(680.0)).child(self.design_ask_box(company, Some(view), page, theme, cx)))),
-                    )
-                    .child(self.design_comments(company, view, page, theme, cx)),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .flex()
+                                    .flex_col()
+                                    .bg(hex(FIELD))
+                                    .child(if self.canvas_shown(cx) { self.design_canvas(company, view, page, cx) } else { self.design_versions(company, view, page, cx) })
+                                    .child(div().flex_none().flex().justify_center().px(px(24.0)).pb(px(18.0)).child(div().w_full().max_w(px(680.0)).child(self.design_ask_box(company, Some(view), page, theme, cx)))),
+                            )
+                            .child(self.design_comments(company, view, page, theme, cx))
+                            // The Properties card covers the Comments panel and the prompt box below the canvas.
+                            .when(self.canvas_shown(cx), |this| this.child(self.ds.canvas.read(cx).area_probe())),
+                    ),
             )
             .children(self.use_dialog(company, theme, cx))
             .into_any_element()
@@ -681,6 +732,7 @@ impl Shell {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.ds.page = Some(id.clone());
                             this.ds.comment.reset();
+                            this.ds.canvas_reset();
                             cx.notify();
                         })),
                 )
@@ -707,34 +759,8 @@ impl Shell {
     fn design_versions(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>, cx: &mut Context<Self>) -> AnyElement {
         let area = div().id("ds-versions").flex_1().min_h_0().w_full().overflow_scroll();
         let Some(page) = page else { return area.into_any_element() };
-        let latest = view.asks.iter().rev().find(|(ask, _)| ask.pages.iter().any(|asked| asked.page == page.id));
-        let note = latest.and_then(|(ask, state)| {
-            let (text, retry) = prompt::ask_note(company, ask, state)?;
-            let color = if retry { ORANGE } else { MUTED };
-            Some(probed(
-                "ds-ask-note",
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.0))
-                    .px(px(24.0))
-                    .pt(px(18.0))
-                    .child(div().text_size(px(13.5)).text_color(hex(color)).child(text))
-                    .children(retry.then(|| prompt::retry_button(view.design.id.clone(), ask.id.clone(), cx))),
-            ))
-        });
-        // The versions live asks are drawing, with who, and how many more each is to bring.
-        let mut drawing_by: HashMap<&str, &str> = HashMap::new();
-        let mut waiting: Vec<&str> = Vec::new();
-        for (ask, _) in view.live_on(&page.id) {
-            let new = asking::new_versions(&view.design, ask, &page.id);
-            let drawing: Vec<&Version> = new.iter().copied().filter(|version| version.state == VersionState::Drawing).collect();
-            for version in &drawing {
-                drawing_by.insert(version.id.as_str(), ask.bot.as_str());
-            }
-            let more = (ask.count as usize).saturating_sub(asking::came(&view.design, ask, &page.id) + drawing.len());
-            waiting.extend(std::iter::repeat_n(ask.bot.as_str(), more));
-        }
+        let (note, changed) = self.versions_notes(company, view, page, cx);
+        let (_, waiting) = live_drawing(view, page);
         if page.versions.is_empty() && waiting.is_empty() {
             return area
                 .children(note)
@@ -742,7 +768,6 @@ impl Shell {
                 .into_any_element();
         }
         let picked = view.picked.get(&page.id);
-        let stale = view.stale.get(&page.id);
         let now = loomfox_core::time::now_secs();
         let mut columns: Vec<AnyElement> = page
             .versions
@@ -754,18 +779,7 @@ impl Shell {
                     None => version.label.clone(),
                 };
                 let stalled = stalled(view, &page.id, version, now);
-                let built = picked == Some(&version.id) && view.tasks.get(&page.id).is_some_and(|(_, done)| *done);
-                let tag = if built {
-                    Some((t!("ds.built").to_string(), CREAM))
-                } else if picked == Some(&version.id) {
-                    Some((t!("ds.picked").to_string(), BLUE))
-                } else if stale == Some(&version.id) {
-                    Some((t!("ds.changed_since").to_string(), ORANGE))
-                } else if version.state == VersionState::Drawing && !stalled {
-                    Some((t!("ds.drawing_tag").to_string(), ORANGE))
-                } else {
-                    None
-                };
+                let tag = version_tag(view, &page.id, version, now);
                 let who = drawn_by(company, &version.author);
                 probed(
                     format!("ds-version-{ix}"),
@@ -817,11 +831,33 @@ impl Shell {
                     .child(skeleton(false)),
             )
         }));
+        area.children(note).children(changed).child(div().flex().items_start().gap(px(16.0)).p(px(24.0)).children(columns)).into_any_element()
+    }
+
+    /// Above a page's versions: what the latest ask on it came to (with Retry when it fell
+    /// short), and a pick whose version changed since.
+    fn versions_notes(&self, company: &CompanyView, view: &DesignView, page: &design::Page, cx: &mut Context<Self>) -> (Option<AnyElement>, Option<AnyElement>) {
+        let latest = view.asks.iter().rev().find(|(ask, _)| ask.pages.iter().any(|asked| asked.page == page.id));
+        let note = latest.and_then(|(ask, state)| {
+            let (text, retry) = prompt::ask_note(company, ask, state)?;
+            let color = if retry { ORANGE } else { MUTED };
+            Some(probed(
+                "ds-ask-note",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(24.0))
+                    .pt(px(18.0))
+                    .child(div().text_size(px(13.5)).text_color(hex(color)).child(text))
+                    .children(retry.then(|| prompt::retry_button(view.design.id.clone(), ask.id.clone(), cx))),
+            ))
+        });
         // A pick whose version changed since: said, with Use to pick it again as it is now.
         let changed = view.stale.get(&page.id).and_then(|id| page.version(id)).map(|version| {
             probed("ds-pick-changed", div().px(px(24.0)).pt(px(18.0)).text_size(px(13.5)).text_color(hex(ORANGE)).child(t!("ds.picked_changed", version = version.label.clone()).to_string()))
         });
-        area.children(note).children(changed).child(div().flex().items_start().gap(px(16.0)).p(px(24.0)).children(columns)).into_any_element()
+        (note, changed)
     }
 
     /// Under a ready version: Use A; once picked, the task building it (a link to it, with its
@@ -925,6 +961,39 @@ pub(in crate::shell) fn page_line(company: &CompanyView, view: &DesignView, page
         _ if drawing => t!("ds.drawing_now").into(),
         _ if page.versions.is_empty() => t!("ds.no_versions").into(),
         _ => crate::i18n::count(page.versions.len(), "ds.versions"),
+    }
+}
+
+/// The versions live asks on `page` are drawing (by version id, with the bot), and a bot for
+/// each version they are still to bring.
+pub(in crate::shell) fn live_drawing<'a>(view: &'a DesignView, page: &design::Page) -> (HashMap<&'a str, &'a str>, Vec<&'a str>) {
+    let mut drawing_by: HashMap<&str, &str> = HashMap::new();
+    let mut waiting: Vec<&str> = Vec::new();
+    for (ask, _) in view.live_on(&page.id) {
+        let new = asking::new_versions(&view.design, ask, &page.id);
+        let drawing: Vec<&Version> = new.iter().copied().filter(|version| version.state == VersionState::Drawing).collect();
+        for version in &drawing {
+            drawing_by.insert(version.id.as_str(), ask.bot.as_str());
+        }
+        let more = (ask.count as usize).saturating_sub(asking::came(&view.design, ask, &page.id) + drawing.len());
+        waiting.extend(std::iter::repeat_n(ask.bot.as_str(), more));
+    }
+    (drawing_by, waiting)
+}
+
+/// The word beside a version's name, and its colour: Built, Picked, Changed since, or Drawing.
+pub(in crate::shell) fn version_tag(view: &DesignView, page: &str, version: &Version, now: u64) -> Option<(String, u32)> {
+    let picked = view.picked.get(page);
+    if picked == Some(&version.id) && view.tasks.get(page).is_some_and(|(_, done)| *done) {
+        Some((t!("ds.built").to_string(), CREAM))
+    } else if picked == Some(&version.id) {
+        Some((t!("ds.picked").to_string(), BLUE))
+    } else if view.stale.get(page) == Some(&version.id) {
+        Some((t!("ds.changed_since").to_string(), ORANGE))
+    } else if version.state == VersionState::Drawing && !stalled(view, page, version, now) {
+        Some((t!("ds.drawing_tag").to_string(), ORANGE))
+    } else {
+        None
     }
 }
 

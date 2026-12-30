@@ -40,11 +40,25 @@ pub(in crate::shell) struct Commenting {
     /// Resolved threads shown in full, by comment id.
     expanded: HashSet<String>,
     error: Option<String>,
+    /// The thread open beside its pin on the canvas, and lit here, by comment id.
+    pub open: Option<String>,
+    /// A new comment goes on the layer selected on the canvas, while there is one; choosing a
+    /// place in the box's menu stops that until the next selection.
+    pub on_selection: bool,
 }
 
 impl Commenting {
     pub fn new(cx: &mut Context<Shell>) -> Self {
-        Self { input: PromptInput::new(t!("ds.comment_placeholder").to_string(), cx), target: None, menu: false, reply: None, expanded: HashSet::new(), error: None }
+        Self {
+            input: PromptInput::new(t!("ds.comment_placeholder").to_string(), cx),
+            target: None,
+            menu: false,
+            reply: None,
+            expanded: HashSet::new(),
+            error: None,
+            open: None,
+            on_selection: true,
+        }
     }
 
     /// The open reply box: for tests.
@@ -59,6 +73,13 @@ impl Commenting {
         self.menu = false;
         self.reply = None;
         self.error = None;
+        self.open = None;
+        self.on_selection = true;
+    }
+
+    /// Its place menu is open (over the canvas, which hides under it).
+    pub fn menu_open(&self) -> bool {
+        self.menu
     }
 }
 
@@ -116,7 +137,7 @@ fn names(company: &CompanyView, ids: &[&str]) -> String {
 
 /// What came of sending one of your comments or replies, a line each: sent, sending, waiting
 /// for your OK, or not reached (the bool: said as a problem).
-fn delivery_lines(company: &CompanyView, to: &[Delivery]) -> Vec<(String, bool)> {
+pub(super) fn delivery_lines(company: &CompanyView, to: &[Delivery]) -> Vec<(String, bool)> {
     let of = |want: fn(&Option<Sent>) -> bool| to.iter().filter(|delivery| want(&delivery.sent)).map(|delivery| delivery.bot.as_str()).collect::<Vec<_>>();
     let mut lines = Vec::new();
     let sending = of(|sent| sent.is_none());
@@ -138,7 +159,7 @@ fn delivery_lines(company: &CompanyView, to: &[Delivery]) -> Vec<(String, bool)>
 }
 
 /// Where a comment is: "on A · Email", "on A", or "on the page".
-fn place(shell: &Shell, page: Option<&design::Page>, comment: &Comment) -> String {
+pub(super) fn place(shell: &Shell, page: Option<&design::Page>, comment: &Comment) -> String {
     if comment.version.is_empty() {
         return t!("ds.on_page").into();
     }
@@ -241,14 +262,43 @@ impl Shell {
                     .leading(icon(CHECK).size(px(14.0)).text_color(hex(MUTED)))
                     .on_click(cx.listener(move |this, _, _, cx| this.dsc_resolve(&id, true, cx))),));
         let resolve = crate::ui::tooltip::Tooltip::new(("ds-resolve-tip", ix), t!("ds.resolve").to_string()).trigger(resolve);
+        // A thread pinned on the canvas has its pin's number; open (from its pin or here) it is lit.
+        let pin = page.and_then(|page| super::canvas::pin_numbers(view, page).into_iter().find(|(id, _)| *id == comment.id)).map(|(_, n)| n);
+        let lit = self.ds.comment.open.as_deref() == Some(comment.id.as_str());
+        let open_id = comment.id.clone();
         let mut body = card()
             .overflow_hidden()
             .gap(px(10.0))
+            .when(lit, |card| card.border_color(hex(ORANGE)))
             .child(
                 div()
+                    .id(("ds-thread-head", ix))
                     .flex()
                     .items_center()
                     .gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.ds.comment.open = Some(open_id.clone());
+                        cx.notify();
+                    }))
+                    .children(pin.map(|n| {
+                        probed(
+                            format!("ds-pin-{ix}"),
+                            div()
+                                .flex_none()
+                                .size(px(18.0))
+                                .rounded_full()
+                                .bg(hex(ORANGE))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .font_features(crate::tokens::fonts::numeric())
+                                .text_color(hex(0x160C04))
+                                .child(n.to_string()),
+                        )
+                    }))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(hex(MUTED)).child(place(self, page, comment)))
                     .children((replies > 0).then(|| div().flex_none().text_size(px(12.5)).text_color(hex(MUTED)).child(crate::i18n::count(replies, "ds.replies"))))
                     .child(resolve),
@@ -277,7 +327,6 @@ impl Shell {
                 div().flex().child(probed(format!("ds-reply-{ix}"), Button::new(("ds-reply", ix), t!("ds.reply").to_string()).variant(ButtonVariant::Ghost).size(ButtonSize::Xs).on_click(cx.listener(move |this, _, window, cx| this.dsc_reply_open(&id, window, cx))))).into_any_element()
             },
         };
-        let _ = view;
         probed_wide(format!("ds-comment-{ix}"), body.child(footer))
     }
 
@@ -319,17 +368,33 @@ impl Shell {
     fn comment_box(&self, company: &CompanyView, view: &DesignView, page: &design::Page, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let state = &self.ds.comment;
         let target = state.target.as_deref().and_then(|id| page.version(id));
-        let value = match target {
-            Some(version) => t!("ds.on_version_chip", version = version.label.clone()).to_string(),
-            None => t!("ds.on_page_chip").to_string(),
+        // The layer selected on the canvas, while a new comment goes there.
+        let selected = self.ds_selected_layer().and_then(|(version, layer)| {
+            let version = page.version(&version)?;
+            Some((version.label.clone(), self.ds_layer_name(version, &layer)))
+        });
+        let on_layer = selected.clone().filter(|_| state.on_selection);
+        let value = match (&on_layer, target) {
+            (Some((version, layer)), _) => t!("ds.on_layer_chip", version = version, layer = layer).to_string(),
+            (None, Some(version)) => t!("ds.on_version_chip", version = version.label.clone()).to_string(),
+            (None, None) => t!("ds.on_page_chip").to_string(),
         };
         let pill = picker_pill("dsc-target-pill".into(), None, None, value, theme);
         let mut menu = DropdownMenu::new(SharedString::from("dsc-target-menu"), state.menu).side(Side::Top).width(px(220.0)).trigger(pill).on_open_change(cx.listener(|this, open: &bool, _, cx| {
             this.ds.comment.menu = *open;
             cx.notify();
         }));
-        menu = menu.item(MenuItem::new(t!("ds.on_page_chip").to_string()).radio(target.is_none()).on_select(cx.listener(|this, _, _, cx| {
+        if let Some((version, layer)) = &selected {
+            let label = t!("ds.on_layer_chip", version = version, layer = layer).to_string();
+            menu = menu.item(MenuItem::new(label).radio(on_layer.is_some()).on_select(cx.listener(|this, _, _, cx| {
+                this.ds.comment.on_selection = true;
+                this.ds.comment.menu = false;
+                cx.notify();
+            })));
+        }
+        menu = menu.item(MenuItem::new(t!("ds.on_page_chip").to_string()).radio(on_layer.is_none() && target.is_none()).on_select(cx.listener(|this, _, _, cx| {
             this.ds.comment.target = None;
+            this.ds.comment.on_selection = false;
             this.ds.comment.menu = false;
             cx.notify();
         })));
@@ -339,8 +404,9 @@ impl Shell {
                 Some(title) => format!("{} · {title}", version.label),
                 None => version.label.clone(),
             };
-            menu = menu.item(MenuItem::new(label).radio(target.is_some_and(|target| target.id == version.id)).on_select(cx.listener(move |this, _, _, cx| {
+            menu = menu.item(MenuItem::new(label).radio(on_layer.is_none() && target.is_some_and(|target| target.id == version.id)).on_select(cx.listener(move |this, _, _, cx| {
                 this.ds.comment.target = Some(id.clone());
+                this.ds.comment.on_selection = false;
                 this.ds.comment.menu = false;
                 cx.notify();
             })));
@@ -390,7 +456,7 @@ impl Shell {
     }
 
     /// The design and page shown, when on a design's page.
-    fn shown_design(&self) -> Option<(std::path::PathBuf, Design, String)> {
+    pub(super) fn shown_design(&self) -> Option<(std::path::PathBuf, Design, String)> {
         let company = self.current_company()?;
         let Page::Design(id) = &self.co.page else { return None };
         let view = company.designs.iter().find(|view| view.design.id == *id)?;
@@ -398,29 +464,43 @@ impl Shell {
         Some((company.path.clone(), view.design.clone(), page.id.clone()))
     }
 
-    /// Posts what the comment box says on the shown page and sends it to who answers.
+    /// Posts what the comment box says on the shown page (on the layer selected on the canvas,
+    /// else where its menu says) and sends it to who answers.
     pub(in crate::shell) fn dsc_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.ds.comment.input.text.read(cx).text().trim().to_string();
-        let Some((path, made, page)) = self.shown_design() else { return };
         if text.is_empty() {
             return;
         }
-        let Some(company) = self.current_company() else { return };
-        let to = comment_to(company, &text, None);
-        let version = self.ds.comment.target.clone().filter(|id| made.page(&page).is_some_and(|page| page.version(id).is_some())).unwrap_or_default();
-        let new = NewComment { page, version, anchor: None, author: Author::Person(loomfox_core::fox::GOD.into()), text, to };
-        match records::comment(&path, &made, new) {
-            Ok(comment) => {
+        let (version, anchor) = match self.ds_selected_layer().filter(|_| self.ds.comment.on_selection) {
+            Some((version, layer)) => (version, Some(Anchor::Layer { layer })),
+            None => (self.ds.comment.target.clone().unwrap_or_default(), None),
+        };
+        match self.dsc_post(version, anchor, text, cx) {
+            Ok(()) => {
                 self.ds.comment.error = None;
                 self.ds.comment.input.text.update(cx, |input, cx| input.set_text("", window, cx));
-                let message = design::comment_message(&made, &comment, None);
-                let bots = comment.to.iter().map(|delivery| delivery.bot.clone()).collect();
-                self.send_comment(path, made, comment.id.clone(), message, bots, cx);
             },
             Err(error) => self.ds.comment.error = Some(error),
         }
-        self.reload(cx);
         cx.notify();
+    }
+
+    /// Posts `text` as your comment on the shown page: on version `version` (empty, or one the
+    /// page doesn't have: the whole page), at `anchor` on it, and sends it to who answers.
+    pub(super) fn dsc_post(&mut self, version: String, anchor: Option<Anchor>, text: String, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some((path, made, page)) = self.shown_design() else { return Err(t!("ds.gone").into()) };
+        let Some(company) = self.current_company() else { return Err(t!("ds.gone").into()) };
+        let to = comment_to(company, &text, None);
+        let version = Some(version).filter(|id| made.page(&page).is_some_and(|page| page.version(id).is_some())).unwrap_or_default();
+        let anchor = anchor.filter(|_| !version.is_empty());
+        let new = NewComment { page, version, anchor, author: Author::Person(loomfox_core::fox::GOD.into()), text, to };
+        let posted = records::comment(&path, &made, new).map(|comment| {
+            let message = design::comment_message(&made, &comment, None);
+            let bots = comment.to.iter().map(|delivery| delivery.bot.clone()).collect();
+            self.send_comment(path, made, comment.id.clone(), message, bots, cx);
+        });
+        self.reload(cx);
+        posted
     }
 
     /// Opens the reply box under comment `id`, taking the keys.
@@ -447,23 +527,30 @@ impl Shell {
             return;
         }
         let input = input.clone();
-        let Some((path, made, _)) = self.shown_design() else { return };
-        let Some(company) = self.current_company() else { return };
-        let records = records::read(&path, &made);
-        let Some(comment) = records.comments.iter().find(|comment| comment.id == id) else { return };
-        let to = comment_to(company, &text, Some(comment));
-        match records::reply(&path, &made, id, Author::Person(loomfox_core::fox::GOD.into()), &text, to) {
-            Ok(reply) => {
+        match self.dsc_reply_text(id, text, cx) {
+            Ok(()) => {
                 self.ds.comment.error = None;
                 input.update(cx, |input, cx| input.set_text("", window, cx));
-                let message = design::comment_message(&made, comment, Some(&reply));
-                let bots = reply.to.iter().map(|delivery| delivery.bot.clone()).collect();
-                self.send_comment(path, made, reply.id.clone(), message, bots, cx);
             },
             Err(error) => self.ds.comment.error = Some(error),
         }
-        self.reload(cx);
         cx.notify();
+    }
+
+    /// Sends `text` as your reply in the thread of comment `id` on the shown page.
+    pub(super) fn dsc_reply_text(&mut self, id: &str, text: String, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some((path, made, page)) = self.shown_design() else { return Err(t!("ds.gone").into()) };
+        let Some(company) = self.current_company() else { return Err(t!("ds.gone").into()) };
+        let records = records::read(&path, &made);
+        let Some(comment) = records.comments.iter().find(|comment| comment.id == id && comment.page == page) else { return Err(format!("No comment {id}.")) };
+        let to = comment_to(company, &text, Some(comment));
+        let sent = records::reply(&path, &made, id, Author::Person(loomfox_core::fox::GOD.into()), &text, to).map(|reply| {
+            let message = design::comment_message(&made, comment, Some(&reply));
+            let bots = reply.to.iter().map(|delivery| delivery.bot.clone()).collect();
+            self.send_comment(path.clone(), made.clone(), reply.id.clone(), message, bots, cx);
+        });
+        self.reload(cx);
+        sent
     }
 
     /// Resolves comment `id` on the shown design, or opens it again.
@@ -474,6 +561,9 @@ impl Shell {
                 self.ds.comment.error = None;
                 if resolved && self.ds.comment.reply.as_ref().is_some_and(|(open, _, _)| open == id) {
                     self.ds.comment.reply = None;
+                }
+                if resolved && self.ds.comment.open.as_deref() == Some(id) {
+                    self.ds.comment.open = None;
                 }
                 self.ds.comment.expanded.remove(id);
             },

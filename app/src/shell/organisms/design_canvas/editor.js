@@ -1,178 +1,346 @@
 // The design editor page. Each version renders in an iframe sandboxed without scripts; this page
 // is the only code that runs. It reads the frames' documents directly (same origin, so it may),
-// hit-tests clicks itself through a transparent layer over each frame, and draws the selection,
-// toolbar, prompt box and Properties card above them. Everything it tells the app goes through
-// `window.ipc` as typed JSON, which the app checks before acting on it.
+// hit-tests clicks itself through a transparent layer over each frame, and draws frame names,
+// the selection, toolbar, prompt box, comment pins and threads and the Properties card above
+// them. The app sends what to show with `lf.scene`; everything this page tells the app goes
+// through `window.ipc` as typed JSON, which the app checks before acting on it. Nothing here
+// changes a version: the Properties card only reads it.
 (() => {
   'use strict';
 
-  const BOT = 'Fern';
-  const FRAMES = [
-    { id: 'original', name: 'Original', who: 'main', src: 'doc/original.html' },
-    { id: 'a', name: 'A · Calmer, two columns', who: BOT, src: 'doc/a.html' },
-    { id: 'b', name: 'B · Two steps', who: BOT, src: 'doc/b.html' },
-  ];
-  const SIZES = [11, 12, 13, 14, 15, 16, 18, 20, 24, 28, 32];
-  const SWATCHES = ['#1d1b19', '#5b5650', '#ffffff', '#2f7d6d', '#2563eb', '#7c3aed', '#c2410c', '#ff9a4b'];
-  const ALIGN_ICONS = { left: 'M4 6h16M4 12h10M4 18h14', center: 'M4 6h16M7 12h10M5 18h14', right: 'M4 6h16M10 12h10M6 18h14' };
-  const KIND_WORDS = { button: 'button', heading: 'heading', text: 'text', field: 'field', image: 'image', group: 'group', frame: 'frame' };
-  // The design page this canvas shows; its view (pan and zoom) is remembered per page.
-  const PAGE = 'booking';
   const PAD = 40;
-  const GAP = 56;
-  const LABEL = 24;
+  const GAP = 64;
+  const LABEL = 26;
+  const UNDER = 12;
   const MIN_ZOOM = 0.1;
   const MAX_ZOOM = 8;
+  // A frame's width when its document doesn't say (`<meta name="viewport" content="width=…">`),
+  // and the size of a frame with no document yet.
+  const WIDE = 1280;
+  const BLANK = { w: 360, h: 480 };
 
   const $ = (id) => document.getElementById(id);
   const canvas = $('canvas');
   const framesEl = $('frames');
   const labelsEl = $('labels');
+  const pinsEl = $('pins');
+  const workingEl = $('working');
   const selEl = $('sel');
   const box = $('sel-box');
   const toolbar = $('toolbar');
   const ask = $('ask');
   const askIn = $('ask-in');
+  const threadEl = $('thread');
   const props = $('props');
 
+  // The load shown (a design's page); the app refuses messages from any other.
+  let gen = -1;
+  let words = {};
   const send = (message) => {
+    if (message.kind !== 'hello') message.gen = gen;
     try {
       window.ipc.postMessage(JSON.stringify(message));
     } catch (_) {
-      // No app on the other end (a plain browser): nothing to tell.
+      // No app on the other end: nothing to tell.
     }
   };
+  const say = (name, fill) => {
+    let text = words[name] || '';
+    for (const key in fill || {}) text = text.split('{' + key + '}').join(fill[key]);
+    return text;
+  };
+  const el = (tag, cls, text) => {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
 
-  // Per frame: { def, wrap, label, body, iframe, doc, w, h, x } with x its place on the board in
-  // design pixels. The board is drawn at `view`: screen = board * zoom + (x, y).
-  const frames = [];
+  // Frames, by version id, in the order shown. Each: { def, wrap, body, iframe, label, under,
+  // doc, w, h, x }, x its place on the board in design pixels.
+  const frames = new Map();
+  let order = [];
+  // The board is drawn at `view`: screen = board * zoom + (x, y).
   const view = { x: 0, y: 0, zoom: 1 };
-  // Whether a view has been set (remembered or fitted) since the frames first loaded.
+  // Whether this load's view has been set (kept, or fitted once its frames loaded).
   let viewed = false;
   let tool = 'select';
   let spaceDown = false;
-  // A pan in progress: { x, y, moved }.
   let drag = null;
   let suppressClick = false;
-  // The last pointer position over the canvas, where keyboard zoom zooms toward.
   let pointer = null;
   let saveTimer = 0;
-  // The selected layer: { frame, el } or null.
+  // The selection: { frame, el } with el the layer, or null for the frame itself.
   let sel = null;
-  let propsOpen = false;
   let commenting = false;
   let composing = false;
+  let propsOpen = false;
+  // While Properties is open the view also covers the panel beside the canvas: the canvas's
+  // own size, as it was before.
+  let area = null;
+  let pins = [];
+  let working = [];
+  let thread = null;
+  let threadOpen = null;
+  let commentAnswers = '';
+  let lastNotice = -1;
   let toastTimer = 0;
+  let draftTimer = 0;
 
-  // Frames
+  const availW = () => (area ? area.w : canvas.clientWidth);
+  const availH = () => (area ? area.h : canvas.clientHeight);
 
-  for (const def of FRAMES) {
-    const wrap = document.createElement('div');
-    wrap.className = 'fr';
-    const label = document.createElement('button');
-    label.type = 'button';
-    label.className = 'fn';
-    const strong = document.createElement('b');
-    strong.textContent = def.name;
-    label.append(strong);
-    if (def.who === BOT) {
-      const face = document.createElement('span');
-      face.className = 'face';
-      face.textContent = BOT[0];
-      label.append(face);
+  // The scene from the app
+
+  window.lf = {
+    scene(scene, kept) {
+      if (scene.gen !== gen) {
+        reset();
+        gen = scene.gen;
+        if (kept) {
+          setView(kept.x, kept.y, kept.zoom);
+          viewed = true;
+        }
+      }
+      words = scene.words || {};
+      staticWords();
+      syncFrames(scene.frames || []);
+      pins = scene.pins || [];
+      working = scene.working || [];
+      thread = scene.thread || null;
+      // A thread opened from the Comments panel opens here too; one whose pin went (resolved)
+      // closes.
+      if (thread) threadOpen = thread.id;
+      if (threadOpen && !pins.some((pin) => pin.id === threadOpen)) threadOpen = null;
+      commentAnswers = scene.comment_answers || '';
+      if (scene.notice && scene.notice[0] !== lastNotice) {
+        lastNotice = scene.notice[0];
+        toast(scene.notice[1]);
+      }
+      layout();
+      maybeFit();
+    },
+  };
+
+  function reset() {
+    if (propsOpen) closeProps(true);
+    sel = null;
+    selEl.hidden = true;
+    threadOpen = null;
+    thread = null;
+    threadEl.hidden = true;
+    for (const f of frames.values()) {
+      f.wrap.remove();
+      f.label.remove();
+      f.under.remove();
     }
-    label.append(document.createTextNode(def.who === BOT ? BOT : '· ' + def.who));
-    const body = document.createElement('div');
-    body.className = 'fbody';
-    const iframe = document.createElement('iframe');
-    // Same origin so this page can read the document; no allow-scripts, so nothing in it runs.
-    iframe.setAttribute('sandbox', 'allow-same-origin');
-    iframe.setAttribute('tabindex', '-1');
-    iframe.setAttribute('title', def.name);
-    iframe.src = def.src;
-    const hit = document.createElement('div');
-    hit.className = 'hit';
-    body.append(iframe, hit);
+    frames.clear();
+    order = [];
+    viewed = false;
+    askIn.value = '';
+    commenting = false;
+  }
+
+  function staticWords() {
+    $('tb-comment').title = say('comment');
+    $('tb-props').title = say('properties');
+    $('ask-send').title = say('send');
+    $('ask-send').setAttribute('aria-label', say('send'));
+    $('z-out').title = say('zoom_out');
+    $('z-in').title = say('zoom_in');
+    $('z-val').title = say('zoom');
+    $('z-fit-t').textContent = say('zoom_fit');
+    $('z-sel-t').textContent = say('zoom_selection');
+    $('props-close').title = say('close');
+    $('th-resolve').textContent = say('resolve');
+    $('th-in').placeholder = say('reply_placeholder');
+  }
+
+  function syncFrames(defs) {
+    const ids = defs.map((def) => def.id);
+    for (const [id, f] of frames) {
+      if (ids.includes(id)) continue;
+      if (sel && sel.frame === f) deselect();
+      f.wrap.remove();
+      f.label.remove();
+      f.under.remove();
+      frames.delete(id);
+    }
+    for (const def of defs) {
+      const f = frames.get(def.id);
+      if (!f) frames.set(def.id, makeFrame(def));
+      else updateFrame(f, def);
+    }
+    order = ids;
+  }
+
+  function makeFrame(def) {
+    const wrap = el('div', 'fr');
+    const body = el('div', 'fbody');
     wrap.append(body);
     framesEl.append(wrap);
-    // Names stay the same size at any zoom: drawn on the screen layer, over their frame.
+    const label = el('button', 'fn');
+    label.type = 'button';
     labelsEl.append(label);
-    const frame = { def, wrap, label, body, iframe, doc: null, w: 360, h: 640, x: 0 };
-    frames.push(frame);
-    iframe.addEventListener('load', () => loaded(frame));
-    hit.addEventListener('mousedown', (event) => event.preventDefault());
-    hit.addEventListener('click', (event) => {
-      event.stopPropagation();
-      pick(frame, event.clientX, event.clientY);
-    });
+    const under = el('div', 'under');
+    labelsEl.append(under);
+    const f = { def: null, wrap, body, iframe: null, label, under, doc: null, w: BLANK.w, h: BLANK.h, x: 0 };
     label.addEventListener('click', (event) => {
       event.stopPropagation();
-      const root = frame.doc && frame.doc.querySelector('[data-lf-id]');
-      if (root) select(frame, root);
+      if (f.doc) selectFrame(f);
     });
+    updateFrame(f, def);
+    return f;
   }
 
-  function loaded(frame) {
-    frame.doc = frame.iframe.contentDocument;
-    measure(frame);
-    layout();
-    if (frames.every((f) => f.doc)) {
-      if (!viewed) {
-        const saved = (window.__lfViews || {})[PAGE];
-        if (saved) setView(saved.x, saved.y, saved.zoom);
-        else fit();
-        viewed = true;
-      }
-      send({
-        kind: 'ready',
-        frames: frames.map((f) => ({
-          frame: f.def.id,
-          // A script in the document would have marked its root; the sandbox must stop it.
-          scripts_ran: !!(f.doc && f.doc.documentElement.hasAttribute('data-ran')),
-          width: Math.round(f.w),
-          height: Math.round(f.h),
-        })),
+  function updateFrame(f, def) {
+    const old = f.def;
+    f.def = def;
+    // Name, who drew it and its tag; every word is the design's own text, so only text.
+    f.label.textContent = '';
+    f.label.append(el('b', '', def.name));
+    if (def.who) {
+      const who = el('span', 'who', def.who);
+      if (def.unverified) who.title = say('unverified');
+      f.label.append(who);
+    }
+    if (def.tag) f.label.append(el('span', 'tag tone-' + def.tag.tone, def.tag.text));
+    f.label.disabled = def.state !== 'ready';
+    f.under.textContent = '';
+    if (def.action) {
+      const button = el('button', def.action.kind === 'task' ? 'task' : '', def.action.text);
+      button.type = 'button';
+      button.addEventListener('click', (event) => {
+        event.stopPropagation();
+        send({ kind: def.action.kind === 'task' ? 'open_task' : 'use', frame: def.id });
       });
+      f.under.append(button);
+    }
+    f.body.classList.toggle('picked', !!def.picked);
+    if (old && old.state === def.state && old.doc === def.doc && old.note === def.note) return;
+    // What the frame shows changed: its document (a new save), or its state.
+    if (sel && sel.frame === f) deselect();
+    f.body.textContent = '';
+    f.doc = null;
+    f.iframe = null;
+    if (def.state === 'ready' && def.doc) {
+      const iframe = el('iframe');
+      // Same origin so this page can read the document; no allow-scripts, so nothing in it runs.
+      iframe.setAttribute('sandbox', 'allow-same-origin');
+      iframe.setAttribute('tabindex', '-1');
+      iframe.setAttribute('title', def.name);
+      iframe.style.width = WIDE + 'px';
+      iframe.style.height = '1px';
+      iframe.addEventListener('load', () => loaded(f, iframe));
+      iframe.src = def.doc;
+      const hit = el('div', 'hit');
+      hit.addEventListener('mousedown', (event) => event.preventDefault());
+      hit.addEventListener('click', (event) => {
+        event.stopPropagation();
+        pick(f, event.clientX, event.clientY);
+      });
+      f.body.append(iframe, hit);
+      f.iframe = iframe;
+      if (!old || !old.doc) {
+        f.w = BLANK.w;
+        f.h = BLANK.h;
+      }
+    } else if (def.state === 'drawing' || def.state === 'waiting') {
+      const skel = el('div', 'skel');
+      skel.append(el('i'), el('i'), el('i'), el('i', 'big'), el('i'));
+      const bar = el('div', 'bar');
+      if (def.state === 'drawing') bar.append(el('b'));
+      skel.append(bar);
+      f.body.append(skel);
+      f.w = BLANK.w;
+      f.h = BLANK.h;
+    } else {
+      f.body.append(el('div', 'sheet', def.note || ''));
+      f.w = BLANK.w;
+      f.h = BLANK.h;
     }
   }
 
-  function measure(frame) {
-    const doc = frame.doc;
-    if (!doc) return;
-    // The root layer's own box: the iframe's height would pad the document's scroll height.
-    const root = doc.querySelector('[data-lf-id]') || doc.body;
-    const rect = root.getBoundingClientRect();
-    frame.w = Math.max(1, Math.ceil(rect.width));
-    frame.h = Math.max(1, Math.ceil(rect.bottom));
-    frame.iframe.style.width = frame.w + 'px';
+  function loaded(f, iframe) {
+    if (f.iframe !== iframe) return;
+    f.doc = iframe.contentDocument;
+    measure(f);
+    layout();
+    send({
+      kind: 'loaded',
+      frame: f.def.id,
+      // A script in a frame would mean the sandbox and the cleaning both failed.
+      scripts_ran: !!(f.doc && f.doc.querySelector('script')),
+      width: Math.round(f.w),
+      height: Math.round(f.h),
+    });
+    maybeFit();
+  }
+
+  // A frame's size: the width its document says, else what its content takes up to WIDE; then
+  // the height its content takes at that width.
+  function measure(f) {
+    const doc = f.doc;
+    if (!doc || !doc.documentElement) return;
+    const meta = doc.querySelector('meta[name="viewport" i]');
+    const said = meta && /(?:^|[\s,])width\s*=\s*(\d{3,4})/i.exec(meta.getAttribute('content') || '');
+    let w = said ? Math.min(2560, Math.max(200, Number(said[1]))) : 0;
+    f.iframe.style.height = '1px';
+    if (!w) {
+      f.iframe.style.width = WIDE + 'px';
+      let left = WIDE;
+      let right = 0;
+      for (const child of (doc.body ? doc.body.children : [])) {
+        const r = child.getBoundingClientRect();
+        if (!r.width) continue;
+        left = Math.min(left, r.left);
+        right = Math.max(right, r.right);
+      }
+      const span = right - left;
+      // Content that fills the page is a wide page; anything narrower is drawn at its own width.
+      w = right <= 0 ? WIDE : span >= WIDE - 2 * Math.max(0, left) - 2 ? WIDE : Math.ceil(span + 2 * Math.max(0, Math.min(left, 24)));
+      w = Math.min(WIDE, Math.max(200, w));
+    }
+    f.iframe.style.width = w + 'px';
+    const root = doc.documentElement;
+    const h = Math.max(root.scrollHeight, doc.body ? doc.body.scrollHeight : 0);
+    f.w = w;
+    f.h = Math.min(20000, Math.max(120, Math.ceil(h)));
+    f.iframe.style.height = f.h + 'px';
   }
 
   // Lays the frames out side by side on the board, at their own size.
   function layout() {
     let x = 0;
-    for (const f of frames) {
+    for (const id of order) {
+      const f = frames.get(id);
       f.x = x;
       f.wrap.style.left = x + 'px';
       f.wrap.style.top = '0px';
       f.body.style.width = f.w + 'px';
       f.body.style.height = f.h + 'px';
-      f.iframe.style.height = f.h + 'px';
       x += f.w + GAP;
     }
-    applyView();
+    applyView(false);
+  }
+
+  function maybeFit() {
+    if (viewed) return;
+    const ready = order.map((id) => frames.get(id)).filter((f) => f.def.state === 'ready');
+    if (ready.some((f) => !f.doc)) return;
+    fit();
+    viewed = true;
   }
 
   // View: pan and zoom
 
-  function clampZoom(zoom) {
-    return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
-  }
+  const clampZoom = (zoom) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
 
   function setView(x, y, zoom) {
     view.zoom = clampZoom(zoom);
     view.x = x;
     view.y = y;
-    applyView();
+    applyView(true);
   }
 
   // Zooms to `zoom`, keeping the board point under (sx, sy) where it is on the screen.
@@ -184,328 +352,231 @@
   }
 
   function zoomBy(factor) {
-    const at = pointer || { x: canvas.clientWidth / 2, y: canvas.clientHeight / 2 };
+    const at = pointer || { x: availW() / 2, y: availH() / 2 };
     zoomAt(view.zoom * factor, at.x, at.y);
   }
 
-  function zoomTo(zoom) {
-    zoomAt(zoom, canvas.clientWidth / 2, canvas.clientHeight / 2);
-  }
-
-  function pan(dx, dy) {
-    setView(view.x + dx, view.y + dy, view.zoom);
-  }
+  const zoomTo = (zoom) => zoomAt(zoom, availW() / 2, availH() / 2);
+  const pan = (dx, dy) => setView(view.x + dx, view.y + dy, view.zoom);
 
   // Fits the board rectangle (x, y, w, h) into the canvas, leaving `top` above and `bottom` below.
   function frameRect(x, y, w, h, top, bottom, side) {
-    const right = propsOpen ? 354 : 0;
-    const width = canvas.clientWidth - right - side * 2;
-    const height = canvas.clientHeight - top - bottom;
-    const zoom = clampZoom(Math.min(width / w, height / h));
+    const width = availW() - side * 2;
+    const height = availH() - top - bottom;
+    if (width <= 0 || height <= 0) return;
+    const zoom = clampZoom(Math.min(width / w, height / h, 2));
     setView(side + (width - w * zoom) / 2 - x * zoom, top + (height - h * zoom) / 2 - y * zoom, zoom);
   }
 
   function fit() {
-    if (!frames.length) return;
-    const last = frames[frames.length - 1];
-    frameRect(0, 0, last.x + last.w, Math.max(...frames.map((f) => f.h)), PAD + LABEL, 96, PAD);
+    const all = order.map((id) => frames.get(id));
+    if (!all.length) return;
+    const last = all[all.length - 1];
+    frameRect(0, 0, last.x + last.w, Math.max(...all.map((f) => f.h)), PAD + LABEL, PAD + 48, PAD);
   }
 
   function zoomToSelection() {
     if (!sel) return;
-    const r = sel.el.getBoundingClientRect();
-    frameRect(sel.frame.x + r.left, r.top, Math.max(r.width, 1), Math.max(r.height, 1), 120, 120, 120);
+    const r = selRect();
+    frameRect(sel.frame.x + r.left, r.top, Math.max(r.width, 1), Math.max(r.height, 1), 120, 140, 120);
   }
 
-  function applyView() {
+  function applyView(moved) {
     framesEl.style.transform = 'translate(' + view.x + 'px,' + view.y + 'px) scale(' + view.zoom + ')';
     canvas.style.backgroundPosition = view.x + 'px ' + view.y + 'px';
-    for (const f of frames) {
+    for (const id of order) {
+      const f = frames.get(id);
       const left = view.x + f.x * view.zoom;
       f.label.style.left = left + 'px';
       f.label.style.top = view.y - LABEL + 'px';
       f.label.style.maxWidth = Math.max(0, f.w * view.zoom) + 'px';
+      f.under.style.left = left + 'px';
+      f.under.style.top = view.y + f.h * view.zoom + UNDER + 'px';
     }
     $('z-val').textContent = Math.round(view.zoom * 100) + '%';
+    drawPins();
+    drawWorking();
     draw();
+    if (!moved || gen < 0) return;
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
-      send({ kind: 'view', page: PAGE, x: Math.round(view.x * 100) / 100, y: Math.round(view.y * 100) / 100, zoom: Math.round(view.zoom * 10000) / 10000 });
+      send({ kind: 'view', x: Math.round(view.x * 100) / 100, y: Math.round(view.y * 100) / 100, zoom: Math.round(view.zoom * 10000) / 10000 });
     }, 400);
   }
 
-  window.addEventListener('resize', applyView);
+  window.addEventListener('resize', () => {
+    if (propsOpen && !props.classList.contains('open')) props.classList.add('open');
+    applyView(false);
+  });
+
+  // Where things are: a layer's box in its frame's design pixels, and on the screen.
+
+  function layerRect(f, node) {
+    if (!node) return { left: 0, top: 0, width: f.w, height: f.h };
+    const r = node.getBoundingClientRect();
+    return { left: r.left, top: r.top, width: r.width, height: r.height };
+  }
+
+  function toScreen(f, r) {
+    return {
+      left: view.x + (f.x + r.left) * view.zoom,
+      top: view.y + r.top * view.zoom,
+      width: r.width * view.zoom,
+      height: r.height * view.zoom,
+    };
+  }
+
+  const selRect = () => layerRect(sel.frame, sel.el);
+
+  function findLayer(f, id) {
+    if (!f || !f.doc || !id) return null;
+    for (const node of f.doc.querySelectorAll('[data-lf-id]')) {
+      if (node.getAttribute('data-lf-id') === id) return node;
+    }
+    return null;
+  }
 
   // Selection
 
-  function pick(frame, clientX, clientY) {
-    if (!frame.doc) return;
-    closePops();
-    const rect = frame.body.getBoundingClientRect();
-    const scale = rect.width / frame.w;
-    const x = (clientX - rect.left) / scale;
-    const y = (clientY - rect.top) / scale;
-    const hit = frame.doc.elementFromPoint(x, y);
+  function pick(f, clientX, clientY) {
+    if (!f.doc) return;
+    closeMenus();
+    const rect = f.body.getBoundingClientRect();
+    const scale = rect.width / f.w;
+    const hit = f.doc.elementFromPoint((clientX - rect.left) / scale, (clientY - rect.top) / scale);
     const layer = hit && hit.closest('[data-lf-id]');
-    if (layer) select(frame, layer);
+    if (layer) select(f, layer);
     else deselect();
   }
 
-  function select(frame, el) {
-    // A field still being edited commits to the layer it belongs to, before the selection moves.
-    if (document.activeElement && props.contains(document.activeElement)) document.activeElement.blur();
-    const same = sel && sel.el === el;
-    sel = { frame, el };
+  function select(f, node) {
+    const same = sel && sel.frame === f && sel.el === node;
+    sel = { frame: f, el: node };
     if (!same) {
       commenting = false;
       askIn.value = '';
     }
     selEl.hidden = false;
+    closeThread();
     refresh();
-    send({ kind: 'select', frame: frame.def.id, layer: el.getAttribute('data-lf-id') });
+    send({ kind: 'select', frame: f.def.id, layer: node ? node.getAttribute('data-lf-id') : null });
   }
+
+  const selectFrame = (f) => select(f, null);
 
   function deselect() {
     if (!sel) return;
-    if (propsOpen) setProps(false);
+    if (propsOpen) closeProps(false);
     sel = null;
     selEl.hidden = true;
-    closePops();
     send({ kind: 'deselect' });
   }
 
-  function layerId() {
-    return sel.el.getAttribute('data-lf-id');
+  // What a layer is, in a word: button, heading, text, field, image, link or layer.
+  function kind(node) {
+    if (!node) return '';
+    const tag = node.tagName.toLowerCase();
+    if (tag === 'button' || node.getAttribute('role') === 'button') return say('kind_button');
+    if (/^h[1-6]$/.test(tag)) return say('kind_heading');
+    if (['input', 'textarea', 'select'].includes(tag)) return say('kind_field');
+    if (['img', 'svg', 'picture', 'video'].includes(tag)) return say('kind_image');
+    if (tag === 'a') return say('kind_link');
+    if (['p', 'span', 'label', 'li', 'strong', 'em', 'small', 'b', 'i'].includes(tag)) return say('kind_text');
+    return say('kind_layer');
   }
 
-  function locked() {
-    return !!sel && sel.el.hasAttribute('data-lf-locked');
+  // A layer's name: its own words when short, else what it is.
+  function nameOf(node) {
+    const text = (node.getAttribute('alt') || node.getAttribute('placeholder') || ownText(node)).replace(/\s+/g, ' ').trim();
+    if (text) return text.length > 32 ? text.slice(0, 31) + '…' : text;
+    const word = kind(node);
+    return word.charAt(0).toUpperCase() + word.slice(1);
   }
 
-  function kindWord() {
-    return KIND_WORDS[sel.el.getAttribute('data-lf-kind')] || 'layer';
+  function ownText(node) {
+    let text = '';
+    for (const child of node.childNodes) if (child.nodeType === 3) text += child.textContent;
+    return text.trim() ? text : node.textContent || '';
   }
 
   function refresh() {
     if (!sel) return;
-    syncToolbar();
+    $('tb-comment').setAttribute('aria-pressed', String(commenting));
+    $('tb-props').setAttribute('aria-pressed', String(propsOpen));
+    const bot = sel.frame.def.bot;
+    if (sel.el) askIn.placeholder = commenting ? say('comment_layer', { kind: kind(sel.el) }) : say('ask_layer', { bot, kind: kind(sel.el) });
+    else askIn.placeholder = commenting ? say('comment_frame') : say('ask_frame', { bot });
+    $('ask-who').hidden = !commenting;
+    $('ask-who').textContent = commentAnswers;
     if (propsOpen) fillProps();
     fade();
     draw();
   }
 
-  // Positions the outline, toolbar and prompt over the selected layer, in screen pixels.
+  // Places the outline, toolbar and prompt over the selection, in screen pixels.
   function draw() {
     if (!sel) return;
-    const f = sel.frame;
-    const r = sel.el.getBoundingClientRect();
-    const body = f.body.getBoundingClientRect();
-    const scale = body.width / f.w;
-    const left = body.left + r.left * scale;
-    const top = body.top + r.top * scale;
-    const w = r.width * scale;
-    const h = r.height * scale;
-    // The chrome follows its layer at a fixed screen size, and steps aside when the layer is panned away.
-    const away = left > canvas.clientWidth || top > canvas.clientHeight || left + w < 0 || top + h < 0;
+    const s = toScreen(sel.frame, selRect());
+    const away = s.left > availW() || s.top > availH() || s.left + s.width < 0 || s.top + s.height < 0;
     selEl.style.visibility = away ? 'hidden' : '';
-    Object.assign(box.style, { left: left + 'px', top: top + 'px', width: w + 'px', height: h + 'px' });
+    Object.assign(box.style, { left: s.left + 'px', top: s.top + 'px', width: s.width + 'px', height: s.height + 'px' });
+    const r = selRect();
     $('sel-size').textContent = Math.round(r.width) + ' × ' + Math.round(r.height);
-    const right = canvas.clientWidth - (propsOpen ? 354 : 8);
-    const tbWidth = toolbar.offsetWidth;
-    const tbLeft = clamp(left - 14, 8, right - tbWidth);
-    let tbTop = top - 58;
-    if (tbTop < 8) tbTop = top + h + 34;
-    toolbar.style.left = tbLeft + 'px';
+    const right = availW() - 8;
+    let tbTop = s.top - 56;
+    if (tbTop < 8) tbTop = s.top + s.height + 34;
+    toolbar.style.left = clamp(s.left, 8, right - toolbar.offsetWidth) + 'px';
     toolbar.style.top = tbTop + 'px';
-    const askTop = tbTop > top ? tbTop + 48 : top + h + 34;
-    ask.style.left = clamp(left, 8, right - ask.offsetWidth) + 'px';
-    ask.style.top = Math.min(askTop, canvas.clientHeight - 42) + 'px';
+    const askTop = tbTop > s.top ? tbTop + 48 : s.top + s.height + 34;
+    ask.style.left = clamp(s.left, 8, right - ask.offsetWidth) + 'px';
+    ask.style.top = Math.min(askTop, availH() - 44 - ($('ask-who').hidden ? 0 : 22)) + 'px';
+    $('ask-who').textContent = commentAnswers;
   }
 
-  function clamp(value, lo, hi) {
-    return Math.max(lo, Math.min(value, Math.max(lo, hi)));
-  }
+  const clamp = (value, lo, hi) => Math.max(lo, Math.min(value, Math.max(lo, hi)));
 
   function fade() {
-    for (const f of frames) {
+    for (const id of order) {
+      const f = frames.get(id);
       const faded = propsOpen && !!sel && f !== sel.frame;
       f.wrap.classList.toggle('faded', faded);
       f.label.classList.toggle('faded', faded);
+      f.under.classList.toggle('faded', faded);
+    }
+    for (const node of [...pinsEl.children, ...workingEl.children]) {
+      node.classList.toggle('faded', propsOpen && !!sel && node.dataset.frame !== sel.frame.def.id);
     }
   }
 
-  // Edits
+  // Toolbar and prompt
 
-  // Applies one property to the selected layer and tells the app. `value` is a string.
-  function edit(property, value) {
-    if (!sel || locked()) return;
-    apply(sel.el, property, value);
-    send({ kind: 'edit', frame: sel.frame.def.id, layer: layerId(), property, value });
-    // An edit can grow or shrink the document: fit the frame to it again.
-    measure(sel.frame);
-    layout();
-    refresh();
-  }
-
-  function apply(el, property, value) {
-    const s = el.style;
-    switch (property) {
-      case 'width': s.width = value + 'px'; s.boxSizing = 'border-box'; break;
-      case 'height': s.height = value + 'px'; s.boxSizing = 'border-box'; break;
-      case 'fill': s.background = value; break;
-      case 'color': s.color = value; break;
-      case 'font_size': s.fontSize = value + 'px'; break;
-      case 'font_weight': s.fontWeight = value; break;
-      case 'font_style': s.fontStyle = value; break;
-      case 'text_decoration': s.textDecoration = value; break;
-      case 'text_align': s.textAlign = value; break;
-      case 'opacity': s.opacity = value; break;
-      case 'radius': s.borderRadius = value + 'px'; break;
-      case 'gap': s.gap = value + 'px'; break;
-      case 'padding': s.padding = value + 'px'; break;
-      case 'link':
-        if (value) el.setAttribute('data-lf-link', value);
-        else el.removeAttribute('data-lf-link');
-        break;
-      case 'locked':
-        if (value === 'true') el.setAttribute('data-lf-locked', '');
-        else el.removeAttribute('data-lf-locked');
-        break;
-    }
-  }
-
-  function style() {
-    return sel.frame.doc.defaultView.getComputedStyle(sel.el);
-  }
-
-  function hex(color) {
-    const m = /rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)/.exec(color || '');
-    if (!m) return null;
-    if (m[4] !== undefined && Number(m[4]) === 0) return null;
-    return '#' + [m[1], m[2], m[3]].map((n) => Math.round(Number(n)).toString(16).padStart(2, '0')).join('');
-  }
-
-  function px(value) {
-    const n = parseFloat(value);
-    return Number.isFinite(n) ? String(Math.round(n * 10) / 10) : '0';
-  }
-
-  // Toolbar
-
-  function syncToolbar() {
-    const cs = style();
-    const lock = locked();
-    $('tb-size-v').textContent = px(cs.fontSize);
-    $('tb-bold').setAttribute('aria-pressed', String(Number(cs.fontWeight) >= 600));
-    $('tb-italic').setAttribute('aria-pressed', String(cs.fontStyle === 'italic'));
-    $('tb-underline').setAttribute('aria-pressed', String((cs.textDecorationLine || cs.textDecoration).includes('underline')));
-    $('tb-color-v').style.background = hex(cs.color) || 'transparent';
-    const align = ['center', 'right'].includes(cs.textAlign) ? cs.textAlign : 'left';
-    $('tb-align-i').firstElementChild.setAttribute('d', ALIGN_ICONS[align]);
-    $('tb-align').title = 'Alignment: ' + align;
-    $('tb-link').setAttribute('aria-pressed', String(sel.el.hasAttribute('data-lf-link')));
-    $('tb-lock').setAttribute('aria-pressed', String(lock));
-    $('tb-lock').title = lock ? 'Unlock' : 'Lock';
-    $('lock-shackle').setAttribute('d', lock ? 'M8 11V8a4 4 0 0 1 8 0v3' : 'M8 11V8a4 4 0 0 1 7.5-2');
-    for (const id of ['tb-size', 'tb-bold', 'tb-italic', 'tb-underline', 'tb-color', 'tb-align', 'tb-link']) $(id).disabled = lock;
-    $('tb-comment').setAttribute('aria-pressed', String(commenting));
-    $('tb-props').setAttribute('aria-pressed', String(propsOpen));
-    askIn.placeholder = commenting
-      ? 'Comment on this ' + kindWord() + ' for ' + BOT
-      : 'Ask ' + BOT + ' about this ' + kindWord();
-  }
-
-  function closePops() {
-    for (const id of ['pop-size', 'pop-color', 'pop-link']) $(id).hidden = true;
-    for (const id of ['tb-size', 'tb-color', 'tb-link']) $(id).setAttribute('aria-expanded', 'false');
-  }
-
-  function togglePop(button, pop) {
-    const open = pop.hidden;
-    closePops();
-    pop.hidden = !open;
-    $(button).setAttribute('aria-expanded', String(open));
-    return open;
-  }
-
-  for (const size of SIZES) {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.textContent = String(size);
-    b.addEventListener('click', () => {
-      closePops();
-      edit('font_size', String(size));
-    });
-    $('pop-size').append(b);
-  }
-  for (const color of SWATCHES) {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.title = color;
-    b.style.background = color;
-    b.addEventListener('click', () => {
-      closePops();
-      edit('color', color);
-    });
-    $('pop-color').append(b);
-  }
-
-  $('tb-size').addEventListener('click', () => {
-    if (!togglePop('tb-size', $('pop-size'))) return;
-    const now = px(style().fontSize);
-    for (const b of $('pop-size').children) b.classList.toggle('on', b.textContent === now);
-  });
-  $('tb-color').addEventListener('click', () => togglePop('tb-color', $('pop-color')));
-  $('tb-bold').addEventListener('click', () => edit('font_weight', Number(style().fontWeight) >= 600 ? '400' : '700'));
-  $('tb-italic').addEventListener('click', () => edit('font_style', style().fontStyle === 'italic' ? 'normal' : 'italic'));
-  $('tb-underline').addEventListener('click', () => {
-    const on = (style().textDecorationLine || '').includes('underline');
-    edit('text_decoration', on ? 'none' : 'underline');
-  });
-  $('tb-align').addEventListener('click', () => {
-    const order = ['left', 'center', 'right'];
-    // `start` and `justify` read as left.
-    const now = Math.max(0, order.indexOf(style().textAlign));
-    edit('text_align', order[(now + 1) % order.length]);
-  });
-  $('tb-link').addEventListener('click', () => {
-    if (!togglePop('tb-link', $('pop-link'))) return;
-    $('link-in').value = sel.el.getAttribute('data-lf-link') || '';
-    $('link-in').focus();
-  });
-  $('pop-link').addEventListener('submit', (event) => {
-    event.preventDefault();
-    const value = $('link-in').value.trim();
-    if (value && !/^https?:\/\/\S+$/i.test(value)) {
-      toast('A link starts with https://');
-      return;
-    }
-    closePops();
-    edit('link', value);
-  });
-  $('tb-lock').addEventListener('click', () => {
-    if (!sel) return;
-    const next = locked() ? 'false' : 'true';
-    apply(sel.el, 'locked', next);
-    send({ kind: 'edit', frame: sel.frame.def.id, layer: layerId(), property: 'locked', value: next });
-    refresh();
-  });
   $('tb-comment').addEventListener('click', () => {
     commenting = !commenting;
-    syncToolbar();
+    refresh();
+    if (commenting) draft(null, askIn.value);
     askIn.focus();
   });
-  $('tb-props').addEventListener('click', () => setProps(!propsOpen));
-  toolbar.addEventListener('mousedown', (event) => {
-    if (event.target !== $('link-in')) event.preventDefault();
-  });
+  $('tb-props').addEventListener('click', () => (propsOpen ? closeProps(false) : openProps()));
+  toolbar.addEventListener('mousedown', (event) => event.preventDefault());
 
-  // Prompt
+  function guardIme(input) {
+    input.addEventListener('compositionstart', () => { composing = true; });
+    input.addEventListener('compositionend', () => { setTimeout(() => { composing = false; }, 0); });
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && (event.isComposing || event.keyCode === 229)) event.preventDefault();
+    });
+  }
+  guardIme(askIn);
+  guardIme($('th-in'));
 
-  askIn.addEventListener('compositionstart', () => { composing = true; });
-  askIn.addEventListener('compositionend', () => { setTimeout(() => { composing = false; }, 0); });
-  askIn.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && (event.isComposing || event.keyCode === 229)) event.preventDefault();
+  // What a comment box says goes to the app, which says who will answer it.
+  function draft(comment, text) {
+    clearTimeout(draftTimer);
+    draftTimer = setTimeout(() => send({ kind: 'draft', comment, text: text.slice(0, 8000) }), 120);
+  }
+
+  askIn.addEventListener('input', () => {
+    if (commenting) draft(null, askIn.value);
   });
   ask.addEventListener('submit', (event) => {
     event.preventDefault();
@@ -515,174 +586,286 @@
       askIn.focus();
       return;
     }
-    send({ kind: commenting ? 'comment' : 'prompt', frame: sel.frame.def.id, layer: layerId(), text });
+    const layer = sel.el ? sel.el.getAttribute('data-lf-id') : null;
+    send({ kind: commenting ? 'comment' : 'prompt', frame: sel.frame.def.id, layer, text });
+    toast(commenting ? say('comment_posted') : say('sent', { bot: sel.frame.def.bot }));
     askIn.value = '';
-    toast(commenting ? 'Comment sent to ' + BOT : 'Sent to ' + BOT);
+    if (commenting) draft(null, '');
   });
 
   function toast(text) {
     const t = $('toast');
     t.textContent = text;
-    t.hidden = false;
+    t.hidden = !text;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { t.hidden = true; }, 1800);
+    toastTimer = setTimeout(() => { t.hidden = true; }, 2600);
   }
 
-  // Properties
+  // Asks drawing, and comment pins
 
-  function setProps(open) {
-    if (open === propsOpen || (open && !sel)) return;
-    propsOpen = open;
-    canvas.classList.toggle('props-open', open);
-    props.setAttribute('aria-hidden', String(!open));
-    if (open) {
-      props.classList.remove('leaving');
-      fillProps();
-      props.classList.add('open');
-    } else {
-      props.classList.add('leaving');
-      props.classList.remove('open');
-      canvas.classList.add('closing');
-      setTimeout(() => {
-        props.classList.remove('leaving');
-        canvas.classList.remove('closing');
-      }, 150);
-      if (document.activeElement && props.contains(document.activeElement)) document.activeElement.blur();
+  function drawWorking() {
+    workingEl.textContent = '';
+    for (const w of working) {
+      const f = frames.get(w.frame);
+      if (!f) continue;
+      const node = findLayer(f, w.layer);
+      const s = toScreen(f, layerRect(f, w.layer ? node : null));
+      const mark = el('div', 'work');
+      mark.dataset.frame = w.frame;
+      Object.assign(mark.style, { left: s.left + 'px', top: s.top + 'px', width: s.width + 'px', height: s.height + 'px' });
+      mark.style.pointerEvents = 'none';
+      mark.append(el('span', '', w.text));
+      workingEl.append(mark);
     }
-    send({ kind: 'properties', open });
-    if (sel) refresh();
   }
 
-  $('props-close').addEventListener('click', () => setProps(false));
+  function pinPlace(pin) {
+    const f = frames.get(pin.frame);
+    if (!f) return null;
+    if (pin.layer) {
+      const node = findLayer(f, pin.layer);
+      const r = node && node.getBoundingClientRect();
+      // A layer that is gone, or has no size: the pin goes on the frame's corner.
+      if (r && (r.width || r.height)) return { f, x: f.x + r.left + r.width, y: r.top };
+      return { f, x: f.x + f.w, y: 0 };
+    }
+    if (pin.x !== null && pin.y !== null) return { f, x: f.x + Math.min(pin.x, f.w), y: Math.min(pin.y, f.h) };
+    return { f, x: f.x + f.w, y: 0 };
+  }
+
+  function drawPins() {
+    pinsEl.textContent = '';
+    for (const pin of pins) {
+      const at = pinPlace(pin);
+      if (!at || !at.f.doc) continue;
+      const button = el('button', 'pin' + (threadOpen === pin.id ? ' open' : ''), String(pin.n));
+      button.type = 'button';
+      button.dataset.frame = pin.frame;
+      button.style.left = view.x + at.x * view.zoom + 'px';
+      button.style.top = view.y + at.y * view.zoom + 'px';
+      button.addEventListener('mousedown', (event) => event.stopPropagation());
+      button.addEventListener('click', (event) => {
+        event.stopPropagation();
+        openThread(pin.id);
+      });
+      pinsEl.append(button);
+    }
+    drawThread();
+  }
+
+  function openThread(id) {
+    if (threadOpen === id) return;
+    threadOpen = id;
+    $('th-in').value = '';
+    send({ kind: 'thread', comment: id });
+    drawPins();
+  }
+
+  function closeThread() {
+    if (threadOpen === null) return;
+    threadOpen = null;
+    threadEl.hidden = true;
+    send({ kind: 'thread', comment: null });
+    drawPins();
+  }
+
+  // The open thread, beside its pin: filled from what the app sent for it.
+  function drawThread() {
+    const pin = pins.find((each) => each.id === threadOpen);
+    const at = pin && pinPlace(pin);
+    if (!pin || !at || !thread || thread.id !== pin.id) {
+      threadEl.hidden = true;
+      return;
+    }
+    if (threadEl.dataset.shown !== JSON.stringify(thread)) {
+      threadEl.dataset.shown = JSON.stringify(thread);
+      $('th-place').textContent = thread.place;
+      const list = $('th-entries');
+      list.textContent = '';
+      for (const entry of thread.entries) {
+        const msg = el('div', 'msg');
+        const head = el('span', 'h', entry.who);
+        head.append(el('small', '', entry.when));
+        msg.append(head, el('span', 't', entry.text));
+        for (const [note, bad] of entry.notes) msg.append(el('span', 'n' + (bad ? ' bad' : ''), note));
+        list.append(msg);
+      }
+      list.scrollTop = list.scrollHeight;
+    }
+    $('th-who').textContent = thread.answers;
+    threadEl.hidden = false;
+    const left = view.x + at.x * view.zoom + 30;
+    const top = view.y + at.y * view.zoom - 26;
+    threadEl.style.left = clamp(left, 8, availW() - threadEl.offsetWidth - 8) + 'px';
+    threadEl.style.top = clamp(top, 8, availH() - threadEl.offsetHeight - 8) + 'px';
+  }
+
+  $('th-in').addEventListener('input', () => draft(threadOpen, $('th-in').value));
+  $('th-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (composing || !threadOpen) return;
+    const text = $('th-in').value.trim();
+    if (!text) return;
+    send({ kind: 'reply', comment: threadOpen, text });
+    $('th-in').value = '';
+    draft(threadOpen, '');
+  });
+  $('th-resolve').addEventListener('click', () => {
+    if (!threadOpen) return;
+    send({ kind: 'resolve', comment: threadOpen });
+    threadOpen = null;
+    threadEl.hidden = true;
+    drawPins();
+  });
+  threadEl.addEventListener('mousedown', (event) => event.stopPropagation());
+  threadEl.addEventListener('click', (event) => event.stopPropagation());
+
+  // Properties: values read from the version, nothing to edit.
+
+  function openProps() {
+    if (propsOpen || !sel) return;
+    propsOpen = true;
+    area = { w: canvas.clientWidth, h: canvas.clientHeight };
+    document.documentElement.style.setProperty('--area-w', area.w + 'px');
+    $('zoom').style.right = '12px';
+    props.setAttribute('aria-hidden', 'false');
+    props.classList.remove('leaving');
+    fillProps();
+    send({ kind: 'properties', open: true });
+    // The card slides in once the view has grown over the panel beside it (a resize).
+    setTimeout(() => { if (propsOpen) props.classList.add('open'); }, 120);
+    refresh();
+  }
+
+  function closeProps(now) {
+    if (!propsOpen) return;
+    propsOpen = false;
+    props.setAttribute('aria-hidden', 'true');
+    props.classList.add('leaving');
+    props.classList.remove('open');
+    canvas.classList.add('closing');
+    const done = () => {
+      props.classList.remove('leaving');
+      canvas.classList.remove('closing');
+      area = null;
+      $('zoom').style.right = '';
+      send({ kind: 'properties', open: false });
+      applyView(false);
+    };
+    if (now) done();
+    else setTimeout(done, 150);
+    if (sel) refresh();
+    else fade();
+  }
+
+  $('props-close').addEventListener('click', () => closeProps(false));
+
+  function hex(color) {
+    const m = /rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)/.exec(color || '');
+    if (!m) return null;
+    if (m[4] !== undefined && Number(m[4]) === 0) return null;
+    return '#' + [m[1], m[2], m[3]].map((n) => Math.round(Number(n)).toString(16).padStart(2, '0')).join('').toUpperCase();
+  }
+
+  function px(value) {
+    const n = parseFloat(value);
+    return Number.isFinite(n) ? String(Math.round(n * 10) / 10) : '0';
+  }
+
+  function row(label, value, unit, swatch) {
+    const line = el('div', 'row');
+    line.append(el('span', '', label));
+    const val = el('span', 'val');
+    if (swatch !== undefined) {
+      const sw = el('span', 'sw');
+      sw.style.background = swatch || 'transparent';
+      val.append(sw);
+    }
+    val.append(document.createTextNode(value));
+    if (unit) val.append(el('u', '', unit));
+    line.append(val);
+    return line;
+  }
+
+  function section(title, rows) {
+    const sec = el('section', 'sec');
+    sec.append(el('h2', 'sh', title), ...rows);
+    return sec;
+  }
 
   function fillProps() {
-    const el = sel.el;
-    const cs = style();
-    const r = el.getBoundingClientRect();
-    const lock = locked();
-    $('props-name').textContent = el.getAttribute('data-lf-name') || layerId();
+    if (!sel || !sel.frame.doc) return;
+    const f = sel.frame;
+    const node = sel.el || f.doc.body;
+    const cs = f.doc.defaultView.getComputedStyle(node);
+    const r = layerRect(f, sel.el);
+    $('props-name').textContent = sel.el ? nameOf(sel.el) : f.def.name;
     // The path from the frame down to the layer; each step selects that layer.
     const path = $('props-path');
     path.textContent = '';
-    const frameName = document.createElement('span');
-    frameName.textContent = sel.frame.def.name.split(' · ')[0];
-    path.append(frameName);
+    const top = el('button', sel.el ? '' : 'cur', f.def.name.split(' · ')[0]);
+    top.type = 'button';
+    top.addEventListener('click', () => selectFrame(f));
+    path.append(top);
     const chain = [];
-    for (let node = el; node; node = node.parentElement) {
-      if (node.hasAttribute && node.hasAttribute('data-lf-id')) chain.unshift(node);
+    for (let up = sel.el; up; up = up.parentElement) if (up.hasAttribute('data-lf-id')) chain.unshift(up);
+    for (const step of chain) {
+      path.append(el('span', 'sep', '›'));
+      const b = el('button', step === sel.el ? 'cur' : '', nameOf(step));
+      b.type = 'button';
+      b.addEventListener('click', () => select(f, step));
+      path.append(b);
     }
-    for (const node of chain) {
-      const sep = document.createElement('span');
-      sep.className = 'sep';
-      sep.textContent = '›';
-      const step = document.createElement('button');
-      step.type = 'button';
-      step.textContent = node.getAttribute('data-lf-name') || node.getAttribute('data-lf-id');
-      if (node === el) step.className = 'cur';
-      step.addEventListener('click', () => select(sel.frame, node));
-      path.append(sep, step);
+    const body = $('props-body');
+    body.textContent = '';
+    body.append(el('div', 'ro-note', say('read_only', { bot: f.def.bot })));
+    if (sel.el && ownText(sel.el).trim()) {
+      const align = { left: say('left'), start: say('left'), center: say('center'), right: say('right'), end: say('right'), justify: say('justify') };
+      const color = hex(cs.color);
+      body.append(section(say('text'), [
+        row(say('font'), (cs.fontFamily.split(',')[0] || '').replace(/["']/g, '').trim()),
+        row(say('weight'), cs.fontWeight),
+        row(say('text_size'), px(cs.fontSize), 'px'),
+        row(say('line'), cs.lineHeight === 'normal' ? say('auto') : px(cs.lineHeight), cs.lineHeight === 'normal' ? '' : 'px'),
+        row(say('colour'), color || say('none'), '', color),
+        row(say('align'), align[cs.textAlign] || cs.textAlign),
+      ]));
     }
-    const set = (id, value) => {
-      const input = $(id);
-      if (document.activeElement !== input) input.value = value;
-      input.disabled = lock;
-      input.parentElement.classList.remove('bad');
-    };
-    set('p-width', String(Math.round(r.width)));
-    set('p-height', String(Math.round(r.height)));
-    $('p-width-mode').textContent = el.style.width ? 'Fixed' : 'Fill';
-    $('p-height-mode').textContent = el.style.height ? 'Fixed' : 'Fit content';
+    body.append(section(say('size'), [
+      row(say('width'), String(Math.round(r.width)), 'px'),
+      row(say('height'), String(Math.round(r.height)), 'px'),
+    ]));
     const display = cs.display;
-    $('p-layout').textContent = display.includes('grid') ? 'Grid' : display.includes('flex')
-      ? (cs.flexDirection.startsWith('row') ? 'Stack across' : 'Stack down') : 'Block';
-    set('p-gap', cs.gap === 'normal' ? '0' : px(cs.gap));
-    set('p-padding', px(cs.paddingTop));
+    const layoutWord = display.includes('grid') ? say('grid') : display.includes('flex')
+      ? (cs.flexDirection.startsWith('row') ? say('across') : say('down')) : say('block');
+    const pads = [cs.paddingTop, cs.paddingRight, cs.paddingBottom, cs.paddingLeft].map(px);
+    const padding = pads.every((p) => p === pads[0]) ? pads[0] : pads[0] === pads[2] && pads[1] === pads[3] ? pads[0] + ' · ' + pads[1] : pads.join(' · ');
+    body.append(section(say('layout'), [
+      row(say('layout'), layoutWord),
+      row(say('gap'), cs.gap === 'normal' ? '0' : px(cs.rowGap || cs.gap), 'px'),
+      row(say('padding'), padding, 'px'),
+    ]));
     const fill = hex(cs.backgroundColor);
-    set('p-fill', fill || 'None');
-    $('p-fill-sw').style.background = fill || 'transparent';
-    set('p-opacity', String(Math.round(Number(cs.opacity) * 100)));
-    set('p-radius', px(cs.borderTopLeftRadius));
-    set('p-font-size', px(cs.fontSize));
-    const color = hex(cs.color);
-    set('p-color', color || 'None');
-    $('p-color-sw').style.background = color || 'transparent';
-    for (const b of $('p-align').children) {
-      b.classList.toggle('on', b.dataset.align === (['center', 'right'].includes(cs.textAlign) ? cs.textAlign : 'left'));
-      b.disabled = lock;
-    }
+    const border = parseFloat(cs.borderTopWidth) > 0 && cs.borderTopStyle !== 'none'
+      ? px(cs.borderTopWidth) + ' px ' + (hex(cs.borderTopColor) || '') : say('none');
+    body.append(section(say('appearance'), [
+      row(say('fill'), fill || say('none'), '', fill),
+      row(say('opacity'), String(Math.round(Number(cs.opacity) * 100)), '%'),
+      row(say('corners'), px(cs.borderTopLeftRadius), 'px'),
+      row(say('border'), border),
+    ]));
   }
 
-  // Each field's text as the value an edit carries, or null when it isn't one.
-  const READ = {
-    width: (t) => number(t, 1, 4000),
-    height: (t) => number(t, 1, 4000),
-    gap: (t) => number(t, 0, 999),
-    padding: (t) => number(t, 0, 999),
-    radius: (t) => number(t, 0, 999),
-    font_size: (t) => number(t, 6, 200),
-    opacity: (t) => { const n = number(t, 0, 100); return n === null ? null : String(Number(n) / 100); },
-    fill: color,
-    color,
-  };
-
-  function number(text, lo, hi) {
-    const t = text.trim();
-    if (!/^\d{1,4}(\.\d{1,2})?$/.test(t)) return null;
-    const n = Number(t);
-    return n >= lo && n <= hi ? String(n) : null;
-  }
-
-  function color(text) {
-    let t = text.trim().toLowerCase();
-    if (/^[0-9a-f]{6}$/.test(t)) t = '#' + t;
-    return /^#[0-9a-f]{6}$/.test(t) ? t : null;
-  }
-
-  for (const input of props.querySelectorAll('input[data-prop]')) {
-    const property = input.dataset.prop;
-    const live = property === 'width' || property === 'fill' || property === 'color' || property === 'height';
-    // The layer as it was when the field took focus, to put back if the field ends up invalid.
-    let before = null;
-    input.addEventListener('focus', () => { before = sel ? { el: sel.el, css: sel.el.style.cssText } : null; });
-    input.addEventListener('input', () => {
-      const value = READ[property](input.value);
-      input.parentElement.classList.toggle('bad', value === null);
-      // Width, height and colours show as you type; the edit is sent when you're done.
-      if (live && value !== null && sel && !locked()) {
-        apply(sel.el, property, value);
-        draw();
-      }
-    });
-    input.addEventListener('change', () => {
-      const value = READ[property](input.value);
-      if (value === null) {
-        if (before && sel && before.el === sel.el) {
-          sel.el.style.cssText = before.css;
-          draw();
-        }
-        fillProps();
-        return;
-      }
-      edit(property, value);
-    });
-    input.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter' && !event.isComposing) input.blur();
-    });
-  }
-
-  for (const b of $('p-align').children) b.addEventListener('click', () => edit('text_align', b.dataset.align));
-
-  // Keys and clicks outside
+  // Keys and clicks
 
   // Pan: two-finger scroll, space or middle-button drag, or a drag with the hand tool (H).
   // Zoom: pinch, ⌘/Ctrl+scroll, ⌘+ ⌘− ⌘0, ⇧1 to fit, ⇧2 to the selection.
   canvas.addEventListener('wheel', (event) => {
-    if (toolbar.contains(event.target)) return;
+    if (threadEl.contains(event.target)) return;
     event.preventDefault();
-    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1;
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? availH() : 1;
     const rect = canvas.getBoundingClientRect();
     if (event.ctrlKey || event.metaKey) {
-      // A trackpad pinch arrives as Ctrl+wheel with small steps; ⌘+wheel from a mouse with large ones.
       zoomAt(view.zoom * Math.exp(-event.deltaY * unit * 0.01), event.clientX - rect.left, event.clientY - rect.top);
     } else {
       pan(-event.deltaX * unit, -event.deltaY * unit);
@@ -708,11 +891,12 @@
   canvas.addEventListener('mouseleave', () => { pointer = null; });
 
   function chrome(target) {
-    return toolbar.contains(target) || ask.contains(target) || $('zoom').contains(target);
+    return toolbar.contains(target) || ask.contains(target) || $('zoom').contains(target) || threadEl.contains(target)
+      || pinsEl.contains(target) || labelsEl.contains(target);
   }
 
   canvas.addEventListener('mousedown', (event) => {
-    if (chrome(event.target)) return;
+    if (chrome(event.target) && !(event.button === 1 || spaceDown)) return;
     if (!(event.button === 1 || (event.button === 0 && (spaceDown || tool === 'hand')))) return;
     event.preventDefault();
     event.stopPropagation();
@@ -736,7 +920,7 @@
   });
   // A drag that panned, or any click with the hand tool, selects nothing.
   canvas.addEventListener('click', (event) => {
-    if (chrome(event.target)) return;
+    if (chrome(event.target) && !suppressClick) return;
     if (suppressClick || tool === 'hand' || spaceDown) {
       event.stopPropagation();
       suppressClick = false;
@@ -749,9 +933,7 @@
     canvas.classList.toggle('hand', tool === 'hand');
   }
 
-  function typing(target) {
-    return target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
-  }
+  const typing = (target) => target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
 
   document.addEventListener('keydown', (event) => {
     if (event.isComposing) return;
@@ -777,6 +959,10 @@
   });
 
   // The zoom control: −, the percentage (a menu), +.
+  function closeMenus() {
+    $('z-menu').hidden = true;
+    $('z-val').setAttribute('aria-expanded', 'false');
+  }
   $('z-out').addEventListener('click', () => zoomTo(view.zoom / 2));
   $('z-in').addEventListener('click', () => zoomTo(view.zoom * 2));
   $('z-val').addEventListener('click', () => {
@@ -787,8 +973,7 @@
   });
   for (const item of $('z-menu').querySelectorAll('button')) {
     item.addEventListener('click', () => {
-      $('z-menu').hidden = true;
-      $('z-val').setAttribute('aria-expanded', 'false');
+      closeMenus();
       const to = item.dataset.zoom;
       if (to === 'fit') fit();
       else if (to === 'selection') zoomToSelection();
@@ -798,23 +983,23 @@
 
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape' || event.isComposing) return;
-    if (!$('z-menu').hidden) {
-      $('z-menu').hidden = true;
-      $('z-val').setAttribute('aria-expanded', 'false');
-      event.preventDefault();
-      return;
-    }
-    const pops = ['pop-size', 'pop-color', 'pop-link'].some((id) => !$(id).hidden);
-    if (pops) closePops();
-    else if (propsOpen) setProps(false);
-    else deselect();
+    if (!$('z-menu').hidden) closeMenus();
+    else if (threadOpen) closeThread();
+    else if (propsOpen) closeProps(false);
+    else if (commenting && typing(event.target)) {
+      commenting = false;
+      refresh();
+    } else deselect();
     event.preventDefault();
   });
 
   canvas.addEventListener('click', (event) => {
     if (chrome(event.target)) return;
-    closePops();
-    $('z-menu').hidden = true;
-    deselect();
+    closeMenus();
+    if (threadOpen) closeThread();
+    else deselect();
   });
+
+  document.addEventListener('DOMContentLoaded', () => send({ kind: 'hello' }));
+  if (document.readyState !== 'loading') send({ kind: 'hello' });
 })();

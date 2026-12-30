@@ -86,6 +86,16 @@ impl Asking {
         }
     }
 
+    /// Who the box sends to: the bot chosen while it is hired, else [`default_bot`].
+    pub fn chosen_bot(&self, company: &CompanyView, project: Option<&str>) -> Option<String> {
+        self.bot.clone().filter(|id| hired(company).iter().any(|fox| fox.id == *id)).or_else(|| default_bot(company, project))
+    }
+
+    /// One of its menus is open: they open upward, over the canvas, which hides under them.
+    pub fn menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
+
     /// Back to the defaults (the text stays), for another design.
     pub fn reset(&mut self) {
         self.bot = None;
@@ -403,7 +413,7 @@ impl Shell {
             let shown = shown_page(view, self.ds.page.as_deref());
             (view.design.clone(), scope_pages(&self.ds.ask.scope, view, shown))
         };
-        let asked = records::ask(&path, &made, NewAsk { bot, text, pages, count: self.ds.ask.count });
+        let asked = records::ask(&path, &made, NewAsk { bot, text, pages, count: self.ds.ask.count, about: None });
         self.ds.ask.menu = None;
         self.ds.ask.error = None;
         match asked {
@@ -439,10 +449,10 @@ impl Shell {
         let mut counts: Vec<u32> = short.iter().map(|(_, missing)| *missing).collect();
         counts.sort_unstable();
         counts.dedup();
-        let (bot, text, made) = (old.bot.clone(), old.text.clone(), view.design.clone());
+        let (bot, text, about, made) = (old.bot.clone(), old.text.clone(), old.about.clone(), view.design.clone());
         for count in counts {
             let pages = short.iter().filter(|(_, missing)| *missing == count).map(|(page, _)| page.clone()).collect();
-            match records::ask(&path, &made, NewAsk { bot: bot.clone(), text: text.clone(), pages, count }) {
+            match records::ask(&path, &made, NewAsk { bot: bot.clone(), text: text.clone(), pages, count, about: about.clone() }) {
                 Ok(ask) => self.send_ask(path.clone(), made.clone(), ask, cx),
                 Err(error) => self.ds.ask.error = Some(error),
             }
@@ -452,7 +462,7 @@ impl Shell {
     }
 
     /// Sends `ask` off the UI thread (starting a bot takes seconds) and records how it went.
-    fn send_ask(&mut self, company: PathBuf, made: Design, ask: Ask, cx: &mut Context<Self>) {
+    pub(super) fn send_ask(&mut self, company: PathBuf, made: Design, ask: Ask, cx: &mut Context<Self>) {
         let message = design::ask_message(&made, &ask);
         let job = cx.background_executor().spawn(async move {
             let sent = deliver(&company, &ask.bot, &message);
