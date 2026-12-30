@@ -489,6 +489,7 @@ impl DesignCanvas {
         }
     }
 
+    #[cfg(test)]
     pub fn scene(&self) -> &Scene {
         &self.scene
     }
@@ -595,6 +596,7 @@ impl DesignCanvas {
     }
 
     /// Whether the shell keeps the canvas off screen.
+    #[cfg(test)]
     pub fn suppressed(&self) -> bool {
         self.suppressed.get()
     }
