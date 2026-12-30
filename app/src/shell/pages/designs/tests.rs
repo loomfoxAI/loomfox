@@ -17,7 +17,6 @@ fn root() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     loomfox_core::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
     loomfox_core::channel::vouch_on_this_thread();
-    crate::data::designs_on_this_thread(true);
     let root = dir.path().join("loomfox");
     let company = root.join("globes/demo/companies/kitsune");
     std::fs::create_dir_all(company.join("projects/booking")).unwrap();
@@ -433,23 +432,12 @@ fn a_removed_design_says_it_is_gone(cx: &mut TestAppContext) {
     assert!(shown(cx, "ds-empty"));
 }
 
-/// While Designs is off there is no sidebar row, no ⌘K entry, nothing read, and a saved
-/// Designs page opens Home.
+/// Designs has its sidebar row and ⌘K entry, and a saved Designs page opens again.
 #[gpui::test]
-fn designs_stay_hidden_while_off(cx: &mut TestAppContext) {
+fn designs_are_shown(cx: &mut TestAppContext) {
     let (_dir, root, company) = root();
     booking(&company);
-    crate::data::designs_on_this_thread(false);
     let (shell, cx) = open(cx, root.clone());
-    assert!(!shown(cx, "co-nav-designs"));
-    let company_view = shell.read_with(cx, |shell, _| shell.current_company().unwrap().clone());
-    assert!(company_view.designs.is_empty(), "nothing is read");
-    assert_eq!(Page::from_key("designs", &company_view), Page::Home);
-    assert!(!crate::shell::organisms::company_find::pages(&[], &[]).iter().any(|hit| hit.page == Page::Designs));
-
-    crate::data::designs_on_this_thread(true);
-    shell.update_in(cx, |shell, _, cx| shell.reload(cx));
-    cx.run_until_parked();
     assert!(shown(cx, "co-nav-designs"));
     let company_view = shell.read_with(cx, |shell, _| shell.current_company().unwrap().clone());
     assert_eq!(Page::from_key("designs", &company_view), Page::Designs);
@@ -1389,20 +1377,6 @@ fn a_design_tab_beside_the_front_one_shows_when_clicked(cx: &mut TestAppContext)
     assert_ne!(focused, left, "its pane is focused");
     assert!(shell.read_with(cx, |shell, _| shell.active_tab().and_then(|tab| tab.design()).is_some()), "the Design tab is in front");
     assert!(shown(cx, "ds-canvas") && !shown(cx, "ds-show-tab"));
-}
-
-/// With Designs off the menu lists none and nothing opens.
-#[gpui::test]
-fn no_design_tabs_while_designs_are_off(cx: &mut TestAppContext) {
-    let (_dir, root, _company) = code_root();
-    crate::data::designs_on_this_thread(false);
-    let (shell, cx) = open_code(cx, root);
-    let items = shell.update_in(cx, |shell, window, cx| {
-        shell.open_design_tab("booking-form", window, cx);
-        shell.menu_items(cx)
-    });
-    assert!(!items.iter().any(|item| matches!(item, crate::shell::organisms::menu::Item::Design(_))));
-    assert!(design_tabs(&shell, cx).is_empty());
 }
 
 /// The tab keeps the keys: ⌘W closes it with nothing clicked first.

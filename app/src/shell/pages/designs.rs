@@ -9,7 +9,7 @@
 //! Versions show rendered on the design canvas ([`on_canvas`]): click a layer for its toolbar,
 //! the prompt about it and its Properties. Who drew a version is what its own file says,
 //! so a name there carries a tooltip saying Loomfox can't confirm it, and a person is never shown
-//! as you; only comments, which are Loomfox's own records, can say "You". Shown only while [`crate::data::designs_on`].
+//! as you; only comments, which are Loomfox's own records, can say "You".
 
 use std::cell::RefCell;
 use std::collections::HashMap;

@@ -431,7 +431,7 @@ impl Shell {
         if query.is_empty() {
             let mut items: Vec<Item> = self.agents.available().into_iter().map(|spec| Item::Agent(spec.id)).collect();
             let designs = self.menu_designs();
-            if designs.is_empty() && crate::data::designs_on() && self.selected_row().is_some() {
+            if designs.is_empty() && self.selected_row().is_some() {
                 items.push(Item::NoDesigns);
             }
             items.extend(designs.into_iter().take(MENU_DESIGNS).map(|(id, _)| Item::Design(id)));

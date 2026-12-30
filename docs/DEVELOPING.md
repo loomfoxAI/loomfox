@@ -1845,7 +1845,7 @@ The screenshot run also understands these variables:
 - `LOOMFOX_SCREENSHOT_SKILLS=<fox id>` opens that fox's Skills & memories sheet (`ss-…` names).
 - `LOOMFOX_SCREENSHOT_OPEN=<path>` opens a file as Files does.
 - `LOOMFOX_SCREENSHOT_PAGE=<page>` opens a Companies page: `inbox` (Needs you; `inbox:<row>` selects the nth row, 0 first, `inbox:history` opens History, and `LOOMFOX_SCREENSHOT_COMPOSE` types into the selected question's answer box), `approval:<n>` (approval n’s page), `workers`, `org`, `workflows`,
-  `designs` (needs `LOOMFOX_DESIGNS=1`), `design:<id>[:<page>]` (that design, on that page),
+  `designs`, `design:<id>[:<page>]` (that design, on that page),
   `new-design` (New design, prompt first), with `LOOMFOX_SCREENSHOT_COMPOSE` typed into the
   prompt box and `LOOMFOX_SCREENSHOT_DS=scope|count|bot|project` opening that menu or `send`
   sending it (with `LOOMFOX_HOST_DIR` named, it really goes to the bot: point
@@ -2007,9 +2007,7 @@ notice (`dx self-update` would break the match).
 
 ## Stubbed and known gaps
 
-- **Designs**: the Designs page is hidden unless `LOOMFOX_DESIGNS=1` is set (no sidebar row,
-  no ⌘K entry, nothing read, a saved Designs page opens Home) until it has been tried. With it
-  on, Designs (after Workflows) is a grid of the company's designs
+- **Designs**: Designs (after Workflows) is a grid of the company's designs
   read through `DesignView` (`app/src/data.rs`): status, pages, versions, open comments, who
   drew it (from `version.toml`: the plain name, a person as "Someone in Terminal" and never
   "You", with a tooltip saying Loomfox can't confirm it; the CLI and JSON still say
@@ -2068,7 +2066,7 @@ notice (`dx self-update` would break the match).
   Design tab of another company than the one shown draws nothing and is never the design shown. A
   Design tab beside the one in front, in another pane, shows the design without the ask box and
   comments until you click it. Design tabs aren't restored after a restart. Dev:
-  `LOOMFOX_OPEN_DESIGN=<id>` (with `LOOMFOX_DESIGNS=1`) opens one in the selected row on start.
+  `LOOMFOX_OPEN_DESIGN=<id>` opens one in the selected row on start.
 - **Who started the session host**: on macOS and Linux a release host vouches only with its
   starter's one-time ticket (`loomfox_core::host_start`, `client::start_host`) and a living parent
   that runs the same file. A ticket is issued only when the starter may start a vouching host

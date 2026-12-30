@@ -1422,12 +1422,9 @@ impl Shell {
     }
 
     /// Opens design `id` as a Design tab in the selected row, or goes to its tab there if it is
-    /// open already (`LOOMFOX_OPEN_DESIGN`, too). Only while Designs is on.
+    /// open already (`LOOMFOX_OPEN_DESIGN`, too).
     pub fn open_design_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.close_menu(cx);
-        if !data::designs_on() {
-            return;
-        }
         let Some(name) = self.current_company().and_then(|company| company.designs.iter().find(|view| view.design.id == id)).map(|view| view.design.name.clone()) else { return };
         if let Some(set) = self.layout_mut() {
             let open = set.order().into_iter().find_map(|pane| {

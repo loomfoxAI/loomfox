@@ -63,7 +63,7 @@ impl Shell {
             let watch_root = root.clone();
             // Designs' records (comments, a bot's reply the session host wrote) are kept in the
             // state folder, not under the root: watched too, by their real path as events say it.
-            let records = crate::data::designs_on().then(loomfox_core::design::records::dir).flatten().and_then(|dir| {
+            let records = loomfox_core::design::records::dir().and_then(|dir| {
                 std::fs::create_dir_all(&dir).ok()?;
                 std::fs::canonicalize(&dir).ok()
             });
