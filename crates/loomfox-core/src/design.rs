@@ -30,6 +30,7 @@ mod css;
 pub mod edit;
 pub mod html;
 pub mod records;
+pub mod render;
 pub mod transfer;
 mod url;
 

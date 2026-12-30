@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use loomfox_core::design::{self, Author, Design, Page, Source, Target, Version, VersionState, transfer};
+use loomfox_core::design::{self, Author, Design, Page, Source, Target, Version, VersionState, render, transfer};
 use loomfox_core::fox;
 use serde_json::{Value, json};
 
@@ -121,24 +121,40 @@ pub fn design(global: &Global, command: DesignCommand) -> Result<Out> {
             value["lost_layers"] = json!(saved.lost_layers);
             Ok(Out::new(text, value))
         },
-        DesignCommand::Export { design: id, page, version, out, force } => {
+        DesignCommand::Export { design: id, page, version, out, force, format, scale } => {
             if !force && std::fs::symlink_metadata(&out).is_ok() {
                 return Err(format!("{} is already there; add --force to replace it.", out.display()).into());
             }
+            let scale = render::Scale::new(scale).ok_or("--scale is 1, 2 or 3.")?;
             let found = open(&company, &id)?;
             match version {
                 Some(version) => {
+                    let format = export_format(format.as_deref(), &out, false)?;
                     let page = page_of(&company, &id, page)?;
                     let wanted = version.to_ascii_lowercase();
                     let shown = page.version(&wanted).ok_or_else(|| format!("No version {version} on page {}.", page.id))?;
-                    let exported = transfer::export_version_to(shown, &out)?;
-                    let mut text = format!("Exported version {} of {} to {}\n", shown.label, page.name, out.display());
-                    for file in &exported.missing {
+                    if !format.drawn() {
+                        let exported = transfer::export_version_to(shown, &out)?;
+                        let mut text = format!("Exported version {} of {} to {}\n", shown.label, page.name, out.display());
+                        for file in &exported.missing {
+                            text.push_str(&format!("Not put in (gone, a link, or not an image or a font): {file}\n"));
+                        }
+                        return Ok(Out::new(text, json!({ "out": out, "format": format.ext(), "missing": exported.missing })));
+                    }
+                    if shown.state != VersionState::Ready {
+                        return Err(format!("Version {} isn't ready yet, so there is nothing to draw.", shown.label).into());
+                    }
+                    let drawn = render::render_blocking(shown, format, scale)?;
+                    loomfox_core::write_atomic(&out, &drawn.bytes).map_err(|error| format!("Couldn't write {}: {error}", out.display()))?;
+                    let size = if format.scaled() { format!(" at {}", scale.label()) } else { String::new() };
+                    let mut text = format!("Exported version {} of {} as {}{size} to {}\n", shown.label, page.name, format.label(), out.display());
+                    for file in &drawn.missing {
                         text.push_str(&format!("Not put in (gone, a link, or not an image or a font): {file}\n"));
                     }
-                    Ok(Out::new(text, json!({ "out": out, "missing": exported.missing })))
+                    Ok(Out::new(text, json!({ "out": out, "format": format.ext(), "scale": format.scaled().then_some(scale.get()), "bytes": drawn.bytes.len(), "missing": drawn.missing })))
                 },
                 None => {
+                    let format = export_format(format.as_deref(), &out, true)?;
                     let only: Option<Vec<(String, String)>> = match page {
                         Some(page) => {
                             let page = found.page(&page).ok_or_else(|| format!("No page {page} in {id}. Its pages: {}.", page_ids(&found)))?;
@@ -146,12 +162,22 @@ pub fn design(global: &Global, command: DesignCommand) -> Result<Out> {
                         },
                         None => None,
                     };
+                    let count = |files: usize| if files == 1 { "1 version".to_string() } else { format!("{files} versions") };
+                    if format.drawn() {
+                        let transfer::ExportedDesign { zip, files, missing } = render::render_design_blocking(&found, only.as_deref(), format, scale)?;
+                        loomfox_core::write_atomic(&out, &zip).map_err(|error| format!("Couldn't write {}: {error}", out.display()))?;
+                        let mut text = format!("Exported {} as {} to {}\n", count(files.len()), format.label(), out.display());
+                        for file in &missing {
+                            text.push_str(&format!("Not put in (gone, a link, or not an image or a font): {file}\n"));
+                        }
+                        return Ok(Out::new(text, json!({ "out": out, "format": format.ext(), "files": files, "missing": missing })));
+                    }
                     let exported = transfer::export_design_to(&found, only.as_deref(), &out)?;
-                    let mut text = format!("Exported {} to {}\n", if exported.files.len() == 1 { "1 version".to_string() } else { format!("{} versions", exported.files.len()) }, out.display());
+                    let mut text = format!("Exported {} to {}\n", count(exported.files.len()), out.display());
                     for file in &exported.missing {
                         text.push_str(&format!("Not put in (gone, a link, or not an image or a font): {file}\n"));
                     }
-                    Ok(Out::new(text, json!({ "out": out, "files": exported.files, "missing": exported.missing })))
+                    Ok(Out::new(text, json!({ "out": out, "format": format.ext(), "files": exported.files, "missing": exported.missing })))
                 },
             }
         },
@@ -450,4 +476,28 @@ fn show_text(here: &Here, found: &Design) -> String {
         }
     }
     text
+}
+
+/// The format `design export` writes: --format, else what --out's extension names, else HTML.
+/// A zip (`zipped`) holds files of that format, so --out ends in .zip; a single file's --out
+/// may not name another format than --format.
+fn export_format(asked: Option<&str>, out: &Path, zipped: bool) -> Result<render::Format> {
+    let asked = match asked {
+        Some(text) => Some(render::Format::parse(text).ok_or_else(|| format!("--format is html, png, jpg, svg or pdf, not {text}."))?),
+        None => None,
+    };
+    let ext = out.extension().and_then(|ext| ext.to_str()).map(|ext| ext.to_ascii_lowercase());
+    if zipped {
+        if ext.as_deref() != Some("zip") {
+            return Err("Without --version, --out is a .zip of every version.".into());
+        }
+        return Ok(asked.unwrap_or(render::Format::Html));
+    }
+    let named = render::Format::of_path(out);
+    match (asked, named) {
+        (Some(asked), Some(named)) if asked != named => Err(format!("--out ends in .{}, but --format is {}.", ext.unwrap_or_default(), asked.ext()).into()),
+        (Some(asked), _) => Ok(asked),
+        (None, Some(named)) => Ok(named),
+        (None, None) => Ok(render::Format::Html),
+    }
 }

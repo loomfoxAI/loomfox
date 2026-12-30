@@ -1107,6 +1107,13 @@ mod screenshot {
                 // Pages that read the disk (a task's chat and runs) need a moment.
                 cx.background_executor().timer(Duration::from_millis(600)).await;
             }
+            // `LOOMFOX_SCREENSHOT_EXPORT_TO=out.png` draws the shown design's first ready version
+            // (or the one selected) with WebKit, as Export does, and writes it there: the real
+            // drawing, with no save dialog and no clipboard.
+            if let Some(out) = env("LOOMFOX_SCREENSHOT_EXPORT_TO") {
+                let _ = window.update(cx, |shell, _, cx| shell.ds_screenshot_export(std::path::PathBuf::from(out), cx));
+                cx.background_executor().timer(Duration::from_millis(4000)).await;
+            }
             if let Some(fox) = env("LOOMFOX_SCREENSHOT_WORKER") {
                 let _ = window.update(cx, |shell, window, cx| shell.show_worker_settings(&fox, window, cx));
             }

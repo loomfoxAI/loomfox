@@ -4273,6 +4273,7 @@ name = "loomfox-core"
 version = "0.1.7"
 dependencies = [
  "base64 0.22.1",
+ "block2 0.6.2",
  "chrono",
  "cssparser",
  "ctor",
@@ -4281,6 +4282,11 @@ dependencies = [
  "libc",
  "loomfox-link",
  "loomfox-testenv",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "objc2-web-kit",
  "proptest",
  "rusqlite",
  "security-framework",

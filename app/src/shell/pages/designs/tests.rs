@@ -900,6 +900,8 @@ fn export_and_import_from_the_design_page(cx: &mut TestAppContext) {
 
     click(cx, "ds-export");
     assert!(shown(cx, "ds-export-version-0") && shown(cx, "ds-export-version-1") && shown(cx, "ds-export-design"));
+    click(cx, "ds-export-format-html");
+    assert!(!shown(cx, "ds-export-sizes"), "HTML has no size");
     let one = dir.path().join("a.html");
     click(cx, "ds-export-go");
     let target = one.clone();
@@ -943,6 +945,106 @@ fn export_and_import_from_the_design_page(cx: &mut TestAppContext) {
     assert!(saved.contains("Brought in") && !saved.contains("script") && !saved.contains("onclick") && !saved.contains("example.com"), "{saved}");
     assert!(shown(cx, "ds-transfer-note"));
     assert!(frames(&shell, cx).iter().any(|frame| frame.id == "c"), "C is on the canvas");
+}
+
+/// Export draws pictures: PNG at 2x by default, the size row only for PNG and JPG, one
+/// version as the file itself and several as a zip of pictures named by id and size. Each is
+/// drawn from the version as exported (cleaned again, its files inline), never the canvas.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn export_draws_pictures_from_the_design_page(cx: &mut TestAppContext) {
+    use loomfox_core::design::render::{Format, Scale};
+    use super::transfer::tests_drawn;
+    let (dir, root, company) = root();
+    booking(&company);
+    let (shell, cx) = open(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    tests_drawn::take();
+
+    click(cx, "ds-export");
+    for id in ["ds-export-format-png", "ds-export-format-jpg", "ds-export-format-svg", "ds-export-format-pdf", "ds-export-format-html", "ds-export-scale-1", "ds-export-scale-2", "ds-export-scale-3", "ds-export-copy"] {
+        assert!(shown(cx, id), "{id} is in the menu");
+    }
+    let state = shell.read_with(cx, |shell, _| (shell.ds.transfer.format, shell.ds.transfer.scale));
+    assert_eq!(state, (Format::Png, Scale::new(2).unwrap()), "PNG at 2x first");
+    click(cx, "ds-export-format-pdf");
+    assert!(!shown(cx, "ds-export-sizes"), "a PDF has no size");
+    click(cx, "ds-export-format-png");
+    click(cx, "ds-export-scale-3");
+    let one = dir.path().join("a.png");
+    click(cx, "ds-export-go");
+    let target = one.clone();
+    cx.simulate_new_path_selection(move |_| Some(target));
+    cx.run_until_parked();
+    assert!(std::fs::read(&one).unwrap().starts_with(b"\x89PNG"));
+    let drawn = tests_drawn::take();
+    assert_eq!(drawn.len(), 1);
+    let (html, format, scale) = &drawn[0];
+    assert_eq!((*format, scale.get()), (Format::Png, 3));
+    assert!(html.contains("When suits you?") && html.contains("data-lf-id"), "drawn from the exported document: {html}");
+    assert!(shown(cx, "ds-transfer-note"));
+    assert!(!shell.read_with(cx, |shell, _| shell.ds.transfer.busy), "busy ends");
+
+    click(cx, "ds-export");
+    click(cx, "ds-export-version-1");
+    let both = dir.path().join("two.zip");
+    click(cx, "ds-export-go");
+    let target = both.clone();
+    cx.simulate_new_path_selection(move |_| Some(target));
+    cx.run_until_parked();
+    let names = String::from_utf8_lossy(&std::fs::read(&both).unwrap()).to_string();
+    assert!(names.starts_with("PK\u{3}\u{4}") && names.contains("booking-form/pick-a-time/a@3x.png") && names.contains("booking-form/pick-a-time/b@3x.png"), "{names}");
+    assert_eq!(tests_drawn::take().len(), 2);
+}
+
+/// Copy as image puts the one ticked version on the clipboard as a PNG; with two ticked it
+/// does nothing, as there is no one picture to copy.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn copy_as_image_puts_a_png_on_the_clipboard(cx: &mut TestAppContext) {
+    use loomfox_core::design::render::Format;
+    use super::transfer::tests_drawn;
+    let (_dir, root, company) = root();
+    booking(&company);
+    let (shell, cx) = open(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    tests_drawn::take();
+
+    click(cx, "ds-export");
+    click(cx, "ds-export-version-1");
+    click(cx, "ds-export-copy");
+    assert!(tests_drawn::take().is_empty(), "two ticked: nothing copied");
+    click(cx, "ds-export-version-1");
+    click(cx, "ds-export-format-pdf");
+    click(cx, "ds-export-copy");
+    let drawn = tests_drawn::take();
+    assert_eq!(drawn.iter().map(|(_, format, scale)| (*format, scale.get())).collect::<Vec<_>>(), vec![(Format::Png, 2)], "always a PNG, at 2x when the format has no size");
+    let item = cx.read_from_clipboard().expect("something was copied");
+    let image = item.entries().iter().find_map(|entry| match entry {
+        gpui::ClipboardEntry::Image(image) => Some(image.clone()),
+        _ => None,
+    });
+    let image = image.expect("an image");
+    assert_eq!(image.format, gpui::ImageFormat::Png);
+    assert!(image.bytes.starts_with(b"\x89PNG"));
+    let note = shell.read_with(cx, |shell, _| shell.ds.transfer.note.clone());
+    assert!(note.as_ref().is_some_and(|(line, failed)| line.contains("Copied A") && !failed), "{note:?}");
+}
+
+/// The version selected on the canvas is the one ticked when Export opens, and says so.
+#[gpui::test]
+fn export_ticks_the_selected_version(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    let (shell, cx) = open(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    shell.update_in(cx, |shell, _, _| shell.ds.selection = Some(crate::shell::organisms::design_canvas::Selection { version: "b".into(), layer: "main".into() }));
+    click(cx, "ds-export");
+    let ticked = shell.read_with(cx, |shell, _| shell.ds.transfer.ticked.clone());
+    assert_eq!(ticked, vec![("pick-a-time".to_string(), "b".to_string())]);
 }
 
 /// The id of the first layer of `version` on `page` with tag `tag`.
@@ -1442,4 +1544,33 @@ fn a_design_tab_exports(cx: &mut TestAppContext) {
     assert!(shown(cx, "ds-export-go"), "the Export menu opens in the tab");
     let design = shell.read_with(cx, |shell, _| shell.ds.transfer.design.clone());
     assert_eq!(design.as_deref(), Some("booking-form"));
+}
+
+/// A Design tab draws pictures and copies them too, from the tab's design.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn a_design_tab_exports_pictures(cx: &mut TestAppContext) {
+    use loomfox_core::design::render::Format;
+    use super::transfer::tests_drawn;
+    let (dir, root, _company) = code_root();
+    let (shell, cx) = open_code(cx, root);
+    shell.update_in(cx, |shell, window, cx| shell.open_design_tab("booking-form", window, cx));
+    cx.run_until_parked();
+    tests_drawn::take();
+    click(cx, "ds-export");
+    click(cx, "ds-export-format-jpg");
+    click(cx, "ds-export-scale-1");
+    let out = dir.path().join("tab.jpg");
+    click(cx, "ds-export-go");
+    let target = out.clone();
+    cx.simulate_new_path_selection(move |_| Some(target));
+    cx.run_until_parked();
+    assert!(std::fs::read(&out).unwrap().starts_with(&[0xFF, 0xD8, 0xFF]));
+    assert_eq!(tests_drawn::take().iter().map(|(_, format, scale)| (*format, scale.get())).collect::<Vec<_>>(), vec![(Format::Jpg, 1)]);
+
+    click(cx, "ds-export");
+    click(cx, "ds-export-copy");
+    assert_eq!(tests_drawn::take().len(), 1);
+    assert!(cx.read_from_clipboard().is_some_and(|item| item.entries().iter().any(|entry| matches!(entry, gpui::ClipboardEntry::Image(_)))));
+    let _ = shell;
 }

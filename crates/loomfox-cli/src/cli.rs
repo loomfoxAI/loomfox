@@ -787,8 +787,9 @@ pub enum DesignCommand {
         #[arg(long)]
         version: String,
     },
-    /// Export a version as one HTML file with its images and fonts inside it, or (without
-    /// --version) every ready version of the design, or of --page, as a zip of those files.
+    /// Export a version as one HTML file with its images and fonts inside it, or as a PNG, JPG,
+    /// SVG or PDF picture of it (macOS), or (without --version) every ready version of the
+    /// design, or of --page, as a zip of those files.
     Export {
         /// The design's id.
         design: String,
@@ -798,9 +799,16 @@ pub enum DesignCommand {
         /// The version's letter, or original.
         #[arg(long)]
         version: Option<String>,
-        /// Where to write it: an .html file for a version, a .zip for more.
+        /// Where to write it: a file for a version (its extension may name the format), a .zip
+        /// for more.
         #[arg(long, value_name = "FILE")]
         out: PathBuf,
+        /// html, png, jpg, svg or pdf. Default: what --out's extension names, else html.
+        #[arg(long, value_name = "FORMAT")]
+        format: Option<String>,
+        /// How many pixels a PNG or JPG gives each CSS pixel: 1, 2 or 3.
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=3))]
+        scale: u8,
         /// Replace a file already at --out.
         #[arg(long)]
         force: bool,
