@@ -23,6 +23,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use gpui::{App, Context, EventEmitter, FocusHandle, Focusable, Task, Window, canvas, div, prelude::*};
+use loomfox_core::design::add::{NewLayer, Shape};
 use loomfox_core::design::edit::Change;
 use loomfox_core::design::html::ColourToken;
 use serde::{Deserialize, Serialize};
@@ -387,12 +388,31 @@ fn serve(path: &str, sources: &Sources) -> Response<Cow<'static, [u8]>> {
 }
 
 /// A hand edit as the editor page sends it.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditMessage {
     Style(Vec<(String, String)>),
     Link(Option<String>),
     Locked(bool),
+    /// A layer drawn with the Frame, Text or Draw tool: only its id and numbers (and the
+    /// text); the markup is written by the app.
+    Add(AddMessage),
+}
+
+/// A drawn layer as the editor page sends it.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddMessage {
+    id: String,
+    shape: ShapeMessage,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum ShapeMessage {
+    Frame { x: f64, y: f64, width: f64, height: f64 },
+    Text { x: f64, y: f64, text: String },
+    Path { points: Vec<(f64, f64)> },
 }
 
 impl EditMessage {
@@ -401,6 +421,14 @@ impl EditMessage {
             EditMessage::Style(set) => Change::Style(set),
             EditMessage::Link(link) => Change::Link(link),
             EditMessage::Locked(locked) => Change::Locked(locked),
+            EditMessage::Add(AddMessage { id, shape }) => Change::Add(NewLayer {
+                id,
+                shape: match shape {
+                    ShapeMessage::Frame { x, y, width, height } => Shape::Frame { x, y, width, height },
+                    ShapeMessage::Text { x, y, text } => Shape::Text { x, y, text },
+                    ShapeMessage::Path { points } => Shape::Path { points },
+                },
+            }),
         }
     }
 }
@@ -912,6 +940,29 @@ mod tests {
         assert!(parse(r#"{"kind":"compare_end","scene":"booking/pick"}"#).is_ok());
         assert_eq!(parse(r#"{"kind":"compare_end","scene":"other/x"}"#), Err(Rejected::Stale));
         assert!(matches!(parse(r#"{"kind":"compare_end","scene":"booking/pick","left":"a"}"#), Err(Rejected::Malformed(_))));
+    }
+
+    #[test]
+    fn drawn_layers_carry_only_numbers_and_text() {
+        let edit = |change: &str| parse(&format!(r#"{{"kind":"edit","scene":"booking/pick","frame":"a","layer":"root","change":{change}}}"#));
+        assert!(edit(r#"{"add":{"id":"n1a2b","shape":{"frame":{"x":10,"y":20.5,"width":120,"height":80}}}}"#).is_ok());
+        assert!(edit(r#"{"add":{"id":"n1a2b","shape":{"text":{"x":10,"y":20,"text":"예약하기\nnow"}}}}"#).is_ok());
+        assert!(edit(r#"{"add":{"id":"n1a2b","shape":{"path":{"points":[[0,0],[10,5],[20,0]]}}}}"#).is_ok());
+        let Ok(Message::Edit { change, .. }) = edit(r#"{"add":{"id":"n1a2b","shape":{"frame":{"x":1,"y":2,"width":3,"height":4}}}}"#) else { panic!() };
+        assert_eq!(change.change(), Change::Add(NewLayer { id: "n1a2b".into(), shape: Shape::Frame { x: 1.0, y: 2.0, width: 3.0, height: 4.0 } }));
+        // Markup, extra fields, a bad id, sizes out of range, blank text, a one-point line.
+        assert!(matches!(edit(r#"{"add":{"id":"n1","shape":{"frame":{"x":0,"y":0,"width":9,"height":9}},"html":"<b>x</b>"}}"#), Err(Rejected::Malformed(_))));
+        assert!(matches!(edit(r#"{"add":{"id":"n1","shape":{"frame":{"x":0,"y":0,"width":9,"height":9,"style":"x"}}}}"#), Err(Rejected::Malformed(_))));
+        assert!(matches!(edit(r#"{"add":{"id":"n1","shape":{"html":"<img src=x>"}}}"#), Err(Rejected::Malformed(_))));
+        assert_eq!(edit(r#"{"add":{"id":"bad id","shape":{"frame":{"x":0,"y":0,"width":9,"height":9}}}}"#), Err(Rejected::BadEdit));
+        assert_eq!(edit(r#"{"add":{"id":"n1","shape":{"frame":{"x":0,"y":0,"width":0,"height":9}}}}"#), Err(Rejected::BadEdit));
+        assert_eq!(edit(r#"{"add":{"id":"n1","shape":{"text":{"x":0,"y":0,"text":"  "}}}}"#), Err(Rejected::BadEdit));
+        assert_eq!(edit(r#"{"add":{"id":"n1","shape":{"path":{"points":[[0,0]]}}}}"#), Err(Rejected::BadEdit));
+        // The longest a drawn layer may be still fits in one message.
+        let points = vec!["[12345.6,12345.6]"; loomfox_core::design::add::POINTS_MAX].join(",");
+        assert!(edit(&format!(r#"{{"add":{{"id":"n1","shape":{{"path":{{"points":[{points}]}}}}}}}}"#)).is_ok());
+        let text = "가".repeat(loomfox_core::design::add::TEXT_MAX);
+        assert!(edit(&format!(r#"{{"add":{{"id":"n1","shape":{{"text":{{"x":0,"y":0,"text":"{text}"}}}}}}}}"#)).is_ok());
     }
 
     #[test]

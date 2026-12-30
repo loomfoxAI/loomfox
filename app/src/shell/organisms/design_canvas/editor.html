@@ -97,6 +97,19 @@
     </form>
   </div>
   <div id="chint" class="chint" role="status" data-t="comment_hint" hidden>Click anywhere on a design to drop a comment · Esc to stop</div>
+  <!-- What a drawing tool is making, in screen pixels, until the version shows it. -->
+  <div id="ghost" class="ghost" hidden></div>
+  <svg id="ghost-line" class="ghost-line" hidden aria-hidden="true"><path id="ghost-path"/></svg>
+  <textarea id="text-new" class="text-new" rows="1" maxlength="2000" autocomplete="off" spellcheck="false" hidden></textarea>
+  <div id="hint" class="hint" role="status" hidden></div>
+  <!-- The tools: Select, Frame, Text, Draw, Comment. -->
+  <div id="tools" class="tools" role="toolbar" data-tt="tools">
+    <button type="button" data-tool="select" data-tt="tool_select" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3l7 17 2.5-7.5L21 10z"/></svg></button>
+    <button type="button" data-tool="frame" data-tt="tool_frame" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3v18M17 3v18M3 7h18M3 17h18"/></svg></button>
+    <button type="button" data-tool="text" data-tt="tool_text" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6V4h14v2M12 4v16M9 20h6"/></svg></button>
+    <button type="button" data-tool="draw" data-tt="tool_draw" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19l7-7 3 3-7 7zM18 13l-1.5-7.5L2 2l3.5 14.5L13 18z"/><circle cx="11" cy="11" r="2"/></svg></button>
+    <button type="button" data-tool="comment" data-tt="tool_comment" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 21l1.9-5.4A8 8 0 1 1 21 12z"/></svg></button>
+  </div>
   <div id="toast" class="toast" role="status" hidden></div>
 </div>
 

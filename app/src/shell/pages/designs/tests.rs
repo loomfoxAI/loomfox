@@ -1103,6 +1103,60 @@ fn a_hand_edit_is_saved_to_the_version(cx: &mut TestAppContext) {
     assert_eq!(design::read_html(a).unwrap(), before, "a picked version stays as it was");
 }
 
+/// A layer drawn with each tool (Frame, Text, Draw) is written to the version at once,
+/// cleaned, with its id: the version keeps who drew it and is marked edited by you, and the
+/// canvas knows the new layer so it can be selected. A stale page or a picked version is left
+/// as it is.
+#[gpui::test]
+fn a_drawn_layer_is_saved_and_marks_the_version(cx: &mut TestAppContext) {
+    use loomfox_core::design::add::{NewLayer, Shape};
+    use loomfox_core::design::edit::Change;
+    let (_dir, root, company) = root();
+    booking(&company);
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    let top = layer_of(&company, "pick-a-time", "a", "h1");
+    let shapes = [
+        ("n0a0a0a01", Shape::Frame { x: 20.0, y: 140.0, width: 160.0, height: 60.0 }),
+        ("n0a0a0a02", Shape::Text { x: 24.0, y: 220.0, text: "<b>Free</b>\n취소 가능".into() }),
+        ("n0a0a0a03", Shape::Path { points: vec![(10.0, 10.0), (60.0, 40.0), (120.0, 12.0)] }),
+    ];
+    for (id, shape) in shapes {
+        let change = Change::Add(NewLayer { id: id.into(), shape });
+        let edit = CanvasEvent::Edit { scene: "booking-form/pick-a-time".into(), version: "a".into(), layer: top.clone(), change };
+        shell.update_in(cx, |shell, _, cx| shell.ds_canvas_event(&edit, cx));
+        cx.run_until_parked();
+        let found = design::open(&company, "booking-form").unwrap();
+        let a = found.page("pick-a-time").unwrap().version("a").unwrap().clone();
+        let html = design::read_html(&a).unwrap();
+        assert_eq!(design::html::clean(&html).html, html, "saved clean");
+        assert!(design::layers(&a).iter().any(|layer| layer.id == id), "{id} in {html}");
+        assert!(!html.contains("<b>"), "text stays text: {html}");
+        assert_eq!(a.author, Author::Bot("fern".into()));
+        let frames = frames(&shell, cx);
+        let shown = frames.iter().find(|frame| frame.id == "a").unwrap();
+        assert_eq!(shown.who.as_deref(), Some("Fern, edited by you"), "who drew it stays, marked edited by you");
+        assert!(shown.src.as_deref().is_some_and(|src| src.contains("/doc/pick-a-time/a/")));
+    }
+
+    let frame = || Change::Add(NewLayer { id: "n0a0a0a09".into(), shape: Shape::Frame { x: 0.0, y: 0.0, width: 10.0, height: 10.0 } });
+    let a = design::open(&company, "booking-form").unwrap().page("pick-a-time").unwrap().version("a").unwrap().clone();
+    let before = design::read_html(&a).unwrap();
+    let stale = CanvasEvent::Edit { scene: "booking-form/your-details".into(), version: "a".into(), layer: top.clone(), change: frame() };
+    shell.update_in(cx, |shell, _, cx| shell.ds_canvas_event(&stale, cx));
+    cx.run_until_parked();
+    assert_eq!(design::read_html(&a).unwrap(), before, "a stale page draws nothing");
+    let found = design::open(&company, "booking-form").unwrap();
+    records::pick(&company, &found, "pick-a-time", "a", Author::Person(loomfox_core::fox::GOD.into()), None).unwrap();
+    shell.update_in(cx, |shell, _, cx| shell.reload(cx));
+    cx.run_until_parked();
+    let edit = CanvasEvent::Edit { scene: "booking-form/pick-a-time".into(), version: "a".into(), layer: top, change: frame() };
+    shell.update_in(cx, |shell, _, cx| shell.ds_canvas_event(&edit, cx));
+    cx.run_until_parked();
+    assert_eq!(design::read_html(&a).unwrap(), before, "a picked version stays as it was");
+}
+
 /// Words about a layer go to the bot chosen on the canvas as one new version drawn from that
 /// version, naming the layer; the version stays as it was, and the new one is selected (that
 /// layer of it) once it shows. A picked version may be drawn from too.
