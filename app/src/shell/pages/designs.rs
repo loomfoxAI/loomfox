@@ -36,6 +36,7 @@ use crate::ui::input::{InputEvent, TextInput};
 
 mod comments;
 mod prompt;
+mod transfer;
 mod use_a;
 
 // The boards' colors that the theme has no slot for.
@@ -89,6 +90,8 @@ pub(in crate::shell) struct DesignsUi {
     /// The Use confirm's bot menu is open.
     use_menu: bool,
     use_error: Option<String>,
+    /// Import and Export on a design's page.
+    transfer: transfer::Transfer,
     /// What was last marked seen (design, page, ids), so a page is marked once per change.
     seen_marked: RefCell<Option<(String, String, Vec<String>)>>,
     /// Each shown version's layers, by its document, with the document's time when read.
@@ -115,6 +118,7 @@ impl DesignsUi {
             use_busy: false,
             use_menu: false,
             use_error: None,
+            transfer: transfer::Transfer::default(),
             seen_marked: RefCell::new(None),
             outlines: RefCell::new(HashMap::new()),
             _search,
@@ -581,7 +585,8 @@ impl Shell {
                     .min_w_0()
                     .child(probed("ds-name", div().flex_none().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(hex(FG)).child(view.design.name.clone())))
                     .children(view.status.map(status_pill))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).text_color(hex(MUTED)).child(facts.join(" · "))),
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).text_color(hex(MUTED)).child(facts.join(" · ")))
+                    .child(self.ds_transfer_buttons(view, page, cx)),
             );
         let records_error = view.records.as_ref().err().map(|error| {
             probed("ds-records-error", div().px(px(PAGE_X)).py(px(8.0)).text_sm().text_color(theme.destructive).child(t!("ds.records_error", error = error).to_string()))
@@ -593,6 +598,7 @@ impl Shell {
             .flex()
             .flex_col()
             .child(header)
+            .children(self.ds_transfer_note(view, theme))
             .children(records_error)
             .child(
                 div()

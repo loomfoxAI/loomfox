@@ -587,7 +587,14 @@ Reads the `~/loomfox` folder described in `~/loomfox/README.md`:
   (saved, or failed with a reason); drawing while its run is going and the turn on its message
   hasn't ended; stopped when the run or that turn ended short, or after 15 minutes with no new
   version; held while the bot's folder waits for your OK (stopped once set aside); not started
-  with why. `design::ask_message` is what the bot gets: your words, then the design and page ids,
+  with why. `design::transfer` exports a version as one HTML file, cleaned again, with each
+  `assets/` file it uses (regular files reached through plain folders only, images and fonts,
+  within the asset limits) inline as a `data:` address, and a design as a stored zip of those
+  files at `{design}/{page}/{version}.html`, named by ids only. Import saves through
+  `save_version` (so it is cleaned like any draft, author `imported`, titled by the file name)
+  after writing its `data:` images and fonts out as `assets/import-N.ext`, so an export comes
+  back whole; an image file becomes a version showing it (checked by its first bytes) and an SVG
+  is cleaned inline. `design::ask_message` is what the bot gets: your words, then the design and page ids,
   the count, `loomfox design draw/save` and, for an untitled design, `rename`.
 
 ### Session records (loomfox-agents)
@@ -2027,14 +2034,22 @@ notice (`dx self-update` would break the match).
   An open design lists its pages on the left, the selected page's versions side by side and
   its open comments on the right. Versions are drawn as a read-only outline of their layers
   (`design::layers`), not the HTML itself, and cards show a placeholder strip, not a
-  thumbnail. Not built yet: the canvas that shows the real page, adding pages,
-  writing or answering comments, Use/Pick, Compare, Import and Export; comments, picking a
+  thumbnail. Import and Export sit in its header (`designs/transfer.rs`, over
+  `design::transfer`): Export lists the shown page's ready versions with the first ticked; one
+  ticked saves a self-contained `.html`, several a `.zip` of them, and Save the design file a
+  zip of every ready version. Import picks an HTML file or a PNG, JPEG, GIF, WebP or SVG and
+  saves it as the shown page's next version. File work runs off the UI thread and a line under
+  the header says what it did. The board's PNG/JPG/SVG/PDF formats, sizes, Copy as image, Copy
+  link and the Figma and web page imports wait for the canvas. Not built yet: the canvas that
+  shows the real page, adding pages, writing or answering comments, Use/Pick, Compare; comments, picking a
   version and marking a page built are still only `design::records` calls. Probes: `ds-new`,
   `ds-empty`, `ds-search`, `ds-project-N`, `ds-status-N`, `ds-no-match`, `ds-card-N`,
   `ds-back`, `ds-gone`, `ds-name`, `ds-page-N`, `ds-versions`, `ds-version-N`,
   `ds-page-empty`, `ds-no-comments`, `ds-comment-N`, `ds-asked-N`, `ds-ask`, `ds-ask-title`,
   `ds-ask-line`, `ds-ask-error`, `ds-send`, `ds-project`, `ds-scope`, `ds-count`, `ds-bot`,
-  `ds-ask-note`, `ds-retry`, `ds-waiting-N`. Tests swap the wake for `prompt::DELIVER`.
+  `ds-ask-note`, `ds-retry`, `ds-waiting-N`, `ds-import`, `ds-export`,
+  `ds-export-version-N`, `ds-export-go`, `ds-export-design`, `ds-export-none`,
+  `ds-transfer-note`. Tests swap the wake for `prompt::DELIVER`.
 - **Who started the session host**: on macOS and Linux a release host vouches only with its
   starter's one-time ticket (`loomfox_core::host_start`, `client::start_host`) and a living parent
   that runs the same file. A ticket is issued only when the starter may start a vouching host
