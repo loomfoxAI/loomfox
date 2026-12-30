@@ -515,9 +515,15 @@ impl Shell {
                                 .on_click(cx.listener(|this, _, _, cx| this.reset_phones(cx))),
                         ));
                     }
+                    // One filled button on the page: Install helper leads until the helper is
+                    // in, then Show code does.
+                    let helper_leads = self.phones.helper.probe.as_ref().is_some_and(|probe| !probe.installed());
                     card.child(probed(
                         "phones-show-code",
-                        Button::new("phones-show-code", t!("phones.show_code").to_string()).disabled(self.phones.helper.busy.is_some()).on_click(cx.listener(|this, _, _, cx| this.show_phone_code(cx))),
+                        Button::new("phones-show-code", t!("phones.show_code").to_string())
+                            .variant(if helper_leads { ButtonVariant::Outline } else { ButtonVariant::Default })
+                            .disabled(self.phones.helper.busy.is_some())
+                            .on_click(cx.listener(|this, _, _, cx| this.show_phone_code(cx))),
                     ))
                 }),
             Some(code) => {

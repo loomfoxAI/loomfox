@@ -576,7 +576,8 @@ impl Shell {
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("bot.instructions").to_string()))
                     .child(div().min_w_0().truncate().text_xs().text_color(theme.muted_foreground).child(format!("{folder}AGENTS.md"))),
             )
-            .child(div().px_3().py_3().child(probed("worker-instructions", self.ws.instructions.clone())))
+            // The text starts at the card title's inset.
+            .child(div().px_4().py_3().child(probed("worker-instructions", self.ws.instructions.clone())))
             .into_any_element()
     }
 

@@ -1529,14 +1529,13 @@ pub(in crate::shell) fn default_bot(company: &CompanyView) -> Option<&FoxView> {
     hired().find(|fox| Some(&fox.id) != lead.as_ref()).or_else(|| hired().next())
 }
 
-/// The list's columns, past the box and the title.
+/// The list's columns, past the box and the title. A task's cost is on its page and in Spend.
 const ID_W: f32 = 64.0;
 const WHO_W: f32 = 230.0;
 const PROJECT_W: f32 = 130.0;
 const GOAL_W: f32 = 150.0;
 const LABELS_W: f32 = 84.0;
 const UPDATED_W: f32 = 56.0;
-const COST_W: f32 = 56.0;
 
 impl Shell {
     /// The list: a header, a group per status (or bot, project, goal), the key hints, and the
@@ -1564,7 +1563,6 @@ impl Shell {
             .child(cell(GOAL_W).child(t!("tasks.goal")))
             .child(cell(LABELS_W).child(t!("tasks.col_labels")))
             .child(cell(UPDATED_W).child(t!("tasks.col_updated")))
-            .child(cell(COST_W).flex().justify_end().child(t!("tasks.col_cost")))
             // Over the rows' ⋯.
             .child(div().w(px(22.0)).flex_none());
         let mut body = div().w_full().flex().flex_col().child(head);
@@ -1734,7 +1732,6 @@ impl Shell {
         let goal = item.task.goal.and_then(|n| company.home.goals.iter().find(|goal| goal.n == n)).map(|goal| goal.title.clone()).unwrap_or_default();
         // A bot's messages to you about the task, unread: they count here, not on its DM.
         let unread = crate::shell::templates::companies::unread_badge(crate::shell::organisms::task_mail::unread(company, item.task), format!("tasks-unread-{}", item.label()), cx);
-        let cost = company.home.spend_by_task.get(&(item.project.to_string(), item.task.key.clone())).copied().flatten();
         let (project, task_key, again) = (item.project.to_string(), item.task.key.clone(), uid.clone());
         let group = SharedString::from(format!("tasks-row-group-{uid}"));
         let more = self.tasks_item_menu(&format!("row-{uid}"), item, group.clone(), theme, cx);
@@ -1770,17 +1767,6 @@ impl Shell {
                     item.task.labels.first().map(|label| chip(theme).border_1().border_color(hex(0x303032)).bg(gpui::transparent_black()).child(label.clone())),
                 ))
                 .child(cell(UPDATED_W).font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric()).text_size(px(11.5)).text_color(theme.muted_foreground).child(if item.updated == 0 { "–".to_string() } else { short_ago(item.updated, now) }))
-                .child(
-                    div()
-                        .w(px(COST_W))
-                        .flex_none()
-                        .flex()
-                        .justify_end()
-                        .font_family(crate::tokens::fonts::SANS).font_features(crate::tokens::fonts::numeric())
-                        .text_size(px(12.5))
-                        .text_color(if cost.is_some() { theme.foreground } else { theme.muted_foreground })
-                        .child(cost.map_or("–".to_string(), crate::shell::pages::bots::money)),
-                )
                 .child(more)
                 .on_mouse_down(gpui::MouseButton::Right, self.tasks_right_click(uid.clone(), cx))
                 .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| this.tasks_click(&again, &project, &task_key, event, window, cx))),
