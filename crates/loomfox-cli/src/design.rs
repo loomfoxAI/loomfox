@@ -144,11 +144,14 @@ pub fn design(global: &Global, command: DesignCommand) -> Result<Out> {
                     if shown.state != VersionState::Ready {
                         return Err(format!("Version {} isn't ready yet, so there is nothing to draw.", shown.label).into());
                     }
-                    let bytes = render::render_blocking(shown, format, scale)?;
-                    loomfox_core::write_atomic(&out, &bytes).map_err(|error| format!("Couldn't write {}: {error}", out.display()))?;
+                    let drawn = render::render_blocking(shown, format, scale)?;
+                    loomfox_core::write_atomic(&out, &drawn.bytes).map_err(|error| format!("Couldn't write {}: {error}", out.display()))?;
                     let size = if format.scaled() { format!(" at {}", scale.label()) } else { String::new() };
-                    let text = format!("Exported version {} of {} as {}{size} to {}\n", shown.label, page.name, format.label(), out.display());
-                    Ok(Out::new(text, json!({ "out": out, "format": format.ext(), "scale": format.scaled().then_some(scale.get()), "bytes": bytes.len() })))
+                    let mut text = format!("Exported version {} of {} as {}{size} to {}\n", shown.label, page.name, format.label(), out.display());
+                    for file in &drawn.missing {
+                        text.push_str(&format!("Not put in (gone, a link, or not an image or a font): {file}\n"));
+                    }
+                    Ok(Out::new(text, json!({ "out": out, "format": format.ext(), "scale": format.scaled().then_some(scale.get()), "bytes": drawn.bytes.len(), "missing": drawn.missing })))
                 },
                 None => {
                     let format = export_format(format.as_deref(), &out, true)?;
@@ -161,10 +164,13 @@ pub fn design(global: &Global, command: DesignCommand) -> Result<Out> {
                     };
                     let count = |files: usize| if files == 1 { "1 version".to_string() } else { format!("{files} versions") };
                     if format.drawn() {
-                        let (zip, files) = render::render_design_blocking(&found, only.as_deref(), format, scale)?;
+                        let transfer::ExportedDesign { zip, files, missing } = render::render_design_blocking(&found, only.as_deref(), format, scale)?;
                         loomfox_core::write_atomic(&out, &zip).map_err(|error| format!("Couldn't write {}: {error}", out.display()))?;
-                        let text = format!("Exported {} as {} to {}\n", count(files.len()), format.label(), out.display());
-                        return Ok(Out::new(text, json!({ "out": out, "format": format.ext(), "files": files, "missing": [] })));
+                        let mut text = format!("Exported {} as {} to {}\n", count(files.len()), format.label(), out.display());
+                        for file in &missing {
+                            text.push_str(&format!("Not put in (gone, a link, or not an image or a font): {file}\n"));
+                        }
+                        return Ok(Out::new(text, json!({ "out": out, "format": format.ext(), "files": files, "missing": missing })));
                     }
                     let exported = transfer::export_design_to(&found, only.as_deref(), &out)?;
                     let mut text = format!("Exported {} to {}\n", count(exported.files.len()), out.display());

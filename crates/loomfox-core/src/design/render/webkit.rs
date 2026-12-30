@@ -13,7 +13,7 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSData, NSDate, NSDefaultRunLoopMode, NSDictionary, NSError, NSNumber, NSObjectNSKeyValueCoding, NSRunLoop, NSString, ns_string};
 use objc2_web_kit::{WKPDFConfiguration, WKSnapshotConfiguration, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
 
-use super::{Format, MEASURE_JS, PAPER, START_HEIGHT, START_WIDTH, Scale, TIMEOUT, XHTML_JS, parse_size, svg, too_big};
+use super::{FONTS_LOADING, Format, MEASURE_JS, PAPER, START_HEIGHT, START_WIDTH, Scale, TIMEOUT, XHTML_JS, parse_size, svg, too_big};
 
 /// Runs the main run loop for up to `seconds`, so WebKit's callbacks arrive.
 pub(super) fn spin(seconds: f64) {
@@ -24,9 +24,15 @@ pub(super) fn spin(seconds: f64) {
 
 type Slot<T> = Rc<RefCell<Option<T>>>;
 
+/// How many times a version is laid out again at its own size before it is drawn: text that
+/// wrapped at the first width settles in one, and a page sized by its view (`100vh`) stops here.
+const LAYOUTS_MAX: u8 = 3;
+
 enum Step {
     Loading,
-    Measuring(Slot<Result<String, String>>),
+    /// Waiting for a measure: the size laid out at before it (none at first), and how many
+    /// layouts so far.
+    Measuring { slot: Slot<Result<String, String>>, laid: Option<(f64, f64)>, layouts: u8 },
     Drawing { out: Slot<Result<Vec<u8>, String>> },
 }
 
@@ -88,23 +94,32 @@ impl Job {
                 if unsafe { self.web.isLoading() } {
                     return None;
                 }
-                let slot: Slot<Result<String, String>> = Rc::default();
-                let handler = string_handler(&slot);
-                // SAFETY: as above; the handler outlives the call (WebKit copies it).
-                unsafe { self.web.evaluateJavaScript_completionHandler(&NSString::from_str(MEASURE_JS), Some(&handler)) };
-                self.step = Step::Measuring(slot);
+                self.step = Step::Measuring { slot: self.measure(), laid: None, layouts: 0 };
                 None
             },
-            Step::Measuring(slot) => {
+            Step::Measuring { slot, laid, layouts } => {
                 let measured = slot.borrow_mut().take()?;
-                let (width, height) = match measured.and_then(|text| parse_size(&text).ok_or_else(|| "The version couldn't be measured.".to_string())) {
-                    Ok(size) => size,
+                let (laid, layouts) = (*laid, *layouts);
+                let text = match measured {
+                    Ok(text) => text,
                     Err(error) => return Some(Err(error)),
                 };
+                // Its own fonts (inline `@font-face`) are still loading: measure again once they are.
+                if text == FONTS_LOADING {
+                    self.step = Step::Measuring { slot: self.measure(), laid, layouts };
+                    return None;
+                }
+                let Some((width, height)) = parse_size(&text) else { return Some(Err("The version couldn't be measured.".into())) };
                 if let Some(why) = too_big(width, height, self.format, self.scale) {
                     return Some(Err(why));
                 }
-                self.web.setFrame(rect(width, height));
+                if laid != Some((width, height)) && layouts < LAYOUTS_MAX {
+                    // Laid out again at its own size, then measured again.
+                    self.web.setFrame(rect(width, height));
+                    self.step = Step::Measuring { slot: self.measure(), laid: Some((width, height)), layouts: layouts + 1 };
+                    return None;
+                }
+                let (width, height) = laid.unwrap_or((width, height));
                 let out: Slot<Result<Vec<u8>, String>> = Rc::default();
                 self.draw(width, height, &out);
                 self.step = Step::Drawing { out };
@@ -112,6 +127,15 @@ impl Job {
             },
             Step::Drawing { out } => out.borrow_mut().take(),
         }
+    }
+
+    /// Asks the page for its size ([`MEASURE_JS`]).
+    fn measure(&self) -> Slot<Result<String, String>> {
+        let slot: Slot<Result<String, String>> = Rc::default();
+        let handler = string_handler(&slot);
+        // SAFETY: main thread; the view is retained and WebKit copies the handler.
+        unsafe { self.web.evaluateJavaScript_completionHandler(&NSString::from_str(MEASURE_JS), Some(&handler)) };
+        slot
     }
 
     fn draw(&self, width: f64, height: f64, out: &Slot<Result<Vec<u8>, String>>) {

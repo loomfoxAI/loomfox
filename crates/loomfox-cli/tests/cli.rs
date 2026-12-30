@@ -5907,6 +5907,52 @@ fn design_export_draws_pictures() {
     assert!(std::fs::read(out("all.zip")).unwrap().starts_with(b"PK\x03\x04"));
 }
 
+/// A picture is drawn once the version's own fonts have loaded and once its text has settled
+/// at its own width, and it names the files the version doesn't hold.
+#[cfg(target_os = "macos")]
+#[test]
+fn design_export_pictures_wait_for_fonts_and_layout() {
+    let env = Env::new();
+    env.booking();
+    env.json(&["design", "create", "--name", "Menu", "--project", "booking"]);
+    let work = env.home.join("work");
+    std::fs::create_dir_all(work.join("assets")).unwrap();
+    std::fs::write(work.join("assets/brand.ttf"), include_bytes!("../../../app/assets/fonts/Inter-600.ttf")).unwrap();
+    let save = |name: &str, html: &str| {
+        std::fs::write(work.join(name), html).unwrap();
+        env.json(&["design", "save", "menu", "--file", work.join(name).to_str().unwrap(), "--assets", work.join("assets").to_str().unwrap()])
+    };
+    let width = |version: &str| {
+        let out = env.home.join(format!("{version}.pdf"));
+        let exported = env.json(&["design", "export", "menu", "--version", version, "--out", out.to_str().unwrap(), "--force"]);
+        let pdf = String::from_utf8_lossy(&std::fs::read(&out).unwrap()).to_string();
+        let at = pdf.find("/MediaBox [0 0 ").unwrap() + "/MediaBox [0 0 ".len();
+        let size: Vec<f64> = pdf[at..pdf[at..].find(']').unwrap() + at].split_whitespace().map(|n| n.parse().unwrap()).collect();
+        (size[0], size[1], exported)
+    };
+    let words = "Calm booking for small studios, with times that fit around the day ".repeat(6);
+    // A: the word in the version's own font; B: the same word in no font of its own.
+    save("a.html", "<html><head><style>@font-face{font-family:Brand;src:url(assets/brand.ttf)}body{margin:0}span{display:inline-block;font:64px Brand}</style></head><body><span data-lf-id=\"w\">Wwwwww</span></body></html>");
+    save("b.html", "<html><head><style>body{margin:0}span{display:inline-block;font:64px serif}</style></head><body><span data-lf-id=\"w\">Wwwwww</span></body></html>");
+    let (a, _, _) = width("a");
+    let (b, _, _) = width("b");
+    assert!((a - b).abs() > 4.0, "measured in its own font: {a} vs {b}");
+    // C: a 600 px block over a paragraph that wraps at the first 360 px; D: the same paragraph
+    // fixed at 600 px. Laid out again at its own width, C is as tall as D.
+    save("c.html", &format!("<html><head><style>body{{margin:0}}p{{margin:0;font:16px/20px serif}}</style></head><body><div data-lf-id=\"top\" style=\"width:600px;height:10px\"></div><p data-lf-id=\"p\">{words}</p></body></html>"));
+    save("d.html", &format!("<html><head><style>body{{margin:0}}p{{margin:0;font:16px/20px serif;width:600px}}</style></head><body><div data-lf-id=\"top\" style=\"width:600px;height:10px\"></div><p data-lf-id=\"p\">{words}</p></body></html>"));
+    let (cw, ch, _) = width("c");
+    let (dw, dh, _) = width("d");
+    assert_eq!((cw, ch), (dw, dh), "settled at its own width");
+    // E names a file it doesn't hold: drawn all the same, and said.
+    save("e.html", "<main data-lf-id=\"main\"><img src=\"assets/gone.png\" alt=\"\"><p>Hi</p></main>");
+    let (_, _, exported) = width("e");
+    assert_eq!(exported["missing"], serde_json::json!(["assets/gone.png"]), "{exported}");
+    let zip = env.home.join("all.zip");
+    let exported = env.json(&["design", "export", "menu", "--format", "png", "--scale", "1", "--out", zip.to_str().unwrap()]);
+    assert_eq!(exported["missing"], serde_json::json!(["menu/page-1/e.png: assets/gone.png"]), "{exported}");
+}
+
 /// An import is never a bot's, whoever runs it and whatever the file says: run in a bot's
 /// session, of a file claiming a bot drew it, it is marked imported and asks nothing.
 #[cfg(unix)]

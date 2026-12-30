@@ -271,6 +271,34 @@ impl Shell {
         self.ds_export_open(true, page.as_deref(), cx);
     }
 
+    /// Draws the version Export would tick first, in the format `out`'s extension names (at
+    /// `LOOMFOX_SCREENSHOT_EXPORT_SCALE`, else 2x), through the same drawing as Export, and
+    /// writes it to `out`: for screenshot runs, which check the real drawing.
+    #[cfg(feature = "screenshot")]
+    pub(crate) fn ds_screenshot_export(&mut self, out: PathBuf, cx: &mut Context<Self>) {
+        let Some((_, made, Some(page))) = self.ds_shown(cx) else { return };
+        self.ds_export_open(true, Some(&page), cx);
+        self.ds.transfer.open = false;
+        let Some((page, version)) = self.ds.transfer.ticked.first().cloned() else { return };
+        let Some(found) = made.page(&page).and_then(|page| page.version(&version)).cloned() else { return };
+        let format = Format::of_path(&out).filter(|format| format.drawn()).unwrap_or_default();
+        let scale = std::env::var("LOOMFOX_SCREENSHOT_EXPORT_SCALE").ok().and_then(|n| n.parse().ok()).and_then(Scale::new).unwrap_or_default();
+        self.ds.transfer.busy = true;
+        cx.spawn(async move |this, cx| {
+            let shown = file_name(&out);
+            let done = async {
+                let (docs, missing) = cx.background_executor().spawn(async move { documents(std::slice::from_ref(&found)) }).await?;
+                let bytes = draw_all(cx, docs, format, scale).await?.pop().ok_or("Nothing was drawn.")?;
+                loomfox_core::write_atomic(&out, &bytes).map_err(|error| error.to_string())?;
+                Ok::<_, String>(missing)
+            }
+            .await;
+            eprintln!("loomfox: export {}", match &done { Ok(_) => format!("saved {shown}"), Err(error) => format!("failed: {error}") });
+            finish(&this, cx, done.map(|missing| saved_note(&shown, &missing)));
+        })
+        .detach();
+    }
+
     /// Opens or closes the Export menu; opening ticks the shown page's first ready version.
     fn ds_export_open(&mut self, open: bool, page: Option<&str>, cx: &mut Context<Self>) {
         let state = &mut self.ds.transfer;
@@ -472,10 +500,15 @@ impl Shell {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let done = async {
-                let (docs, _) = cx.background_executor().spawn(async move { documents(std::slice::from_ref(&found)) }).await?;
+                let (docs, missing) = cx.background_executor().spawn(async move { documents(std::slice::from_ref(&found)) }).await?;
                 let png = draw_all(cx, docs, Format::Png, scale).await?.pop().ok_or("Nothing was drawn.")?;
                 cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_image(&gpui::Image::from_bytes(gpui::ImageFormat::Png, png))));
-                Ok::<_, String>(t!("ds.copied_image", version = label).to_string())
+                let mut line = t!("ds.copied_image", version = label).to_string();
+                if !missing.is_empty() {
+                    line.push(' ');
+                    line.push_str(&t!("ds.copied_missing", files = missing.join(", ")));
+                }
+                Ok::<_, String>(line)
             }
             .await;
             finish(&this, cx, done);

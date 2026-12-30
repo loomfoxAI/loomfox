@@ -69,7 +69,7 @@ fn the_policy_lets_nothing_load() {
 fn an_svg_holds_the_document_at_its_size() {
     let out = svg("<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>Hi</body></html>", 320.2, 640.0);
     assert!(out.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"321\" height=\"640\" viewBox=\"0 0 321 640\">"));
-    assert!(out.contains("<foreignObject x=\"0\" y=\"0\" width=\"321\" height=\"640\"><html"));
+    assert!(out.contains("<rect width=\"321\" height=\"640\" fill=\"#FBF8F3\"/><foreignObject x=\"0\" y=\"0\" width=\"321\" height=\"640\"><html"), "{out}");
     assert!(out.ends_with("</foreignObject></svg>"));
 }
 
@@ -81,6 +81,8 @@ fn sizes_parse_and_too_big_pictures_are_refused() {
     assert_eq!(parse_size("garbage"), None);
     let three = Scale::new(3).unwrap();
     assert_eq!(too_big(1440.0, 3000.0, Format::Png, three), None);
+    assert_eq!(too_big(1000.0, 10_600.0, Format::Png, three), None, "3000 × 31800 was drawn whole");
+    assert!(too_big(6000.0, 6000.0, Format::Png, Scale::new(2).unwrap()).is_some(), "12000 × 12000 came out blank");
     let why = too_big(1440.0, 12000.0, Format::Png, three).unwrap();
     assert!(why.contains("PNG at 3x") && why.contains("PDF"), "{why}");
     // PDF and SVG have no pixels to run out of.

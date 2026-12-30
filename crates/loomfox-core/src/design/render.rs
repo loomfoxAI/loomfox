@@ -16,10 +16,11 @@ use std::path::Path;
 
 use super::{Design, Version};
 
-/// The most pixels a PNG or JPG may hold: past this WebKit draws blank.
-pub const PIXELS_MAX: f64 = 16384.0 * 16384.0;
-/// The tallest or widest a PNG or JPG may be, in pixels.
-pub const SIDE_MAX: f64 = 32000.0;
+/// The most pixels a PNG or JPG may hold. WebKit drew 10000 × 10000 and 3000 × 31800 whole, and
+/// 12000 × 12000 blank.
+pub const PIXELS_MAX: f64 = 10_000.0 * 10_000.0;
+/// The tallest or widest a PNG or JPG may be, in pixels (31800 was drawn whole).
+pub const SIDE_MAX: f64 = 32_000.0;
 /// How long a picture may take before it is given up.
 pub const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// The canvas's paper, behind a version that paints no background of its own.
@@ -177,11 +178,13 @@ fn find_tag(lower: &str, name: &str) -> Option<usize> {
     None
 }
 
-/// An SVG `width` × `height` CSS pixels holding `xhtml` (the document as XML) in a `foreignObject`.
+/// An SVG `width` × `height` CSS pixels holding `xhtml` (the document as XML) in a
+/// `foreignObject`, on the canvas's paper.
 pub fn svg(xhtml: &str, width: f64, height: f64) -> String {
     let (w, h) = (width.ceil() as u64, height.ceil() as u64);
+    let (r, g, b) = PAPER;
     format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\"><foreignObject x=\"0\" y=\"0\" width=\"{w}\" height=\"{h}\">{xhtml}</foreignObject></svg>"
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\"><rect width=\"{w}\" height=\"{h}\" fill=\"#{r:02X}{g:02X}{b:02X}\"/><foreignObject x=\"0\" y=\"0\" width=\"{w}\" height=\"{h}\">{xhtml}</foreignObject></svg>"
     )
 }
 
@@ -206,8 +209,12 @@ pub fn too_big(width: f64, height: f64, format: Format, scale: Scale) -> Option<
 
 /// The script that measures a document as the canvas does (`measure` in `editor.js`): the right
 /// and bottom edges of the body's children, plus the body's own right and bottom margins, at
-/// least 40 px each way. Gives `"width,height"`.
-pub const MEASURE_JS: &str = "(function(){var b=document.body;if(!b)return '360,480';var r=0,h=0;for(var i=0;i<b.children.length;i++){var q=b.children[i].getBoundingClientRect();r=Math.max(r,q.right);h=Math.max(h,q.bottom)}var s=getComputedStyle(b);return Math.max(40,Math.ceil(r+(parseFloat(s.marginRight)||0)))+','+Math.max(40,Math.ceil(h+(parseFloat(s.marginBottom)||0)))})()";
+/// least 40 px each way. Gives `"width,height"`, or [`FONTS_LOADING`] while the document's own
+/// fonts are still loading.
+pub const MEASURE_JS: &str = "(function(){if(document.fonts&&document.fonts.status!=='loaded')return 'fonts';var b=document.body;if(!b)return '360,480';var r=0,h=0;for(var i=0;i<b.children.length;i++){var q=b.children[i].getBoundingClientRect();r=Math.max(r,q.right);h=Math.max(h,q.bottom)}var s=getComputedStyle(b);return Math.max(40,Math.ceil(r+(parseFloat(s.marginRight)||0)))+','+Math.max(40,Math.ceil(h+(parseFloat(s.marginBottom)||0)))})()";
+
+/// What [`MEASURE_JS`] gives while fonts load.
+pub const FONTS_LOADING: &str = "fonts";
 
 /// The script that gives the document as XML for an SVG, without the policy [`guarded`] put in.
 pub const XHTML_JS: &str = "(function(){var m=document.getElementById('lf-csp');if(m)m.remove();return new XMLSerializer().serializeToString(document.documentElement)})()";
@@ -262,14 +269,22 @@ pub const UNSUPPORTED: &str = "Pictures of a design can only be made on macOS fo
 /// Whether pictures can be drawn on this system.
 pub const SUPPORTED: bool = cfg!(target_os = "macos");
 
+/// A version drawn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rendered {
+    pub bytes: Vec<u8>,
+    /// Files it names that couldn't be put in, as [`super::transfer::Exported::missing`].
+    pub missing: Vec<String>,
+}
+
 /// Draws `version` as `format` and waits for it, spinning the main run loop: for a command
 /// line, on its main thread.
-pub fn render_blocking(version: &Version, format: Format, scale: Scale) -> Result<Vec<u8>, String> {
+pub fn render_blocking(version: &Version, format: Format, scale: Scale) -> Result<Rendered, String> {
     let exported = super::transfer::export_version(version)?;
     let mut job = Job::start(&exported.html, format, scale)?;
     loop {
         if let Some(done) = job.poll() {
-            return done;
+            return done.map(|bytes| Rendered { bytes, missing: exported.missing });
         }
         #[cfg(target_os = "macos")]
         webkit::spin(0.01);
@@ -277,24 +292,27 @@ pub fn render_blocking(version: &Version, format: Format, scale: Scale) -> Resul
 }
 
 /// Every ready version of `design` (or the ones `only` names, as (page, version) ids) drawn as
-/// `format` ([`render_blocking`]) into one zip, each at [`zip_path`]. Gives the zip and its files.
-pub fn render_design_blocking(design: &Design, only: Option<&[(String, String)]>, format: Format, scale: Scale) -> Result<(Vec<u8>, Vec<String>), String> {
+/// `format` ([`render_blocking`]) into one zip, each at [`zip_path`].
+pub fn render_design_blocking(design: &Design, only: Option<&[(String, String)]>, format: Format, scale: Scale) -> Result<super::transfer::ExportedDesign, String> {
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut missing = Vec::new();
     for page in &design.pages {
         for version in &page.versions {
             let wanted = only.is_none_or(|only| only.iter().any(|(p, v)| *p == page.id && *v == version.id));
             if !wanted || version.state != super::VersionState::Ready || super::version_label(&version.id).is_none() || !super::plain_id(&page.id) {
                 continue;
             }
-            let bytes = render_blocking(version, format, scale).map_err(|error| format!("Version {} of {}: {error}", version.label, page.name))?;
-            entries.push((zip_path(design, &page.id, &version.id, format, scale), bytes));
+            let drawn = render_blocking(version, format, scale).map_err(|error| format!("Version {} of {}: {error}", version.label, page.name))?;
+            let name = zip_path(design, &page.id, &version.id, format, scale);
+            missing.extend(drawn.missing.iter().map(|file| format!("{name}: {file}")));
+            entries.push((name, drawn.bytes));
         }
     }
     if entries.is_empty() {
         return Err("Nothing to export: no version is ready yet.".into());
     }
     let files = entries.iter().map(|(name, _)| name.clone()).collect();
-    Ok((super::transfer::zip(&entries), files))
+    Ok(super::transfer::ExportedDesign { zip: super::transfer::zip(&entries), files, missing })
 }
 
 #[cfg(target_os = "macos")]
