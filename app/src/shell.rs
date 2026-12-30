@@ -2008,7 +2008,7 @@ impl Shell {
                     // `design:<id>` opens a design; `design:<id>:<page>` one of its pages. With
                     // `new-design` too, LOOMFOX_SCREENSHOT_COMPOSE types into the prompt box, and
                     // LOOMFOX_SCREENSHOT_DS opens one of its menus (`scope`, `count`, `bot`,
-                    // `project`) or sends it (`send`); LOOMFOX_SCREENSHOT_COMMENT types into the
+                    // `project`, `export`) or sends it (`send`); LOOMFOX_SCREENSHOT_COMMENT types into the
                     // comment box.
                     "designs" => Page::Designs,
                     "design" | "new-design" => {
@@ -2027,6 +2027,7 @@ impl Shell {
                         }
                         match std::env::var("LOOMFOX_SCREENSHOT_DS").as_deref() {
                             Ok("send") => self.ds_send(window, cx),
+                            Ok("export") => self.ds_open_export(cx),
                             Ok(menu) => self.ds_open_menu(menu, cx),
                             Err(_) => {},
                         }

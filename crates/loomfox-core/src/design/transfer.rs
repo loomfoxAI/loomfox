@@ -313,7 +313,7 @@ pub fn export_design_to(design: &Design, only: Option<&[(String, String)]>, out:
 }
 
 /// A zip of `entries` (path, bytes), stored as they are: the smallest a zip reader takes.
-fn zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+pub fn zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
     // 1980-01-01 00:00, the first time a zip can hold.
     const DOS_TIME: u16 = 0;
     const DOS_DATE: u16 = (1 << 5) | 1;

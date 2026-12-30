@@ -5845,6 +5845,68 @@ fn designs_export_and_import() {
     assert!(env.fails(&["design", "import", "menu", "--file", work.join("assets/nope.pdf").to_str().unwrap()], 1).contains("Can't read"));
 }
 
+/// `design export --format` names what a version is written as; --out's extension may name it,
+/// but never another format than --format, and a zip of several stays a .zip.
+#[test]
+fn design_export_formats_are_checked() {
+    let env = Env::new();
+    env.booking();
+    env.json(&["design", "create", "--name", "Menu", "--project", "booking"]);
+    let work = env.home.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("a.html"), "<main data-lf-id=\"main\"><h1>Menu</h1></main>").unwrap();
+    env.json(&["design", "save", "menu", "--file", work.join("a.html").to_str().unwrap()]);
+    let out = |name: &str| env.home.join(name).to_str().unwrap().to_string();
+    let fails = |args: &[&str]| env.fails(&[&["design", "export", "menu"], args].concat(), 1);
+    assert!(fails(&["--version", "a", "--out", &out("a.png"), "--format", "pdf"]).contains("--out ends in .png, but --format is pdf"));
+    assert!(fails(&["--version", "a", "--out", &out("a.png"), "--format", "gif"]).contains("--format is html, png, jpg, svg or pdf"));
+    assert!(fails(&["--out", &out("all.png"), "--format", "png"]).contains(".zip"));
+    assert!(env.fails(&["design", "export", "menu", "--version", "a", "--out", &out("a.png"), "--scale", "4"], 2).contains("4"));
+    // No extension and no --format: HTML, as before.
+    let exported = env.json(&["design", "export", "menu", "--version", "a", "--out", &out("a")]);
+    assert_eq!(exported["format"].as_str(), Some("html"));
+    assert!(std::fs::read_to_string(env.home.join("a")).unwrap().contains("data-lf-id=\"main\""));
+}
+
+/// A version drawn by WebKit: a PNG at exactly its size times --scale, a one-page PDF, an SVG
+/// holding the document, and a zip of PNGs for the whole design.
+#[cfg(target_os = "macos")]
+#[test]
+fn design_export_draws_pictures() {
+    let env = Env::new();
+    env.booking();
+    env.json(&["design", "create", "--name", "Menu", "--project", "booking"]);
+    let work = env.home.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("a.html"), "<html><head><style>body{margin:0}</style></head><body><main data-lf-id=\"main\" style=\"width:300px;height:200px;background:#2f7d6d\"><h1>Menu</h1></main></body></html>").unwrap();
+    env.json(&["design", "save", "menu", "--file", work.join("a.html").to_str().unwrap()]);
+    let out = |name: &str| env.home.join(name);
+    let png_size = |bytes: &[u8]| (u32::from_be_bytes(bytes[16..20].try_into().unwrap()), u32::from_be_bytes(bytes[20..24].try_into().unwrap()));
+
+    let exported = env.json(&["design", "export", "menu", "--version", "a", "--out", out("a.png").to_str().unwrap(), "--scale", "3"]);
+    assert_eq!((exported["format"].as_str(), exported["scale"].as_u64()), (Some("png"), Some(3)), "{exported}");
+    let png = std::fs::read(out("a.png")).unwrap();
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(png_size(&png), (900, 600));
+
+    env.json(&["design", "export", "menu", "--version", "a", "--out", out("a.jpg").to_str().unwrap(), "--scale", "1"]);
+    assert!(std::fs::read(out("a.jpg")).unwrap().starts_with(&[0xFF, 0xD8, 0xFF]));
+
+    env.json(&["design", "export", "menu", "--version", "a", "--out", out("a.pdf").to_str().unwrap()]);
+    let pdf = std::fs::read(out("a.pdf")).unwrap();
+    let text = String::from_utf8_lossy(&pdf);
+    assert!(pdf.starts_with(b"%PDF") && text.contains("/MediaBox [0 0 300 200]"), "{}", &text[..text.len().min(400)]);
+
+    env.json(&["design", "export", "menu", "--version", "a", "--format", "svg", "--out", out("a.svg").to_str().unwrap()]);
+    let svg = std::fs::read_to_string(out("a.svg")).unwrap();
+    assert!(svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"300\" height=\"200\""), "{svg}");
+    assert!(svg.contains("<foreignObject") && svg.contains("http://www.w3.org/1999/xhtml") && svg.contains("data-lf-id=\"main\"") && !svg.contains("lf-csp"), "{svg}");
+
+    let exported = env.json(&["design", "export", "menu", "--format", "png", "--out", out("all.zip").to_str().unwrap()]);
+    assert_eq!(exported["files"], serde_json::json!(["menu/page-1/a@2x.png"]));
+    assert!(std::fs::read(out("all.zip")).unwrap().starts_with(b"PK\x03\x04"));
+}
+
 /// An import is never a bot's, whoever runs it and whatever the file says: run in a bot's
 /// session, of a file claiming a bot drew it, it is marked imported and asks nothing.
 #[cfg(unix)]

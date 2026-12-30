@@ -279,11 +279,13 @@ loomfox design rename booking-form --name "Table booking"
   and save that file again with `--version`, keeping the `data-lf-id` of every element you
   keep. Saving your first file again gives new ids, and `save` lists the layers that went.
 - `loomfox design export` writes a version as one HTML file with its images and fonts inside it, or every
-  ready version as a zip, for handing a design to someone outside Loomfox. `loomfox design import` brings an
+  ready version as a zip, for handing a design to someone outside Loomfox. On macOS `--format png|jpg|svg|pdf`
+  (or an `--out` ending in one) draws it as a picture instead; `--scale 1|2|3` sets a PNG or JPG's size. `loomfox design import` brings an
   HTML file or a PNG, JPEG, GIF, WebP or SVG image in as a new version, cleaned like `save`:
 
   ```sh
   loomfox design export booking-form --page checkout --version b --out booking-b.html
+  loomfox design export booking-form --page checkout --version b --out booking-b.png --scale 3
   loomfox design export booking-form --out booking-form.zip
   loomfox design import booking-form --page checkout --file mockup.html
   ```
