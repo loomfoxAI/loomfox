@@ -261,7 +261,7 @@ pub(in crate::shell) enum Page {
     Workflows,
     /// The New workflow page (also a saved workflow, opened to edit).
     Workflow,
-    /// Every design in the company (shown only while [`crate::data::designs_on`]).
+    /// Every design in the company.
     Designs,
     /// A design's own page, by its id: its pages, versions and comments.
     Design(String),
@@ -374,8 +374,8 @@ impl Page {
             "worker" if company.profile(arg).is_some() => Page::Worker(arg.into()),
             "org" => Page::Org,
             "workflows" => Page::Workflows,
-            "designs" if crate::data::designs_on() => Page::Designs,
-            "design" if crate::data::designs_on() && company.designs.iter().any(|view| view.design.id == arg) => Page::Design(arg.into()),
+            "designs" => Page::Designs,
+            "design" if company.designs.iter().any(|view| view.design.id == arg) => Page::Design(arg.into()),
             "spend" => Page::Spend,
             "skills" => Page::Skills,
             "skill" if company.library.iter().any(|skill| skill.name == arg) => Page::Skill(arg.into()),
@@ -1043,12 +1043,16 @@ impl Shell {
                         .child(nav("workers", BOT, t!("co.bots_nav").into(), Page::Workers, None, cx))
                         .child(nav("org", NETWORK, t!("co.org_chart").into(), Page::Org, None, cx))
                         .child(nav("workflows", ROUTE, t!("co.workflows").into(), Page::Workflows, None, cx))
-                        .when(crate::data::designs_on(), |this| {
-                            let count = (!company.designs.is_empty()).then(|| {
+                        .child(nav(
+                            "designs",
+                            DIAMOND,
+                            t!("co.designs").into(),
+                            Page::Designs,
+                            (!company.designs.is_empty()).then(|| {
                                 div().flex_none().text_xs().text_color(theme.muted_foreground).child(company.designs.len().to_string()).into_any_element()
-                            });
-                            this.child(nav("designs", DIAMOND, t!("co.designs").into(), Page::Designs, count, cx))
-                        })
+                            }),
+                            cx,
+                        ))
                         .child(nav("skills", ZAP, t!("co.skills").into(), Page::Skills, None, cx))
                         .child(nav("connectors", PLUG, t!("co.connectors").into(), Page::Connectors, None, cx))
                         .child(nav("spend", CIRCLE_DOLLAR_SIGN, t!("notify.spend").into(), Page::Spend, spend, cx))
@@ -2899,7 +2903,6 @@ mod tests {
 
     #[test]
     fn a_saved_page_comes_back_and_a_gone_one_is_home() {
-        crate::data::designs_on_this_thread(true);
         let mut company = CompanyView::default();
         company.profiles.push(FoxView { id: "wren".into(), ..FoxView::default() });
         company.channels.push(loomfox_core::channel::Channel { name: "general".into(), ..Default::default() });

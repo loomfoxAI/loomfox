@@ -75,7 +75,7 @@ pub struct CompanyView {
     pub waitlist: Option<loomfox_core::waitlist::Joined>,
     /// `lead` in `company.toml`: the bot you chose to lead (Make lead), if one is set.
     pub lead: Option<String>,
-    /// The company's designs, newest first; read only while [`designs_on`].
+    /// The company's designs, newest first.
     pub designs: Vec<DesignView>,
 }
 
@@ -142,27 +142,8 @@ impl DesignView {
     }
 }
 
-thread_local! {
-    static DESIGNS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// Whether Companies › Designs is shown: only with `LOOMFOX_DESIGNS=1` until asking a bot for a
-/// design works from the page.
-pub fn designs_on() -> bool {
-    DESIGNS_HERE.with(std::cell::Cell::get).unwrap_or_else(|| std::env::var_os("LOOMFOX_DESIGNS").is_some_and(|value| value == "1"))
-}
-
-/// Turns Designs on or off for calls on this thread, whatever the environment says: for tests.
-#[cfg(test)]
-pub fn designs_on_this_thread(on: bool) {
-    DESIGNS_HERE.with(|here| here.set(Some(on)));
-}
-
-/// The company's designs ([`DesignView`]), newest first; none while Designs is off.
+/// The company's designs ([`DesignView`]), newest first.
 fn designs(company: &std::path::Path) -> Vec<DesignView> {
-    if !designs_on() {
-        return Vec::new();
-    }
     loomfox_core::design::list(company).into_iter().map(|design| DesignView::read(company, design)).collect()
 }
 

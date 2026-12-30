@@ -3474,7 +3474,7 @@ cloud_auth.code_dead: "이 코드로 너무 많이 틀렸어요. 새 코드를 �
 cloud_auth.signed_out: "이 Mac이 Loomfox Cloud에서 로그아웃됐어요. 다시 로그인하세요."
 cloud_auth.unreachable: "Loomfox Cloud에 연결할 수 없어요. 연결을 확인하고 다시 시도하세요."
 
-# Companies › Designs (shown only with LOOMFOX_DESIGNS=1 for now).
+# Companies › Designs.
 ds.title: "디자인"
 ds.subtitle: "%{company}의 모든 디자인과 페이지, 버전, 댓글입니다."
 ds.new: "새 디자인"

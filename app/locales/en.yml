@@ -3470,7 +3470,7 @@ cloud_auth.code_dead: "Too many wrong tries for this code. Send a new one and us
 cloud_auth.signed_out: "This Mac was signed out of Loomfox Cloud. Sign in again to continue."
 cloud_auth.unreachable: "Can’t reach Loomfox Cloud. Check your connection and try again."
 
-# Companies › Designs (shown only with LOOMFOX_DESIGNS=1 for now).
+# Companies › Designs.
 ds.title: "Designs"
 ds.subtitle: "Every design in %{company}, with its pages, versions and comments."
 ds.new: "New design"
