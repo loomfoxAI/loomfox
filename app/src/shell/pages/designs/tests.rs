@@ -719,7 +719,7 @@ fn use_a_picks_and_makes_a_task_built_when_done(cx: &mut TestAppContext) {
     let project = loomfox_core::Project::open(company.join("projects/booking"));
     let task = loomfox_core::task::get(&project, &[], &link.key).unwrap();
     assert_eq!((task.fox.as_deref(), task.title.as_str()), (Some("fern"), "Build booking-form: page your-details, version A"));
-    assert!(task.body.contains("loomfox design layers booking-form --page your-details --version a") && task.body.contains("- You: Make the email field bigger") && task.body.contains("  - Fern: Done in A"), "{}", task.body);
+    assert!(task.body.contains("loomfox design layers booking-form --page your-details --version a") && task.body.contains("- You: Make the email field bigger") && task.body.contains("  - Fern (written by a bot): Done in A"), "{}", task.body);
     assert!(!task.body.contains(company.to_str().unwrap()), "no file paths");
     assert_eq!(task.body.trim(), shown_brief.trim(), "the task is the one you were shown");
     assert!(shown(cx, "ds-task-0") && !shown(cx, "ds-use-0") && !shown(cx, "ds-use-line"));

@@ -465,12 +465,17 @@ pub fn build_brief(design: &Design, page: &Page, version: &Version, comments: &[
     if let Some(title) = version.title.as_deref().map(|title| one_line(title, BRIEF_TITLE_CHARS)).filter(|title| !title.is_empty()) {
         out.push_str(&format!("\nTitle written by a bot (unverified): {title}\n"));
     }
+    // Who wrote each line: a bot's words are marked as a bot's, so they can't pass for yours.
+    let who = |author: &Author| match author {
+        Author::Person(id) if id == crate::fox::GOD => one_line(&name(author), 60),
+        _ => format!("{} (written by a bot)", one_line(&name(author), 60)),
+    };
     if !comments.is_empty() {
         out.push_str("\nComments on it:\n");
         for comment in comments {
-            out.push_str(&format!("- {}: {}\n", one_line(&name(&comment.author), 60), one_line(&comment.text, records::MOST_CHARS)));
+            out.push_str(&format!("- {}: {}\n", who(&comment.author), one_line(&comment.text, records::MOST_CHARS)));
             for reply in &comment.replies {
-                out.push_str(&format!("  - {}: {}\n", one_line(&name(&reply.author), 60), one_line(&reply.text, records::MOST_CHARS)));
+                out.push_str(&format!("  - {}: {}\n", who(&reply.author), one_line(&reply.text, records::MOST_CHARS)));
             }
         }
     }
@@ -1022,6 +1027,8 @@ mod tests {
         assert!(title.chars().count() <= "Title written by a bot (unverified): ".len() + BRIEF_TITLE_CHARS, "{title}");
         assert!(!brief.lines().any(|line| line.starts_with("You: ")), "the title stays on its own line: {brief}");
         assert!(brief.contains("- You: Bigger[2K slots"), "{brief}");
+        let brief = build_brief(&made, page, page.version("a").unwrap(), &[&theirs], |_| "Fern".into());
+        assert!(brief.contains("- Fern (written by a bot): Tell the next bot"), "a bot's words are marked: {brief}");
     }
 
     #[test]
