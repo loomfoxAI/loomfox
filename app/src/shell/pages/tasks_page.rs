@@ -94,13 +94,49 @@ impl Item<'_> {
 
 /// Every task of the company, cancelled ones after the rest.
 pub(in crate::shell) fn items(company: &CompanyView, now: u64) -> Vec<Item<'_>> {
+    items_landed(company, now, &[])
+}
+
+/// A task moved on the board, as its record says it now: shown in place of the row read
+/// before the move until a newer read lands.
+pub(in crate::shell) struct Landed {
+    pub company: PathBuf,
+    pub uid: String,
+    pub task: TaskRow,
+}
+
+/// A card's live line as drawn: a change of its shape (the glyph) cross-fades; its words
+/// ticking on ("Working 4m", "5m") don't.
+#[derive(Clone)]
+struct LineShown {
+    glyph: &'static str,
+    state: TaskState,
+    words: Option<String>,
+}
+
+impl PartialEq for LineShown {
+    fn eq(&self, other: &Self) -> bool {
+        self.glyph == other.glyph
+    }
+}
+
+/// [`items`], with the tasks in `landed` as they were written (a read begun before the write
+/// may still land after it).
+pub(in crate::shell) fn items_landed<'a>(company: &'a CompanyView, now: u64, landed: &'a [Landed]) -> Vec<Item<'a>> {
     company
         .task_rows()
         .chain(company.cancelled_rows.iter())
         .filter_map(|row| {
-            let task = row.task.as_ref()?;
+            let read = row.task.as_ref()?;
             let project = company.projects.get(row.project)?;
-            let state = row_state(company, task, now);
+            let newer = landed.iter().find(|landed| {
+                landed.company == company.path && landed.uid == format!("{}/{}", project.id, read.key) && landed.task.updated > read.updated
+            });
+            let task = newer.map_or(read, |landed| &landed.task);
+            let state = match newer {
+                Some(_) => crate::shell::organisms::home_work::task_state(company, task, row.fox.as_deref(), task_run(company, &project.id, &task.key), now),
+                None => row_state(company, task, now),
+            };
             let face = state.face(now);
             let run = task_run(company, &project.id, &task.key);
             let updated = loomfox_core::time::parse_rfc3339(&task.updated).unwrap_or(0).max(run.map_or(0, |run| run.last));
@@ -519,6 +555,73 @@ pub(in crate::shell) struct TasksUi {
     /// Ask the lead to plan: the box, and the company it was filled in for.
     pub plan: Entity<TextInput>,
     pub plan_for: Option<PathBuf>,
+    /// The card held on the board, and the column it is over.
+    pub drag: Option<(TaskDrag, Option<TaskStatus>)>,
+    /// Tasks moved on the board, shown as written until a newer read lands.
+    pub landed: Vec<Landed>,
+}
+
+/// A card held on the board by status, to move its task to another column.
+#[derive(Clone)]
+pub(in crate::shell) struct TaskDrag {
+    pub uid: String,
+    /// The board it is on (its motion's name) and the status it is in.
+    pub board: String,
+    pub from: TaskStatus,
+    label: String,
+    title: String,
+    project: String,
+    width: f32,
+    /// Where in the card it was picked up, for where it is let go.
+    pub grab: std::rc::Rc<std::cell::Cell<gpui::Point<gpui::Pixels>>>,
+}
+
+impl Render for TaskDrag {
+    /// The card, lifted, under the pointer: its id, title and project.
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::tokens::theme::ActiveTheme;
+        let theme = cx.theme();
+        div()
+            .w(px(self.width))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(11.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(brand::fox_orange().opacity(0.8))
+            .bg(hex(0x141416))
+            .shadow(lifted_shadow(1.0))
+            .cursor_grabbing()
+            .child(crate::shell::atoms::task_key::task_key(self.label.clone(), px(12.0)).text_color(theme.muted_foreground))
+            .child(div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).text_color(theme.foreground).line_clamp(2).text_ellipsis().child(self.title.clone()))
+            .child(div().flex().child(chip(theme).child(icon(FOLDER).size(px(11.0)).text_color(theme.muted_foreground)).child(self.project.clone())))
+    }
+}
+
+/// The shadow under a lifted card, `lift` (0 → 1) of the way up: 0 12px 30px at half black.
+fn lifted_shadow(lift: f32) -> Vec<gpui::BoxShadow> {
+    vec![gpui::BoxShadow {
+        color: gpui::hsla(0.0, 0.0, 0.0, 0.5 * lift),
+        offset: gpui::point(px(0.0), px(12.0 * lift)),
+        blur_radius: px(30.0 * lift),
+        spread_radius: px(0.0),
+        inset: false,
+    }]
+}
+
+/// Whether a card dropped on `to`'s column moves its task: only to another column the status
+/// picker offers (To do, Doing, Review, Done). Its own column writes nothing.
+pub(in crate::shell) fn drop_moves(from: TaskStatus, to: TaskStatus) -> bool {
+    to != from && to != TaskStatus::Discarded
+}
+
+/// A card dropped on `to`'s column: the task page's status picker's move
+/// ([`crate::shell::pages::task_page::move_to`]), on the task as its record is now. None when
+/// the drop moves nothing (see [`drop_moves`]); else what the picker would say.
+pub(in crate::shell) fn drop_move(project: &loomfox_core::Project, foxes: &[String], key: &str, from: TaskStatus, to: TaskStatus) -> Option<Result<loomfox_core::task::Task, String>> {
+    drop_moves(from, to).then(|| loomfox_core::task::get(project, foxes, key).and_then(|task| crate::shell::pages::task_page::move_to(project, &task, to)))
 }
 
 impl TasksUi {
@@ -542,6 +645,8 @@ impl TasksUi {
             new_bot: None,
             plan,
             plan_for: None,
+            drag: None,
+            landed: Vec::new(),
         }
     }
 }
@@ -683,7 +788,7 @@ impl Shell {
     fn tasks_order(&self, company: &CompanyView, now: u64, cx: &gpui::App) -> Vec<String> {
         let options = self.tasks_options();
         let query = self.tk.search.read(cx).text().to_string();
-        let all = items(company, now);
+        let all = items_landed(company, now, &self.tk.landed);
         let shown: Vec<&Item> = all.iter().filter(|item| admits(&options, item, &query)).collect();
         let list = options.layout == TasksLayout::List;
         let mut order = Vec::new();
@@ -705,6 +810,16 @@ impl Shell {
     /// The page's keys when no box has them; see the module's comment.
     fn tasks_key(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keys = &event.keystroke;
+        // Esc lets go of a held card: it goes back to its place.
+        if keys.key == "escape" && cx.has_active_drag() && self.tk.drag.is_some() {
+            cx.stop_active_drag(window);
+            if let Some((drag, _)) = self.tk.drag.take() {
+                self.tasks_let_go(&drag, window, cx);
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.tasks_typing(window, cx) {
             if keys.key == "escape" && self.tk.search.read(cx).is_focused(window) && !self.tk.search.read(cx).is_composing() {
                 window.focus(&self.tk.focus, cx);
@@ -753,6 +868,68 @@ impl Shell {
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    /// The held card is over `status`'s column, or has left it.
+    fn tasks_drag_over(&mut self, event: &gpui::DragMoveEvent<TaskDrag>, status: TaskStatus, cx: &mut Context<Self>) {
+        let drag = event.drag(cx).clone();
+        let inside = event.bounds.contains(&event.event.position);
+        let over = self.tk.drag.as_ref().filter(|(held, _)| held.uid == drag.uid).and_then(|(_, over)| *over);
+        let next = if inside {
+            Some(status)
+        } else if over == Some(status) {
+            None
+        } else {
+            over
+        };
+        let known = self.tk.drag.as_ref().is_some_and(|(held, _)| held.uid == drag.uid);
+        if !known || over != next {
+            self.tk.drag = Some((drag, next));
+            cx.notify();
+        }
+    }
+
+    /// A held card let go of (dropped, or Esc): from where it is it slides to its place, in
+    /// the column its task is in now.
+    fn tasks_let_go(&mut self, drag: &TaskDrag, window: &mut Window, cx: &mut Context<Self>) {
+        let from = window.mouse_position() - drag.grab.get();
+        crate::shell::atoms::list_motion::board_launch(&drag.board, &drag.uid, from, crate::ui::motion::reduced(cx));
+    }
+
+    /// A card dropped on `to`'s column (None: anywhere else on the page): its task moves as the
+    /// task page's status picker moves it, or the card goes back with what the picker would say.
+    fn tasks_drop(&mut self, drag: &TaskDrag, to: Option<TaskStatus>, window: &mut Window, cx: &mut Context<Self>) {
+        self.tk.drag = None;
+        self.tasks_let_go(drag, window, cx);
+        if let Some(to) = to {
+            match self.tasks_move(&drag.uid, to) {
+                Some(Ok(())) => {
+                    self.tk.error = None;
+                    self.reload(cx);
+                },
+                Some(Err(error)) => self.tk.error = Some(error),
+                None => {},
+            }
+        }
+        cx.notify();
+    }
+
+    /// Moves the task `uid` to `to` through [`drop_move`], keeping what it wrote to show until a
+    /// read has it. None when that moves nothing.
+    fn tasks_move(&mut self, uid: &str, to: TaskStatus) -> Option<Result<(), String>> {
+        let company = self.current_company()?;
+        let now = loomfox_core::time::now_secs();
+        let all = items_landed(company, now, &self.tk.landed);
+        let item = all.iter().find(|item| item.uid() == uid)?;
+        let project = loomfox_core::Project::open(company.projects.get(item.row.project)?.path.clone());
+        let (from, key, mut row, path) = (item.task.status, item.task.key.clone(), item.task.clone(), company.path.clone());
+        let moved = drop_move(&project, &company.foxes, &key, from, to)?;
+        Some(moved.map(|task| {
+            row.status = task.status;
+            row.updated = task.updated;
+            self.tk.landed.retain(|landed| landed.uid != uid || landed.company != path);
+            self.tk.landed.push(Landed { company: path, uid: uid.to_string(), task: row });
+        }))
     }
 
     /// + Task: the New task dialog, in the project New task picks (else New project first).
@@ -867,7 +1044,7 @@ impl Shell {
         let now = loomfox_core::time::now_secs();
         let options = self.tasks_options();
         let query = self.tk.search.read(cx).text().to_string();
-        let all = items(company, now);
+        let all = items_landed(company, now, &self.tk.landed);
         let totals = counts(&all, now);
         let empty = all.iter().all(|item| item.hidden());
         let shown: Vec<&Item> = all.iter().filter(|item| admits(&options, item, &query)).collect();
@@ -884,6 +1061,8 @@ impl Shell {
             .id("tasks-page")
             .track_focus(&self.tk.focus)
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| this.tasks_key(event, window, cx)))
+            // A card let go of anywhere but a column goes back to its place.
+            .on_drop(cx.listener(|this, drag: &TaskDrag, window, cx| this.tasks_drop(drag, None, window, cx)))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| {
                 // A click on the page (not in a box) gives its keys back.
                 if !this.tasks_typing(window, cx) {
@@ -1322,7 +1501,7 @@ impl Shell {
         let pr = self.tasks_pr(item, theme).map(|(words, color)| {
             div().flex_none().flex().items_center().gap(px(4.0)).text_size(px(12.0)).text_color(color).child(icon(GIT_PULL_REQUEST).size(px(12.0)).text_color(color)).child(words)
         });
-        let line = state_line(&item.state, Self::tasks_line_words(company, item, now), format!("tasks-{key}"), now, theme, cx);
+        let line = Self::tasks_card_line(&key, item, Self::tasks_line_words(company, item, now), now, theme, cx);
         // The line says it already when it is the state.
         let waits = (!item.open_deps.is_empty() && !matches!(item.state, TaskState::WaitingOn { .. })).then(|| {
             chip(theme)
@@ -1379,34 +1558,121 @@ impl Shell {
                 )
         };
         let (project, task_key, uid_click) = (item.project.to_string(), item.task.key.clone(), item.uid());
+        let border = if focused { brand::fox_orange().opacity(0.8) } else if item.needs_you { brand::fox_orange().opacity(0.45) } else { hex(0x2a2a2d) };
+        let bg = if item.needs_you { hex(0x1d1610) } else { hex(0x141416) };
+        // Crossing the board it lifts: its frame grows 1.5% each way under a shadow (GPUI can't
+        // scale; the text stays put so nothing rewraps on the way).
+        let lift = crate::shell::atoms::list_motion::board_lift(list, &uid);
+        let width = crate::shell::atoms::list_motion::board_size(list, &uid).map_or(240.0, |size| f32::from(size.width));
+        let grow = 0.015 * width * lift;
+        let held = cx.has_active_drag() && self.tk.drag.as_ref().is_some_and(|(drag, _)| drag.uid == uid);
+        let draggable = !compact && item.task.status != TaskStatus::Discarded && {
+            let options = self.tasks_options();
+            options.layout == TasksLayout::Board && options.group == TasksGroup::Status
+        };
         probed(
             format!("tasks-card-{}", item.label()),
             div()
                 .id(SharedString::from(format!("tasks-card-{key}")))
                 .group(group)
+                .relative()
                 .w_full()
                 .px(px(12.0))
                 .py(px(11.0))
                 .rounded(px(10.0))
                 .border_1()
-                .border_color(if focused { brand::fox_orange().opacity(0.8) } else if item.needs_you { brand::fox_orange().opacity(0.45) } else { hex(0x2a2a2d) })
-                .bg(if item.needs_you { hex(0x1d1610) } else { hex(0x141416) })
+                .border_color(if lift > 0.0 { gpui::transparent_black() } else { border })
+                .bg(if lift > 0.0 { gpui::transparent_black() } else { bg })
                 .when(item.hidden(), |this| this.opacity(0.55))
+                // Where it was picked up from, while it is held.
+                .when(held, |this| this.opacity(0.35))
                 .cursor_pointer()
-                .hover(|this| this.border_color(hex(0x3a3a3d)))
+                .when(lift == 0.0, |this| this.hover(|this| this.border_color(hex(0x3a3a3d))))
+                .when(lift > 0.0, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .top(px(-grow))
+                            .left(px(-grow))
+                            .right(px(-grow))
+                            .bottom(px(-grow))
+                            .rounded(px(10.0 + grow))
+                            .border_1()
+                            .border_color(border)
+                            .bg(bg)
+                            .shadow(lifted_shadow(lift)),
+                    )
+                })
                 .child(body)
+                .when(draggable, |this| {
+                    let drag = TaskDrag {
+                        uid: uid.clone(),
+                        board: list.to_string(),
+                        from: item.task.status,
+                        label: item.label(),
+                        title: item.task.title.clone(),
+                        project: item.project_name.to_string(),
+                        width,
+                        grab: std::rc::Rc::default(),
+                    };
+                    let focus = self.tk.focus.clone();
+                    this.on_drag(drag, move |drag: &TaskDrag, grab, window, cx| {
+                        drag.grab.set(grab);
+                        // Esc reaches the page while the card is held.
+                        window.focus(&focus, cx);
+                        cx.new(|_| drag.clone())
+                    })
+                })
                 .on_mouse_down(gpui::MouseButton::Right, self.tasks_right_click(uid.clone(), cx))
                 .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| this.tasks_click(&uid_click, &project, &task_key, event, window, cx))),
         )
     }
 
+    /// A card's live line. When its state changes (a bot moved it, or you did), the old line
+    /// fades out over 150ms and the new one in over 200ms after it; a fade under Reduce Motion
+    /// too. Drawn first, or with the page shown again, it stands still.
+    fn tasks_card_line(key: &str, item: &Item, words: Option<String>, now: u64, theme: &Theme, cx: &gpui::App) -> AnyElement {
+        use std::time::Duration;
+        let paced = crate::shell::atoms::changes::paced;
+        let (out, come_for) = (paced(Duration::from_millis(150)), paced(Duration::from_millis(200)));
+        let line = state_line(&item.state, words.clone(), format!("tasks-{key}"), now, theme, cx);
+        let shown = LineShown { glyph: Glyph::of(&item.state).name(), state: item.state.clone(), words };
+        let Some((was, ago)) = crate::shell::atoms::changes::swapped(&format!("tasks-line-{key}"), &shown, out + come_for) else { return line };
+        let gone = (ago.as_secs_f32() / out.as_secs_f32()).min(1.0);
+        let come = (ago.saturating_sub(out).as_secs_f32() / come_for.as_secs_f32()).min(1.0);
+        div()
+            .relative()
+            .min_w_0()
+            .child(div().opacity(come).child(line))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .opacity(1.0 - gone)
+                    .child(state_line(&was.state, was.words, format!("tasks-{key}-was"), now, theme, cx)),
+            )
+            .child(gpui::canvas(|_, window, _| window.request_animation_frame(), |_, _, _, _| {}).absolute().size_0())
+            .into_any_element()
+    }
+
     /// The board: a column per group (status, project or goal), Done narrow and folded.
     fn tasks_board(&self, company: &CompanyView, shown: &[&Item], options: &TasksOptions, now: u64, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let place = company.path.display().to_string();
+        // One board for the grouping: a card whose task changes column crosses it.
+        let board = format!("tasks-{place}-board-{:?}", options.group);
+        // What filters it, so narrowing what shows never rolls the counts.
+        let shown_by = format!("{options:?}-{}", self.tk.search.read(cx).text());
+        let held = self.tk.drag.as_ref().filter(|_| cx.has_active_drag());
         let mut columns: Vec<AnyElement> = Vec::new();
         for group in groups(company, shown, options.group, false) {
             let done = group.status == Some(TaskStatus::Done);
-            let list = format!("tasks-{place}-board-{:?}-{}", options.group, group.key);
+            let list = format!("{board}-{}", group.key);
+            // A column a held card can go to: by status, one the status picker offers.
+            let target = group.status.filter(|status| options.group == TasksGroup::Status && *status != TaskStatus::Discarded);
+            let over = held.is_some_and(|(drag, over)| target.is_some() && *over == target && Some(drag.from) != target);
+            let count = crate::shell::atoms::changes::roll(&format!("{board}-{}-{shown_by}", group.key), group.items.len(), cx);
             let head = div()
                 .flex()
                 .items_center()
@@ -1414,7 +1680,7 @@ impl Shell {
                 .px(px(4.0))
                 .pb(px(10.0))
                 .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(group.title.clone()))
-                .child(div().text_size(px(13.5)).text_color(theme.muted_foreground).child(group.items.len().to_string()))
+                .child(div().text_size(px(13.5)).font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).child(count))
                 .child(div().flex_1())
                 .when(!done && group.status.is_some(), |this| {
                     this.child(probed(
@@ -1432,18 +1698,43 @@ impl Shell {
                 self.tasks_done_summary(company, &group.items, now, theme, cx)
             } else {
                 let rows: Vec<(String, AnyElement)> =
-                    group.items.iter().map(|item| (item.uid(), self.tasks_page_card(&list, company, item, false, now, theme, cx))).collect();
-                crate::shell::atoms::list_motion::motion_list_gap(&list, rows, 8.0, cx)
+                    group.items.iter().map(|item| (item.uid(), self.tasks_page_card(&board, company, item, false, now, theme, cx))).collect();
+                crate::shell::atoms::list_motion::motion_board_list(&board, &list, rows, 8.0, cx)
             };
+            // The held card lands on top: its task is the one changed last.
+            let body = div()
+                .relative()
+                .child(body)
+                .when(over, |this| this.child(div().absolute().top(px(-5.0)).left_0().right_0().h(px(2.0)).rounded_full().bg(brand::fox_orange())));
             columns.push(
                 div()
                     .when(done, |this| this.w(px(if self.tk.done_open { 260.0 } else { 170.0 })).flex_none())
                     .when(!done, |this| this.flex_1().min_w(px(240.0)))
                     .flex()
                     .flex_col()
+                    // The whole column takes a held card, its empty foot too; lit while the card
+                    // is over it, in a margin of its own so nothing moves.
+                    .m(px(-6.0))
+                    .p(px(6.0))
+                    .rounded(px(12.0))
+                    .when(over, |this| this.bg(hex(0x131315)))
                     .child(head)
                     .child(body)
-                    .into_any_element(),
+                    .child(div().flex_1())
+                    .map(|this| match target {
+                        Some(status) => {
+                            let name = format!("tasks-col-{}", group.key);
+                            let probe = name.clone();
+                            this.id(SharedString::from(name.clone()))
+                                .debug_selector(move || name)
+                                // The checks find the whole column by its name.
+                                .child(gpui::canvas(move |bounds, _, _| crate::probe::record(probe.clone(), bounds), |_, _, _, _| {}).absolute().inset_0())
+                                .on_drag_move::<TaskDrag>(cx.listener(move |this, event: &gpui::DragMoveEvent<TaskDrag>, _, cx| this.tasks_drag_over(event, status, cx)))
+                                .on_drop(cx.listener(move |this, drag: &TaskDrag, window, cx| this.tasks_drop(drag, Some(status), window, cx)))
+                                .into_any_element()
+                        },
+                        None => this.into_any_element(),
+                    }),
             );
         }
         if columns.is_empty() {
@@ -1452,7 +1743,8 @@ impl Shell {
         crate::ui::scroll_area::ScrollArea::new("tasks-board-scroll")
             .flex_1()
             .min_h_0()
-            .child(div().flex().items_start().gap(px(14.0)).px(px(PAGE_X)).py(px(18.0)).children(columns))
+            .fill_height(true)
+            .child(crate::shell::atoms::list_motion::board_scope(&board, div().flex_1().flex().gap(px(14.0)).px(px(PAGE_X)).py(px(18.0)).children(columns)))
             .into_any_element()
     }
 
@@ -2737,5 +3029,186 @@ mod tests {
         assert_eq!(plan_answers(&company, &general, "@Reed plan our first week").as_deref(), Some("Reed answers"));
         let with = CompanyView { channels: vec![Channel { name: "contribution".into(), ..Channel::default() }, Channel { name: "general".into(), ..Channel::default() }], ..CompanyView::default() };
         assert_eq!(plan_channel(&with).map(|channel| channel.name.as_str()), Some("general"));
+    }
+
+    /// A company with one project and three tasks (OPN-1, 2, 3, all To do), for the drag tests.
+    fn drag_root() -> (tempfile::TempDir, PathBuf, PathBuf, loomfox_core::Project) {
+        use loomfox_core::task::{self, NewTask};
+        let dir = tempfile::tempdir().unwrap();
+        loomfox_core::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+        let root = dir.path().join("loomfox");
+        let co = root.join("globes/demo/companies/opn");
+        let folder = co.join("projects/forge");
+        let write = |path: PathBuf, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(root.join("globes/demo/globe.toml"), "name = \"demo\"\n");
+        write(co.join("company.toml"), "name = \"Opensource\"\nprefix = \"OPN\"\n");
+        write(folder.join("project.toml"), "name = \"forge\"\nkind = \"folder\"\n");
+        let project = loomfox_core::Project::open(folder);
+        for title in ["Booking form", "Refund FAQ", "Spring post"] {
+            task::create(&project, &NewTask { title: title.into(), ..NewTask::default() }).unwrap();
+        }
+        (dir, root, co, project)
+    }
+
+    /// The last status move logged for `id`: who, and the verb.
+    fn last_move(co: &std::path::Path, id: &str) -> (String, String) {
+        let events = loomfox_core::activity::recent(co, 50);
+        let event = events.iter().rev().find(|event| event.task.as_deref() == Some(id)).or_else(|| events.iter().find(|event| event.task.as_deref() == Some(id))).expect("a move logged");
+        (event.by.clone(), event.verb.clone())
+    }
+
+    /// A drop writes what the task page's status picker writes: the same status, logged with the
+    /// same verb, as yours.
+    #[test]
+    fn a_drop_moves_the_task_as_the_status_picker_does() {
+        use loomfox_core::task;
+        let (_dir, _root, co, project) = drag_root();
+        let (one, two) = (task::get(&project, &[], "1").unwrap(), task::get(&project, &[], "2").unwrap());
+        let dropped = drop_move(&project, &[], &one.key, TaskStatus::Todo, TaskStatus::Review).expect("a move").unwrap();
+        let picked = crate::shell::pages::task_page::move_to(&project, &two, TaskStatus::Review).unwrap();
+        assert_eq!((dropped.status, picked.status), (TaskStatus::Review, TaskStatus::Review));
+        assert_eq!(task::get(&project, &[], "1").unwrap().status, TaskStatus::Review);
+        let (dropped_by, picked_by) = (last_move(&co, "OPN-1"), last_move(&co, "OPN-2"));
+        assert_eq!(dropped_by, picked_by);
+        assert_eq!(dropped_by.0, GOD);
+    }
+
+    /// A card dropped on its own column, or on Cancelled (the picker doesn't offer it), writes
+    /// nothing: not even its time.
+    #[test]
+    fn a_drop_that_moves_nothing_writes_nothing() {
+        use loomfox_core::task;
+        let (_dir, _root, _co, project) = drag_root();
+        let one = task::get(&project, &[], "1").unwrap();
+        let before = std::fs::read(one.file.as_ref().unwrap()).unwrap();
+        assert!(drop_move(&project, &[], &one.key, TaskStatus::Todo, TaskStatus::Todo).is_none());
+        assert!(drop_move(&project, &[], &one.key, TaskStatus::Todo, TaskStatus::Discarded).is_none());
+        assert_eq!(std::fs::read(one.file.as_ref().unwrap()).unwrap(), before);
+        assert!(!drop_moves(TaskStatus::Review, TaskStatus::Review));
+        assert!(drop_moves(TaskStatus::Done, TaskStatus::Todo), "Done can go back, as the picker allows");
+    }
+
+    /// A drop the record refuses changes nothing and says what the picker would say.
+    #[test]
+    fn a_refused_drop_changes_nothing_and_says_why_as_the_picker_does() {
+        use loomfox_core::task;
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, _root, _co, project) = drag_root();
+        let one = task::get(&project, &[], "1").unwrap();
+        let file = one.file.clone().unwrap();
+        let folder = file.parent().unwrap().to_path_buf();
+        let before = std::fs::read(&file).unwrap();
+        // Its folder can't be written: the record can't be.
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let dropped = drop_move(&project, &[], &one.key, TaskStatus::Todo, TaskStatus::Doing).expect("a move");
+        let picked = crate::shell::pages::task_page::move_to(&project, &one, TaskStatus::Doing);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The same words, but for the name of the scratch file each write tried.
+        let words = |error: String| error.split(" at path").next().unwrap_or_default().to_string();
+        let error = dropped.expect_err("refused");
+        assert!(error.contains("Permission denied"), "{error}");
+        assert_eq!(Some(words(error)), picked.err().map(words));
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert_eq!(task::get(&project, &[], "1").unwrap().status, TaskStatus::Todo);
+    }
+
+    /// The app on the Tasks board.
+    fn open_board(cx: &mut gpui::TestAppContext, root: PathBuf) -> (Entity<Shell>, &mut gpui::VisualTestContext) {
+        cx.update(crate::tokens::theme::init);
+        let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+        cx.simulate_resize(gpui::size(px(1440.0), px(900.0)));
+        shell.update_in(cx, |shell, window, cx| {
+            shell.set_mode(crate::shell::COMPANIES_MODE, window, cx);
+            shell.go(crate::shell::templates::companies::Page::Tasks, cx);
+        });
+        cx.run_until_parked();
+        (shell, cx)
+    }
+
+    /// Picks up `card`, takes it over `column` and, unless `escape` lets go first, drops it there.
+    fn drag_card(cx: &mut gpui::VisualTestContext, card: &'static str, column: &'static str, escape: bool) {
+        use gpui::{Modifiers, MouseButton};
+        let from = cx.debug_bounds(card).unwrap_or_else(|| panic!("{card} is drawn")).center();
+        let to = cx.debug_bounds(column).unwrap_or_else(|| panic!("{column} is drawn")).center();
+        cx.simulate_mouse_move(from, None, Modifiers::none());
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        for n in 1..=8 {
+            let t = n as f32 / 8.0;
+            cx.simulate_mouse_move(gpui::point(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t), Some(MouseButton::Left), Modifiers::none());
+        }
+        cx.run_until_parked();
+        if escape {
+            cx.simulate_keystrokes("escape");
+        }
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    /// Dragged to Review, a card's task moves there as the status picker moves it.
+    #[gpui::test]
+    fn a_card_dragged_to_review_moves_its_task(cx: &mut gpui::TestAppContext) {
+        let (_dir, root, co, project) = drag_root();
+        let (shell, cx) = open_board(cx, root);
+        drag_card(cx, "tasks-card-OPN-1", "tasks-col-status-review", false);
+        assert_eq!(loomfox_core::task::get(&project, &[], "1").unwrap().status, TaskStatus::Review);
+        assert_eq!(last_move(&co, "OPN-1").0, GOD);
+        assert_eq!(shell.read_with(cx, |shell, _| shell.tk.error.clone()), None);
+        // It shows in Review at once, before the read lands.
+        let shown = shell.read_with(cx, |shell, _| {
+            let company = shell.current_company().unwrap();
+            let all = items_landed(company, 0, &shell.tk.landed);
+            all.iter().find(|item| item.label() == "OPN-1").map(|item| item.task.status)
+        });
+        assert_eq!(shown, Some(TaskStatus::Review));
+    }
+
+    /// Esc lets go of a held card: dropped after that, it moves nothing.
+    #[gpui::test]
+    fn escape_lets_go_of_a_held_card(cx: &mut gpui::TestAppContext) {
+        let (_dir, root, _co, project) = drag_root();
+        let (shell, cx) = open_board(cx, root);
+        let before = std::fs::read(loomfox_core::task::get(&project, &[], "2").unwrap().file.unwrap()).unwrap();
+        drag_card(cx, "tasks-card-OPN-2", "tasks-col-status-doing", true);
+        let after = loomfox_core::task::get(&project, &[], "2").unwrap();
+        assert_eq!(after.status, TaskStatus::Todo);
+        assert_eq!(std::fs::read(after.file.unwrap()).unwrap(), before);
+        assert!(shell.read_with(cx, |shell, _| shell.tk.drag.is_none()));
+    }
+
+    /// Only the board by status takes drops: the list has no columns to drop on.
+    #[gpui::test]
+    fn the_list_has_no_drop_columns(cx: &mut gpui::TestAppContext) {
+        let (_dir, root, _co, _project) = drag_root();
+        let (shell, cx) = open_board(cx, root);
+        assert!(cx.debug_bounds("tasks-col-status-review").is_some());
+        shell.update(cx, |shell, cx| shell.set_tasks_options(|options| options.layout = TasksLayout::List, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tasks-col-status-review").is_none());
+    }
+
+    /// A drop the record refuses shows what went wrong and leaves the task where it was.
+    #[gpui::test]
+    fn a_refused_drop_says_why_and_moves_nothing(cx: &mut gpui::TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, root, _co, project) = drag_root();
+        let folder = loomfox_core::task::get(&project, &[], "3").unwrap().file.unwrap().parent().unwrap().to_path_buf();
+        let (shell, cx) = open_board(cx, root);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+        drag_card(cx, "tasks-card-OPN-3", "tasks-col-status-done", false);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(loomfox_core::task::get(&project, &[], "3").unwrap().status, TaskStatus::Todo);
+        let error = shell.read_with(cx, |shell, _| shell.tk.error.clone()).expect("why it didn't move");
+        assert!(error.contains("Permission denied"), "{error}");
+        assert!(shell.read_with(cx, |shell, _| shell.tk.landed.is_empty()));
+        // It goes back to its place from where it was let go of, lifted.
+        let (board, uid) = shell.read_with(cx, |shell, _| {
+            let company = shell.current_company().unwrap();
+            let uid = items(company, 0).iter().find(|item| item.label() == "OPN-3").unwrap().uid();
+            (format!("tasks-{}-board-{:?}", company.path.display(), TasksGroup::Status), uid)
+        });
+        assert!(crate::shell::atoms::list_motion::board_lift(&board, &uid) > 0.0, "sliding back");
     }
 }

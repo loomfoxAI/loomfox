@@ -259,6 +259,69 @@ fn confirm_opacity(at: std::time::Duration, fade_in: std::time::Duration, hold: 
     }
 }
 
+/// What [`swapped`] keeps of a value: it now, the one before and when it changed, and the
+/// render it was last drawn in.
+struct Swap<T> {
+    value: T,
+    previous: Option<(T, std::time::Instant)>,
+    drawn: u64,
+}
+
+thread_local! {
+    static SWAPS: RefCell<HashMap<String, Box<dyn Any>>> = RefCell::default();
+}
+
+/// Notes `value` under `key` and, while it changed less than `within` ago, gives the one before
+/// and how long ago. Only a change between two renders in a row counts: a key seen first, or
+/// drawn again after renders without it (its page shown again), takes its value still.
+pub(crate) fn swapped<T: Clone + PartialEq + 'static>(key: &str, value: &T, within: std::time::Duration) -> Option<(T, std::time::Duration)> {
+    let render = crate::shell::atoms::arrive::render();
+    SWAPS.with(|swaps| {
+        let mut swaps = swaps.borrow_mut();
+        let entry = swaps.get_mut(key).and_then(|entry| entry.downcast_mut::<Swap<T>>());
+        let Some(entry) = entry else {
+            swaps.insert(key.to_string(), Box::new(Swap { value: value.clone(), previous: None, drawn: render }));
+            return None;
+        };
+        let seen = entry.drawn == render || entry.drawn + 1 == render;
+        entry.drawn = render;
+        if entry.value != *value {
+            let old = std::mem::replace(&mut entry.value, value.clone());
+            entry.previous = seen.then(|| (old, std::time::Instant::now()));
+        } else {
+            // Equal as far as the change goes; the rest of it (what it says) kept up to date.
+            entry.value = value.clone();
+            if !seen {
+                entry.previous = None;
+            }
+        }
+        entry.previous.as_ref().map(|(old, at)| (old.clone(), at.elapsed())).filter(|(_, ago)| *ago < within)
+    })
+}
+
+/// A count that rolls, as a board's column headers do: when it changes the old number goes up
+/// 6px and fades over 150ms while the new one comes up from 6px below over 200ms, from 120ms in.
+/// Under Reduce Motion both only fade. Drawn first, or shown again, it stands still.
+pub(crate) fn roll(key: &str, n: usize, cx: &App) -> AnyElement {
+    use std::time::Duration;
+    const BY: f32 = 6.0;
+    let (out, in_at, in_for) = (paced(Duration::from_millis(150)), paced(Duration::from_millis(120)), paced(Duration::from_millis(200)));
+    let Some((old, ago)) = swapped(&format!("roll-{key}"), &n, in_at + in_for) else {
+        return div().child(n.to_string()).into_any_element();
+    };
+    let reduced = motion::reduced(cx);
+    let quad_out = |t: f32| 1.0 - (1.0 - t) * (1.0 - t);
+    let gone = quad_out((ago.as_secs_f32() / out.as_secs_f32()).min(1.0));
+    let come = quad_out((ago.saturating_sub(in_at).as_secs_f32() / in_for.as_secs_f32()).min(1.0));
+    let by = if reduced { 0.0 } else { BY };
+    div()
+        .relative()
+        .child(div().relative().top(px(by * (1.0 - come))).opacity(come).child(n.to_string()))
+        .child(div().absolute().top(px(-by * gone)).left_0().opacity(1.0 - gone).child(old.to_string()))
+        .child(gpui::canvas(|_, window, _| window.request_animation_frame(), |_, _, _, _| {}).absolute().size_0())
+        .into_any_element()
+}
+
 /// How far a spring toward `generation` still has to go, 1 → 0, as an animator sees it.
 fn left(generation: u32, value: f32) -> f32 {
     (generation as f32 - value).clamp(0.0, 1.0)
@@ -300,6 +363,27 @@ mod tests {
         assert_eq!(watch("test-status", &"ready"), Change { previous: Some("working"), generation: 2 });
         // Keys don't share.
         assert_eq!(watch("test-other", &"ready").generation, 0);
+    }
+
+    /// Only a change between two renders in a row plays; a value drawn again after renders
+    /// without it (its page shown again) takes the new value still.
+    #[test]
+    fn a_swap_plays_only_between_renders_in_a_row() {
+        use crate::shell::atoms::arrive::next_render;
+        let long = std::time::Duration::from_secs(60);
+        next_render();
+        assert_eq!(swapped("test-swap", &3usize, long), None, "seen first");
+        next_render();
+        assert_eq!(swapped("test-swap", &2usize, long).map(|(old, _)| old), Some(3));
+        // Still playing on the next render.
+        next_render();
+        assert_eq!(swapped("test-swap", &2usize, long).map(|(old, _)| old), Some(3));
+        // Away for a render, then changed: still.
+        next_render();
+        next_render();
+        assert_eq!(swapped("test-swap", &5usize, long), None);
+        next_render();
+        assert_eq!(swapped("test-swap", &5usize, std::time::Duration::ZERO), None, "nothing left to play");
     }
 
     #[test]

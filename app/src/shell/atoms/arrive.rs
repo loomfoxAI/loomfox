@@ -67,6 +67,12 @@ pub(crate) fn next_render() {
     RENDER.with(|render| render.set(render.get() + 1));
 }
 
+/// Which render this is (see [`next_render`]): for other motions that must not play when what
+/// they follow is drawn again after a while away.
+pub(crate) fn render() -> u64 {
+    RENDER.with(Cell::get)
+}
+
 /// This frame's arrivals in one list.
 #[derive(Default)]
 pub(crate) struct Arrivals {
