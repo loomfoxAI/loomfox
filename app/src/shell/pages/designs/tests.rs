@@ -897,3 +897,189 @@ fn export_and_import_from_the_design_page(cx: &mut TestAppContext) {
     assert!(saved.contains("Brought in") && !saved.contains("script") && !saved.contains("onclick") && !saved.contains("example.com"), "{saved}");
     assert!(shown(cx, "ds-transfer-note") && shown(cx, "ds-version-2"));
 }
+
+/// [`root`], with Booking a code project (so Code mode has a row for it) and its design.
+fn code_root() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let (dir, root, company) = root();
+    std::fs::remove_dir_all(company.join("projects/booking")).unwrap();
+    let new = loomfox_core::project::NewProject {
+        name: "booking".into(),
+        kind: loomfox_core::project::ProjectKind::Code,
+        source: loomfox_core::project::Source::Init,
+        lead: None,
+        trust_hooks: false,
+    };
+    loomfox_core::project::create_project(&company, &new, &mut |_| {}).unwrap();
+    booking(&company);
+    (dir, root, company)
+}
+
+/// Code mode on the Booking project's first row, in a big window.
+fn open_code(cx: &mut TestAppContext, root: PathBuf) -> (gpui::Entity<Shell>, &mut VisualTestContext) {
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.set_mode(crate::shell::CODE_MODE, window, cx);
+        let row = shell.rows().first().expect("the project's row").path.clone();
+        shell.select_worktree(Some(row), window, cx);
+    });
+    cx.run_until_parked();
+    (shell, cx)
+}
+
+/// The Design tabs open in the selected row, with their titles.
+fn design_tabs(shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext) -> Vec<(String, String)> {
+    shell.read_with(cx, |shell, cx| {
+        let Some(layout) = shell.layout() else { return Vec::new() };
+        layout.order().into_iter().flat_map(|pane| layout.panes[&pane].tabs.iter().filter_map(|tab| tab.design().map(|view| (view.read(cx).design().to_string(), tab.title(cx)))).collect::<Vec<_>>()).collect()
+    })
+}
+
+/// The "+" menu lists the project's designs under its agents; one opens as a Design tab beside
+/// the row's terminals, the same view Companies › Designs shows but with no way back there,
+/// and opened again it goes to that tab. Its title follows a rename.
+#[gpui::test]
+fn a_design_opens_as_a_tab_in_code_mode(cx: &mut TestAppContext) {
+    let (_dir, root, company) = code_root();
+    let (shell, cx) = open_code(cx, root);
+    let items = shell.update_in(cx, |shell, window, cx| {
+        shell.open_menu(window, cx);
+        shell.menu_items(cx)
+    });
+    assert!(items.contains(&crate::shell::organisms::menu::Item::Design("booking-form".into())), "listed in the + menu");
+    cx.run_until_parked();
+    click(cx, "menu-design-booking-form");
+    assert_eq!(design_tabs(&shell, cx), [("booking-form".to_string(), "Booking form".to_string())]);
+    assert_eq!(shell.read_with(cx, |shell, _| shell.mode), crate::shell::CODE_MODE, "still in Code mode");
+    assert_eq!(page(&shell, cx), Page::Designs, "Companies mode's page is left as it was");
+    assert!(shown(cx, "ds-name") && shown(cx, "ds-ask") && shown(cx, "ds-version-who-0"), "the design's own view");
+    assert!(!shown(cx, "ds-back"), "no link back to Companies");
+
+    // Opened again: the same tab, not a second one.
+    shell.update_in(cx, |shell, window, cx| shell.open_design_tab("booking-form", window, cx));
+    cx.run_until_parked();
+    assert_eq!(design_tabs(&shell, cx).len(), 1);
+
+    // A bot renames it: the tab follows.
+    design::rename(&company, "booking-form", "Booking flow").unwrap();
+    shell.update_in(cx, |shell, _, cx| shell.reload(cx));
+    cx.run_until_parked();
+    assert_eq!(design_tabs(&shell, cx), [("booking-form".to_string(), "Booking flow".to_string())]);
+
+    // Searching the menu finds it too.
+    let found = shell.update_in(cx, |shell, window, cx| {
+        shell.open_menu(window, cx);
+        shell.menu.search.update(cx, |input, cx| input.set_text("flow", window, cx));
+        shell.menu_items(cx)
+    });
+    assert!(found.contains(&crate::shell::organisms::menu::Item::Design("booking-form".into())), "{found:?}");
+}
+
+/// Asking, commenting and Use work from the tab on the design it holds; the task it makes is
+/// only named there, never a link into Companies mode.
+#[gpui::test]
+fn a_design_tab_asks_comments_and_uses(cx: &mut TestAppContext) {
+    let (_dir, root, company) = code_root();
+    let messages = deliver_as(|_| Sent::Run { run: 7, message: None });
+    let (shell, cx) = open_code(cx, root);
+    shell.update_in(cx, |shell, window, cx| shell.open_design_tab("booking-form", window, cx));
+    cx.run_until_parked();
+    send(&shell, cx, "Bigger slots please");
+    let asked = asks(&company, "booking-form");
+    assert_eq!(asked.len(), 1, "asked on the tab's design");
+    assert_eq!(asked[0].pages[0].page, "pick-a-time");
+
+    shell.update_in(cx, |shell, window, cx| {
+        shell.dsc_compose("Slots are hard to tap", window, cx);
+        shell.dsc_send(window, cx);
+    });
+    cx.run_until_parked();
+    let found = design::open(&company, "booking-form").unwrap();
+    assert!(records::read(&company, &found).comments.iter().any(|comment| comment.text == "Slots are hard to tap" && comment.page == "pick-a-time"));
+    assert!(messages.borrow().iter().all(|(bot, _)| bot == "fern"));
+
+    shell.update_in(cx, |shell, _, cx| {
+        shell.ds.page = Some("your-details".into());
+        cx.notify();
+    });
+    click(cx, "ds-use-0");
+    click(cx, "ds-use-make");
+    cx.run_until_parked();
+    assert!(view_of(&shell, cx, "booking-form").tasks.contains_key("your-details"));
+    click(cx, "ds-task-0");
+    assert_eq!(shell.read_with(cx, |shell, _| shell.mode), crate::shell::CODE_MODE, "the task line doesn't leave Code mode");
+    assert_ne!(page(&shell, cx), Page::Task);
+}
+
+/// With Designs off the menu lists none and nothing opens.
+#[gpui::test]
+fn no_design_tabs_while_designs_are_off(cx: &mut TestAppContext) {
+    let (_dir, root, _company) = code_root();
+    crate::data::designs_on_this_thread(false);
+    let (shell, cx) = open_code(cx, root);
+    let items = shell.update_in(cx, |shell, window, cx| {
+        shell.open_design_tab("booking-form", window, cx);
+        shell.menu_items(cx)
+    });
+    assert!(!items.iter().any(|item| matches!(item, crate::shell::organisms::menu::Item::Design(_))));
+    assert!(design_tabs(&shell, cx).is_empty());
+}
+
+/// The tab keeps the keys: ⌘W closes it with nothing clicked first.
+#[gpui::test]
+fn a_design_tab_closes_with_the_close_key(cx: &mut TestAppContext) {
+    let (_dir, root, _company) = code_root();
+    cx.update(crate::shell::bind_keys);
+    let (shell, cx) = open_code(cx, root);
+    shell.update_in(cx, |shell, window, cx| shell.open_design_tab("booking-form", window, cx));
+    cx.run_until_parked();
+    assert_eq!(design_tabs(&shell, cx).len(), 1);
+    cx.simulate_keystrokes("cmd-w");
+    cx.run_until_parked();
+    assert!(design_tabs(&shell, cx).is_empty(), "closed");
+}
+
+/// The boxes and the Use confirm are one design's: going to another design's tab clears what
+/// was drafted for the first, so it is never sent there. Two Design tabs side by side: only
+/// the one in front has the boxes.
+#[gpui::test]
+fn drafts_stay_with_their_design(cx: &mut TestAppContext) {
+    let (_dir, root, company) = code_root();
+    let new = design::NewDesign { name: "Pricing".into(), project: "booking".into(), created_from: None, first_page: None };
+    design::create(&company, new).unwrap();
+    save(&company, "pricing", "page-1", "<h1>Plans</h1>", "Three plans");
+    let messages = deliver_as(|_| Sent::Run { run: 7, message: None });
+    let (shell, cx) = open_code(cx, root);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.open_design_tab("booking-form", window, cx);
+        shell.dsc_compose("For the booking form", window, cx);
+        shell.ds_compose("Bigger slots", window, cx);
+    });
+    cx.run_until_parked();
+    click(cx, "ds-use-0");
+    assert!(shown(cx, "ds-use-line"), "Use is open on the booking form");
+    shell.update_in(cx, |shell, window, cx| shell.open_design_tab("pricing", window, cx));
+    cx.run_until_parked();
+    assert!(shown(cx, "ds-name"));
+    let (comment, ask, using) = shell.read_with(cx, |shell, cx| {
+        (shell.ds.comment.input.text.read(cx).text().to_string(), shell.ds.ask.input.text.read(cx).text().to_string(), shell.ds.use_a.clone())
+    });
+    assert_eq!((comment.as_str(), ask.as_str(), using), ("", "", None), "nothing carried over");
+    assert!(!shown(cx, "ds-use-line"));
+    shell.update_in(cx, |shell, window, cx| shell.dsc_send(window, cx));
+    cx.run_until_parked();
+    assert!(messages.borrow().is_empty(), "nothing was sent to Pricing");
+
+    // Side by side: the booking form's tab to a pane of its own, Pricing's in front.
+    shell.update_in(cx, |shell, _, cx| {
+        let set = shell.layout_mut().unwrap();
+        let (pane, ix) = set.order().into_iter().find_map(|pane| set.panes[&pane].tabs.iter().position(|tab| tab.design().is_some_and(|view| view.read(cx).design() == "booking-form")).map(|ix| (pane, ix))).unwrap();
+        assert!(set.move_tab(pane, ix, pane, crate::panes::Edge::Right, None));
+        let front = set.order().into_iter().find(|pane| set.panes[pane].active_tab().is_some_and(|tab| tab.design().is_some_and(|view| view.read(cx).design() == "pricing"))).unwrap();
+        set.focused = front;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let live = shell.read_with(cx, |shell, _| shell.ds.design.clone());
+    assert_eq!(live.as_deref(), Some("pricing"));
+    assert!(shown(cx, "ds-ask"), "the one in front asks");
+}

@@ -13,7 +13,7 @@ use crate::shell::Shell;
 use crate::shell::molecules::composer::picker_pill;
 use crate::shell::molecules::foxes::fox_badge;
 use crate::shell::pages::onboarding::probed;
-use crate::shell::templates::companies::{Page, probed_wide};
+use crate::shell::templates::companies::probed_wide;
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::dialog::Dialog;
@@ -53,8 +53,8 @@ impl Shell {
     /// Opens the Use confirm for `version` of `page` on the shown design.
     pub(in crate::shell) fn ds_use_open(&mut self, page: &str, version: &str, cx: &mut Context<Self>) {
         let Some(company) = self.current_company() else { return };
-        let Page::Design(id) = &self.co.page else { return };
-        let Some(view) = company.designs.iter().find(|view| view.design.id == *id) else { return };
+        let Some(id) = self.shown_design_id(cx) else { return };
+        let Some(view) = company.designs.iter().find(|view| view.design.id == id) else { return };
         let Some(found) = view.design.page(page).and_then(|page| page.version(version)) else { return };
         if found.state != VersionState::Ready {
             return;

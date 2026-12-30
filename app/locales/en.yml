@@ -544,6 +544,7 @@ tabs.kind_file: "File"
 tabs.kind_markdown: "Markdown"
 tabs.kind_changes: "Changes"
 tabs.kind_mobile: "Mobile"
+tabs.kind_design: "Design"
 tabs.waiting_one: "1 message waiting"
 tabs.waiting_other: "%{count} messages waiting"
 

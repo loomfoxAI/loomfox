@@ -20,6 +20,7 @@ pub(super) mod budgets;
 pub(super) mod commands_menu;
 pub(super) mod company_find;
 pub(super) mod company_search;
+pub(crate) mod design_tab;
 #[cfg(any(target_os = "macos", test, feature = "screenshot"))]
 pub(super) mod fox_menu;
 pub(crate) mod diff_view;

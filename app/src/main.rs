@@ -195,6 +195,11 @@ fn main() {
         if let Some(url) = std::env::var("LOOMFOX_OPEN_URL").ok().and_then(|url| shell::organisms::browser::normalize_url(&url)) {
             let _ = window.update(cx, |shell, window, cx| shell.open_url(url, window, cx));
         }
+        // Dev: `LOOMFOX_OPEN_DESIGN=<id>` opens that design as a Design tab in the selected row
+        // (with `LOOMFOX_DESIGNS=1`).
+        if let Some(id) = std::env::var("LOOMFOX_OPEN_DESIGN").ok().filter(|id| !id.is_empty()) {
+            let _ = window.update(cx, |shell, window, cx| shell.open_design_tab(&id, window, cx));
+        }
         #[cfg(feature = "screenshot")]
         screenshot::schedule(window, cx);
     });

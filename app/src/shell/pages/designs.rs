@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::SystemTime;
 
-use gpui::{AnyElement, Context, Div, Entity, FontWeight, Hsla, Subscription, Window, div, prelude::*, px, relative};
+use gpui::{AnyElement, App, Context, Div, Entity, FontWeight, Hsla, Subscription, Window, div, prelude::*, px, relative};
 use loomfox_core::design::asking::{self, State};
 use loomfox_core::design::{self, Author, Layer, Status, Version, VersionState};
 
@@ -78,6 +78,8 @@ pub(in crate::shell) struct DesignsUi {
     project: Option<String>,
     /// The status filter; None: any status.
     status: Option<Status>,
+    /// The design what follows belongs to: drafts, menus and the Use confirm are one design's.
+    design: Option<String>,
     /// The page open on a design's page, by its id; None (or one that is gone): the first.
     pub page: Option<String>,
     /// The prompt box: on New design, and under a design's versions.
@@ -111,6 +113,7 @@ impl DesignsUi {
             search,
             project: None,
             status: None,
+            design: None,
             page: None,
             ask: prompt::Asking::new(cx),
             comment: comments::Commenting::new(cx),
@@ -526,7 +529,43 @@ impl Shell {
         self.ds.ask.reset();
         self.ds.comment.reset();
         self.ds.use_a = None;
+        self.ds.design = Some(id.clone());
         self.go(Page::Design(id), cx);
+    }
+
+    /// Before drawing: the design shown now (Companies' design page, or the Design tab in front)
+    /// gets the boxes, menus and Use confirm to itself. Another design's drafts are cleared, so
+    /// nothing typed for one is sent to the next.
+    pub(in crate::shell) fn ds_attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.shown_design_id(cx) else { return };
+        if self.ds.design.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        self.ds.page = None;
+        self.ds.ask.reset();
+        self.ds.comment.reset();
+        self.ds.use_a = None;
+        self.ds.use_menu = false;
+        self.ds.use_error = None;
+        for input in [self.ds.ask.input.text.clone(), self.ds.comment.input.text.clone()] {
+            input.update(cx, |input, cx| input.set_text("", window, cx));
+        }
+        self.ds.design = Some(id);
+    }
+
+    /// What a Design tab of `tab` shows, as a number that changes when that does: what was read,
+    /// where you are, the design's boxes and menus, and the minute (for "2 min ago" and a
+    /// stalled drawing). The boxes' text and focus redraw the tab on their own.
+    pub(in crate::shell) fn design_stamp(&self, tab: gpui::EntityId) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let front = self.active_tab().and_then(|open| open.design()).map(|view| view.entity_id());
+        (self.loads.applied(), self.company, self.mode, front == Some(tab), &self.ds.design, &self.ds.page).hash(&mut hasher);
+        self.ds.ask.stamp(&mut hasher);
+        self.ds.comment.stamp(&mut hasher);
+        (self.ds.use_a.as_ref().map(|using| (&using.design, &using.page, &using.version, &using.bot)), self.ds.use_busy, self.ds.use_menu, &self.ds.use_error).hash(&mut hasher);
+        (loomfox_core::time::now_secs() / 60).hash(&mut hasher);
+        hasher.finish()
     }
 
     /// New design: what to design first, its name later (the bot drawing it names it). The
@@ -547,6 +586,32 @@ impl Shell {
     /// and that page's comments.
     pub(in crate::shell) fn design_page(&self, company: &CompanyView, id: &str, theme: &Theme, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let back = back_link(cx);
+        self.design_view(company, id, Some(back), true, theme, cx)
+    }
+
+    /// A Design tab in Code mode: the same view, with no way back to Companies › Designs (modes
+    /// change only from the top bar).
+    /// `live`: the tab in front, which has the ask box, comments and Use; a Design tab showing
+    /// beside it in another pane shows the design alone until you click it.
+    pub(in crate::shell) fn design_tab_body(&self, id: &str, live: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        match self.current_company() {
+            Some(company) => self.design_view(company, id, None, live, theme, cx),
+            None => div().into_any_element(),
+        }
+    }
+
+    /// The design that is open: the Design tab in front in Code mode, else Companies' design page.
+    pub(in crate::shell) fn shown_design_id(&self, cx: &App) -> Option<String> {
+        if self.mode == crate::shell::CODE_MODE {
+            return self.active_tab()?.design().map(|view| view.read(cx).design().to_string());
+        }
+        match &self.co.page {
+            Page::Design(id) => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+    fn design_view(&self, company: &CompanyView, id: &str, back: Option<AnyElement>, live: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(view) = company.designs.iter().find(|view| view.design.id == id) else {
             return div()
                 .flex_1()
@@ -555,7 +620,7 @@ impl Shell {
                 .gap(px(10.0))
                 .px(px(PAGE_X))
                 .pt(px(20.0))
-                .child(div().flex().child(back))
+                .children(back.map(|back| div().flex().child(back)))
                 .child(probed("ds-gone", div().text_size(px(14.0)).text_color(hex(MUTED)).child(t!("ds.gone").to_string())))
                 .into_any_element();
         };
@@ -576,7 +641,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .child(div().flex().child(back))
+            .children(back.map(|back| div().flex().child(back)))
             .child(
                 div()
                     .flex()
@@ -615,11 +680,12 @@ impl Shell {
                             .flex_col()
                             .bg(hex(FIELD))
                             .child(self.design_versions(company, view, page, cx))
-                            .child(div().flex_none().flex().justify_center().px(px(24.0)).pb(px(18.0)).child(div().w_full().max_w(px(680.0)).child(self.design_ask_box(company, Some(view), page, theme, cx)))),
+                            .when(live, |this| this.child(div().flex_none().flex().justify_center().px(px(24.0)).pb(px(18.0)).child(div().w_full().max_w(px(680.0)).child(self.design_ask_box(company, Some(view), page, theme, cx))))),
                     )
-                    .child(self.design_comments(company, view, page, theme, cx)),
+                    .when(live, |this| this.child(self.design_comments(company, view, page, theme, cx))),
             )
-            .children(self.use_dialog(company, theme, cx))
+            // Only over the design it is for.
+            .children(self.ds.use_a.as_ref().filter(|using| live && using.design == id).and_then(|_| self.use_dialog(company, theme, cx)))
             .into_any_element()
     }
 
@@ -858,6 +924,11 @@ impl Shell {
             (false, Some(status)) => t!("ds.building_in", task = name, status = status).to_string(),
             (false, None) => t!("ds.building_in_bare", task = name).to_string(),
         };
+        // In a Design tab it is only a line: the task's page is in Companies mode, and modes
+        // change only from the top bar.
+        if self.mode == crate::shell::CODE_MODE {
+            return Some(div().flex().child(probed(format!("ds-task-{ix}"), div().text_size(px(13.0)).text_color(hex(MUTED)).child(text))).into_any_element());
+        }
         let link = link.clone();
         Some(div().flex().child(probed(
             format!("ds-task-{ix}"),

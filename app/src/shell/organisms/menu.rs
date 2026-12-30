@@ -16,7 +16,7 @@ use loomfox_core::agents::{AgentEntry, AgentsFile, agent_id};
 use crate::shell::{NewTabKind, Shell};
 use crate::tokens::brand;
 use crate::tokens::icons::{
-    CHEVRON_DOWN, CHEVRON_RIGHT, COMMAND, FILE, FILE_TEXT, GLOBE, PENCIL, PLUS, SEARCH, SETTINGS, SMARTPHONE, SPARKLES, TERMINAL,
+    CHEVRON_DOWN, CHEVRON_RIGHT, COMMAND, DIAMOND, FILE, FILE_TEXT, GLOBE, PENCIL, PLUS, SEARCH, SETTINGS, SMARTPHONE, SPARKLES, TERMINAL,
     TRASH, icon,
 };
 use crate::search::{self, Candidate, Group};
@@ -35,6 +35,8 @@ const ROW: f32 = 36.0;
 const SEARCH_HEIGHT: f32 = 48.0;
 /// Bots the Run as submenu lists before "All N bots…".
 const FIRST_BOTS: usize = 4;
+/// How many of the project's designs the menu lists before you search.
+const MENU_DESIGNS: usize = 5;
 const QUICK_HEIGHT: f32 = 44.0;
 const LIST_PADDING: f32 = 4.0;
 /// Files indexed for search: a cap, so a big folder can't stall the menu.
@@ -182,6 +184,8 @@ pub(in crate::shell) struct AgentSettings {
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::shell) enum Item {
     Agent(String),
+    /// One of the selected project's designs, by id: opens it as a Design tab.
+    Design(String),
     Settings,
     /// Set up Loomfox…: the first-run setup flow.
     Setup,
@@ -423,10 +427,12 @@ impl Shell {
         let query = self.query(cx);
         if query.is_empty() {
             let mut items: Vec<Item> = self.agents.available().into_iter().map(|spec| Item::Agent(spec.id)).collect();
+            items.extend(self.menu_designs().into_iter().take(MENU_DESIGNS).map(|(id, _)| Item::Design(id)));
             items.push(Item::Settings);
             return items;
         }
         let (candidates, tabs) = self.candidates(cx);
+        let designs = self.menu_designs();
         let mut items: Vec<Item> = search::rank(&query, &candidates)
             .into_iter()
             .map(|hit| match hit.group {
@@ -435,6 +441,7 @@ impl Shell {
                     Item::Tab(path, pane, ix)
                 },
                 Group::Agents => Item::Agent(self.agents.available()[hit.index].id.clone()),
+                Group::Designs => Item::Design(designs[hit.index].0.clone()),
                 Group::Files => Item::File(hit.index),
                 Group::Commands => Item::Command(hit.index),
             })
@@ -472,6 +479,9 @@ impl Shell {
                 index: ix,
             });
         }
+        for (ix, (_, name)) in self.menu_designs().into_iter().enumerate() {
+            candidates.push(Candidate { group: Group::Designs, label: name, detail: String::new(), index: ix });
+        }
         for (ix, (path, _)) in self.menu.commands.iter().enumerate() {
             let (menu, name) = path.rsplit_once(" › ").unwrap_or(("", path));
             candidates.push(Candidate {
@@ -508,8 +518,16 @@ impl Shell {
         self.agents.specs.iter().find(|spec| spec.id == id).cloned()
     }
 
+    /// The selected row's project's designs, newest first, as (id, name): none while Designs is
+    /// off.
+    fn menu_designs(&self) -> Vec<(String, String)> {
+        let (Some(company), Some(project)) = (self.current_company(), self.selected_row().and_then(|row| self.project_of(row))) else { return Vec::new() };
+        company.designs.iter().filter(|view| view.design.project == project.id).map(|view| (view.design.id.clone(), view.design.name.clone())).collect()
+    }
+
     fn activate(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
         match item {
+            Item::Design(id) => self.open_design_tab(&id, window, cx),
             Item::Agent(id) => {
                 let (Some(spec), Some(path)) = (self.agent(&id), self.selected.clone()) else { return };
                 let fox = self.selected_row().and_then(|row| row.fox.clone());
@@ -776,7 +794,7 @@ impl Shell {
                     .child(t!("plus.looking_for_agents"))
                     .into_any_element(),
             );
-        } else if items.len() == 1 {
+        } else if !items.iter().any(|item| matches!(item, Item::Agent(_))) {
             rows.push(
                 div()
                     .h(px(ROW))
@@ -824,8 +842,19 @@ impl Shell {
                             .into_any_element(),
                     );
                 },
+                Item::Design(id) => {
+                    // The project's designs come under the agents, past a line.
+                    if !matches!(items.get(ix.wrapping_sub(1)), Some(Item::Design(_))) {
+                        rows.extend(self.missing_rows(theme, cx));
+                        rows.push(div().my_1().h(px(1.0)).bg(theme.border).into_any_element());
+                    }
+                    rows.push(self.design_row(SharedString::from(format!("menu-design-{id}")), id, highlighted, theme, cx).into_any_element());
+                },
                 Item::Settings => {
-                    rows.extend(self.missing_rows(theme, cx));
+                    // Agents not installed come with the agents, above any designs.
+                    if !matches!(items.get(ix.wrapping_sub(1)), Some(Item::Design(_))) {
+                        rows.extend(self.missing_rows(theme, cx));
+                    }
                     rows.push(div().my_1().h(px(1.0)).bg(theme.border).into_any_element());
                     rows.push(
                         self.row_base("agent-settings-row", highlighted, theme)
@@ -845,6 +874,19 @@ impl Shell {
             .on_children_prepainted(|bounds, _, _| crate::probe::record_all("menu-row-", &bounds))
             .children(rows)
             .into_any_element()
+    }
+
+    /// A design to open as a tab: the diamond and its name.
+    fn design_row(&self, row_id: SharedString, id: &str, highlighted: bool, theme: &Theme, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let name = self.current_company().and_then(|company| company.designs.iter().find(|view| view.design.id == id)).map(|view| view.design.name.clone()).unwrap_or_default();
+        let open = id.to_string();
+        let probe = format!("menu-design-{id}");
+        self.row_base(row_id, highlighted, theme)
+            .debug_selector(move || probe.clone())
+            .on_click(cx.listener(move |this, _, window, cx| this.activate(Item::Design(open.clone()), window, cx)))
+            .child(div().size(px(18.0)).flex_none().flex().items_center().justify_center().child(icon(DIAMOND).size(px(14.0)).text_color(theme.muted_foreground)))
+            .child(div().flex_1().min_w_0().truncate().child(name))
+            .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(t!("tabs.kind_design")))
     }
 
     /// Agents that aren't installed, dimmed. Hovering shows the install line; clicking opens its
@@ -934,6 +976,7 @@ impl Shell {
                 Item::Agent(_) => Some(Group::Agents),
                 Item::File(_) => Some(Group::Files),
                 Item::Command(_) => Some(Group::Commands),
+                Item::Design(_) => Some(Group::Designs),
                 _ => None,
             };
             if this_group.is_some() && this_group != group {
@@ -1018,6 +1061,10 @@ impl Shell {
                                 .child(menu.replace(" › ", " ▸ ")),
                         )
                         .child(div().text_xs().text_color(theme.muted_foreground).child(key))
+                },
+                Item::Design(id) => {
+                    let name = self.current_company().and_then(|company| company.designs.iter().find(|view| view.design.id == *id)).map(|view| view.design.name.clone()).unwrap_or_default();
+                    row.child(icon(DIAMOND).size(px(14.0)).text_color(theme.muted_foreground)).child(div().flex_1().min_w_0().truncate().child(name))
                 },
                 Item::Run(text) => row
                     .child(icon(TERMINAL).size(px(14.0)).text_color(brand::apricot()))

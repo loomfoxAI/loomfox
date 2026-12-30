@@ -1,10 +1,11 @@
 //! What a tab can hold. Only terminals run processes and write session records; the other
-//! kinds are views of a file, a page or a simulator.
+//! kinds are views of a file, a page, a simulator or a design.
 
 use gpui::{AnyView, App, Entity, FocusHandle, Focusable};
 use loomfox_agents::SessionStatus;
 
 use crate::shell::organisms::browser::BrowserView;
+use crate::shell::organisms::design_tab::DesignTab;
 use crate::shell::organisms::diff_view::DiffView;
 use crate::shell::organisms::markdown::MarkdownView;
 use crate::shell::organisms::simulator::SimulatorView;
@@ -19,6 +20,7 @@ pub enum Tab {
     Simulator(Entity<SimulatorView>),
     Browser(Entity<BrowserView>),
     Diff(Entity<DiffView>),
+    Design(Entity<DesignTab>),
 }
 
 /// A tab and the fox it was opened as.
@@ -39,6 +41,7 @@ pub enum Mark {
     File,
     Mobile,
     Browser,
+    Design,
 }
 
 impl OpenTab {
@@ -53,6 +56,7 @@ impl OpenTab {
             Tab::Simulator(view) => view.read(cx).title(),
             Tab::Browser(view) => view.read(cx).title(),
             Tab::Diff(view) => view.read(cx).title(),
+            Tab::Design(view) => view.read(cx).title(),
         }
     }
 
@@ -82,6 +86,13 @@ impl OpenTab {
         }
     }
 
+    pub fn design(&self) -> Option<&Entity<DesignTab>> {
+        match &self.tab {
+            Tab::Design(view) => Some(view),
+            _ => None,
+        }
+    }
+
     pub fn mark(&self, cx: &App) -> Mark {
         match &self.tab {
             Tab::Terminal(view) => match view.read(cx).launch() {
@@ -96,6 +107,7 @@ impl OpenTab {
             Tab::Viewer(_) | Tab::Diff(_) => Mark::File,
             Tab::Simulator(_) => Mark::Mobile,
             Tab::Browser(_) => Mark::Browser,
+            Tab::Design(_) => Mark::Design,
         }
     }
 
@@ -107,6 +119,7 @@ impl OpenTab {
             Tab::Simulator(view) => view.read(cx).focus_handle(cx),
             Tab::Browser(view) => view.read(cx).focus_handle(cx),
             Tab::Diff(view) => view.read(cx).focus_handle(cx),
+            Tab::Design(view) => view.read(cx).focus_handle(cx),
         }
     }
 
@@ -118,6 +131,7 @@ impl OpenTab {
             Tab::Simulator(view) => view.clone().into(),
             Tab::Browser(view) => view.clone().into(),
             Tab::Diff(view) => view.clone().into(),
+            Tab::Design(view) => view.clone().into(),
         }
     }
 }

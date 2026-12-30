@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use gpui::{AnyElement, Context, Entity, FontWeight, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Subscription, Window, div, prelude::*, px};
 use loomfox_core::channel::{self, ChannelBot, Mention};
 use loomfox_core::design::records::{self, Anchor, Comment, Delivery, NewComment, Sent};
 use loomfox_core::design::{self, Author, Design};
@@ -21,7 +21,7 @@ use crate::shell::molecules::foxes::you_avatar;
 use crate::shell::organisms::prompt_input::{PromptActions, PromptInput, prompt_input};
 use crate::shell::pages::channels::{Answers, answers_line};
 use crate::shell::pages::onboarding::probed;
-use crate::shell::templates::companies::{Page, probed_wide};
+use crate::shell::templates::companies::probed_wide;
 use crate::tokens::icons::{CHECK, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
@@ -51,6 +51,14 @@ impl Commenting {
     #[cfg(test)]
     pub fn reply_input(&self) -> Option<Entity<TextInput>> {
         self.reply.as_ref().map(|(_, input, _)| input.clone())
+    }
+
+    /// What the panel shows besides the boxes' text, for a cached Design tab.
+    pub fn stamp(&self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let mut expanded: Vec<&String> = self.expanded.iter().collect();
+        expanded.sort();
+        (&self.target, self.menu, self.reply.as_ref().map(|(id, ..)| id), expanded, &self.error).hash(hasher);
     }
 
     /// Back to the defaults, for another design or page.
@@ -389,11 +397,11 @@ impl Shell {
         cx.notify();
     }
 
-    /// The design and page shown, when on a design's page.
-    fn shown_design(&self) -> Option<(std::path::PathBuf, Design, String)> {
+    /// The design and page shown, when on a design's page or its Design tab.
+    fn shown_design(&self, cx: &App) -> Option<(std::path::PathBuf, Design, String)> {
         let company = self.current_company()?;
-        let Page::Design(id) = &self.co.page else { return None };
-        let view = company.designs.iter().find(|view| view.design.id == *id)?;
+        let id = self.shown_design_id(cx)?;
+        let view = company.designs.iter().find(|view| view.design.id == id)?;
         let page = super::shown_page(view, self.ds.page.as_deref())?;
         Some((company.path.clone(), view.design.clone(), page.id.clone()))
     }
@@ -401,7 +409,7 @@ impl Shell {
     /// Posts what the comment box says on the shown page and sends it to who answers.
     pub(in crate::shell) fn dsc_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.ds.comment.input.text.read(cx).text().trim().to_string();
-        let Some((path, made, page)) = self.shown_design() else { return };
+        let Some((path, made, page)) = self.shown_design(cx) else { return };
         if text.is_empty() {
             return;
         }
@@ -447,7 +455,7 @@ impl Shell {
             return;
         }
         let input = input.clone();
-        let Some((path, made, _)) = self.shown_design() else { return };
+        let Some((path, made, _)) = self.shown_design(cx) else { return };
         let Some(company) = self.current_company() else { return };
         let records = records::read(&path, &made);
         let Some(comment) = records.comments.iter().find(|comment| comment.id == id) else { return };
@@ -468,7 +476,7 @@ impl Shell {
 
     /// Resolves comment `id` on the shown design, or opens it again.
     pub(in crate::shell) fn dsc_resolve(&mut self, id: &str, resolved: bool, cx: &mut Context<Self>) {
-        let Some((path, made, _)) = self.shown_design() else { return };
+        let Some((path, made, _)) = self.shown_design(cx) else { return };
         match records::resolve(&path, &made, id, resolved) {
             Ok(()) => {
                 self.ds.comment.error = None;

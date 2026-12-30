@@ -549,6 +549,7 @@ tabs.kind_file: "파일"
 tabs.kind_markdown: "마크다운"
 tabs.kind_changes: "변경 사항"
 tabs.kind_mobile: "모바일"
+tabs.kind_design: "디자인"
 tabs.waiting_one: "메시지 1개 대기 중"
 tabs.waiting_other: "메시지 %{count}개 대기 중"
 
