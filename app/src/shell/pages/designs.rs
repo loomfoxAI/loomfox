@@ -6,8 +6,9 @@
 //! versions ask a bot to draw ([`prompt`]); pages it is drawing show it, and an ask that stopped
 //! short says so with Retry.
 //!
-//! Versions show as a read-only outline of their layers (headings, text, fields, buttons), not
-//! rendered: the design canvas is a later step. Who drew a version is what its own file says,
+//! Versions show on a canvas ([`canvas`]): the page as drawn, to select a part of, prompt or
+//! comment on, and read the values of. Tests, and a canvas that couldn't be made, show a
+//! read-only outline of their layers (headings, text, fields, buttons) instead. Who drew a version is what its own file says,
 //! so a name there carries a tooltip saying Loomfox can't confirm it, and a person is never shown
 //! as you; only comments, which are Loomfox's own records, can say "You". Shown only while [`crate::data::designs_on`].
 

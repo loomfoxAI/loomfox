@@ -839,3 +839,115 @@ fn make_the_task_refuses_a_pick_changed_since(cx: &mut TestAppContext) {
     let project = loomfox_core::Project::open(company.join("projects/booking"));
     assert!(loomfox_core::task::list(&project, &[], &|id| id.to_string()).is_empty(), "no task made");
 }
+
+/// What the canvas would send for the shown load, as its page writes it.
+fn canvas_says(shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext, json: serde_json::Value) {
+    let mut json = json;
+    if json["gen"].is_null() {
+        json["gen"] = shell.read_with(cx, |shell, cx| shell.ds.canvas().read(cx).generation()).into();
+    }
+    let message: crate::shell::organisms::design_canvas::DesignMessage = serde_json::from_value(json).unwrap();
+    shell.update_in(cx, |shell, window, cx| shell.ds_canvas_message(&message, window, cx));
+    cx.run_until_parked();
+}
+
+fn layer_of(company: &Path, page: &str, version: &str, tag: &str) -> String {
+    let found = design::open(company, "booking-form").unwrap();
+    design::layers(found.page(page).unwrap().version(version).unwrap()).into_iter().find(|layer| layer.tag == tag).unwrap().id
+}
+
+/// A prompt on a layer goes through the ask path with the version and layer, to the bot that
+/// drew it, for one new version of the shown page; Retry asks about the same layer again.
+/// Nothing is sent for a layer the version doesn't have, a version of another page, or an older
+/// load of the canvas.
+#[gpui::test]
+fn a_prompt_on_a_layer_asks_about_it(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    let messages = deliver_as(|_| Sent::Failed { why: "No agent".into() });
+    let (shell, cx) = open(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    let button = layer_of(&company, "pick-a-time", "a", "button");
+
+    canvas_says(&shell, cx, serde_json::json!({"kind": "prompt", "frame": "a", "layer": "lnotreal1", "text": "Bigger"}));
+    canvas_says(&shell, cx, serde_json::json!({"kind": "prompt", "frame": "c", "layer": null, "text": "Bigger"}));
+    let load = shell.read_with(cx, |shell, cx| shell.ds.canvas().read(cx).generation());
+    canvas_says(&shell, cx, serde_json::json!({"kind": "prompt", "gen": load + 1, "frame": "a", "layer": button, "text": "Bigger"}));
+    assert!(asks(&company, "booking-form").is_empty(), "an unknown layer or version, or another load, sends nothing");
+    assert!(messages.borrow().is_empty());
+
+    canvas_says(&shell, cx, serde_json::json!({"kind": "prompt", "frame": "a", "layer": button, "text": "Make this bigger"}));
+    let asked = asks(&company, "booking-form");
+    assert_eq!(asked.len(), 1);
+    let about = asked[0].about.clone().unwrap();
+    assert_eq!((about.version.as_str(), about.layer.as_deref()), ("a", Some(button.as_str())));
+    assert_eq!((asked[0].count, asked[0].pages.len(), asked[0].pages[0].page.as_str(), asked[0].bot.as_str()), (1, 1, "pick-a-time", "fern"));
+    assert!(messages.borrow()[0].1.contains(&format!("layer {button}")), "{}", messages.borrow()[0].1);
+
+    click(cx, "ds-retry");
+    let asked = asks(&company, "booking-form");
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[1].about, asked[0].about, "Retry asks about the same layer");
+}
+
+/// A comment from the canvas is pinned on its layer and goes to who answers; a selection
+/// moves the comment box's place to that layer until another place is chosen. Opening a pin's
+/// thread lights it in the panel; a comment id the page doesn't have opens nothing.
+#[gpui::test]
+fn canvas_comments_pin_to_their_layer(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    deliver_as(|_| Sent::Failed { why: "No agent".into() });
+    let (shell, cx) = open(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    let button = layer_of(&company, "pick-a-time", "a", "button");
+
+    canvas_says(&shell, cx, serde_json::json!({"kind": "comment", "frame": "a", "layer": button, "text": "Too loud"}));
+    let found = design::open(&company, "booking-form").unwrap();
+    let comments = records::read(&company, &found).comments;
+    let made = comments.iter().find(|comment| comment.text == "Too loud").unwrap();
+    assert_eq!((made.page.as_str(), made.version.as_str()), ("pick-a-time", "a"));
+    assert_eq!(made.anchor, Some(records::Anchor::Layer { layer: button.clone() }));
+    assert_eq!(made.to.iter().map(|delivery| delivery.bot.as_str()).collect::<Vec<_>>(), ["fern"], "untagged goes to every hired bot");
+
+    canvas_says(&shell, cx, serde_json::json!({"kind": "select", "frame": "a", "layer": button}));
+    assert_eq!(shell.read_with(cx, |shell, _| shell.ds_selected_layer()), Some(("a".to_string(), button.clone())));
+    canvas_says(&shell, cx, serde_json::json!({"kind": "select", "frame": "a", "layer": "lnotreal1"}));
+    assert_eq!(shell.read_with(cx, |shell, _| shell.ds_selected_layer()), Some(("a".to_string(), button.clone())), "an unknown layer changes nothing");
+
+    let id = made.id.clone();
+    canvas_says(&shell, cx, serde_json::json!({"kind": "thread", "comment": id}));
+    assert_eq!(shell.read_with(cx, |shell, _| shell.ds.comment.open.clone()), Some(id));
+    canvas_says(&shell, cx, serde_json::json!({"kind": "thread", "comment": "c999"}));
+    assert_eq!(shell.read_with(cx, |shell, _| shell.ds.comment.open.clone()), None);
+
+    canvas_says(&shell, cx, serde_json::json!({"kind": "deselect"}));
+    assert_eq!(shell.read_with(cx, |shell, _| shell.ds_selected_layer()), None);
+}
+
+/// The canvas shows only on a design's page in Companies, and hides under the page's menus.
+#[gpui::test]
+fn the_canvas_hides_off_its_page_and_under_menus(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    let (shell, cx) = open(cx, root);
+    let hidden = |shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext| {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, cx| shell.ds.canvas().read(cx).is_suppressed())
+    };
+    assert!(hidden(&shell, cx), "the designs list has no canvas");
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    assert!(!hidden(&shell, cx));
+    shell.update_in(cx, |shell, _, cx| shell.ds_use_open("pick-a-time", "a", cx));
+    assert!(hidden(&shell, cx), "under the Use confirm");
+    shell.update_in(cx, |shell, _, cx| {
+        shell.ds.use_a = None;
+        cx.notify();
+    });
+    assert!(!hidden(&shell, cx));
+    shell.update_in(cx, |shell, window, cx| shell.set_mode(crate::shell::CODE_MODE, window, cx));
+    assert!(hidden(&shell, cx), "Code mode");
+}

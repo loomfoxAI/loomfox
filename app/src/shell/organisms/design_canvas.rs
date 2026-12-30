@@ -649,6 +649,12 @@ impl DesignCanvasView {
         }
     }
 
+    /// Whether it is kept hidden (tests).
+    #[cfg(test)]
+    pub fn is_suppressed(&self) -> bool {
+        self.suppressed.get()
+    }
+
     pub fn set_suppressed(&self, suppressed: bool) {
         self.suppressed.set(suppressed);
         if suppressed {

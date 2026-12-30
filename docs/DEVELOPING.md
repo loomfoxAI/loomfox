@@ -1928,22 +1928,28 @@ view". To check pages, run the normal build with `LOOMFOX_OPEN_URL=<url>` (opens
 on start) and `LOOMFOX_LOG_PAGES=1` (prints where the web view was placed and each page's
 address and title).
 
-Design canvas prototype (debug builds only, not shown to users): `LOOMFOX_DEV_DESIGN=1` opens a
-Design tab in Code mode's first row. It is one wry web view showing an editor page served from the
-`loomfox-design` custom protocol (`app/src/shell/organisms/design_canvas/`), with three fixture
-versions in iframes sandboxed without `allow-scripts`. The editor reads the frames' DOM (same
-origin) and hit-tests clicks itself through a transparent layer over each frame: WebKit doesn't
-run listeners the parent attaches inside a frame that may not run scripts. Selection, prompts,
-comments and edits reach the app over IPC as typed JSON, checked by `design_canvas::parse_message`
-and printed to stderr. The canvas pans (two-finger scroll, space or middle-button drag, or a drag
-with the hand tool, H; V selects) and zooms toward the pointer from 10% to 800% (pinch, ⌘/Ctrl+scroll,
-⌘+ ⌘− ⌘0, ⇧1 to fit, ⇧2 to the selection, and the control at the bottom right). Frames scale as
-one board; names, selection, toolbar and prompt keep their screen size. Each design page's view is
-reported over IPC and remembered for the run, so a canvas opened again starts there.
+Design canvas (an open design's page, behind `LOOMFOX_DESIGNS=1` like the rest of Designs): one
+wry web view showing an editor page served from the `loomfox-design` custom protocol
+(`app/src/shell/organisms/design_canvas/`), with the shown page's ready versions in iframes
+sandboxed with `allow-same-origin` only (no scripts). The protocol serves only those versions,
+as `design::read_html` cleans them (`text/html; charset=utf-8` under a strict CSP), and their own
+plain assets (`design::read_asset`); every other path is refused. The editor reads the frames'
+DOM and hit-tests clicks itself through a transparent layer over each frame: WebKit doesn't run
+listeners the parent attaches inside a frame that may not run scripts. What the page says reaches
+the app over IPC as typed JSON (`design_canvas::parse_message`: one kind each, unknown fields
+refused, the load's number, frames, layers and comments the shown page has). The shell checks
+each again against the design as shown before acting (`pages/designs/canvas.rs`); messages never
+name a design or page. The canvas pans (two-finger scroll, space or middle-button drag, or a drag
+with the hand tool, H; V selects) and zooms toward the pointer from 10% to 800% (pinch,
+⌘/Ctrl+scroll, ⌘+ ⌘− ⌘0, ⇧1 to fit, ⇧2 to the selection, and the control at the bottom right).
+Each design page's view is kept in the app's state folder (`design-views.json`, at most 500
+pages); a page with none fits once its frames load. Properties grows the web view over the
+Comments panel and the prompt box under the canvas while its card is open. Debug builds only:
 `LOOMFOX_DEV_DESIGN_STEPS=<file>` drives it without real input, and its window then doesn't take
-focus: each time the file appears it is read and removed; `@overlay on|off` opens or closes the
-shortcuts sheet over it, `@open` opens another canvas, anything else runs as JavaScript in the
-showing canvas's editor page.
+focus: each time the file appears it is read and removed; `@design ID` opens that design of the
+current company in Companies, `@page ID` one of its pages, `@thread ID` opens a comment's thread,
+`@overlay on|off` opens or closes the shortcuts sheet, and anything else runs as JavaScript in
+the canvas's editor page (its result is printed to stderr).
 
 `LOOMFOX_RENDER_STATS=1` counts how often each view renders and prints the rates to stderr
 (`loomfox: renders/s over 1.0s Shell=12.0 TerminalView=3.0`), at most once a second and only
@@ -2041,15 +2047,22 @@ notice (`dx self-update` would break the match).
   ids (no brand colours or type); there is no @-naming a bot in the box. The chip menus' click
   test needs the `screenshot` feature (menu rows are found by where they were drawn), so CI
   doesn't run it.
-  An open design lists its pages on the left, the selected page's versions side by side and
-  its open comments on the right. Versions are drawn as a read-only outline of their layers
-  (`design::layers`), not the HTML itself, and cards show a placeholder strip, not a
-  thumbnail. Not built yet: the canvas that shows the real page, adding pages,
-  writing or answering comments, Use/Pick, Compare, Import and Export; comments, picking a
-  version and marking a page built are still only `design::records` calls. Probes: `ds-new`,
+  An open design lists its pages on the left, the selected page's versions on the canvas (below)
+  and its open comments on the right. Clicking a part of a version selects it (outline, size,
+  a toolbar with Comment and Properties, and a box: "Ask Fern about this button"); clicking a
+  version's name selects the whole version. The box sends an ask about that version and layer
+  (`records::About`) for one new version of the page, to the bot whose ask drew it (else the
+  box's bot), and "Fern is drawing a new version from this" marks the layer while it is going.
+  Comments on a layer show as numbered pins that follow the canvas; a pin opens its thread,
+  which is lit in the panel too; a selected layer is where the panel's comment box posts.
+  Properties shows the layer's path and its Text, Size, Layout and Appearance values, read
+  from the version's computed styles; it changes nothing (hand editing is a later step). Tests
+  and a web view that couldn't be made show a read-only outline of the layers
+  (`design::layers`) instead. Cards show a placeholder strip, not a thumbnail. Not built yet:
+  editing by hand, adding pages, Compare, Import and Export. Probes: `ds-new`,
   `ds-empty`, `ds-search`, `ds-project-N`, `ds-status-N`, `ds-no-match`, `ds-card-N`,
   `ds-back`, `ds-gone`, `ds-name`, `ds-page-N`, `ds-versions`, `ds-version-N`,
-  `ds-page-empty`, `ds-no-comments`, `ds-comment-N`, `ds-asked-N`, `ds-ask`, `ds-ask-title`,
+  `ds-page-empty`, `ds-no-comments`, `ds-comment-N`, `ds-pin-N` (a thread's pin number), `ds-asked-N`, `ds-ask`, `ds-ask-title`,
   `ds-ask-line`, `ds-ask-error`, `ds-send`, `ds-project`, `ds-scope`, `ds-count`, `ds-bot`,
   `ds-ask-note`, `ds-retry`, `ds-waiting-N`. Tests swap the wake for `prompt::DELIVER`.
 - **Who started the session host**: on macOS and Linux a release host vouches only with its
