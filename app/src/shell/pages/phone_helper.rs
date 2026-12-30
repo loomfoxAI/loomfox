@@ -793,7 +793,8 @@ impl Shell {
             ),
             Some(Helper::NotRunning(_)) if !busy => probed(
                 "helper-repair",
-                Button::new("helper-repair", t!("helper.repair").to_string()).disabled(self.phones.busy).on_click(cx.listener(|this, _, _, cx| this.install_helper(cx))),
+                // Installed: Show code is the page's filled button.
+                Button::new("helper-repair", t!("helper.repair").to_string()).variant(ButtonVariant::Outline).disabled(self.phones.busy).on_click(cx.listener(|this, _, _, cx| this.install_helper(cx))),
             ),
             None => div().into_any_element(),
             _ => probed(

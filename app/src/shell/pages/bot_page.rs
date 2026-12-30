@@ -789,7 +789,9 @@ impl Shell {
                 .when(!sheet, |this| this.max_w(px(1240.0)))
                 .when(sheet, |this| this.pr(px(40.0)))
                 .child(self.bot_header(company, fox, &connectors, now, theme, cx))
-                .child(probed("worker-tabs", tabs))
+                // Pulled left by the tab strip's inset (3) and a tab's padding (6), so the first
+                // tab's word starts at the page's edge, under the name and the cards.
+                .child(div().ml(px(-9.0)).child(probed("worker-tabs", tabs)))
                 .when_some(self.co.error.clone(), |this, error| this.child(error_line(error, theme)))
                 .when_some(self.co.bot.notice.clone(), |this, notice| {
                     this.child(div().text_xs().text_color(theme.muted_foreground).child(notice))

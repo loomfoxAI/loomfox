@@ -2,7 +2,7 @@
 //! tiles (bots, working, needs you, idle and paused, this month's spend), filter chips by
 //! status with a search and a grouping, then one row per bot: who it is, what it is doing now,
 //! what it spent of its budget this month, when it was last active and its quick actions
-//! (Message, Assign a task, ⋯). Under the table: the tasks nobody owns yet, and the last 24
+//! (Message, Assign a task, ⋯). Under the table: the tasks no bot has yet (yours until one does), and the last 24
 //! hours of the team's activity.
 
 use gpui::{AnyElement, App, Context, Div, Entity, FontWeight, Hsla, SharedString, Window, div, prelude::*, px, rgb};
@@ -993,7 +993,8 @@ impl Shell {
         div().child(menu).into_any_element()
     }
 
-    /// Waiting for a bot: to-do tasks nobody owns, each with Assign (a bot, or Hire a bot).
+    /// Waiting for a bot: to-do tasks no bot has, so they wait on you, each with Assign (a bot,
+    /// or Hire a bot).
     fn waiting_card(&self, company: &CompanyView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let tasks = unowned(company);
         let bots: Vec<&FoxView> = company.profiles.iter().filter(|fox| !fox.pending && fox.blocked.is_none()).collect();

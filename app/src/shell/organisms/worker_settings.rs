@@ -111,7 +111,8 @@ impl WorkerSettingsUi {
             role: cx.new(|cx| TextInput::new(cx).placeholder(t!("ws.ph_role").to_string())),
             model: cx.new(|cx| TextInput::new(cx).placeholder(t!("bot.agent_default").to_string())),
             instructions: cx.new(|cx| {
-                Textarea::new(cx).multi_line(6).placeholder(t!("ws.ph_agents").to_string())
+                // Bare: the Instructions card is its box, as soul.md's is.
+                Textarea::new(cx).multi_line(6).bare().placeholder(t!("ws.ph_agents").to_string())
             }),
             soul: cx.new(|cx| {
                 Textarea::new(cx)

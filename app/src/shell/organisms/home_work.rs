@@ -28,6 +28,8 @@ pub(in crate::shell) enum Flow {
     Held(Badge),
     Review,
     Doing,
+    /// Doing, with no agent session running on it: quiet, not Working's amber.
+    Started,
     Waiting,
     Paused,
     Todo,
@@ -37,9 +39,10 @@ pub(in crate::shell) enum Flow {
 
 impl Flow {
     /// The status bar's groups, in order. Backlog counts with Todo: both are Queued.
-    pub(in crate::shell) const BAR: [Flow; 9] = [
+    pub(in crate::shell) const BAR: [Flow; 10] = [
         Flow::Todo,
         Flow::Doing,
+        Flow::Started,
         Flow::Review,
         Flow::Held(Badge::NeedsYou),
         Flow::Held(Badge::Interrupted),
@@ -63,7 +66,10 @@ impl Flow {
             _ => match status {
                 TaskStatus::Done | TaskStatus::Discarded => Flow::Done,
                 TaskStatus::Review => Flow::Review,
-                TaskStatus::Doing => Flow::Doing,
+                // Working's amber only while a session runs (its hooks, transcript and process,
+                // as the state reads them), so the count matches the bots at work.
+                TaskStatus::Doing if matches!(state, TaskState::Working { .. } | TaskState::Monitoring { .. }) => Flow::Doing,
+                TaskStatus::Doing => Flow::Started,
                 TaskStatus::Todo if assigned => Flow::Todo,
                 TaskStatus::Todo => Flow::Backlog,
             },
@@ -78,7 +84,7 @@ impl Flow {
     /// Its task-state shape.
     pub(in crate::shell) fn glyph(self) -> Glyph {
         match self {
-            Flow::Backlog | Flow::Todo => Glyph::Queued,
+            Flow::Backlog | Flow::Todo | Flow::Started => Glyph::Queued,
             Flow::Doing => Glyph::Working,
             Flow::Review => Glyph::Review,
             Flow::Held(Badge::NeedsYou) => Glyph::NeedsYou,
@@ -92,6 +98,9 @@ impl Flow {
 
     /// Its word in the app's language: its shape's ("Queued", "Working", "Needs you").
     pub(in crate::shell) fn label(self) -> SharedString {
+        if self == Flow::Started {
+            return t!("session.face.doing").into();
+        }
         self.glyph().label()
     }
 
@@ -129,13 +138,14 @@ impl Flow {
 pub(in crate::shell) fn home_rank(flow: Flow) -> u8 {
     match flow {
         Flow::Doing => 0,
-        Flow::Review => 1,
-        Flow::Held(_) => 2,
-        Flow::Waiting => 3,
-        Flow::Paused => 4,
-        Flow::Todo => 5,
-        Flow::Backlog => 6,
-        Flow::Done => 7,
+        Flow::Started => 1,
+        Flow::Review => 2,
+        Flow::Held(_) => 3,
+        Flow::Waiting => 4,
+        Flow::Paused => 5,
+        Flow::Todo => 6,
+        Flow::Backlog => 7,
+        Flow::Done => 8,
     }
 }
 
@@ -765,9 +775,9 @@ impl Shell {
         let open = tasks.iter().filter(|item| item.flow != Flow::Done).count();
         let doing = tasks.iter().filter(|item| item.flow == Flow::Doing).count();
         let flows = |flow: Flow| tasks.iter().filter(|item| item.flow == flow).count();
-        // "2 working · 2 need you · 1 failed · 1 waiting": the badge words, counted.
+        // "2 working · 3 doing · 2 need you · 1 failed · 1 waiting": the badge words, counted.
         let tasks_line = std::iter::once(Flow::Doing.counted(doing))
-            .chain(Flow::BAR.into_iter().filter(|flow| matches!(flow, Flow::Held(_) | Flow::Waiting | Flow::Paused)).filter_map(|flow| {
+            .chain(Flow::BAR.into_iter().filter(|flow| matches!(flow, Flow::Started | Flow::Held(_) | Flow::Waiting | Flow::Paused)).filter_map(|flow| {
                 let n = flows(flow);
                 (n > 0).then(|| flow.counted(n))
             }))
@@ -1447,9 +1457,23 @@ mod tests {
 
     #[test]
     fn home_lists_moving_work_first() {
-        let mut flows = [Flow::Backlog, Flow::Held(Badge::NeedsYou), Flow::Todo, Flow::Review, Flow::Doing, Flow::Paused];
+        let mut flows = [Flow::Backlog, Flow::Held(Badge::NeedsYou), Flow::Todo, Flow::Started, Flow::Review, Flow::Doing, Flow::Paused];
         flows.sort_by_key(|flow| home_rank(*flow));
-        assert_eq!(flows, [Flow::Doing, Flow::Review, Flow::Held(Badge::NeedsYou), Flow::Paused, Flow::Todo, Flow::Backlog]);
+        assert_eq!(flows, [Flow::Doing, Flow::Started, Flow::Review, Flow::Held(Badge::NeedsYou), Flow::Paused, Flow::Todo, Flow::Backlog]);
+    }
+
+    #[test]
+    fn a_doing_task_is_working_only_while_its_session_runs() {
+        use loomfox_core::task_state::TaskState;
+        let working = TaskState::Working { detail: None };
+        assert_eq!(Flow::of(&working, TaskStatus::Doing, true, 0), Flow::Doing);
+        let watching = TaskState::Monitoring { commands: vec!["cargo test".into()] };
+        assert_eq!(Flow::of(&watching, TaskStatus::Doing, true, 0), Flow::Doing);
+        assert_eq!(Flow::of(&TaskState::NoSession, TaskStatus::Doing, true, 0), Flow::Started);
+        assert_eq!(Flow::of(&TaskState::NoSession, TaskStatus::Doing, false, 0), Flow::Started);
+        assert!(Flow::Started.glyph().quiet(), "no session: quiet grey, not Working's amber");
+        assert_eq!(Flow::Started.counted(5), "5 doing");
+        assert_eq!(Flow::Doing.counted(0), "0 working");
     }
 
     #[test]
