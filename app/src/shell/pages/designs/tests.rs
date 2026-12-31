@@ -1668,3 +1668,36 @@ fn compare_shows_two_versions_and_uses_one(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(compare_of(&shell, cx).is_none());
 }
+
+/// A company with a hired, unpaused bot never leaves a version without someone to ask: every
+/// version names a bot the canvas lists, also one you drew or imported and one by a paused bot.
+#[gpui::test]
+fn every_version_has_a_bot_to_ask_while_one_works(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    more_bots(&company);
+    let draft = Draft { target: Target::Next, html: "<h1>Mine</h1>", assets: None, title: None, author: Author::Person(loomfox_core::fox::GOD.into()) };
+    design::save_version(&company, "booking-form", "pick-a-time", draft).unwrap();
+    let draft = Draft { target: Target::Next, html: "<h1>Wren's</h1>", assets: None, title: None, author: Author::Bot("wren".into()) };
+    design::save_version(&company, "booking-form", "pick-a-time", draft).unwrap();
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    let check = |shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext, want: &[&str]| {
+        let frames = frames(shell, cx);
+        let bots: Vec<String> = shell.read_with(cx, |shell, cx| shell.ds.canvas.read(cx).scene().bots.iter().map(|bot| bot.id.clone()).collect());
+        assert_eq!(bots, want, "the bots you may ask");
+        assert_eq!(frames.len(), 4, "A, B, yours and Wren's");
+        for frame in frames {
+            let bot = frame.bot.unwrap_or_else(|| panic!("{} has no bot to ask", frame.id));
+            assert!(bots.contains(&bot), "{} asks {bot}, who can't be asked", frame.id);
+        }
+    };
+    check(&shell, cx, &["fern", "reed"]);
+
+    // Fern paused too: Reed is still there to ask.
+    std::fs::write(company.join("foxes/fern/fox.toml"), "name = \"Fern\"\nrole = \"\"\nreports_to = \"GOD\"\nmodel = \"\"\npaused_reason = \"budget\"\n").unwrap();
+    shell.update_in(cx, |shell, _, cx| shell.reload(cx));
+    cx.run_until_parked();
+    check(&shell, cx, &["reed"]);
+}
