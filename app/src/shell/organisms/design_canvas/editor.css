@@ -29,13 +29,13 @@ svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-l
 /* A frame's name: "A · Calmer, two columns", who drew it, and how it stands. */
 .fn{font:500 12px/18px Inter,sans-serif;color:var(--soft);display:flex;align-items:center;gap:6px;white-space:nowrap;
   border:0;background:none;padding:0;text-align:left;cursor:pointer;overflow:hidden}
-.fn b{color:var(--fg);font-weight:600;overflow:hidden;text-overflow:ellipsis;flex:0 1 auto;min-width:min(100%,56px)}
+.fn b{color:var(--fg);font-weight:600;overflow:hidden;text-overflow:ellipsis;flex:0 10000 auto;min-width:min(100%,56px)}
 .fn.on,.fn.on b{color:var(--accent-soft)}
 .fn .av{width:18px;height:18px;border-radius:50%;object-fit:cover;flex:none}
-/* Who drew it gives way first, then the version's name, which always keeps a little room;
-   how it stands stays whole, and only at the smallest zoom is it cut off at the frame's edge.
-   Hovering shows all of it. */
-.fn .who{overflow:hidden;text-overflow:ellipsis;flex:0 10000 auto;min-width:0}
+/* The label is as wide as its frame. The version's name gives way first, down to a little
+   room; who drew it ("Fern, edited by you") stays whole until then; how it stands always stays
+   whole, and only at the smallest zoom is it cut off at the frame's edge. Hovering shows all. */
+.fn .who{overflow:hidden;text-overflow:ellipsis;flex:0 1 auto;min-width:0}
 .fn .tag{flex:none}
 .fn .tag.orange{color:var(--accent)}.fn .tag.blue{color:#8AB4FF}.fn .tag.cream{color:#FFF5DF}
 
