@@ -236,8 +236,8 @@ pub fn edit_layer(company: &Path, design: &str, page: &str, version: &str, layer
     super::records::hand_edit(company, &whole, &found.id, &shown.id, digest, || {
         #[cfg(test)]
         BEFORE_WRITE.with(|hook| hook.borrow().as_ref().map(|hook| hook()));
-        // The folder is checked again right before the write: still a plain folder in its page.
-        let dir = super::version_dir(&found.path, &shown.id)?;
+        // The folder is checked again right before the write, from the company folder down.
+        let dir = super::checked_version_dir(company, &whole.id, &found.id, &shown.id)?;
         crate::write_atomic(&dir.join("index.html"), out.as_bytes()).map_err(|error| format!("Couldn't write the version: {error}"))
     })?;
     Ok(shown.clone())
@@ -446,36 +446,77 @@ mod tests {
         assert!(records::read(&company, &design).edited_by_you(&design, "page-1", "a"), "still as your last edit left it");
     }
 
-    /// A version whose folder is swapped for a link after the edit began is refused at the
-    /// write: nothing is written through the link, and no mark is kept.
+    /// A folder on the way to the version (the design's, its page's or the version's own)
+    /// swapped for a link after the edit began is refused at the write, even when the link
+    /// leads to that same folder: nothing is written, and no mark is kept.
     #[cfg(unix)]
     #[test]
-    fn a_hand_edit_checks_its_folder_again_right_before_writing() {
+    fn a_hand_edit_checks_its_folders_again_right_before_writing() {
         use crate::design::{Author, Draft, NewDesign, Target, create, open, records, save_version};
+        for level in ["design", "page", "version"] {
+            let dir = tempfile::tempdir().unwrap();
+            let company = dir.path().join("co");
+            std::fs::create_dir_all(company.join("projects/booking")).unwrap();
+            std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
+            create(&company, NewDesign { name: "X".into(), project: "booking".into(), created_from: None, first_page: None }).unwrap();
+            save_version(&company, "x", "page-1", Draft { target: Target::Next, html: DOC, assets: None, title: None, author: Author::Bot("fern".into()) }).unwrap();
+            let design = open(&company, "x").unwrap();
+            let version = design.pages[0].version("a").unwrap().path.clone();
+            let folder = match level {
+                "design" => company.join("designs/x"),
+                "page" => design.pages[0].path.clone(),
+                _ => version.clone(),
+            };
+            let moved = folder.with_file_name("moved");
+            let html = moved.join(version.strip_prefix(&folder).unwrap()).join("index.html");
+            let (from, to) = (folder.clone(), moved.clone());
+            super::BEFORE_WRITE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    std::fs::rename(&from, &to).unwrap();
+                    std::os::unix::fs::symlink(&to, &from).unwrap();
+                }))
+            });
+            let gap = Change::Style(vec![("gap".into(), "12px".into())]);
+            let refused = edit_layer(&company, "x", "page-1", "a", "root", &gap);
+            super::BEFORE_WRITE.with(|hook| *hook.borrow_mut() = None);
+            assert!(refused.as_ref().unwrap_err().contains("isn't a plain folder"), "{level}: {refused:?}");
+            assert!(!std::fs::read_to_string(&html).unwrap().contains("gap: 12px"), "{level}: nothing written through the link");
+            assert!(records::read(&company, &design).hand_edits.is_empty(), "{level}: no mark kept");
+        }
+    }
+
+    /// An asset that is a link, or anything but a plain file, is never read for the digest:
+    /// the version can't be changed by hand.
+    #[cfg(unix)]
+    #[test]
+    fn a_digest_never_reads_through_a_link_or_a_pipe() {
+        use crate::design::{Author, Draft, NewDesign, Target, create, open, save_version};
         let dir = tempfile::tempdir().unwrap();
         let company = dir.path().join("co");
         std::fs::create_dir_all(company.join("projects/booking")).unwrap();
         std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
         create(&company, NewDesign { name: "X".into(), project: "booking".into(), created_from: None, first_page: None }).unwrap();
         save_version(&company, "x", "page-1", Draft { target: Target::Next, html: DOC, assets: None, title: None, author: Author::Bot("fern".into()) }).unwrap();
-        let design = open(&company, "x").unwrap();
-        let folder = design.pages[0].version("a").unwrap().html_path().parent().unwrap().to_path_buf();
-        let elsewhere = dir.path().join("elsewhere");
-        std::fs::create_dir_all(&elsewhere).unwrap();
-        std::fs::write(elsewhere.join("index.html"), DOC).unwrap();
-        let (from, to, moved) = (folder.clone(), elsewhere.clone(), folder.with_file_name("a-moved"));
-        super::BEFORE_WRITE.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move || {
-                std::fs::rename(&from, &moved).unwrap();
-                std::os::unix::fs::symlink(&to, &from).unwrap();
-            }))
-        });
+        let a = open(&company, "x").unwrap().pages[0].version("a").unwrap().clone();
+        std::fs::create_dir_all(a.assets_dir()).unwrap();
+        let big = dir.path().join("big.bin");
+        std::fs::File::create(&big).unwrap().set_len(super::super::ASSETS_MAX + 1).unwrap();
+        std::os::unix::fs::symlink(&big, a.assets_dir().join("big.png")).unwrap();
+        assert_eq!(crate::design::content_digest(&a), None);
         let gap = Change::Style(vec![("gap".into(), "12px".into())]);
-        let refused = edit_layer(&company, "x", "page-1", "a", "root", &gap);
-        super::BEFORE_WRITE.with(|hook| *hook.borrow_mut() = None);
-        assert!(refused.unwrap_err().contains("isn't a plain folder"));
-        assert_eq!(std::fs::read_to_string(elsewhere.join("index.html")).unwrap(), DOC, "nothing written through the link");
-        assert!(records::read(&company, &design).hand_edits.is_empty(), "no mark kept");
+        assert!(edit_layer(&company, "x", "page-1", "a", "root", &gap).unwrap_err().contains("can't be changed by hand"));
+        // Opened by name, a link isn't followed and a pipe isn't waited on.
+        let mut hash = <sha2::Sha256 as sha2::Digest>::new();
+        assert_eq!(super::super::hash_asset(&mut hash, &a.assets_dir().join("big.png"), u64::MAX), None);
+        let pipe = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status().unwrap();
+        assert!(made.success());
+        assert_eq!(super::super::hash_asset(&mut hash, &pipe, u64::MAX), None);
+        // A plain file is read, within its budget only.
+        let small = dir.path().join("small.png");
+        std::fs::write(&small, b"12345").unwrap();
+        assert_eq!(super::super::hash_asset(&mut hash, &small, 10), Some(5));
+        assert_eq!(super::super::hash_asset(&mut hash, &small, 4), None);
     }
 
     /// A version whose assets folder holds more files than a save copies can't be changed by
