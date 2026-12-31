@@ -2818,6 +2818,8 @@ mod tests {
 
     /// The app on Needs you, `width` wide.
     fn open_inbox(cx: &mut gpui::TestAppContext, root: std::path::PathBuf, width: f32) -> (gpui::Entity<Shell>, &mut gpui::VisualTestContext) {
+        // The press guard's clock stands still until a test moves it ([`settle`]).
+        crate::shell::pages::approval_detail::test_clock::freeze();
         cx.update(crate::tokens::theme::init);
         let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
         cx.simulate_resize(gpui::size(px(width), px(900.0)));
@@ -2836,8 +2838,9 @@ mod tests {
     }
 
     /// Past the settle delay.
+    /// The press guard runs out: its clock moves on exactly the guard, however long the test took.
     fn settle() {
-        std::thread::sleep(std::time::Duration::from_millis(crate::shell::pages::approval_detail::DECIDE_GUARD_MS + 50));
+        crate::shell::pages::approval_detail::test_clock::advance(crate::shell::pages::approval_detail::DECIDE_GUARD_MS);
     }
 
     fn terminal_rows(shell: &gpui::Entity<Shell>, cx: &mut gpui::VisualTestContext) -> Vec<Row> {
@@ -2915,7 +2918,11 @@ mod tests {
         cx.run_until_parked();
         click(cx, "ny-pv-terminal-yes");
         assert_eq!(waiting(&co), 1, "too soon after it changed");
-        settle();
+        // One millisecond short of the delay still waits; the delay itself answers.
+        crate::shell::pages::approval_detail::test_clock::advance(crate::shell::pages::approval_detail::DECIDE_GUARD_MS - 1);
+        click(cx, "ny-pv-terminal-yes");
+        assert_eq!(waiting(&co), 1, "a millisecond short of the delay");
+        crate::shell::pages::approval_detail::test_clock::advance(1);
         click(cx, "ny-pv-terminal-yes");
         assert_eq!(waiting(&co), 0);
     }

@@ -134,7 +134,46 @@ pub(in crate::shell) fn command_ask(item: &Approval) -> Option<&loomfox_core::ap
 
 /// Now, in milliseconds, for [`DecideGuard`].
 pub(in crate::shell) fn now_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(ms) = test_clock::now() {
+        return ms;
+    }
+    wall_ms()
+}
+
+fn wall_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
+}
+
+/// In tests the press guard's clock can stand still and be moved on by hand, so a press lands
+/// at the time the test says, however long a loaded machine took to get there. Each test runs
+/// on its own thread, so one test's clock never touches another's.
+#[cfg(test)]
+pub(in crate::shell) mod test_clock {
+    use std::cell::Cell;
+
+    thread_local! {
+        static NOW: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    /// Stops the clock where it is now (once; later calls leave it where it stands).
+    pub fn freeze() {
+        NOW.with(|now| {
+            if now.get().is_none() {
+                now.set(Some(super::wall_ms()));
+            }
+        });
+    }
+
+    /// Moves the stopped clock on by `ms`, stopping it first if it runs.
+    pub fn advance(ms: u64) {
+        freeze();
+        NOW.with(|now| now.set(now.get().map(|at| at + ms)));
+    }
+
+    pub(super) fn now() -> Option<u64> {
+        NOW.with(Cell::get)
+    }
 }
 
 /// Where your questions on a waiting approval stand, for its pill.
@@ -2445,6 +2484,7 @@ mod tests {
         #[gpui::test]
         fn a_second_press_right_after_a_decision_is_dropped_wherever_it_comes_from(cx: &mut TestAppContext) {
             let (_dir, root, company) = root();
+            crate::shell::pages::approval_detail::test_clock::freeze();
             cx.update(crate::tokens::theme::init);
             let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
             let pressed = shell.update_in(cx, |shell, _, cx| {
@@ -2457,7 +2497,7 @@ mod tests {
             assert_eq!(status(&company, 1), Status::Approved);
             assert_eq!(status(&company, 2), Status::Pending, "the second press decided nothing");
             // Once the guard has run out, a press is deliberate.
-            std::thread::sleep(std::time::Duration::from_millis(DECIDE_GUARD_MS + 50));
+            crate::shell::pages::approval_detail::test_clock::advance(DECIDE_GUARD_MS);
             assert!(shell.update_in(cx, |shell, _, cx| shell.press_decide_in(company.clone(), 2, Status::Declined, None, cx)));
             assert_eq!(status(&company, 2), Status::Declined);
         }
