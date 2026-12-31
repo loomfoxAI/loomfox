@@ -46,6 +46,29 @@ pub(super) fn relevant(root: &Path, path: &Path) -> bool {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static NO_WATCHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// For a test on this thread: the Loomfox folder isn't watched, so a change only shows when the
+/// test reloads. The watcher's events come from the OS on its own thread, at a time no test
+/// controls; a test counting draws must not see a refresh it didn't ask for.
+#[cfg(test)]
+pub(in crate::shell) fn no_watcher_on_this_thread() {
+    NO_WATCHER.with(|off| off.set(true));
+}
+
+#[cfg(test)]
+fn watching() -> bool {
+    !NO_WATCHER.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn watching() -> bool {
+    true
+}
+
 impl Shell {
     /// Task states again from the clock, without a reload; redrawn while any run is listed, as
     /// its "No update in 1h" and "Interrupted 2h ago" read the clock too.
@@ -58,7 +81,7 @@ impl Shell {
 
     pub(super) fn follow_changes(&mut self, cx: &mut Context<Self>) {
         let dirty = Arc::new(AtomicBool::new(false));
-        if let Some(root) = self.root.clone() {
+        if let Some(root) = self.root.clone().filter(|_| watching()) {
             let flag = dirty.clone();
             let watch_root = root.clone();
             // Designs' records (comments, a bot's reply the session host wrote) are kept in the

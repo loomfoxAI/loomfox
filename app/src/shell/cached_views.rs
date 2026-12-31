@@ -26,6 +26,8 @@ fn drawn(name: &str) -> u64 {
 /// the feed of the one on the left, then the feed of the one on the right (whose pane is focused).
 fn open(cx: &mut TestAppContext) -> (tempfile::TempDir, Entity<Shell>, &mut VisualTestContext, PathBuf, Feed, Feed) {
     crate::render_stats::enable();
+    // Draws are counted: only the reloads a test makes may draw.
+    crate::shell::live::no_watcher_on_this_thread();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("loomfox");
     let company = root.join("globes/demo/companies/opn");
@@ -355,6 +357,8 @@ fn open_web(
 ) -> (tempfile::TempDir, Entity<Shell>, &mut VisualTestContext, PathBuf, Feed, Entity<BrowserView>, Entity<SimulatorView>) {
     use loomfox_core::simulator::{Device, Fake, Screen};
     crate::render_stats::enable();
+    // Draws are counted: only the reloads a test makes may draw.
+    crate::shell::live::no_watcher_on_this_thread();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("loomfox");
     let company = root.join("globes/demo/companies/opn");
