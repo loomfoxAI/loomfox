@@ -137,6 +137,11 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
     let bound = launched.is_some();
     let fox = launched.unwrap_or(worker);
     let input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
+    // Always allow for a connector: a rule you kept lets this bot call any tool of one of its
+    // own connectors, in a run Loomfox launched for it, however long the call.
+    if bound && loomfox_core::approval::command_rules::covers_connector(&company, &fox, tool) {
+        return Some(permission_output(true, ""));
+    }
     // What you are shown is the whole call, never cut: one too long to read is refused.
     let target = command::target_of(tool, &input);
     if target.len() > command::MAX_TARGET {
@@ -963,6 +968,32 @@ mod tests {
         // Outside the folder it was launched in: asks.
         let payload = json!({"tool_name":"Bash","tool_input":{"command": "date -u"},"cwd": company.to_string_lossy()});
         assert!(bridge_permission(&file, &payload, Duration::from_millis(50), Duration::from_millis(10)).unwrap().contains("\"deny\""));
+    }
+
+    #[test]
+    fn a_connector_rule_answers_its_bots_calls_to_that_connector_however_long() {
+        use loomfox_core::approval::command_rules::add_connector_rule;
+        use loomfox_core::worker::{Connector, add_connector, set_connector};
+        loomfox_core::git::use_trust_file_on_this_thread(state_file());
+        let (_dir, company, file) = bot_run();
+        add_connector(&company, Connector { id: "sume".into(), name: "Sume".into(), url: "https://mcp.sume.example".into(), ..Connector::default() }).unwrap();
+        set_connector(&company, "nadia", "sume", true).unwrap();
+        add_connector_rule(&company, "nadia", "sume").unwrap();
+        let forge = company.join("projects/forge");
+        let call = |tool: &str, input: Value| {
+            let payload = json!({"tool_name": tool, "tool_input": input, "cwd": forge.to_string_lossy()});
+            bridge_permission(&file, &payload, Duration::from_millis(50), Duration::from_millis(10)).unwrap()
+        };
+        let long = json!({"prompt": "x".repeat(loomfox_core::approval::command::MAX_TARGET + 1)});
+        // The run record alone (the agent can write it) never lets a rule answer.
+        assert!(call("mcp__sume__generate_image", json!({"prompt": "a fox"})).contains("\"deny\""));
+        loomfox_core::dispatch::record_launch_bot(&file, &company, "nadia").unwrap();
+        for (tool, input) in [("mcp__sume__generate_image", json!({"prompt": "a fox"})), ("mcp__sume__estimate_image_cost", long)] {
+            let out: Value = serde_json::from_str(&call(tool, input)).unwrap();
+            assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "allow", "{tool}");
+        }
+        // Another connector's tools still ask.
+        assert!(call("mcp__other__x", json!({})).contains("\"deny\""));
     }
 
     #[test]

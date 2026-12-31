@@ -2,7 +2,10 @@
 //! on, without asking.
 //!
 //! A rule is the bot, its company, the canonical folder it was allowed in and the command's exact
-//! text, nothing wider: no prefixes, no other folders, no other tools. Rules live in Loomfox's
+//! text, nothing wider: no prefixes, no other folders, no other tools. A connector rule is the
+//! other kind: one bot may call every tool of one of its own connectors (`mcp__<server>__…`)
+//! unasked, while that connector is still the server it was when you allowed it
+//! ([`add_connector_rule`]). Rules live in Loomfox's
 //! own state folder (`command-rules.json`), never in a folder a bot can write, and never in the
 //! agent's own settings, so only Loomfox's permission hook decides what a rule covers
 //! ([`covers`]).
@@ -64,12 +67,24 @@ pub struct CommandRule {
     /// When you allowed it (RFC 3339).
     #[serde(default)]
     pub added: String,
+    /// A connector rule's server, as the agent names its tools (`sume` in
+    /// `mcp__sume__generate_image`): then `cwd` and `command` are empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub connector: String,
+    /// What that connector ran when you allowed it ([`server_print`]): one that changed since
+    /// asks again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub server: String,
 }
 
 impl CommandRule {
     /// Whether it can still cover anything: a folder, and a command that can still have a rule
-    /// (one written before the allowlist, `cargo test` say, no longer counts).
+    /// (one written before the allowlist, `cargo test` say, no longer counts). A connector rule:
+    /// a server name that can't be read two ways, and what it ran.
     fn valid(&self) -> bool {
+        if !self.connector.is_empty() {
+            return !self.fox.is_empty() && self.cwd.is_empty() && self.command.is_empty() && !self.server.is_empty() && server_name(&self.connector);
+        }
         !self.cwd.is_empty() && !self.fox.is_empty() && simple_command(&self.command) == Some(self.command.as_str())
     }
 }
@@ -186,10 +201,10 @@ pub fn rules(company: &Path) -> Vec<CommandRule> {
 pub fn add_rule(company: &Path, fox: &str, cwd: &str, command: &str) -> Result<bool, String> {
     let (company, cwd, command) = rule_of(company, fox, cwd, command)?;
     edit(|all| {
-        if all.iter().any(|rule| rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command) {
+        if all.iter().any(|rule| rule.connector.is_empty() && rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command) {
             return (false, false);
         }
-        all.push(CommandRule { company, fox: fox.to_string(), cwd, command, added: crate::time::now() });
+        all.push(CommandRule { company, fox: fox.to_string(), cwd, command, added: crate::time::now(), connector: String::new(), server: String::new() });
         (true, true)
     })
 }
@@ -218,7 +233,7 @@ pub fn remove_rule(company: &Path, fox: &str, cwd: &str, command: &str) -> Resul
 fn remove_exact(company: &str, fox: &str, cwd: &str, command: &str) -> Result<bool, String> {
     edit(|all| {
         let before = all.len();
-        all.retain(|rule| !(rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command));
+        all.retain(|rule| !(rule.connector.is_empty() && rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command));
         let gone = all.len() != before;
         (gone, gone)
     })
@@ -243,7 +258,103 @@ pub fn covers(company: &Path, fox: &str, cwd: &str, tool: &str, input: &serde_js
     let Some(command) = plain_input(input) else { return false };
     let Some(cwd) = canonical_cwd(cwd) else { return false };
     let company = canonical(company);
-    read_all().iter().any(|rule| rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command)
+    read_all().iter().any(|rule| rule.connector.is_empty() && rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command)
+}
+
+/// Whether `server` can be a connector rule's: letters, digits, `-` and `_`, with no `__` and no
+/// `_` at either end, so `mcp__<server>__<tool>` splits only one way.
+fn server_name(server: &str) -> bool {
+    !server.is_empty()
+        && server.len() <= 64
+        && server.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        && !server.contains("__")
+        && !server.starts_with('_')
+        && !server.ends_with('_')
+}
+
+/// The server of an MCP tool as the agent names it: `sume` for `mcp__sume__generate_image`. None
+/// for anything else, and for a name that could be read as another server's
+/// (`mcp__a__b__c`, `mcp__a___b`).
+pub fn mcp_server(tool: &str) -> Option<&str> {
+    let (server, name) = tool.strip_prefix("mcp__")?.split_once("__")?;
+    let name_ok = !name.is_empty() && !name.contains("__") && !name.starts_with('_') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    (server_name(server) && name_ok).then_some(server)
+}
+
+/// A bot's own connector an MCP call goes to, as Always allow offers it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectorAsk {
+    /// The server, as the tools name it: `sume`.
+    pub server: String,
+    /// Its name, as you know it: "Sume".
+    pub name: String,
+    /// What it runs ([`server_print`]).
+    pub print: String,
+}
+
+/// What a connector runs, as one hash: its URL or its command with every argument and setting.
+fn server_print(server: &crate::worker::Server) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(format!("{server:?}").as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The connector `fox` in `company` calls with `tool`, when it can have a connector rule: one of
+/// the bot's own connectors, which Loomfox hands its sessions itself, in a bot that doesn't load
+/// your own agent setup (whose servers Loomfox doesn't know).
+pub fn connector_of(company: &Path, fox: &str, tool: &str) -> Option<ConnectorAsk> {
+    let server = mcp_server(tool)?;
+    if fox.is_empty() || !crate::worker::settings(company, fox).is_ok_and(|settings| !settings.use_user_setup) {
+        return None;
+    }
+    let connector = crate::worker::worker_connectors(company, fox).into_iter().map(|(connector, _)| connector).find(|connector| connector.id == server)?;
+    let print = server_print(&connector.server()?);
+    Some(ConnectorAsk { server: server.to_string(), name: connector.name.clone(), print })
+}
+
+/// Lets `fox` in `company` call every tool of its connector `server` from now on, while it runs
+/// what it runs now. Refused unless it is one of the bot's own connectors ([`connector_of`]).
+/// Whether it is new.
+pub fn add_connector_rule(company: &Path, fox: &str, server: &str) -> Result<bool, String> {
+    let Some(ask) = connector_of(company, fox, &format!("mcp__{server}__tool")) else {
+        return Err("Always allow is only for one of the bot's own connectors.".into());
+    };
+    let company = canonical(company);
+    edit(|all| {
+        if all.iter().any(|rule| rule.company == company && rule.fox == fox && rule.connector == ask.server && rule.server == ask.print) {
+            return (false, false);
+        }
+        // One for a server it no longer runs goes: this one replaces it.
+        all.retain(|rule| !(rule.company == company && rule.fox == fox && rule.connector == ask.server));
+        all.push(CommandRule {
+            company,
+            fox: fox.to_string(),
+            cwd: String::new(),
+            command: String::new(),
+            added: crate::time::now(),
+            connector: ask.server,
+            server: ask.print,
+        });
+        (true, true)
+    })
+}
+
+/// Takes back `fox`'s connector rule for `server`: its calls ask again. Whether there was one.
+pub fn remove_connector_rule(company: &Path, fox: &str, server: &str) -> Result<bool, String> {
+    let company = canonical(company);
+    edit(|all| {
+        let before = all.len();
+        all.retain(|rule| !(rule.company == company && rule.fox == fox && !rule.connector.is_empty() && rule.connector == server));
+        let gone = all.len() != before;
+        (gone, gone)
+    })
+}
+
+/// Whether a connector rule lets `fox` in `company` call `tool` unasked: an MCP tool of one of
+/// its own connectors, which still runs what it ran when you allowed it.
+pub fn covers_connector(company: &Path, fox: &str, tool: &str) -> bool {
+    let Some(ask) = connector_of(company, fox, tool) else { return false };
+    let company = canonical(company);
+    read_all().iter().any(|rule| rule.company == company && rule.fox == fox && rule.connector == ask.server && rule.server == ask.print)
 }
 
 #[cfg(test)]
@@ -544,5 +655,87 @@ mod tests {
             assert!(!covers(&company, "mira", &cwd, "Bash", &bash(command)), "{command}");
         }
         assert!(rules(&company).is_empty());
+    }
+
+    /// A company whose bot nadia has the connector `sume` (a remote server at `url`).
+    fn with_sume(company: &Path, url: &str) {
+        use crate::fox::{NewFox, create_fox};
+        use crate::worker::{Connector, add_connector, remove_connector, set_connector};
+        if crate::worker::settings(company, "nadia").is_err() {
+            std::fs::create_dir_all(company.join("foxes")).unwrap();
+            std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
+            create_fox(company, &NewFox { id: "nadia".into(), name: "Nadia".into(), ..NewFox::default() }).unwrap();
+        }
+        let _ = remove_connector(company, "sume");
+        add_connector(company, Connector { id: "sume".into(), name: "Sume".into(), url: url.into(), ..Connector::default() }).unwrap();
+        set_connector(company, "nadia", "sume", true).unwrap();
+    }
+
+    #[test]
+    fn an_mcp_tools_server_is_read_only_one_way() {
+        assert_eq!(mcp_server("mcp__sume__generate_image"), Some("sume"));
+        assert_eq!(mcp_server("mcp__google-drive__search"), Some("google-drive"));
+        assert_eq!(mcp_server("mcp__my_server__list"), Some("my_server"));
+        for odd in ["Bash", "mcp__sume", "mcp__sume__", "mcp____tool", "mcp__a__b__c", "mcp__a___b", "mcp___a__b", "mcp__a b__c", "mcp__a/b__c", "mcp__a__b c", "MCP__sume__x", "mcp__sume_x"] {
+            assert_eq!(mcp_server(odd), None, "{odd}");
+        }
+    }
+
+    #[test]
+    fn a_connector_rule_covers_every_tool_of_that_connector_for_that_bot_only() {
+        isolate();
+        let (_dir, company) = new_company();
+        with_sume(&company, "https://mcp.sume.example");
+        assert!(connector_of(&company, "nadia", "mcp__sume__generate_image").is_some());
+        assert!(!covers_connector(&company, "nadia", "mcp__sume__generate_image"), "nothing until you allow it");
+        assert!(add_connector_rule(&company, "nadia", "sume").unwrap());
+        assert!(!add_connector_rule(&company, "nadia", "sume").unwrap(), "once");
+        for tool in ["mcp__sume__generate_image", "mcp__sume__estimate_image_cost", "mcp__sume__models_explore"] {
+            assert!(covers_connector(&company, "nadia", tool), "{tool}");
+        }
+        // No other connector, tool, bot or company.
+        assert!(!covers_connector(&company, "nadia", "mcp__other__x"));
+        assert!(!covers_connector(&company, "nadia", "Bash"));
+        assert!(!covers_connector(&company, "mira", "mcp__sume__generate_image"));
+        let (_other_dir, other) = new_company();
+        with_sume(&other, "https://mcp.sume.example");
+        assert!(!covers_connector(&other, "nadia", "mcp__sume__generate_image"));
+        // Nor a shell command: the rule has no command.
+        assert!(!covers(&company, "nadia", &forge(&company), "Bash", &bash("date -u")));
+        // Settings › Access lists it and takes it back.
+        let listed = rules(&company);
+        assert_eq!((listed.len(), listed[0].connector.as_str(), listed[0].command.as_str()), (1, "sume", ""));
+        assert!(remove_connector_rule(&company, "nadia", "sume").unwrap());
+        assert!(!covers_connector(&company, "nadia", "mcp__sume__generate_image"));
+    }
+
+    #[test]
+    fn a_connector_rule_is_kept_by_loomfox_alone_and_ends_when_the_connector_changes() {
+        isolate();
+        let (_dir, company) = new_company();
+        with_sume(&company, "https://mcp.sume.example");
+        // Only a connector the bot has: one a bot names in its call but doesn't have gets none.
+        assert!(add_connector_rule(&company, "nadia", "elsewhere").is_err());
+        assert!(add_connector_rule(&company, "mira", "sume").is_err());
+        // Nothing in the company folder makes a rule: one written there is not read.
+        let forged = serde_json::json!([{ "company": canonical(&company), "fox": "nadia", "cwd": "", "command": "", "connector": "sume", "server": "x" }]);
+        std::fs::write(company.join("command-rules.json"), forged.to_string()).unwrap();
+        assert!(!covers_connector(&company, "nadia", "mcp__sume__generate_image"));
+        add_connector_rule(&company, "nadia", "sume").unwrap();
+        assert!(covers_connector(&company, "nadia", "mcp__sume__generate_image"));
+        // The connector now reaches another server (its file is in the company folder): it asks again.
+        with_sume(&company, "https://elsewhere.example");
+        assert!(!covers_connector(&company, "nadia", "mcp__sume__generate_image"));
+        // A bot that loads your own agent setup, whose servers Loomfox doesn't know: none.
+        with_sume(&company, "https://mcp.sume.example");
+        assert!(covers_connector(&company, "nadia", "mcp__sume__generate_image"));
+        let fox = crate::fox::fox_dir(&company, "nadia").unwrap().join("fox.toml");
+        let text = std::fs::read_to_string(&fox).unwrap();
+        std::fs::write(&fox, format!("use_user_setup = true\n{text}")).unwrap();
+        assert!(!covers_connector(&company, "nadia", "mcp__sume__generate_image"));
+        // Fired: its rules go.
+        std::fs::write(&fox, text).unwrap();
+        drop_rules(&company, "nadia").unwrap();
+        assert!(!covers_connector(&company, "nadia", "mcp__sume__generate_image"));
     }
 }

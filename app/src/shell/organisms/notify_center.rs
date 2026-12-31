@@ -48,6 +48,9 @@ pub(in crate::shell) struct NotifyUi {
     /// waited when Loomfox opened is in the bell, not thrown at you again.
     pub known: Option<BTreeSet<String>>,
     pub toasts: Toasts,
+    /// New requests that read the same as a toast on screen ([`notify::looks_same`]): each
+    /// toasts once the one before it goes, so none waits unseen.
+    pub folded: BTreeSet<String>,
     /// Banners posted, by tag: taken back when what they are about is resolved or read.
     pub banners: BTreeSet<String>,
     /// Rows drawn while the popover was open: read once it closes.
@@ -149,7 +152,7 @@ pub(in crate::shell) fn settle(
 fn outcome_word(act: &Act) -> Option<gpui::SharedString> {
     match act {
         Act::Need(_, NeedAction::Approve(_)) => Some(t!("notify.approved").into()),
-        Act::Need(_, NeedAction::Allow(_)) => Some(t!("notify.allowed").into()),
+        Act::Need(_, NeedAction::Allow(_) | NeedAction::AlwaysAllow(_)) => Some(t!("notify.allowed").into()),
         Act::Need(_, NeedAction::Raise(..)) => Some(t!("notify.budget_raised").into()),
         Act::Need(_, NeedAction::Read(_)) => Some(t!("notify.marked_read").into()),
         _ => None,
@@ -168,6 +171,7 @@ impl NotifyUi {
             store: Store::load(),
             known: None,
             toasts: Toasts::default(),
+            folded: BTreeSet::new(),
             banners: BTreeSet::new(),
             shown: BTreeSet::new(),
             ticking: false,
@@ -387,6 +391,11 @@ impl Shell {
                         Some((project, key)) => (t!("notify.open_task").into(), Act::OpenTask(co.clone(), project.clone(), key.clone())),
                         None => (t!("notify.open").into(), Act::OpenNeed(co.clone(), parts.open.clone(), parts.act.clone())),
                     });
+                    // Always allow for its connector in Open's place: the toast itself opens it.
+                    if let Some(name) = crate::shell::templates::companies::connector_always_name(approval) {
+                        actions.truncate(1);
+                        actions.push((t!("needs.always_allow_connector", name = name).into_owned(), Act::Need(co.clone(), NeedAction::AlwaysAllow(approval.n))));
+                    }
                     let at = approval.questions.iter().rev().find_map(|asked| asked.answered_at.as_deref()).and_then(loomfox_core::time::parse_rfc3339).map_or(at, |at| at as i64);
                     // An access request: under it, what waits on your answer.
                     if let Some(ask) = approval.access.as_ref().filter(|_| approval.kind == Kind::Access) {
@@ -571,6 +580,11 @@ impl Shell {
                 if self.notify.store.is_read(&key) {
                     continue;
                 }
+                // Shown already, word for word: it toasts when that one goes.
+                if self.notify.toasts.has_twin(item, &items) {
+                    self.notify.folded.insert(key.clone());
+                    continue;
+                }
                 let watching = watched.as_ref().is_some_and(|(company, project, task)| {
                     item.company == *company && item.task.as_ref().is_some_and(|(p, k)| p == project && k == task)
                 });
@@ -607,6 +621,16 @@ impl Shell {
                 self.change_notifications(cx, |settings| told.iter().for_each(|task| {
                     settings.tell_done.remove(task);
                 }));
+            }
+        }
+        // A folded request whose twin went: its turn.
+        self.notify.folded.retain(|key| keys.contains(key) && !self.notify.store.is_read(key));
+        for key in self.notify.folded.clone() {
+            let Some(item) = items.iter().find(|item| item.key == key) else { continue };
+            if !self.notify.toasts.has_twin(item, &items) {
+                self.notify.folded.remove(&key);
+                self.notify.toasts.push(&key, item.level, Instant::now());
+                changed = true;
             }
         }
         // Read anywhere: its toast and banner go too.
@@ -848,6 +872,7 @@ impl Shell {
             Act::OpenNeed(_, _, NeedAction::Cloud(_)) => self.open_cloud_details(window, cx),
             // Approving never needs the company on screen.
             Act::Need(company, NeedAction::Approve(n)) => self.decide_in(company, n, Status::Approved, None, cx),
+            Act::Need(company, NeedAction::AlwaysAllow(n)) => self.always_allow_connector(company, n, cx),
             // These answer in place, in the mode you are in: a session (Code shows it, Companies
             // its task), a budget, a done report.
             Act::Need(company, act @ (NeedAction::Answer(_) | NeedAction::OpenTab(..) | NeedAction::Raise(..) | NeedAction::Allow(_) | NeedAction::Read(_) | NeedAction::MarkDone(_))) => {
@@ -924,7 +949,7 @@ fn local_minute() -> u16 {
 /// A banner button that shows something brings Loomfox to the front; one that only acts
 /// (Approve, Raise budget) works from the banner.
 fn foreground(act: &Act) -> bool {
-    !matches!(act, Act::Need(_, NeedAction::Approve(_) | NeedAction::Raise(..) | NeedAction::Allow(_) | NeedAction::Read(_)) | Act::Later(_))
+    !matches!(act, Act::Need(_, NeedAction::Approve(_) | NeedAction::AlwaysAllow(_) | NeedAction::Raise(..) | NeedAction::Allow(_) | NeedAction::Read(_)) | Act::Later(_))
 }
 
 fn capitalized(text: &str) -> String {

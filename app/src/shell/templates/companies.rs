@@ -1440,6 +1440,11 @@ impl Shell {
     pub(in crate::shell) fn need_action(&mut self, action: NeedAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             NeedAction::Approve(n) => self.decide(n, Status::Approved, None, cx),
+            NeedAction::AlwaysAllow(n) => {
+                if let Some(company) = self.current_company().map(|company| company.path.clone()) {
+                    self.always_allow_connector(company, n, cx);
+                }
+            },
             NeedAction::Answer(run) => {
                 if self.mode == CODE_MODE {
                     // The question is in its session, on its folder.
@@ -1823,14 +1828,17 @@ impl Shell {
                 return false;
             }
             // A command that a row shows only the start of is allowed on its page, read whole.
-            if status == Status::Approved && shown.as_ref().is_some_and(command_to_read) && !self.co.nyd.deciding_here {
+            // Always allow for a connector covers every call to it, so this one needs no reading
+            // first: its button is on the row, the toast and the card too.
+            let for_connector = self.co.nyd.always_here && shown.as_ref().is_some_and(connector_always);
+            if status == Status::Approved && shown.as_ref().is_some_and(command_to_read) && !self.co.nyd.deciding_here && !for_connector {
                 self.co.error = Some(t!("needs.read_first_why").into_owned());
                 cx.notify();
                 return false;
             }
             // Always allow only from its own button on the command's page.
             let answer = match status {
-                Status::Approved if self.co.nyd.always_here && self.co.nyd.deciding_here => CommandAnswer::Always,
+                Status::Approved if self.co.nyd.always_here && (self.co.nyd.deciding_here || for_connector) => CommandAnswer::Always,
                 Status::Approved => CommandAnswer::Once,
                 _ => CommandAnswer::Deny,
             };
@@ -2349,6 +2357,9 @@ pub(in crate::shell) struct NeedParts {
 #[derive(Clone)]
 pub(in crate::shell) enum NeedAction {
     Approve(u32),
+    /// Always allow for the connector a command request's MCP call goes to
+    /// ([`connector_always`]): this call, and the bot's calls to it from now on.
+    AlwaysAllow(u32),
     Answer(RunView),
     /// Raise the worker's monthly budget to these dollars and resume it.
     Raise(String, f64),
@@ -2423,6 +2434,20 @@ fn asks_more(extra: &str) -> bool {
 /// One Loomfox can't check (no record of its call) opens too: there it can only be denied.
 /// One that runs somewhere other than its own project's folder opens too, where "Runs in" shows.
 /// One that asks for more than its command and a timeout (in the background, unsandboxed) too.
+pub(in crate::shell) fn connector_always(item: &loomfox_core::approval::Approval) -> bool {
+    connector_always_name(item).is_some()
+}
+
+/// "Sume", when Always allow is offered for the connector a command request's MCP call goes to
+/// ([`loomfox_core::approval::AccessRequest::connector`]), from its record: on its row, toast and
+/// card as well as its page.
+pub(in crate::shell) fn connector_always_name(item: &loomfox_core::approval::Approval) -> Option<String> {
+    crate::shell::pages::approval_detail::command_ask(item)
+        .filter(|ask| !ask.hash.is_empty() && !ask.always && !ask.connector.is_empty() && item.status == loomfox_core::approval::Status::Pending)
+        .map(|ask| if ask.connector_name.is_empty() { ask.connector.clone() } else { ask.connector_name.clone() })
+}
+
+/// Whether Always allow for a connector can be pressed for `item` ([`connector_always_name`]).
 pub(in crate::shell) fn command_to_read(item: &loomfox_core::approval::Approval) -> bool {
     crate::shell::pages::approval_detail::command_ask(item)
         .is_some_and(|ask| ask.hash.is_empty() || !ask.cwd_usual || loomfox_core::approval::command::needs_review(&ask.target) || asks_more(&ask.extra))

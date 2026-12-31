@@ -1704,6 +1704,15 @@ impl Shell {
         }
     }
 
+    /// Always allow for the connector a command request's MCP call goes to, when it is offered
+    /// ([`crate::shell::templates::companies::connector_always_name`]): beside Allow once.
+    fn ny_always(&self, row: &Row) -> Option<Btn> {
+        let ItemId::Approval(n) = &row.id else { return None };
+        let item = self.company_view()?.home.approvals.iter().find(|item| item.n == *n)?;
+        let name = crate::shell::templates::companies::connector_always_name(item)?;
+        Some(btn(t!("needs.always_allow_connector", name = name), Act::Do(NeedAction::AlwaysAllow(*n))))
+    }
+
     fn ny_row(&self, ix: usize, row: &Row, selected: bool, wide: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let id = row.id.clone();
         let page = (row.page.clone(), row.open.clone());
@@ -1793,7 +1802,21 @@ impl Shell {
                     })),
             )
         });
-        let buttons = div().flex_none().flex().items_center().gap(px(6.0)).ml_auto().child(primary).children(secondary);
+        let always = self.ny_always(row).map(|always| {
+            let row_c = row.clone();
+            probed(
+                format!("ny-always-{ix}"),
+                Button::new(SharedString::from(format!("ny-always-{}", row.key)), always.label.clone())
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+                    .disabled(deciding)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.ny_act(&row_c, always.act.clone(), window, cx);
+                    })),
+            )
+        });
+        let buttons = div().flex_none().flex().items_center().gap(px(6.0)).ml_auto().child(primary).children(always).children(secondary);
         probed_wide(
             format!("ny-row-{ix}"),
             div()
@@ -2192,7 +2215,17 @@ impl Shell {
             },
             None => (primary, secondary),
         };
-        let mut actions = div().flex().items_center().gap(px(8.0)).child(primary).children(changes).children(secondary);
+        let always = self.ny_always(row).filter(|_| row.terminal.is_none()).map(|always| {
+            let row_c = row.clone();
+            probed(
+                "ny-pv-always",
+                Button::new("ny-pv-always", always.label.clone())
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Lg)
+                    .on_click(cx.listener(move |this, _, window, cx| this.ny_act(&row_c, always.act.clone(), window, cx))),
+            )
+        });
+        let mut actions = div().flex().items_center().gap(px(8.0)).child(primary).children(changes).children(always).children(secondary);
         if let Some(inline) = &row.inline {
             actions = actions.child(div().ml_auto().text_size(px(12.5)).text_color(theme.muted_foreground).child(inline.sends.clone()));
         }
