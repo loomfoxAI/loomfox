@@ -550,10 +550,10 @@ pub fn shown(company: &Path, mut item: Approval) -> Approval {
                 item.project = copy.project.clone();
                 item.task = copy.task.clone();
                 item.channel = copy.channel;
-                ask.fox = copy.fox;
-                ask.agent = copy.agent;
                 // Only its name, for what came of it: an answered request offers nothing.
                 ask.connector_name = super::command_rules::connector_of(company, &copy.fox, &copy.tool).map(|connector| connector.name).unwrap_or_default();
+                ask.fox = copy.fox;
+                ask.agent = copy.agent;
                 ask.tool = copy.tool;
                 ask.target = copy.target;
                 ask.cwd = copy.cwd;
