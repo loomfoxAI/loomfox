@@ -24,10 +24,11 @@ pub struct Records {
     /// ids. Anything else on the page is new to you ([`Records::unseen`]).
     #[serde(default)]
     pub seen: std::collections::BTreeMap<String, Vec<String>>,
-    /// The versions you changed by hand, by page id. Kept here, not in the version's own file,
-    /// so a bot can't claim or hide it.
+    /// The versions you changed by hand, by page id, then version id: each with its content
+    /// after your last hand edit ([`super::content_digest`]). Kept here, not in the version's own
+    /// file, so a bot can't claim or hide it, and true only while the content is still that.
     #[serde(default)]
-    pub edited: std::collections::BTreeMap<String, Vec<String>>,
+    pub hand_edits: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 
 /// You asked a bot to draw versions of some pages, from the app. The bot was sent your words in
@@ -178,9 +179,12 @@ pub struct Reply {
 }
 
 impl Records {
-    /// Whether you changed `version` of `page` by hand.
-    pub fn edited_by_you(&self, page: &str, version: &str) -> bool {
-        self.edited.get(page).is_some_and(|versions| versions.iter().any(|each| each == version))
+    /// Whether `version` of `page` is as your last hand edit left it: a version changed since
+    /// (by a bot, or anything else writing its file) no longer says you edited it.
+    pub fn edited_by_you(&self, design: &Design, page: &str, version: &str) -> bool {
+        let Some(kept) = self.hand_edits.get(page).and_then(|versions| versions.get(version)) else { return false };
+        let now = design.page(page).and_then(|found| found.version(version)).and_then(super::content_digest);
+        now.as_deref() == Some(kept.as_str())
     }
 
     /// Exploring until a version is picked; Picked while a pick is current (its version as it
@@ -525,15 +529,33 @@ pub fn ask(company: &Path, design: &Design, new: NewAsk) -> Result<Ask, String> 
     })
 }
 
-/// Notes that you changed `version` of `page` by hand.
-pub fn edited(company: &Path, design: &Design, page: &str, version: &str) -> Result<(), String> {
-    change(company, design, |records| {
-        let versions = records.edited.entry(page.to_string()).or_default();
-        if !versions.iter().any(|each| each == version) {
-            versions.push(version.to_string());
-        }
-        Ok(())
-    })
+/// A hand edit of `version` of `page`, under the records' lock: notes that you edited it, as
+/// `digest` (its content once `write` has run), then runs `write`. When the mark can't be
+/// saved, `write` never runs; when `write` fails, the records go back as they were.
+pub fn hand_edit(company: &Path, design: &Design, page: &str, version: &str, digest: String, write: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    if !crate::channel::vouching() {
+        return Err("Only the Loomfox app keeps a design's comments and picks.".into());
+    }
+    let file = file(company, design).ok_or("That design has no place for its records.")?;
+    let dir = file.parent().ok_or("That design has no place for its records.")?;
+    std::fs::create_dir_all(dir).map_err(|error| format!("Nothing was saved: {error}"))?;
+    let _lock = RecordLock::take(&file, "A design")?;
+    let before = crate::read_regular(&file);
+    let mut records = try_read(company, design)?;
+    records.hand_edits.entry(page.to_string()).or_default().insert(version.to_string(), digest);
+    let text = serde_json::to_string_pretty(&records).map_err(|error| error.to_string())?;
+    crate::write_atomic(&file, text.as_bytes()).map_err(|error| format!("Nothing was saved: {error}"))?;
+    if let Err(error) = write() {
+        let undone = match &before {
+            Some(text) => crate::write_atomic(&file, text.as_bytes()).map_err(|error| error.to_string()),
+            None => std::fs::remove_file(&file).map_err(|error| error.to_string()),
+        };
+        return Err(match undone {
+            Ok(()) => error,
+            Err(why) => format!("{error} Its edit mark couldn't be taken back: {why}"),
+        });
+    }
+    Ok(())
 }
 
 /// Notes what came of sending ask `id`.
@@ -565,6 +587,14 @@ mod tests {
         }
         let design = super::super::open(&company, &design.id).unwrap();
         (dir, company, design)
+    }
+
+    /// Records kept before edits were marked by their content (a bare list of versions) still
+    /// load, with no version marked.
+    #[test]
+    fn records_with_the_old_edit_list_still_load() {
+        let old: Records = serde_json::from_str(r#"{"comments":[],"edited":{"page-1":["a"]}}"#).unwrap();
+        assert!(old.hand_edits.is_empty());
     }
 
     #[test]

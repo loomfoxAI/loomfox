@@ -754,24 +754,36 @@ fn write_saved(page: &Path, id: &str, old: Option<&Version>, cleaned: &Cleaned, 
 
 /// A digest of what version shows: its cleaned HTML and every file in its `assets/` (by path
 /// and content). None when it has no HTML, or its `assets/` holds anything a save wouldn't
-/// have made: then it can't be picked, and a pick of it is stale.
+/// have made, or more than a save copies ([`ASSET_FILES_MAX`] files, [`ASSETS_MAX`] bytes):
+/// then it can't be picked, and a pick of it is stale.
 pub fn content_digest(version: &Version) -> Option<String> {
+    content_digest_of(&read_html(version)?, &version.assets_dir())
+}
+
+/// [`content_digest`] of a version whose cleaned HTML is `html`, its files in `assets`: what a
+/// version will be, before its document is written.
+pub fn content_digest_of(html: &str, assets: &Path) -> Option<String> {
     use sha2::Digest;
     let mut hash = sha2::Sha256::new();
-    let html = read_html(version)?;
     hash.update((html.len() as u64).to_le_bytes());
     hash.update(html.as_bytes());
     let mut files = Vec::new();
-    let assets = version.assets_dir();
+    let assets = assets.to_path_buf();
     let mut stack = match std::fs::symlink_metadata(&assets) {
         Ok(meta) if meta.file_type().is_dir() => vec![(assets, String::new(), 0usize)],
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         _ => return None,
     };
     // Anything a save wouldn't have made (a link, something other than a file or a folder,
-    // folders deeper than a save copies) means the content can't be vouched for.
+    // folders deeper than a save copies, more files or bytes than it copies) means the content
+    // can't be vouched for. Folders count towards the files, so a folder of folders stops too.
+    let (mut seen, mut total) = (0usize, 0u64);
     while let Some((dir, prefix, depth)) = stack.pop() {
         for entry in std::fs::read_dir(&dir).ok()? {
+            seen += 1;
+            if seen > 2 * ASSET_FILES_MAX {
+                return None;
+            }
             let entry = entry.ok()?;
             let name = entry.file_name().into_string().ok()?;
             let shown = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
@@ -779,6 +791,10 @@ pub fn content_digest(version: &Version) -> Option<String> {
             if meta.file_type().is_dir() && depth + 1 < ASSET_DEPTH {
                 stack.push((entry.path(), shown, depth + 1));
             } else if meta.file_type().is_file() {
+                total += meta.len();
+                if files.len() >= ASSET_FILES_MAX || total > ASSETS_MAX {
+                    return None;
+                }
                 files.push((shown, entry.path()));
             } else {
                 return None;
@@ -786,14 +802,71 @@ pub fn content_digest(version: &Version) -> Option<String> {
         }
     }
     files.sort();
+    let mut budget = ASSETS_MAX;
     for (shown, path) in files {
-        let bytes = std::fs::read(&path).ok()?;
         hash.update((shown.len() as u64).to_le_bytes());
         hash.update(shown.as_bytes());
-        hash.update((bytes.len() as u64).to_le_bytes());
-        hash.update(&bytes);
+        budget = hash_asset(&mut hash, &path, budget)?;
     }
     Some(hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Hashes the asset file at `path` (its length, then its bytes) into `hash`, reading at most
+/// `budget` bytes: what is left of the budget, or None when the file isn't a plain file (a link
+/// is never followed), changed while read, or doesn't fit.
+fn hash_asset(hash: &mut sha2::Sha256, path: &Path, budget: u64) -> Option<u64> {
+    use sha2::Digest;
+    use std::io::Read;
+    let file = open_asset(path)?;
+    let len = file.metadata().ok().filter(|meta| meta.is_file())?.len();
+    if len > budget {
+        return None;
+    }
+    hash.update(len.to_le_bytes());
+    let mut reader = file.take(len + 1);
+    let mut chunk = [0u8; 64 * 1024];
+    let mut read = 0u64;
+    loop {
+        let n = reader.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        read += n as u64;
+        if read > len {
+            return None;
+        }
+        hash.update(&chunk[..n]);
+    }
+    (read == len).then(|| budget - len)
+}
+
+/// Opens an asset for reading without following a link at its name, nor waiting on a pipe.
+#[cfg(unix)]
+fn open_asset(path: &Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()
+}
+
+/// Opens an asset for reading, only when no link is at its name.
+#[cfg(not(unix))]
+fn open_asset(path: &Path) -> Option<std::fs::File> {
+    std::fs::symlink_metadata(path).ok().filter(|meta| meta.file_type().is_file())?;
+    std::fs::File::open(path).ok()
+}
+
+/// The folder of `version` on `page` of design `design`, checked from the company folder down:
+/// `designs`, the design, `pages`, the page and the version, each a plain folder in the one
+/// before (no link anywhere). Checked again right before a hand edit's write.
+pub(crate) fn checked_version_dir(company: &Path, design: &str, page: &str, version: &str) -> Result<PathBuf, String> {
+    let refuse = || format!("The folder of version {version} isn't a plain folder in its design.");
+    if ![design, page, version].iter().all(|id| plain_id(id)) {
+        return Err(refuse());
+    }
+    let designs = plain_dir(company, "designs").ok_or_else(refuse)?;
+    let found = plain_dir(&designs, design).ok_or_else(refuse)?;
+    let pages = plain_dir(&found, "pages").ok_or_else(refuse)?;
+    let page = plain_dir(&pages, page).ok_or_else(refuse)?;
+    plain_dir(&page, version).ok_or_else(refuse)
 }
 
 /// A version's HTML, cleaned again, for showing: None when it has none yet.
