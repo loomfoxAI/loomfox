@@ -912,7 +912,7 @@ impl SessionSetup {
 /// starts with: the worker's model, its instructions (with its connectors' access levels), its
 /// connectors' servers and its skills ([`crate::session_skills`]), each the way `caps` says the
 /// agent takes it. Claude Code gets `--model`, `--append-system-prompt`, `--mcp-config` (a file
-/// written in `dir`) and, given `session` (the host's skills scratch and the session's id),
+/// in Loomfox's own state) and, given `session` (the host's skills scratch and the session's id),
 /// `--plugin-dir` with the worker's skills; Codex gets `-m`, `-c mcp_servers.…` overrides and
 /// its instructions with an index of its skills as `developer_instructions`. An agent with no
 /// flag for instructions gets them, with the index, as [`SessionSetup::preface`]; one with no
@@ -1047,16 +1047,18 @@ pub fn session_args(
                         },
                         _ => String::new(),
                     };
-                    let print = sha2::Sha256::digest(format!("{}\0{}\0{level}", connector.id, server).as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+                    // Of the very bytes the config file holds for it ([`serde_json::to_string`] of
+                    // the whole map writes each entry as this).
+                    let bytes = serde_json::to_string(&server).unwrap_or_default();
+                    let print = sha2::Sha256::digest(format!("{}\0{level}\0{bytes}", connector.id).as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
                     launched.push(LaunchServer { id: connector.id.clone(), name: connector.name.clone(), level: level.to_string(), print, shown });
                     Some((connector.id.clone(), server))
                 })
                 .collect();
             if !servers.is_empty() {
-                std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-                let path: PathBuf = dir.join(format!("mcp-{id}.json"));
-                let text = serde_json::to_string_pretty(&json!({ "mcpServers": servers })).unwrap_or_default();
-                crate::write_atomic(&path, text.as_bytes()).map_err(|error| format!("{}: {error}", path.display()))?;
+                // In Loomfox's own state, where no bot can change it after it is hashed.
+                let path = crate::git::state_file(&format!("mcp-{id}.json")).ok_or("No folder for Loomfox's own settings: set HOME.")?;
+                crate::approval::command::write_private(&path, &json!({ "mcpServers": servers }))?;
                 args.push("--mcp-config".into());
                 args.push(path.to_string_lossy().into_owned());
             }

@@ -799,9 +799,7 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
         eprintln!("loomfox: {error}");
     }
     // And the connectors' servers it was handed: what a connector's Always allow is checked against.
-    if let Err(error) = dispatch::record_launch_servers(&file.path, &company.path, &servers, user_setup) {
-        eprintln!("loomfox: {error}");
-    }
+    dispatch::record_launch_servers(&file.path, &company.path, &servers, user_setup)?;
     let mut env = HashMap::new();
     env.insert("LOOMFOX_DISPATCH".to_string(), run.n.to_string());
     if let Some(memory) = &run.memory {

@@ -1616,7 +1616,7 @@ impl Shell {
                         .when(always || connector.is_some() || tool_rule.is_some(), |this| {
                             let label = match (&connector, &tool_rule) {
                                 (Some(name), _) => t!("needs.always_allow_connector", name = name).into_owned(),
-                                (None, Some(tool)) => crate::shell::templates::companies::tool_always_label(tool),
+                                (None, Some(tool)) => crate::shell::templates::companies::tool_always_label(tool, &ask.tool_folder),
                                 (None, None) => t!("needs.always_allow").into_owned(),
                             };
                             this.child(probed(
@@ -1643,7 +1643,7 @@ impl Shell {
                 })
                 .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(match checked {
                     Some(_) if connector.is_some() => t!("appr.cmd_footnote_connector", who = who, name = connector.as_deref().unwrap_or_default()).into_owned(),
-                    Some(_) if tool_rule.is_some() => t!("appr.cmd_footnote_tool", who = who, what = crate::shell::templates::companies::tool_always_label(tool_rule.as_deref().unwrap_or_default())).into_owned(),
+                    Some(_) if tool_rule.is_some() => t!("appr.cmd_footnote_tool", who = who, what = crate::shell::templates::companies::tool_always_label(tool_rule.as_deref().unwrap_or_default(), &ask.tool_folder)).into_owned(),
                     Some(_) if always => t!("appr.cmd_footnote_always", who = who, command = command_text, folder = loomfox_core::visible::escaped(&ask.cwd)).into_owned(),
                     // Why there is no Always allow, in a line.
                     // Not a shell command: none is offered for this one (the connector is read-only or

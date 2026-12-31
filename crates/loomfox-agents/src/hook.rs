@@ -991,7 +991,7 @@ mod tests {
         let server = LaunchServer { id: "sume".into(), name: "Sume".into(), level: "write".into(), print: "p1".into(), shown: "https://mcp.sume.example".into() };
         loomfox_core::dispatch::record_launch_servers(&file, &company, &[server], false).unwrap();
         add_connector_rule(&company, "nadia", &file, &launch_connector(&file, &company, "mcp__sume__x").unwrap()).unwrap();
-        add_tool_rule(&company, "nadia", "WebFetch").unwrap();
+        add_tool_rule(&company, "nadia", "WebFetch", None).unwrap();
         let forge = company.join("projects/forge");
         let call = |tool: &str, input: Value| {
             let payload = json!({"tool_name": tool, "tool_input": input, "cwd": forge.to_string_lossy()});

@@ -406,6 +406,10 @@ impl Shell {
                             (false, _) => t!("notify.one_answer_all").into_owned(),
                         }];
                     }
+                    // What its Always allow is for: the server a connector reaches, the file a change is to.
+                    if let Some(reaches) = crate::shell::templates::companies::always_reaches(approval, false) {
+                        place.push(reaches);
+                    }
                     Item { text, quote: answer, place, task_id, task, at, actions, access: approval.kind == Kind::Access, ..base }
                 },
                 Need::Question(run) => {

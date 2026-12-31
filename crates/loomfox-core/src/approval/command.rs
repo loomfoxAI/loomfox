@@ -245,10 +245,16 @@ impl CommandRecord {
         (super::command_rules::mcp_server(&self.tool) == Some(ask.server.as_str())).then_some(ask)
     }
 
-    /// The tool Always allow can be offered for instead: any of the agent's own tools but a shell
-    /// command ([`super::command_rules::rule_tool`]), by a bot Loomfox's own launch record names.
-    pub fn tool_rule(&self) -> Option<&str> {
-        super::command_rules::rule_tool(&self.tool).filter(|_| self.bound)
+    /// The tool Always allow can be offered for instead ([`super::command_rules::rule_tool`]), by
+    /// a bot Loomfox's own launch record names, and for a file change the folder Loomfox started
+    /// the run in, which the file is inside ([`super::command_rules::file_inside`]).
+    pub fn tool_rule(&self) -> Option<(&str, Option<PathBuf>)> {
+        let tool = super::command_rules::rule_tool(&self.tool).filter(|_| self.bound)?;
+        if !super::command_rules::FILE_TOOLS.contains(&tool) {
+            return Some((tool, None));
+        }
+        let folder = crate::dispatch::launch_dir(Path::new(&self.session)).filter(|dir| super::command_rules::file_inside(tool, &self.input, dir))?;
+        Some((tool, Some(folder)))
     }
 
     /// Whether any Always allow can be offered for it.
@@ -554,8 +560,11 @@ pub fn shown(company: &Path, mut item: Approval) -> Approval {
                 ask.connector = connector.server;
                 ask.connector_name = connector.name;
                 ask.connector_shown = connector.shown;
-            } else if let Some(tool) = record.tool_rule() {
+            } else if let Some((tool, folder)) = record.tool_rule() {
                 ask.tool_rule = tool.to_string();
+                ask.tool_folder = folder.map(|folder| folder.to_string_lossy().into_owned()).unwrap_or_default();
+                let key = if tool == "NotebookEdit" { "notebook_path" } else { "file_path" };
+                ask.input_path = record.input.get(key).and_then(|path| path.as_str()).unwrap_or_default().to_string();
             }
             ask.plain = super::command_rules::can_always(&record.tool, &record.input);
             ask.extra = if record.tool == "Bash" { super::command_rules::extra_fields(&record.input) } else { String::new() };
@@ -705,13 +714,13 @@ fn answer_one(company: &Path, n: u32, answer: CommandAnswer, shown_hash: &str) -
     let mut added = false;
     // A connector's Always allow keeps a rule for the connector, never for this call's words.
     let connector = record.as_ref().filter(|record| !record.can_always()).and_then(CommandRecord::connector);
-    let tool_rule = record.as_ref().filter(|record| !record.can_always() && connector.is_none()).and_then(|record| record.tool_rule().map(str::to_string));
+    let tool_rule = record.as_ref().filter(|record| !record.can_always() && connector.is_none()).and_then(|record| record.tool_rule().map(|(tool, folder)| (tool.to_string(), folder)));
     let mut tell = || {
         let Some(record) = &record else { return Ok(()) };
         if note == ALWAYS_ALLOWED {
             added = match (&connector, &tool_rule) {
                 (Some(connector), _) => super::command_rules::add_connector_rule(company, &record.fox, Path::new(&record.session), connector)?,
-                (None, Some(tool)) => super::command_rules::add_tool_rule(company, &record.fox, tool)?,
+                (None, Some((tool, folder))) => super::command_rules::add_tool_rule(company, &record.fox, tool, folder.as_deref())?,
                 (None, None) => super::command_rules::add_rule(company, &record.fox, &record.cwd, &record.target)?,
             };
         }
@@ -724,7 +733,10 @@ fn answer_one(company: &Path, n: u32, answer: CommandAnswer, shown_hash: &str) -
         // that was there before stays.
         let take_back = |record: &CommandRecord| match (&connector, &tool_rule) {
             (Some(connector), _) => super::command_rules::remove_connector_rule(company, &record.fox, &connector.server),
-            (None, Some(tool)) => super::command_rules::remove_tool_rule(company, &record.fox, tool),
+            (None, Some((tool, folder))) => {
+                let folder = folder.as_deref().and_then(|folder| folder.canonicalize().ok()).map(|folder| folder.to_string_lossy().into_owned()).unwrap_or_default();
+                super::command_rules::remove_tool_rule(company, &record.fox, tool, &folder)
+            },
             (None, None) => super::command_rules::take_back(company, &record.fox, &record.cwd, &record.target),
         };
         if added
@@ -1290,7 +1302,7 @@ mod tests {
     /// of it waiting now.
     #[test]
     fn always_allow_on_one_of_the_agents_own_tools_allows_that_tool() {
-        use super::super::command_rules::{covers_tool, rules};
+        use super::super::command_rules::{covers_tool_call, rules};
         let (dir, company) = company();
         crate::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
         // The run's folder, as Loomfox launched it: an edit is always allowed only inside it.
@@ -1311,9 +1323,12 @@ mod tests {
         let items: Vec<Approval> = [&edit, &other_edit, &fetch, &unbound, &elsewhere].iter().map(|new| ask_command(&company, new).unwrap()).collect();
         assert_eq!(shown(&company, items[0].clone()).access.unwrap().tool_rule, "Edit");
         assert!(shown(&company, items[3].clone()).access.unwrap().tool_rule.is_empty());
+        assert!(shown(&company, items[4].clone()).access.unwrap().tool_rule.is_empty(), "no Always allow for a file outside the run's folder");
+        assert_eq!(shown(&company, items[0].clone()).access.unwrap().tool_folder, run.canonicalize().unwrap().to_string_lossy(), "the folder it is for");
         assert!(answer_command(&company, items[3].n, CommandAnswer::Always, &hash_of(&unbound)).is_err());
         answer_command(&company, items[0].n, CommandAnswer::Always, &hash_of(&edit)).unwrap();
-        assert!(covers_tool(&company, "nadia", "Edit") && !covers_tool(&company, "nadia", "WebFetch"));
+        assert!(covers_tool_call(&company, "nadia", "Edit", &json!({"file_path": file("d")}), Some(&run)));
+        assert!(!covers_tool_call(&company, "nadia", "WebFetch", &json!({"url": "https://example.com"}), None));
         assert_eq!(get(&company, items[1].n).status, Status::Approved, "the other edit waiting too");
         assert_eq!(get(&company, items[2].n).status, Status::Pending, "not the web fetch");
         assert_eq!(get(&company, items[4].n).status, Status::Pending, "nor an edit outside the run's folder");

@@ -61,8 +61,8 @@ enum Revoke {
     Left(String),
     /// A bot's Always allow for one exact command in one folder (bot, folder, command).
     Command(String, String, String),
-    /// A bot's Always allow for one of the agent's own tools (bot, tool).
-    Tool(String, String),
+    /// A bot's Always allow for one of the agent's own tools (bot, tool, and for a file tool its folder).
+    Tool(String, String, String),
     /// A bot's Always allow for one of its connectors (bot, server, its name).
     Connector(String, String, String),
 }
@@ -1291,8 +1291,12 @@ impl Shell {
                 rows.push((
                     format!("tool-{ix}"),
                     t!("access.tool_title", who = name_of(&rule.fox), tool = rule.tool).into_owned(),
-                    t!("access.tool_line", tool = rule.tool).into_owned(),
-                    Revoke::Tool(rule.fox, rule.tool),
+                    if rule.cwd.is_empty() {
+                        t!("access.tool_line", tool = rule.tool).into_owned()
+                    } else {
+                        t!("access.tool_line_folder", tool = rule.tool, folder = loomfox_core::visible::escaped(&rule.cwd)).into_owned()
+                    },
+                    Revoke::Tool(rule.fox, rule.tool, rule.cwd),
                 ));
                 continue;
             }
@@ -1369,9 +1373,9 @@ impl Shell {
                 cx.notify();
                 return;
             },
-            Revoke::Tool(bot, tool) => {
+            Revoke::Tool(bot, tool, folder) => {
                 let who = self.current_company().map(|company| company.fox_name(bot)).unwrap_or_else(|| loomfox_core::fox::UNKNOWN_NAME.to_string());
-                let line = match loomfox_core::approval::command_rules::remove_tool_rule(company, bot, tool) {
+                let line = match loomfox_core::approval::command_rules::remove_tool_rule(company, bot, tool, folder) {
                     Ok(_) => t!("access.tool_removed", who = who, tool = tool).into_owned(),
                     Err(error) => error,
                 };

@@ -239,6 +239,7 @@ fn read_launch_servers() -> serde_json::Map<String, serde_json::Value> {
 /// others (`user_setup`).
 pub fn record_launch_servers(session: &Path, company: &Path, servers: &[crate::worker::LaunchServer], user_setup: bool) -> Result<(), String> {
     let file = crate::git::state_file(LAUNCH_SERVERS).ok_or("No folder for Loomfox's own settings: set HOME.")?;
+    let _lock = crate::record_lock::RecordLock::take_last("launch-servers", "the session's connectors")?;
     let mut all = read_launch_servers();
     while all.len() >= 500 {
         let Some(first) = all.keys().next().cloned() else { break };

@@ -1834,9 +1834,11 @@ impl Shell {
             // A command that a row shows only the start of is allowed on its page, read whole.
             // Always allow for a connector or a tool covers every call of it, so this one needs no
             // reading first: its button is on the row, the toast and the card too.
-            let for_connector = self.co.nyd.always_here && shown.as_ref().is_some_and(offers_always);
+            let for_connector = self.co.nyd.always_here && shown.as_ref().and_then(|item| crate::shell::pages::approval_detail::command_ask(item)).is_some_and(|ask| !ask.connector.is_empty()) && shown.as_ref().is_some_and(offers_always);
             // Or one whose card showed it whole, opened with its Details.
             let read_on_card = shown.as_ref().is_some_and(|item| self.ch.card_details == Some(item.n) && crate::shell::organisms::chat_cards::card_whole(item));
+            // Always allow off its page: only what its button there offered.
+            let offered = self.co.nyd.always_here && shown.as_ref().is_some_and(|item| always_label_read(item, read_on_card).is_some());
             if status == Status::Approved && shown.as_ref().is_some_and(command_to_read) && !self.co.nyd.deciding_here && !for_connector && !read_on_card {
                 self.co.error = Some(t!("needs.read_first_why").into_owned());
                 cx.notify();
@@ -1844,7 +1846,7 @@ impl Shell {
             }
             // Always allow only from its own button on the command's page.
             let answer = match status {
-                Status::Approved if self.co.nyd.always_here && (self.co.nyd.deciding_here || for_connector) => CommandAnswer::Always,
+                Status::Approved if self.co.nyd.always_here && (self.co.nyd.deciding_here || offered) => CommandAnswer::Always,
                 Status::Approved => CommandAnswer::Once,
                 _ => CommandAnswer::Deny,
             };
@@ -2438,37 +2440,59 @@ pub(in crate::shell) fn asks_more(extra: &str) -> bool {
 
 /// The Always allow a command request offers on its row, toast and card as well as its page,
 /// from its record: "Always allow Sume" for the connector its MCP call goes to, "Always allow
-/// edits" for one of the agent's own tools, and "Always allow" for one plain shell command a row
-/// shows whole. None when it offers none.
-pub(in crate::shell) fn always_label(item: &loomfox_core::approval::Approval) -> Option<String> {
+/// edits in forge" or "Always allow web fetch" for one of the agent's own tools, and "Always
+/// allow" for one plain shell command. Off its page, only for a call shown whole (`read`, or
+/// one a row shows whole); a connector's covers every call to it, so it needs no reading. None
+/// when it offers none.
+pub(in crate::shell) fn always_label_read(item: &loomfox_core::approval::Approval, read: bool) -> Option<String> {
     let ask = crate::shell::pages::approval_detail::command_ask(item).filter(|ask| !ask.hash.is_empty() && item.status == loomfox_core::approval::Status::Pending)?;
     if !ask.connector.is_empty() {
         let name = if ask.connector_name.is_empty() { ask.connector.as_str() } else { ask.connector_name.as_str() };
         return Some(t!("needs.always_allow_connector", name = name).into_owned());
     }
-    if !ask.tool_rule.is_empty() {
-        return Some(tool_always_label(&ask.tool_rule));
+    if !read && command_to_read(item) {
+        return None;
     }
-    (ask.always && !command_to_read(item)).then(|| t!("needs.always_allow").into_owned())
+    if !ask.tool_rule.is_empty() {
+        return Some(tool_always_label(&ask.tool_rule, &ask.tool_folder));
+    }
+    ask.always.then(|| t!("needs.always_allow").into_owned())
 }
 
-/// "Always allow edits", "Always allow web fetch": Always allow for every call of one of the
-/// agent's own tools.
-pub(in crate::shell) fn tool_always_label(tool: &str) -> String {
+/// [`always_label_read`] for a request off its page, unread.
+pub(in crate::shell) fn always_label(item: &loomfox_core::approval::Approval) -> Option<String> {
+    always_label_read(item, false)
+}
+
+/// The last part of a folder's path, for a button: "forge".
+fn folder_name(folder: &str) -> String {
+    loomfox_core::visible::escaped(std::path::Path::new(folder).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| folder.to_string()).as_str())
+}
+
+/// "Always allow edits in forge", "Always allow web fetch": Always allow for every call of one
+/// of the agent's own tools, a file change only in `folder`.
+pub(in crate::shell) fn tool_always_label(tool: &str, folder: &str) -> String {
+    let folder = folder_name(folder);
     match tool {
-        "Edit" | "MultiEdit" | "NotebookEdit" => t!("needs.always_allow_edits").into_owned(),
-        "Write" => t!("needs.always_allow_writes").into_owned(),
+        "Edit" | "MultiEdit" | "NotebookEdit" => t!("needs.always_allow_edits", folder = folder).into_owned(),
+        "Write" => t!("needs.always_allow_writes", folder = folder).into_owned(),
         "WebFetch" => t!("needs.always_allow_fetch").into_owned(),
         "WebSearch" => t!("needs.always_allow_search").into_owned(),
-        _ => t!("needs.always_allow_tool", tool = tool).into_owned(),
+        _ => t!("needs.always_allow").into_owned(),
     }
 }
 
-/// "Reaches https://mcp.sume.example": what a connector's Always allow reaches, as the bot was
-/// started with it, beside every one of its buttons.
-pub(in crate::shell) fn always_reaches(item: &loomfox_core::approval::Approval) -> Option<String> {
-    let ask = crate::shell::pages::approval_detail::command_ask(item).filter(|ask| !ask.connector.is_empty() && !ask.connector_shown.is_empty())?;
-    always_label(item).map(|_| t!("ch.reaches", what = loomfox_core::visible::escaped(&ask.connector_shown)).into_owned())
+/// What an Always allow off a request's page is for, beside its button: "Reaches
+/// https://mcp.sume.example" for a connector, as the bot was started with it; "Changes
+/// /…/forge/src/a.rs" for a file change.
+pub(in crate::shell) fn always_reaches(item: &loomfox_core::approval::Approval, read: bool) -> Option<String> {
+    let ask = crate::shell::pages::approval_detail::command_ask(item)?;
+    always_label_read(item, read)?;
+    if !ask.connector.is_empty() {
+        return (!ask.connector_shown.is_empty()).then(|| t!("ch.reaches", what = loomfox_core::visible::escaped(&ask.connector_shown)).into_owned());
+    }
+    let path = ask.input_path.as_str();
+    (!ask.tool_folder.is_empty() && !path.is_empty()).then(|| t!("ch.changes", path = loomfox_core::visible::escaped(path)).into_owned())
 }
 
 /// Whether `item` offers an Always allow off its page ([`always_label`]).

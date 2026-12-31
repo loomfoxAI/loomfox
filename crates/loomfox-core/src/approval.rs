@@ -308,6 +308,12 @@ pub struct AccessRequest {
     /// instead (`Edit`, `WebFetch`): that tool. Only from the record.
     #[serde(default, skip)]
     pub tool_rule: String,
+    /// For a file change, the folder that Always allow is for: the one the bot was started in.
+    #[serde(default, skip)]
+    pub tool_folder: String,
+    /// The file a file change is to, as its call names it.
+    #[serde(default, skip)]
+    pub input_path: String,
     /// Whether the call itself could have an Always allow rule (a plain call of a read-only
     /// program), wherever it runs: only from the record.
     #[serde(default, skip)]

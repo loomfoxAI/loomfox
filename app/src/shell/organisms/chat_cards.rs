@@ -450,7 +450,7 @@ impl Shell {
                 // Its Always allow: every call like it from now on, so a long one needs no reading
                 // first.
                 let company_path = company.path.clone();
-                let always = crate::shell::templates::companies::always_label(item).filter(|_| asks).map(|label| {
+                let always = crate::shell::templates::companies::always_label_read(item, details_open && card_whole(item)).filter(|_| asks).map(|label| {
                     probed(
                         format!("ch-approval-always-{n}"),
                         Button::new(("ch-approval-always", n as usize), label)
@@ -465,7 +465,7 @@ impl Shell {
                 });
                 let ask = crate::shell::pages::approval_detail::command_ask(item);
                 // What a connector's Always allow reaches, beside it.
-                let reaches = crate::shell::templates::companies::always_reaches(item).filter(|_| asks).map(|reaches| {
+                let reaches = crate::shell::templates::companies::always_reaches(item, details_open && card_whole(item)).filter(|_| asks).map(|reaches| {
                     probed(format!("ch-approval-reaches-{n}"), div().text_xs().text_color(theme.muted_foreground).whitespace_normal().child(reaches))
                 });
                 // Details, in place: the whole call and where it runs.
@@ -1124,7 +1124,7 @@ impl Shell {
             .iter()
             .find(|view| view.path == company)
             .and_then(|view| view.home.approvals.iter().find(|item| item.n == n))
-            .is_some_and(crate::shell::templates::companies::offers_always);
+            .is_some_and(|item| crate::shell::templates::companies::always_label_read(item, self.ch.card_details == Some(n) && card_whole(item)).is_some());
         if !offered {
             return;
         }

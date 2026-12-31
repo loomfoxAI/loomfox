@@ -91,7 +91,9 @@ impl CommandRule {
     /// a server name that can't be read two ways, and what it ran.
     fn valid(&self) -> bool {
         if !self.tool.is_empty() {
-            return !self.fox.is_empty() && self.cwd.is_empty() && self.command.is_empty() && self.connector.is_empty() && rule_tool(&self.tool) == Some(self.tool.as_str());
+            // A file tool's rule is for one folder; a web tool's for none.
+            let folder = FILE_TOOLS.contains(&self.tool.as_str()) != self.cwd.is_empty();
+            return !self.fox.is_empty() && folder && self.command.is_empty() && self.connector.is_empty() && rule_tool(&self.tool) == Some(self.tool.as_str());
         }
         if !self.connector.is_empty() {
             return !self.fox.is_empty() && self.cwd.is_empty() && self.command.is_empty() && !self.server.is_empty() && self.level == "write" && server_name(&self.connector);
@@ -377,32 +379,37 @@ pub fn covers_connector(company: &Path, fox: &str, session: &Path, tool: &str) -
     read_all().iter().any(|rule| rule.company == company && rule.fox == fox && rule.connector == ask.server && rule.server == ask.print && rule.level == ask.level)
 }
 
-/// The tool a tool rule can be kept for: one of the agent's own tools other than a shell
-/// command, an MCP tool or its question box (`Edit`, `Write`, `WebFetch`). None for anything else.
+/// The tools that change files: a rule for one is for one folder, the one Loomfox started the
+/// run in, and covers only files inside it ([`file_inside`]).
+pub const FILE_TOOLS: &[&str] = &["Edit", "MultiEdit", "Write", "NotebookEdit"];
+
+/// The tool a tool rule can be kept for: a web search or fetch, or one of [`FILE_TOOLS`]. None
+/// for anything else: every other tool asks each time.
 pub fn rule_tool(tool: &str) -> Option<&str> {
-    let plain = !tool.is_empty() && tool.len() <= 64 && tool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    // Anything that runs a shell command keeps the exact-command rule, and a plan is yours to
-    // approve each time.
-    let shell_or_plan = matches!(tool, "Bash" | "BashOutput" | "Monitor" | "PowerShell" | "AskUserQuestion" | "ExitPlanMode" | "EnterPlanMode");
-    (plain && !shell_or_plan && !tool.starts_with("mcp__")).then_some(tool)
+    (matches!(tool, "WebSearch" | "WebFetch") || FILE_TOOLS.contains(&tool)).then_some(tool)
 }
 
-/// Lets `fox` in `company` make every `tool` call from now on (an edit, a web fetch). Whether
-/// it is new.
-pub fn add_tool_rule(company: &Path, fox: &str, tool: &str) -> Result<bool, String> {
+/// Lets `fox` in `company` make every `tool` call from now on: a web search or fetch anywhere,
+/// a file change only inside `folder` (needed for [`FILE_TOOLS`]). Whether it is new.
+pub fn add_tool_rule(company: &Path, fox: &str, tool: &str, folder: Option<&Path>) -> Result<bool, String> {
     let Some(tool) = rule_tool(tool) else { return Err("This tool can't be always allowed. Allow it once or deny it.".into()) };
     if fox.is_empty() {
         return Err("Always allow needs the bot.".into());
     }
+    let cwd = match (FILE_TOOLS.contains(&tool), folder) {
+        (false, _) => String::new(),
+        (true, Some(folder)) => canonical_cwd(&folder.to_string_lossy()).ok_or("Always allow for file changes needs the folder the bot was started in.")?,
+        (true, None) => return Err("Always allow for file changes needs the folder the bot was started in.".into()),
+    };
     let company = canonical(company);
     edit(|all| {
-        if all.iter().any(|rule| rule.company == company && rule.fox == fox && rule.tool == tool) {
+        if all.iter().any(|rule| rule.company == company && rule.fox == fox && rule.tool == tool && rule.cwd == cwd) {
             return (false, false);
         }
         all.push(CommandRule {
             company,
             fox: fox.to_string(),
-            cwd: String::new(),
+            cwd,
             command: String::new(),
             added: crate::time::now(),
             connector: String::new(),
@@ -414,48 +421,72 @@ pub fn add_tool_rule(company: &Path, fox: &str, tool: &str) -> Result<bool, Stri
     })
 }
 
-/// Takes back `fox`'s rule for `tool`. Whether there was one.
-pub fn remove_tool_rule(company: &Path, fox: &str, tool: &str) -> Result<bool, String> {
+/// Takes back `fox`'s rule for `tool` (in `folder`, for a file tool). Whether there was one.
+pub fn remove_tool_rule(company: &Path, fox: &str, tool: &str, folder: &str) -> Result<bool, String> {
     let company = canonical(company);
     edit(|all| {
         let before = all.len();
-        all.retain(|rule| !(rule.company == company && rule.fox == fox && !rule.tool.is_empty() && rule.tool == tool));
+        all.retain(|rule| !(rule.company == company && rule.fox == fox && !rule.tool.is_empty() && rule.tool == tool && rule.cwd == folder));
         let gone = all.len() != before;
         (gone, gone)
     })
 }
 
-/// The tools that change files: a rule for one covers only files inside the folder Loomfox
-/// started the run in ([`file_inside`]).
-const FILE_TOOLS: &[&str] = &["Edit", "MultiEdit", "Write", "NotebookEdit"];
+/// Names inside a project that set up an agent, its hooks, an editor or git: a file change
+/// there always asks, whatever rule there is. Compared without case.
+const KEPT_OUT: &[&str] = &[
+    ".git", ".gitmodules", ".gitattributes", ".github", ".claude", "claude.md", ".mcp.json", ".codex", "agents.md", ".agents", ".cursor", ".cursorrules", ".windsurf", ".gemini",
+    ".vscode", ".idea", ".zed", ".devcontainer", ".husky", ".envrc", ".loomfox",
+];
 
-/// Whether the file a file tool's call changes (`file_path`, `notebook_path`) is inside `dir`,
-/// as the file system resolves it (a file not there yet by its folder). False for anything else.
-pub fn file_inside(input: &serde_json::Value, dir: &Path) -> bool {
-    let Some(path) = ["file_path", "notebook_path"].iter().find_map(|key| input.get(key).and_then(|value| value.as_str())) else { return false };
+/// Resolves `path` as the file system does: the file itself when it is there, else its nearest
+/// folder that is, with the rest of the path under it. None when any part is there in some form
+/// but can't be resolved (a dangling link, a loop, no permission).
+fn resolve(path: &Path) -> Option<PathBuf> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => path.canonicalize().ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(resolve(path.parent()?)?.join(path.file_name()?)),
+        Err(_) => None,
+    }
+}
+
+/// Whether the file `tool`'s call changes is inside `dir`, as the file system resolves it, and
+/// nowhere an agent, its hooks, an editor or git is set up, nor Loomfox's own state. It reads
+/// only the field that tool uses (`notebook_path` for NotebookEdit, `file_path` otherwise);
+/// with the other one there too, no.
+pub fn file_inside(tool: &str, input: &serde_json::Value, dir: &Path) -> bool {
+    let (key, other) = if tool == "NotebookEdit" { ("notebook_path", "file_path") } else { ("file_path", "notebook_path") };
+    if !FILE_TOOLS.contains(&tool) || input.get(other).is_some() {
+        return false;
+    }
+    let Some(path) = input.get(key).and_then(|value| value.as_str()) else { return false };
     let path = Path::new(path);
     if !path.is_absolute() || path.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
         return false;
     }
-    let resolved = path.canonicalize().ok().or_else(|| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?)));
-    let (Some(resolved), Ok(dir)) = (resolved, dir.canonicalize()) else { return false };
-    resolved.starts_with(&dir)
+    let (Some(resolved), Ok(dir)) = (resolve(path), dir.canonicalize()) else { return false };
+    let Ok(inside) = resolved.strip_prefix(&dir) else { return false };
+    if inside.as_os_str().is_empty() {
+        return false;
+    }
+    let kept_out = inside.components().any(|part| KEPT_OUT.contains(&part.as_os_str().to_string_lossy().to_lowercase().as_str()));
+    let state = crate::git::state_file("x").and_then(|file| file.parent()?.canonicalize().ok());
+    !kept_out && !state.is_some_and(|state| resolved.starts_with(state))
 }
 
 /// Whether a tool rule lets `fox` in `company` make this `tool` call unasked, in a run Loomfox
-/// started in `run_dir`: one that changes a file only for a file inside it.
+/// started in `run_dir`: a file change only by a rule for that folder, to a file inside it.
 pub fn covers_tool_call(company: &Path, fox: &str, tool: &str, input: &serde_json::Value, run_dir: Option<&Path>) -> bool {
-    if FILE_TOOLS.contains(&tool) && !run_dir.is_some_and(|dir| file_inside(input, dir)) {
-        return false;
-    }
-    covers_tool(company, fox, tool)
-}
-
-/// Whether a tool rule lets `fox` in `company` make `tool` calls unasked (its rule is kept).
-pub fn covers_tool(company: &Path, fox: &str, tool: &str) -> bool {
     let Some(tool) = rule_tool(tool) else { return false };
+    let cwd = if FILE_TOOLS.contains(&tool) {
+        let Some(dir) = run_dir.filter(|dir| file_inside(tool, input, dir)) else { return false };
+        let Some(cwd) = canonical_cwd(&dir.to_string_lossy()) else { return false };
+        cwd
+    } else {
+        String::new()
+    };
     let company = canonical(company);
-    read_all().iter().any(|rule| rule.company == company && rule.fox == fox && rule.tool == tool)
+    read_all().iter().any(|rule| rule.company == company && rule.fox == fox && rule.tool == tool && rule.cwd == cwd)
 }
 
 #[cfg(test)]
@@ -869,28 +900,66 @@ mod tests {
     fn a_tool_rule_covers_that_tool_for_that_bot_only() {
         isolate();
         let (_dir, company) = new_company();
-        for odd in ["Bash", "Monitor", "PowerShell", "ExitPlanMode", "AskUserQuestion", "mcp__sume__x", "", "Web Fetch", "a/b"] {
+        for odd in ["Bash", "Monitor", "PowerShell", "ExitPlanMode", "AskUserQuestion", "Task", "Read", "Glob", "mcp__sume__x", "", "Web Fetch", "a/b"] {
             assert_eq!(rule_tool(odd), None, "{odd:?}");
-            assert!(add_tool_rule(&company, "nadia", odd).is_err(), "{odd:?}");
+            assert!(add_tool_rule(&company, "nadia", odd, None).is_err(), "{odd:?}");
         }
-        assert!(add_tool_rule(&company, "nadia", "Edit").unwrap());
-        assert!(!add_tool_rule(&company, "nadia", "Edit").unwrap());
-        assert!(covers_tool(&company, "nadia", "Edit"));
-        assert!(!covers_tool(&company, "nadia", "Write") && !covers_tool(&company, "mira", "Edit") && !covers_tool(&company, "nadia", "Bash"));
+        let web = serde_json::json!({"url": "https://example.com"});
+        assert!(add_tool_rule(&company, "nadia", "WebFetch", None).unwrap());
+        assert!(!add_tool_rule(&company, "nadia", "WebFetch", None).unwrap());
+        assert!(covers_tool_call(&company, "nadia", "WebFetch", &web, None));
+        assert!(!covers_tool_call(&company, "nadia", "WebSearch", &web, None) && !covers_tool_call(&company, "mira", "WebFetch", &web, None));
         assert!(!covers(&company, "nadia", &forge(&company), "Bash", &bash("date -u")));
-        assert_eq!(rules(&company)[0].tool, "Edit");
-        // An edit only inside the run's folder: never Loomfox's own state or anywhere else.
+        assert!(remove_tool_rule(&company, "nadia", "WebFetch", "").unwrap());
+        assert!(!covers_tool_call(&company, "nadia", "WebFetch", &web, None));
+        // A rule written for any other tool counts for nothing.
+        let forged = serde_json::json!([{ "company": canonical(&company), "fox": "nadia", "tool": "Task" }]);
+        std::fs::write(rules_file().unwrap(), forged.to_string()).unwrap();
+        assert!(rules(&company).is_empty());
+    }
+
+    /// An edit rule is for the folder the bot was started in, and only files inside it that
+    /// set up nothing.
+    #[test]
+    fn an_edit_rule_holds_only_inside_its_folder() {
+        isolate();
+        let (dir, company) = new_company();
         let run = company.join("projects/forge");
-        std::fs::create_dir_all(&run).unwrap();
-        let inside = serde_json::json!({"file_path": run.join("a.rs").to_string_lossy()});
-        assert!(covers_tool_call(&company, "nadia", "Edit", &inside, Some(&run)));
-        for outside in [company.join("command-rules.json"), run.join("../../x"), PathBuf::from("relative.rs")] {
-            let input = serde_json::json!({"file_path": outside.to_string_lossy()});
-            assert!(!covers_tool_call(&company, "nadia", "Edit", &input, Some(&run)), "{outside:?}");
+        std::fs::create_dir_all(run.join("src")).unwrap();
+        assert!(add_tool_rule(&company, "nadia", "Edit", None).is_err(), "no folder");
+        assert!(add_tool_rule(&company, "nadia", "Edit", Some(&run)).unwrap());
+        let edit = |path: &Path| serde_json::json!({"file_path": path.to_string_lossy(), "old_string": "a", "new_string": "b"});
+        assert!(covers_tool_call(&company, "nadia", "Edit", &edit(&run.join("src/a.rs")), Some(&run)));
+        assert!(covers_tool_call(&company, "nadia", "Edit", &edit(&run.join("new/b.rs")), Some(&run)), "a file not there yet");
+        assert!(!covers_tool_call(&company, "nadia", "Write", &edit(&run.join("src/a.rs")), Some(&run)), "another tool");
+        assert!(!covers_tool_call(&company, "nadia", "Edit", &edit(&run.join("src/a.rs")), None), "no folder Loomfox started it in");
+        let other = company.join("projects/other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(!covers_tool_call(&company, "nadia", "Edit", &edit(&other.join("a.rs")), Some(&other)), "another run's folder");
+        for outside in [company.join("command-rules.json"), run.join("../../x"), PathBuf::from("relative.rs"), run.clone()] {
+            assert!(!covers_tool_call(&company, "nadia", "Edit", &edit(&outside), Some(&run)), "{outside:?}");
         }
-        assert!(!covers_tool_call(&company, "nadia", "Edit", &inside, None), "no folder Loomfox started it in");
-        assert!(!covers_tool_call(&company, "nadia", "Edit", &serde_json::json!({}), Some(&run)));
-        assert!(remove_tool_rule(&company, "nadia", "Edit").unwrap());
-        assert!(!covers_tool(&company, "nadia", "Edit"));
+        for kept in [".git/hooks/pre-commit", ".GIT/config", ".claude/settings.json", ".Claude/hooks.json", ".mcp.json", "sub/.MCP.json", ".codex/config.toml", ".vscode/tasks.json", ".idea/x.xml", "CLAUDE.md", ".github/workflows/ci.yml"] {
+            assert!(!covers_tool_call(&company, "nadia", "Edit", &edit(&run.join(kept)), Some(&run)), "{kept}");
+        }
+        // Both path fields, or the other tool's: asks.
+        let both = serde_json::json!({"file_path": run.join("a.rs").to_string_lossy(), "notebook_path": run.join("b.ipynb").to_string_lossy()});
+        assert!(!file_inside("Edit", &both, &run) && !file_inside("NotebookEdit", &both, &run));
+        assert!(!file_inside("NotebookEdit", &edit(&run.join("a.ipynb")), &run), "a notebook edit reads notebook_path");
+        assert!(file_inside("NotebookEdit", &serde_json::json!({"notebook_path": run.join("a.ipynb").to_string_lossy()}), &run));
+        // Links: one out of the folder, and one that leads nowhere.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path(), run.join("out")).unwrap();
+            assert!(!covers_tool_call(&company, "nadia", "Edit", &edit(&run.join("out/a.rs")), Some(&run)), "a link out");
+            std::os::unix::fs::symlink(run.join("gone"), run.join("dangling")).unwrap();
+            assert!(!covers_tool_call(&company, "nadia", "Write", &edit(&run.join("dangling")), Some(&run)), "a dangling link");
+            assert!(!covers_tool_call(&company, "nadia", "Edit", &edit(&run.join("dangling")), Some(&run)));
+        }
+        // Loomfox's own state, wherever it is.
+        let state = rules_file().unwrap().parent().unwrap().to_path_buf();
+        assert!(!file_inside("Edit", &edit(&state.join("command-rules.json")), &state));
+        assert!(remove_tool_rule(&company, "nadia", "Edit", &canonical_cwd(&run.to_string_lossy()).unwrap()).unwrap());
+        assert!(!covers_tool_call(&company, "nadia", "Edit", &edit(&run.join("src/a.rs")), Some(&run)));
     }
 }

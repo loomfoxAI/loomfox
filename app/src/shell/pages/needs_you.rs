@@ -1717,7 +1717,7 @@ impl Shell {
     fn ny_reaches(&self, row: &Row) -> Option<String> {
         let ItemId::Approval(n) = &row.id else { return None };
         let item = self.company_view()?.home.approvals.iter().find(|item| item.n == *n)?;
-        crate::shell::templates::companies::always_reaches(item)
+        crate::shell::templates::companies::always_reaches(item, false)
     }
 
     fn ny_row(&self, ix: usize, row: &Row, selected: bool, wide: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
