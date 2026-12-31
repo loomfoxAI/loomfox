@@ -1038,4 +1038,23 @@ mod tests {
     fn strings_reach_the_page_as_strings() {
         assert_eq!(js_string("a\"b</script>\u{2028}"), "\"a\\\"b</script>\\u2028\"");
     }
+
+    /// A frame's label is as wide as the frame, and when it must shorten the version's name gives
+    /// way before who drew it, so "Fern, edited by you" stays whole while the name still has room.
+    #[test]
+    fn a_label_shortens_the_name_before_who_drew_it() {
+        let rule = |selector: &str| {
+            let start = EDITOR_CSS.find(&format!("\n{selector}{{")).unwrap_or_else(|| panic!("{selector} is styled")) + selector.len() + 2;
+            EDITOR_CSS[start..start + EDITOR_CSS[start..].find('}').unwrap()].to_string()
+        };
+        let shrink = |selector: &str| -> u32 {
+            let body = rule(selector);
+            let flex = body.split(';').find_map(|part| part.trim().strip_prefix("flex:")).unwrap_or_else(|| panic!("{selector} sets flex: {body}"));
+            flex.split_whitespace().nth(1).unwrap().parse().unwrap()
+        };
+        assert!(shrink(".fn b") >= 100 * shrink(".fn .who"), "the name gives way first");
+        assert!(rule(".fn b").contains("min-width:min(100%,56px)"), "the name keeps a little room");
+        assert!(rule(".fn .who").contains("text-overflow:ellipsis"), "who drew it shortens only after the name");
+        assert!(EDITOR_JS.contains("f.label.style.maxWidth = Math.max(0, f.w * view.zoom) + 'px';"), "the label may use the frame's width");
+    }
 }
