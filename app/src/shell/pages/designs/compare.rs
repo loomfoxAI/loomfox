@@ -77,7 +77,7 @@ impl Shell {
 
     /// What was done in Compare on the canvas; anything about a page no longer shown is dropped.
     pub(super) fn ds_compare_event(&mut self, event: &CompareEvent, cx: &mut Context<Self>) {
-        let showing = self.ds.compare.as_ref().is_some_and(|comparing| format!("{}/{}", comparing.design, comparing.page) == event.scene());
+        let showing = self.ds.compare.as_ref().is_some_and(|comparing| event.scene().ends_with(&format!("/{}/{}", comparing.design, comparing.page)));
         if !showing || !self.ds_showing(event.scene(), cx) {
             return;
         }

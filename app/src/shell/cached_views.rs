@@ -600,3 +600,50 @@ fn a_design_tab_draws_only_when_its_design_changes(cx: &mut TestAppContext) {
     // No bot here to build it: Use says so, in the tab.
     assert!(drawn("DesignTab") > before, "Use does");
 }
+
+/// The design canvas let show again (back in front after another tab, or a menu over it
+/// closed) has the cached Design tab draw afresh, so the canvas's paint places its web view.
+#[gpui::test]
+fn a_design_tab_back_in_front_draws_afresh(cx: &mut TestAppContext) {
+    let (dir, shell, cx, folder, _right, _left) = open(cx);
+    loomfox_core::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+    loomfox_core::channel::vouch_on_this_thread();
+    let company = dir.path().join("loomfox/globes/demo/companies/opn");
+    let new = loomfox_core::design::NewDesign { name: "Login".into(), project: "forge".into(), created_from: None, first_page: Some("Sign in".into()) };
+    loomfox_core::design::create(&company, new).unwrap();
+    let draft = loomfox_core::design::Draft {
+        target: loomfox_core::design::Target::Next,
+        html: "<h1>Sign in</h1>",
+        assets: None,
+        title: Some("Plain".into()),
+        author: loomfox_core::design::Author::Bot("fern".into()),
+    };
+    loomfox_core::design::save_version(&company, "login", "sign-in", draft).unwrap();
+    shell.update_in(cx, |shell, _, cx| shell.reload(cx));
+    cx.run_until_parked();
+    shell.update_in(cx, |shell, window, cx| shell.open_design_tab("login", window, cx));
+    settle(&shell, cx);
+    assert!(!shell.read_with(cx, |shell, cx| shell.ds.canvas.read(cx).suppressed()), "the canvas shows in front");
+    // Back in front after another tab: shown again.
+    let (pane, ix) = shell.read_with(cx, |shell, _| {
+        let set = &shell.tab_sets[&folder];
+        let pane = set.focused;
+        (pane, set.panes[&pane].active)
+    });
+    shell.update_in(cx, |shell, window, cx| shell.new_tab(crate::shell::organisms::terminal_view::Launch::Shell, window, cx));
+    settle(&shell, cx);
+    assert!(shell.read_with(cx, |shell, cx| shell.ds.canvas.read(cx).suppressed()), "hidden behind the terminal");
+    shell.update_in(cx, |shell, window, cx| shell.activate_in(pane, ix, window, cx));
+    settle(&shell, cx);
+    assert!(!shell.read_with(cx, |shell, cx| shell.ds.canvas.read(cx).suppressed()), "shown again in front");
+    // The + menu over it hides it; closed, nothing the tab shows changed, yet it draws afresh.
+    shell.update_in(cx, |shell, window, cx| shell.open_menu(window, cx));
+    settle(&shell, cx);
+    assert!(shell.read_with(cx, |shell, cx| shell.ds.canvas.read(cx).suppressed()), "hidden under the menu");
+    let before = drawn("DesignTab");
+    shell.update_in(cx, |shell, _, cx| shell.close_menu(cx));
+    settle(&shell, cx);
+    assert!(!shell.read_with(cx, |shell, cx| shell.ds.canvas.read(cx).suppressed()), "shown again");
+    assert!(drawn("DesignTab") > before, "drawn again, so the canvas is placed");
+    assert!(!shell.read_with(cx, |shell, cx| shell.ds.canvas.read(cx).stale()), "and drawn since");
+}
