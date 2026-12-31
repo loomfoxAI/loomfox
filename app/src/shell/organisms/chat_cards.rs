@@ -380,7 +380,9 @@ impl Shell {
                 let command = loomfox_core::approval::command::is_command(item);
                 // Allowed here only when the card shows the whole call (wrapped, never cut).
                 let whole = card_command(item);
-                let read_first = command && whole.is_none();
+                // Or read on it, with Details open: a call a few lines long (an MCP call's input, an edit).
+                let inline = command && card_whole(item);
+                let read_first = command && whole.is_none() && !inline;
                 let (open, approve_word): (SharedString, SharedString) = if command {
                     ("Details".into(), t!("needs.allow_once").into_owned().into())
                 } else if crate::shell::pages::access_blockers::blocker_ask(item).is_some() {
@@ -390,23 +392,50 @@ impl Shell {
                 } else {
                     ("Preview".into(), "Approve".into())
                 };
+                // A command request is answered right on its card: Allow once, its Always allow and
+                // Deny, with Details opening the whole call in place. Only one a card can't vouch
+                // for (long, elsewhere, more than its command) goes to its page first.
+                let open_here = command && asks && !read_first;
+                let details_open = open_here && self.ch.card_details == Some(n);
                 let preview = (!(asks && read_first)).then(|| {
+                    let open_word: SharedString = if details_open { t!("ch.hide_details").into_owned().into() } else { open };
                     probed(
                         format!("ch-approval-preview-{n}"),
-                        Button::new(("ch-approval-preview", n as usize), open)
+                        Button::new(("ch-approval-preview", n as usize), open_word)
                             .variant(ButtonVariant::Outline)
                             .size(ButtonSize::Sm)
                             .rounded_full()
-                            .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Approval(n), cx))),
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if open_here {
+                                    this.ch.card_details = if this.ch.card_details == Some(n) { None } else { Some(n) };
+                                    cx.notify();
+                                } else {
+                                    this.open_approval_from_chat(n, cx);
+                                }
+                            })),
                     )
                 });
                 let review = (asks && read_first).then(|| {
                     probed(
                         format!("ch-approval-review-{n}"),
                         chalk_button(("ch-approval-review", n as usize), t!("needs.read_first").into_owned(), cx.listener(move |this, _, _, cx| {
-                            this.go(Page::Approval(n), cx);
+                            this.open_approval_from_chat(n, cx);
                             this.open_approval_detail(n, cx);
                         })),
+                    )
+                });
+                let deny = (command && asks).then(|| {
+                    probed(
+                        format!("ch-approval-deny-{n}"),
+                        Button::new(("ch-approval-deny", n as usize), t!("needs.deny").into_owned())
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Sm)
+                            .rounded_full()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.decide(n, Status::Declined, None, cx);
+                            })),
                     )
                 });
                 let approve = (asks && !read_first).then(|| {
@@ -418,13 +447,13 @@ impl Shell {
                         })),
                     )
                 });
-                // Always allow for the connector its MCP call goes to: every call to it, so this one
-                // needs no reading first.
+                // Its Always allow: every call like it from now on, so a long one needs no reading
+                // first.
                 let company_path = company.path.clone();
-                let always = crate::shell::templates::companies::connector_always_name(item).filter(|_| asks).map(|name| {
+                let always = crate::shell::templates::companies::always_label_read(item, details_open && card_whole(item)).filter(|_| asks).map(|label| {
                     probed(
                         format!("ch-approval-always-{n}"),
-                        Button::new(("ch-approval-always", n as usize), t!("needs.always_allow_connector", name = name).into_owned())
+                        Button::new(("ch-approval-always", n as usize), label)
                             .variant(ButtonVariant::Outline)
                             .size(ButtonSize::Sm)
                             .rounded_full()
@@ -433,6 +462,22 @@ impl Shell {
                                 this.always_allow_connector(company_path.clone(), n, cx);
                             })),
                     )
+                });
+                let ask = crate::shell::pages::approval_detail::command_ask(item);
+                // What a connector's Always allow reaches, beside it.
+                let reaches = crate::shell::templates::companies::always_reaches(item, details_open && card_whole(item)).filter(|_| asks).map(|reaches| {
+                    probed(format!("ch-approval-reaches-{n}"), div().text_xs().text_color(theme.muted_foreground).whitespace_normal().child(reaches))
+                });
+                // Details, in place: the whole call and where it runs.
+                let details = ask.filter(|_| details_open).map(|ask| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(probed(format!("ch-approval-whole-{n}"), div().w_full().min_w_0().whitespace_normal().text_color(theme.foreground).child(loomfox_core::visible::escaped(&ask.target))))
+                        .when(!ask.cwd.is_empty(), |this| this.child(t!("ch.runs_in", folder = loomfox_core::visible::escaped(&ask.cwd)).into_owned()))
                 });
                 // A command shows whole and wrapped above its Allow: what you allow is what you read.
                 let lines = match whole.filter(|_| asks) {
@@ -450,14 +495,23 @@ impl Shell {
                     },
                     None => two_lines(item.title.clone(), line, theme),
                 };
-                self.card_frame(asks, theme)
-                    .child(lines)
-                    .children(done.map(|(glyph, word)| glyph_badge(glyph, word, format!("ch-approval-{n}"), theme, cx)))
+                let buttons = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
                     .children(preview)
                     .children(review)
+                    .children(deny)
                     .children(always)
-                    .children(approve)
-                    .into_any_element()
+                    .children(approve);
+                let frame = self.card_frame(asks, theme);
+                if command && asks {
+                    // A command's buttons go under it in the card, with what Details opens between.
+                    frame.flex_col().items_start().gap(px(8.0)).child(lines).children(details).child(buttons).children(reaches).into_any_element()
+                } else {
+                    frame.child(lines).children(done.map(|(glyph, word)| glyph_badge(glyph, word, format!("ch-approval-{n}"), theme, cx))).child(buttons).into_any_element()
+                }
             },
         }
     }
@@ -1026,15 +1080,38 @@ pub(in crate::shell) fn card_command(item: &Approval) -> Option<String> {
     (shown == ask.target).then_some(shown)
 }
 
+/// The most a card's Details shows of a call, whole: more is read on its page.
+const CARD_DETAILS_MAX: usize = 4000;
+const CARD_DETAILS_LINES: usize = 60;
+
+/// Whether a call other than a shell command (an MCP call, an edit) can be read whole on its
+/// card, with Details open: one Loomfox checked, run in its own folder, asking for nothing
+/// more, and short enough to show. A shell command a card can't show on its line is read on
+/// its page.
+pub(in crate::shell) fn card_whole(item: &Approval) -> bool {
+    crate::shell::pages::approval_detail::command_ask(item).is_some_and(|ask| {
+        ask.tool != "Bash"
+            && !ask.hash.is_empty() && ask.cwd_usual && !crate::shell::templates::companies::asks_more(&ask.extra) && ask.target.len() <= CARD_DETAILS_MAX && ask.target.lines().count() <= CARD_DETAILS_LINES
+    })
+}
+
 impl Shell {
     /// Allow once on a channel card: refused, with the reason under the stream, unless the card
     /// showed the whole call ([`card_command`]), checked again here, not only when drawing.
     pub(in crate::shell) fn allow_from_card(&mut self, n: u32, cx: &mut Context<Self>) {
         let shown = self.company_view().and_then(|company| company.home.approvals.iter().find(|item| item.n == n).cloned());
-        if shown.as_ref().is_some_and(|item| loomfox_core::approval::command::is_command(item) && card_command(item).is_none()) {
-            self.co.error = Some(t!("needs.read_first_why").into_owned());
-            cx.notify();
-            return;
+        if let Some(item) = shown.as_ref().filter(|item| loomfox_core::approval::command::is_command(item) && card_command(item).is_none()) {
+            // One the card can show whole opens its Details first: you allow what you read.
+            if card_whole(item) && self.ch.card_details != Some(n) {
+                self.ch.card_details = Some(n);
+                cx.notify();
+                return;
+            }
+            if !card_whole(item) {
+                self.co.error = Some(t!("needs.read_first_why").into_owned());
+                cx.notify();
+                return;
+            }
         }
         self.decide(n, Status::Approved, None, cx);
     }
@@ -1047,7 +1124,7 @@ impl Shell {
             .iter()
             .find(|view| view.path == company)
             .and_then(|view| view.home.approvals.iter().find(|item| item.n == n))
-            .is_some_and(crate::shell::templates::companies::connector_always);
+            .is_some_and(|item| crate::shell::templates::companies::always_label_read(item, self.ch.card_details == Some(n) && card_whole(item)).is_some());
         if !offered {
             return;
         }

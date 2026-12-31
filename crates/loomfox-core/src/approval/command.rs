@@ -172,6 +172,9 @@ pub struct NewCommandAsk {
     pub session: Option<String>,
     /// Seconds until it is denied ([`WAIT_SECS`]).
     pub wait_secs: u64,
+    /// The connector an MCP call goes to, as the session was handed it, when its calls can be
+    /// always allowed ([`super::command_rules::launch_connector`]): part of what you press for.
+    pub connector: Option<super::command_rules::ConnectorAsk>,
 }
 
 /// A request as its hook filed it, kept in Loomfox's own state folder: what every screen shows
@@ -215,6 +218,10 @@ pub struct CommandRecord {
     /// the agent can't work it out from what it asked. Empty in records written before.
     #[serde(default)]
     pub code: String,
+    /// The connector its MCP call goes to as the session was handed it ([`NewCommandAsk::connector`]),
+    /// bound into [`Self::hash`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector: Option<super::command_rules::ConnectorAsk>,
 }
 
 impl CommandRecord {
@@ -231,13 +238,28 @@ impl CommandRecord {
     }
 
     /// The connector Always allow can be offered for instead: an MCP call to one of the bot's
-    /// own connectors ([`super::command_rules::connector_of`]), by a bot Loomfox's own launch
+    /// connectors as the session was handed it ([`NewCommandAsk::connector`]), by a bot Loomfox's own launch
     /// record names.
     pub fn connector(&self) -> Option<super::command_rules::ConnectorAsk> {
-        if !self.bound {
-            return None;
+        let ask = self.connector.clone().filter(|ask| self.bound && ask.level == "write")?;
+        (super::command_rules::mcp_server(&self.tool) == Some(ask.server.as_str())).then_some(ask)
+    }
+
+    /// The tool Always allow can be offered for instead ([`super::command_rules::rule_tool`]), by
+    /// a bot Loomfox's own launch record names, and for a file change the folder Loomfox started
+    /// the run in, which the file is inside ([`super::command_rules::file_inside`]).
+    pub fn tool_rule(&self) -> Option<(&str, Option<PathBuf>)> {
+        let tool = super::command_rules::rule_tool(&self.tool).filter(|_| self.bound)?;
+        if !super::command_rules::FILE_TOOLS.contains(&tool) {
+            return Some((tool, None));
         }
-        super::command_rules::connector_of(Path::new(&self.company), &self.fox, &self.tool)
+        let folder = crate::dispatch::launch_dir(Path::new(&self.session)).filter(|dir| super::command_rules::file_inside(tool, &self.input, dir))?;
+        Some((tool, Some(folder)))
+    }
+
+    /// Whether any Always allow can be offered for it.
+    pub fn any_always(&self) -> bool {
+        self.can_always() || self.connector().is_some() || self.tool_rule().is_some()
     }
 }
 
@@ -279,6 +301,20 @@ pub fn target_of(tool: &str, input: &serde_json::Value) -> String {
     } else {
         format!("{tool}\n{}", serde_json::to_string_pretty(input).unwrap_or(compact))
     }
+}
+
+/// [`call_hash`], bound to the connector setup an MCP call goes to too, when it has one: a
+/// press is for that setup only.
+pub fn ask_hash(tool: &str, cwd: &str, target: &str, input: &serde_json::Value, connector: Option<&super::command_rules::ConnectorAsk>) -> String {
+    use sha2::Digest;
+    let call = call_hash(tool, cwd, target, input);
+    let Some(connector) = connector else { return call };
+    let mut hasher = sha2::Sha256::new();
+    for part in [call.as_str(), connector.server.as_str(), connector.print.as_str(), connector.level.as_str(), connector.shown.as_str()] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The hash a request is bound to: of the tool, the folder it runs in, the exact text you are
@@ -358,6 +394,8 @@ struct ShownCopy {
     summary: String,
     #[serde(default)]
     extra: String,
+    #[serde(default)]
+    connector_name: String,
 }
 
 fn shown_file(company: &Path, n: u32) -> Option<PathBuf> {
@@ -402,7 +440,7 @@ pub(crate) fn write_private(file: &Path, value: &impl Serialize) -> Result<(), S
 pub fn record(company: &Path, n: u32) -> Option<CommandRecord> {
     let text = crate::read_regular(&record_file(company, n)?)?;
     let record: CommandRecord = serde_json::from_str(&text).ok()?;
-    (record.company == canonical(company) && record.n == n && call_hash(&record.tool, &record.cwd, &record.target, &record.input) == record.hash).then_some(record)
+    (record.company == canonical(company) && record.n == n && ask_hash(&record.tool, &record.cwd, &record.target, &record.input, record.connector.as_ref()) == record.hash).then_some(record)
 }
 
 /// Files the request as pending, and its record in Loomfox's own state: one per call, never
@@ -417,7 +455,7 @@ pub fn ask_command(company: &Path, new: &NewCommandAsk) -> Result<Approval, Stri
     }
     let name = if new.name.trim().is_empty() { new.fox.clone() } else { new.name.trim().to_string() };
     let expires = time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(time::now_secs() + new.wait_secs.max(1)));
-    let hash = call_hash(&new.tool, &new.cwd, &new.target, &new.input);
+    let hash = ask_hash(&new.tool, &new.cwd, &new.target, &new.input, new.connector.as_ref());
     let summary = format!("Your {} settings ask before this, so {name}'s turn stops here until you decide.", new.agent);
     let why = format!("{name}'s turn is paused");
     let ask = AccessRequest {
@@ -469,6 +507,7 @@ pub fn ask_command(company: &Path, new: &NewCommandAsk) -> Result<Approval, Stri
         cwd_usual: new.cwd_usual,
         bound: new.bound,
         code,
+        connector: new.connector.clone(),
     };
     let file = record_file(company, item.n).ok_or("No folder for Loomfox's own settings: set HOME.")?;
     if let Err(error) = write_private(&file, &record) {
@@ -520,6 +559,12 @@ pub fn shown(company: &Path, mut item: Approval) -> Approval {
             if let Some(connector) = record.connector() {
                 ask.connector = connector.server;
                 ask.connector_name = connector.name;
+                ask.connector_shown = connector.shown;
+            } else if let Some((tool, folder)) = record.tool_rule() {
+                ask.tool_rule = tool.to_string();
+                ask.tool_folder = folder.map(|folder| folder.to_string_lossy().into_owned()).unwrap_or_default();
+                let key = if tool == "NotebookEdit" { "notebook_path" } else { "file_path" };
+                ask.input_path = record.input.get(key).and_then(|path| path.as_str()).unwrap_or_default().to_string();
             }
             ask.plain = super::command_rules::can_always(&record.tool, &record.input);
             ask.extra = if record.tool == "Bash" { super::command_rules::extra_fields(&record.input) } else { String::new() };
@@ -551,7 +596,7 @@ pub fn shown(company: &Path, mut item: Approval) -> Approval {
                 item.task = copy.task.clone();
                 item.channel = copy.channel;
                 // Only its name, for what came of it: an answered request offers nothing.
-                ask.connector_name = super::command_rules::connector_of(company, &copy.fox, &copy.tool).map(|connector| connector.name).unwrap_or_default();
+                ask.connector_name = copy.connector_name.clone();
                 ask.fox = copy.fox;
                 ask.agent = copy.agent;
                 ask.tool = copy.tool;
@@ -605,13 +650,19 @@ pub fn answer_command(company: &Path, n: u32, answer: CommandAnswer, shown_hash:
     if answer == CommandAnswer::Always
         && decided.decision_note.as_deref() == Some(ALWAYS_ALLOWED)
         && let Some((fox, tool)) = record(company, n).map(|asked| (asked.fox, asked.tool)).or_else(|| shown_copy(company, n).map(|asked| (asked.fox, asked.tool)))
-        && let Some(server) = super::command_rules::mcp_server(&tool)
+        && (super::command_rules::mcp_server(&tool).is_some() || super::command_rules::rule_tool(&tool).is_some())
     {
         let now = time::now_secs();
         for item in super::list(company).into_iter().filter(|item| item.n != n && is_command(item) && item.status == Status::Pending && !expired(item, now)) {
             let Some(other) = record(company, item.n) else { continue };
-            let same = other.bound && other.fox == fox && super::command_rules::mcp_server(&other.tool) == Some(server);
-            if same && super::command_rules::covers_connector(company, &other.fox, &other.tool) {
+            if !other.bound || other.fox != fox {
+                continue;
+            }
+            let covered = match super::command_rules::mcp_server(&other.tool) {
+                Some(_) => super::command_rules::mcp_server(&other.tool) == super::command_rules::mcp_server(&tool) && super::command_rules::covers_connector(company, &other.fox, Path::new(&other.session), &other.tool),
+                None => other.tool == tool && super::command_rules::covers_tool_call(company, &other.fox, &other.tool, &other.input, crate::dispatch::launch_dir(Path::new(&other.session)).as_deref()),
+            };
+            if covered {
                 let _ = answer_one(company, item.n, CommandAnswer::Always, &other.hash);
             }
         }
@@ -641,8 +692,8 @@ fn answer_one(company: &Path, n: u32, answer: CommandAnswer, shown_hash: &str) -
                 return Err("This request changed since it was shown, so it wasn't allowed. Open it again.".into());
             }
             if answer == CommandAnswer::Always {
-                if !record.can_always() && record.connector().is_none() {
-                    return Err("Always allow is only for one plain command run in the bot's own folder, or for one of the bot's own connectors. Allow it once or deny it.".into());
+                if !record.any_always() {
+                    return Err("Always allow is only for a run Loomfox started for this bot, and for a shell command only one plain read-only command in its own folder. Allow it once or deny it.".into());
                 }
                 (Status::Approved, ALWAYS_ALLOWED)
             } else {
@@ -663,12 +714,14 @@ fn answer_one(company: &Path, n: u32, answer: CommandAnswer, shown_hash: &str) -
     let mut added = false;
     // A connector's Always allow keeps a rule for the connector, never for this call's words.
     let connector = record.as_ref().filter(|record| !record.can_always()).and_then(CommandRecord::connector);
+    let tool_rule = record.as_ref().filter(|record| !record.can_always() && connector.is_none()).and_then(|record| record.tool_rule().map(|(tool, folder)| (tool.to_string(), folder)));
     let mut tell = || {
         let Some(record) = &record else { return Ok(()) };
         if note == ALWAYS_ALLOWED {
-            added = match &connector {
-                Some(connector) => super::command_rules::add_connector_rule(company, &record.fox, &connector.server)?,
-                None => super::command_rules::add_rule(company, &record.fox, &record.cwd, &record.target)?,
+            added = match (&connector, &tool_rule) {
+                (Some(connector), _) => super::command_rules::add_connector_rule(company, &record.fox, Path::new(&record.session), connector)?,
+                (None, Some((tool, folder))) => super::command_rules::add_tool_rule(company, &record.fox, tool, folder.as_deref())?,
+                (None, None) => super::command_rules::add_rule(company, &record.fox, &record.cwd, &record.target)?,
             };
         }
         super::outcome::fault("tell")?;
@@ -678,9 +731,13 @@ fn answer_one(company: &Path, n: u32, answer: CommandAnswer, shown_hash: &str) -
     if let Err(mut why) = tell() {
         // The bot heard nothing, so nothing was answered: a rule this answer made goes too. One
         // that was there before stays.
-        let take_back = |record: &CommandRecord| match &connector {
-            Some(connector) => super::command_rules::remove_connector_rule(company, &record.fox, &connector.server),
-            None => super::command_rules::take_back(company, &record.fox, &record.cwd, &record.target),
+        let take_back = |record: &CommandRecord| match (&connector, &tool_rule) {
+            (Some(connector), _) => super::command_rules::remove_connector_rule(company, &record.fox, &connector.server),
+            (None, Some((tool, folder))) => {
+                let folder = folder.as_deref().and_then(|folder| folder.canonicalize().ok()).map(|folder| folder.to_string_lossy().into_owned()).unwrap_or_default();
+                super::command_rules::remove_tool_rule(company, &record.fox, tool, &folder)
+            },
+            (None, None) => super::command_rules::take_back(company, &record.fox, &record.cwd, &record.target),
         };
         if added
             && let Some(record) = &record
@@ -722,6 +779,7 @@ pub fn forget(company: &Path, n: u32) {
             company: record.company.clone(),
             n,
             extra: if record.tool == "Bash" { super::command_rules::extra_fields(&record.input) } else { String::new() },
+            connector_name: record.connector.as_ref().map(|connector| connector.name.clone()).unwrap_or_default(),
             fox: record.fox,
             name: record.name,
             agent: record.agent,
@@ -1185,46 +1243,95 @@ mod tests {
 
     /// Always allow on one MCP call allows the bot's connector: the rule, this call, and its other
     /// calls to that connector waiting now. Never for a bot Loomfox's launch record doesn't name,
-    /// nor a connector the bot doesn't have.
+    /// a connector the session wasn't handed, or one whose setup changed since it was filed.
     #[test]
     fn always_allow_on_an_mcp_call_allows_its_connector_and_its_waiting_calls() {
-        use super::super::command_rules::{covers_connector, rules};
+        use super::super::command_rules::{covers_connector, launch_connector, rules};
         use crate::fox::{NewFox, create_fox};
-        use crate::worker::{Connector, add_connector, set_connector};
+        use crate::worker::{Connector, LaunchServer, add_connector, set_connector};
         let (dir, company) = company();
         crate::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
         create_fox(&company, &NewFox { id: "nadia".into(), name: "Nadia".into(), ..NewFox::default() }).unwrap();
         add_connector(&company, Connector { id: "sume".into(), name: "Sume".into(), url: "https://mcp.sume.example".into(), ..Connector::default() }).unwrap();
         set_connector(&company, "nadia", "sume", true).unwrap();
-        let mcp = |tool: &str, input: serde_json::Value, bound: bool, session: &str| {
-            let target = target_of(tool, &input);
-            NewCommandAsk { tool: tool.into(), target, input, bound, cwd_usual: true, session: Some(session.into()), ..ask() }
+        let session = dir.path().join("a.jsonl");
+        let handed = |print: &str| {
+            let server = LaunchServer { id: "sume".into(), name: "Sume".into(), level: "write".into(), print: print.into(), shown: "https://mcp.sume.example".into() };
+            crate::dispatch::record_launch_servers(&session, &company, &[server], false).unwrap();
         };
-        let hash_of = |new: &NewCommandAsk| call_hash(&new.tool, &new.cwd, &new.target, &new.input);
-        let cost = |model: &str| mcp("mcp__sume__estimate_image_cost", json!({"model": model, "prompt": "a fox at dusk ".repeat(12)}), true, "/s/a.jsonl");
+        handed("p1");
+        let session_text = session.to_string_lossy().into_owned();
+        let mcp = |tool: &str, input: serde_json::Value, bound: bool| {
+            let target = target_of(tool, &input);
+            let connector = launch_connector(&session, &company, tool).filter(|_| bound);
+            NewCommandAsk { tool: tool.into(), target, input, bound, cwd_usual: true, session: Some(session_text.clone()), connector, ..ask() }
+        };
+        let hash_of = |new: &NewCommandAsk| ask_hash(&new.tool, &new.cwd, &new.target, &new.input, new.connector.as_ref());
+        let cost = |model: &str| mcp("mcp__sume__estimate_image_cost", json!({"model": model, "prompt": "a fox at dusk ".repeat(12)}), true);
         let (one, two, three) = (cost("a"), cost("b"), cost("c"));
-        let elsewhere = mcp("mcp__other__x", json!({}), true, "/s/a.jsonl");
-        let unbound = mcp("mcp__sume__generate_image", json!({"prompt": "x"}), false, "/s/b.jsonl");
+        let elsewhere = mcp("mcp__other__x", json!({}), true);
+        let unbound = mcp("mcp__sume__generate_image", json!({"prompt": "x"}), false);
         let items: Vec<Approval> = [&one, &two, &three, &elsewhere, &unbound].iter().map(|new| ask_command(&company, new).unwrap()).collect();
         let shown_ask = |item: &Approval| shown(&company, item.clone()).access.unwrap();
         let first = shown_ask(&items[0]);
-        assert_eq!((first.connector.as_str(), first.connector_name.as_str(), first.always), ("sume", "Sume", false), "offered for Sume");
-        // Not for a connector it doesn't have, nor a bot only the company folder names.
+        assert_eq!((first.connector.as_str(), first.connector_name.as_str(), first.connector_shown.as_str()), ("sume", "Sume", "https://mcp.sume.example"));
+        assert_ne!(first.hash, call_hash(&one.tool, &one.cwd, &one.target, &one.input), "the press is bound to the setup too");
         for item in &items[3..] {
             assert!(shown_ask(item).connector.is_empty());
             assert!(answer_command(&company, item.n, CommandAnswer::Always, &shown_ask(item).hash).is_err());
         }
+        // The session's setup changed after it was filed: refused, nothing kept.
+        handed("p2");
+        assert!(answer_command(&company, items[0].n, CommandAnswer::Always, &hash_of(&one)).is_err());
         assert!(rules(&company).is_empty());
+        assert_eq!(get(&company, items[0].n).status, Status::Pending);
+        handed("p1");
         let decided = answer_command(&company, items[0].n, CommandAnswer::Always, &hash_of(&one)).unwrap();
         assert_eq!((decided.status, decided.decision_note.as_deref()), (Status::Approved, Some(ALWAYS_ALLOWED)));
-        assert!(covers_connector(&company, "nadia", "mcp__sume__generate_image"), "every tool of it from now on");
+        assert!(covers_connector(&company, "nadia", &session, "mcp__sume__generate_image"), "every tool of it from now on");
         assert_eq!(rules(&company).len(), 1);
-        // This call and the two waiting beside it run; the others still wait.
         for (item, new) in items.iter().zip([&one, &two, &three]) {
             assert_eq!(get(&company, item.n).status, Status::Approved);
-            assert_eq!(private_decision(&company, item.n, "/s/a.jsonl", &hash_of(new)), Some(true));
+            assert_eq!(private_decision(&company, item.n, &session_text, &hash_of(new)), Some(true));
         }
         assert_eq!(get(&company, items[3].n).status, Status::Pending);
         assert_eq!(get(&company, items[4].n).status, Status::Pending);
+    }
+
+    /// Always allow on an edit or a web fetch allows that tool for the bot, and its other calls
+    /// of it waiting now.
+    #[test]
+    fn always_allow_on_one_of_the_agents_own_tools_allows_that_tool() {
+        use super::super::command_rules::{covers_tool_call, rules};
+        let (dir, company) = company();
+        crate::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+        // The run's folder, as Loomfox launched it: an edit is always allowed only inside it.
+        let run = dir.path().join("forge");
+        std::fs::create_dir_all(&run).unwrap();
+        let session = dir.path().join("e.jsonl");
+        crate::dispatch::record_launch_dir(&session, &run).unwrap();
+        let session_text = session.to_string_lossy().into_owned();
+        let call = |tool: &str, input: serde_json::Value, bound: bool| {
+            let target = target_of(tool, &input);
+            NewCommandAsk { tool: tool.into(), target, input, bound, cwd_usual: true, session: Some(session_text.clone()), ..ask() }
+        };
+        let hash_of = |new: &NewCommandAsk| call_hash(&new.tool, &new.cwd, &new.target, &new.input);
+        let file = |name: &str| run.join(name).to_string_lossy().into_owned();
+        let (edit, other_edit, fetch) = (call("Edit", json!({"file_path": file("a"), "old_string": "x", "new_string": "y"}), true), call("Edit", json!({"file_path": file("b")}), true), call("WebFetch", json!({"url": "https://example.com"}), true));
+        let elsewhere = call("Edit", json!({"file_path": dir.path().join("state/command-rules.json").to_string_lossy()}), true);
+        let unbound = call("Write", json!({"file_path": file("c")}), false);
+        let items: Vec<Approval> = [&edit, &other_edit, &fetch, &unbound, &elsewhere].iter().map(|new| ask_command(&company, new).unwrap()).collect();
+        assert_eq!(shown(&company, items[0].clone()).access.unwrap().tool_rule, "Edit");
+        assert!(shown(&company, items[3].clone()).access.unwrap().tool_rule.is_empty());
+        assert!(shown(&company, items[4].clone()).access.unwrap().tool_rule.is_empty(), "no Always allow for a file outside the run's folder");
+        assert_eq!(shown(&company, items[0].clone()).access.unwrap().tool_folder, run.canonicalize().unwrap().to_string_lossy(), "the folder it is for");
+        assert!(answer_command(&company, items[3].n, CommandAnswer::Always, &hash_of(&unbound)).is_err());
+        answer_command(&company, items[0].n, CommandAnswer::Always, &hash_of(&edit)).unwrap();
+        assert!(covers_tool_call(&company, "nadia", "Edit", &json!({"file_path": file("d")}), Some(&run)));
+        assert!(!covers_tool_call(&company, "nadia", "WebFetch", &json!({"url": "https://example.com"}), None));
+        assert_eq!(get(&company, items[1].n).status, Status::Approved, "the other edit waiting too");
+        assert_eq!(get(&company, items[2].n).status, Status::Pending, "not the web fetch");
+        assert_eq!(get(&company, items[4].n).status, Status::Pending, "nor an edit outside the run's folder");
+        assert_eq!(rules(&company).len(), 1);
     }
 }

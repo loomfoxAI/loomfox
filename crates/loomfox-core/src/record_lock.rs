@@ -60,7 +60,7 @@ fn a_mistake(it: bool, said: &str) {
 }
 
 /// The records with a last lock ([`RecordLock::take_last`]), each its `locks/{name}.lock`.
-const LAST_LOCKS: &[&str] = &["command-rules"];
+const LAST_LOCKS: &[&str] = &["command-rules", "launch-servers"];
 
 /// Edits on this thread give up after a tenth of a second between them, enough for another's
 /// ordinary save: the app's window is drawn on it.

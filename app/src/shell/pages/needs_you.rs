@@ -1705,12 +1705,19 @@ impl Shell {
     }
 
     /// Always allow for the connector a command request's MCP call goes to, when it is offered
-    /// ([`crate::shell::templates::companies::connector_always_name`]): beside Allow once.
+    /// ([`crate::shell::templates::companies::always_label`]): beside Allow once.
     fn ny_always(&self, row: &Row) -> Option<Btn> {
         let ItemId::Approval(n) = &row.id else { return None };
         let item = self.company_view()?.home.approvals.iter().find(|item| item.n == *n)?;
-        let name = crate::shell::templates::companies::connector_always_name(item)?;
-        Some(btn(t!("needs.always_allow_connector", name = name), Act::Do(NeedAction::AlwaysAllow(*n))))
+        let label = crate::shell::templates::companies::always_label(item)?;
+        Some(btn(label, Act::Do(NeedAction::AlwaysAllow(*n))))
+    }
+
+    /// What the connector its Always allow is for reaches ([`crate::shell::templates::companies::always_reaches`]).
+    fn ny_reaches(&self, row: &Row) -> Option<String> {
+        let ItemId::Approval(n) = &row.id else { return None };
+        let item = self.company_view()?.home.approvals.iter().find(|item| item.n == *n)?;
+        crate::shell::templates::companies::always_reaches(item, false)
     }
 
     fn ny_row(&self, ix: usize, row: &Row, selected: bool, wide: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -1850,7 +1857,8 @@ impl Shell {
                         .when_some(row.snippet.clone().filter(|_| replies), |this, snippet| {
                             this.child(div().text_size(px(12.5)).line_height(px(17.0)).text_color(theme.muted_foreground).max_h(px(36.0)).overflow_hidden().child(snippet))
                         })
-                        .child(div().mt(px(3.0)).min_h(px(28.0)).flex().items_center().child(meta).child(buttons)),
+                        .child(div().mt(px(3.0)).min_h(px(28.0)).flex().items_center().child(meta).child(buttons))
+                        .children(self.ny_reaches(row).map(|reaches| probed(format!("ny-reaches-{ix}"), div().text_size(px(12.0)).text_color(theme.muted_foreground).whitespace_normal().child(reaches)))),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if shows_preview(f32::from(window.viewport_size().width)) {
@@ -2225,6 +2233,7 @@ impl Shell {
                     .on_click(cx.listener(move |this, _, window, cx| this.ny_act(&row_c, always.act.clone(), window, cx))),
             )
         });
+        let reaches = self.ny_reaches(row).filter(|_| row.terminal.is_none()).map(|reaches| probed("ny-pv-reaches", div().text_size(px(12.5)).text_color(theme.muted_foreground).whitespace_normal().child(reaches)));
         let mut actions = div().flex().items_center().gap(px(8.0)).child(primary).children(changes).children(always).children(secondary);
         if let Some(inline) = &row.inline {
             actions = actions.child(div().ml_auto().text_size(px(12.5)).text_color(theme.muted_foreground).child(inline.sends.clone()));
@@ -2238,6 +2247,7 @@ impl Shell {
             .gap(px(12.0))
             .children(note)
             .child(actions)
+            .children(reaches)
             .when_some(self.co.ny.notice.clone(), |this, notice| this.child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(notice)))
             .child(div().flex().justify_end().child(open));
         div()

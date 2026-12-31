@@ -222,6 +222,45 @@ pub fn launch_bot(session: &Path, company: &Path) -> Option<String> {
         .flatten()
 }
 
+/// The connectors' servers Loomfox handed each session, in its own state
+/// ([`crate::worker::SessionSetup::servers`]): what a connector's Always allow rule is checked
+/// against, never what the company folder says now.
+const LAUNCH_SERVERS: &str = "launch-servers.json";
+
+fn read_launch_servers() -> serde_json::Map<String, serde_json::Value> {
+    crate::git::state_file(LAUNCH_SERVERS)
+        .and_then(|file| crate::read_regular(&file))
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// Keeps the servers session `session` of `company` was launched with, and whether it may load
+/// others (`user_setup`).
+pub fn record_launch_servers(session: &Path, company: &Path, servers: &[crate::worker::LaunchServer], user_setup: bool) -> Result<(), String> {
+    let file = crate::git::state_file(LAUNCH_SERVERS).ok_or("No folder for Loomfox's own settings: set HOME.")?;
+    let _lock = crate::record_lock::RecordLock::take_last("launch-servers", "the session's connectors")?;
+    let mut all = read_launch_servers();
+    while all.len() >= 500 {
+        let Some(first) = all.keys().next().cloned() else { break };
+        all.remove(&first);
+    }
+    let company = crate::approval::command::canonical(company);
+    all.insert(session.to_string_lossy().into_owned(), serde_json::json!({ "company": company, "servers": servers, "user_setup": user_setup }));
+    crate::approval::command::write_private(&file, &serde_json::Value::Object(all))
+}
+
+/// The servers Loomfox launched session `session` of `company` with, unless it may load
+/// others too ([`record_launch_servers`]). None when it kept none.
+pub fn launch_servers(session: &Path, company: &Path) -> Option<Vec<crate::worker::LaunchServer>> {
+    let all = read_launch_servers();
+    let entry = all.get(session.to_string_lossy().as_ref())?;
+    if entry["company"].as_str() != Some(crate::approval::command::canonical(company).as_str()) || entry["user_setup"].as_bool() != Some(false) {
+        return None;
+    }
+    serde_json::from_value(entry["servers"].clone()).ok()
+}
+
 pub fn start(company: &Path, new: NewRun) -> Result<Run, String> {
     let n = claim(company)?;
     let dir = runs_dir(new.project);

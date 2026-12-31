@@ -866,6 +866,27 @@ pub struct SessionSetup {
     /// The worker's instructions, for an agent with no flag for them
     /// ([`crate::agents::Instructions::FirstPrompt`]): said first, before its first prompt.
     pub preface: Option<String>,
+    /// The connectors' servers handed to the session, as it got them: what a connector's
+    /// Always allow rule is checked against ([`crate::dispatch::record_launch_servers`]).
+    pub servers: Vec<LaunchServer>,
+    /// Whether the session may load servers Loomfox didn't hand it (your own agent setup, or an
+    /// agent that doesn't start clean): then no connector rule applies.
+    pub user_setup: bool,
+}
+
+/// One connector's server as a session was handed it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchServer {
+    /// Its id, as the agent names its tools (`sume` in `mcp__sume__…`).
+    pub id: String,
+    /// Its name, as you know it: "Sume".
+    pub name: String,
+    /// The bot's access through it: `read`, `ask` or `write` ([`access_level`]).
+    pub level: String,
+    /// A hash of the server's whole entry as the session got it, and its level.
+    pub print: String,
+    /// What it reaches, in a line: its URL, or its command and arguments.
+    pub shown: String,
 }
 
 impl SessionSetup {
@@ -891,7 +912,7 @@ impl SessionSetup {
 /// starts with: the worker's model, its instructions (with its connectors' access levels), its
 /// connectors' servers and its skills ([`crate::session_skills`]), each the way `caps` says the
 /// agent takes it. Claude Code gets `--model`, `--append-system-prompt`, `--mcp-config` (a file
-/// written in `dir`) and, given `session` (the host's skills scratch and the session's id),
+/// in Loomfox's own state) and, given `session` (the host's skills scratch and the session's id),
 /// `--plugin-dir` with the worker's skills; Codex gets `-m`, `-c mcp_servers.…` overrides and
 /// its instructions with an index of its skills as `developer_instructions`. An agent with no
 /// flag for instructions gets them, with the index, as [`SessionSetup::preface`]; one with no
@@ -986,6 +1007,7 @@ pub fn session_args(
         },
         Instructions::FirstPrompt => preface = Some(instructions),
     }
+    let mut launched = Vec::new();
     match caps.mcp {
         Mcp::ClaudeConfig => {
             let servers: serde_json::Map<String, serde_json::Value> = connectors
@@ -1016,14 +1038,27 @@ pub fn session_args(
                             json!({ "type": "stdio", "command": command, "args": args, "env": env })
                         },
                     };
+                    use sha2::Digest;
+                    let shown = match (server.get("url").and_then(|url| url.as_str()), server.get("command").and_then(|command| command.as_str())) {
+                        (Some(url), _) => url.to_string(),
+                        (None, Some(command)) => {
+                            let args: Vec<&str> = server.get("args").and_then(|args| args.as_array()).map(|args| args.iter().filter_map(|arg| arg.as_str()).collect()).unwrap_or_default();
+                            std::iter::once(command).chain(args).collect::<Vec<_>>().join(" ")
+                        },
+                        _ => String::new(),
+                    };
+                    // Of the very bytes the config file holds for it ([`serde_json::to_string`] of
+                    // the whole map writes each entry as this).
+                    let bytes = serde_json::to_string(&server).unwrap_or_default();
+                    let print = sha2::Sha256::digest(format!("{}\0{level}\0{bytes}", connector.id).as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+                    launched.push(LaunchServer { id: connector.id.clone(), name: connector.name.clone(), level: level.to_string(), print, shown });
                     Some((connector.id.clone(), server))
                 })
                 .collect();
             if !servers.is_empty() {
-                std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-                let path: PathBuf = dir.join(format!("mcp-{id}.json"));
-                let text = serde_json::to_string_pretty(&json!({ "mcpServers": servers })).unwrap_or_default();
-                crate::write_atomic(&path, text.as_bytes()).map_err(|error| format!("{}: {error}", path.display()))?;
+                // In Loomfox's own state, where no bot can change it after it is hashed.
+                let path = crate::git::state_file(&format!("mcp-{id}.json")).ok_or("No folder for Loomfox's own settings: set HOME.")?;
+                crate::approval::command::write_private(&path, &json!({ "mcpServers": servers }))?;
                 args.push("--mcp-config".into());
                 args.push(path.to_string_lossy().into_owned());
             }
@@ -1069,7 +1104,8 @@ pub fn session_args(
         args.push("--plugin-dir".into());
         args.push(plugin.to_string_lossy().into_owned());
     }
-    Ok(SessionSetup { args, env, preface })
+    let user_setup = !caps.clean_settings || settings.use_user_setup;
+    Ok(SessionSetup { args, env, preface, servers: launched, user_setup })
 }
 
 
@@ -1785,7 +1821,7 @@ reading needs no asking: YouTube."
         let none = SessionSetup::default();
         assert_eq!(none.prompt(Some("Fix it".into())).as_deref(), Some("Fix it"));
         assert_eq!(none.prompt(Some("  ".into())), None);
-        let with = SessionSetup { args: Vec::new(), env: Vec::new(), preface: Some("You are Fern.".into()) };
+        let with = SessionSetup { preface: Some("You are Fern.".into()), ..SessionSetup::default() };
         assert_eq!(with.prompt(Some("Fix it".into())).as_deref(), Some("You are Fern.\n\nFix it"));
         assert_eq!(with.prompt(None).as_deref(), Some("You are Fern."));
     }

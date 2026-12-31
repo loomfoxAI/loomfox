@@ -48,6 +48,9 @@ pub enum FolderLevel {
 
 #[derive(Default)]
 pub(in crate::shell) struct DetailUi {
+    /// The chat a request was opened from (its card or its toast), by its number: its page's
+    /// Back goes there, and so does answering it.
+    pub came_from: Option<(u32, Page)>,
     /// The page's focus: it takes J / K, R, ⌘↵ and Esc.
     pub focus: Option<FocusHandle>,
     /// Focus the page on its next draw (it was just opened, or stepped to).
@@ -614,14 +617,43 @@ impl Shell {
         }
         self.co.nyd.changes = false;
         self.co.nyd.asking = false;
+        // Read before deciding: the chat it was opened from, to go back to once it is answered.
+        let came_from = self.co.nyd.came_from.clone().filter(|(at, _)| *at == n).map(|(_, page)| page);
         self.co.nyd.deciding_here = true;
         // The press was checked above.
         self.decide_step(n, status, note.as_deref(), cx);
         self.co.nyd.deciding_here = false;
+        let under_way = self.current_company().is_some_and(|company| self.co.nyd.decisions.busy(&company.path, n));
+        // Answered (or a folder's Allow on its way), it goes back to that chat, at its live turn.
+        let answered = under_way || (self.co.error.is_none() && self.current_company().and_then(|company| company.home.approvals.iter().find(|item| item.n == n)).is_none_or(|item| item.status != Status::Pending));
+        if answered && let Some(page) = came_from {
+            self.back_to_chat(page, cx);
+            return;
+        }
         if self.co.error.is_none()
             && let Some((_, input)) = &self.co.nyd.note
         {
             input.update(cx, |input, cx| input.prefill("", cx));
+        }
+    }
+
+    /// Back to the chat a request was opened from, scrolled to its newest turn.
+    pub(in crate::shell) fn back_to_chat(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.co.nyd.came_from = None;
+        let now = loomfox_core::time::now_secs();
+        let dm = matches!(page, Page::Direct(_));
+        self.go(page, cx);
+        // Everything in it read, so its first frame goes to the bottom, not the New line.
+        self.ch.opened.1 = now;
+        if dm { &self.direct.scroll } else { &self.ch.scroll }.to_latest(now);
+    }
+
+    /// Opens request `n`'s page from the chat on screen: its Back, and answering it, come back here.
+    pub(in crate::shell) fn open_approval_from_chat(&mut self, n: u32, cx: &mut Context<Self>) {
+        let from = self.co.page.clone();
+        self.go(Page::Approval(n), cx);
+        if matches!(from, Page::Channel(_) | Page::Direct(_)) && self.co.page == Page::Approval(n) {
+            self.co.nyd.came_from = Some((n, from));
         }
     }
 
@@ -749,7 +781,7 @@ impl Shell {
         match keys.key.as_str() {
             // A command: ⌘↵ (or ↵ outside the note) is Allow once; A is Always allow, when it is
             // offered; D is Deny. A and D never fire while a text box has focus.
-            "a" if command_open && command_ask(&item).is_some_and(|ask| (ask.always || !ask.connector.is_empty()) && !ask.hash.is_empty()) && plain && !keys.modifiers.shift && !composing && !crate::shell::molecules::attachments::typing(window) => {
+            "a" if command_open && command_ask(&item).is_some_and(|ask| (ask.always || !ask.connector.is_empty() || !ask.tool_rule.is_empty()) && !ask.hash.is_empty()) && plain && !keys.modifiers.shift && !composing && !crate::shell::molecules::attachments::typing(window) => {
                 self.always_allow_here(n, cx)
             },
             "enter" if command_open && !composing && (keys.modifiers.platform || !self.note_focused(window, cx)) => {
@@ -960,17 +992,28 @@ impl Shell {
             .border_b_1()
             .border_color(theme.border)
             .text_size(px(13.0))
-            .child(probed(
-                "approval-back",
-                link_text("approval-back", t!("co.needs_you"))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .text_color(theme.foreground)
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(icon(CHEVRON_LEFT).size(px(14.0)).text_color(theme.foreground))
-                    .on_click(cx.listener(|this, _, _, cx| this.go(Page::Inbox, cx))),
-            ))
+            .child({
+                // Back to the chat it was opened from, named: "Back to Mira", "Back to #launch".
+                let chat = self.co.nyd.came_from.as_ref().filter(|(at, _)| *at == item.n).map(|(_, page)| page.clone());
+                let label = match &chat {
+                    Some(page) => t!("ch.back_to", name = chat_name(company, page)).into_owned(),
+                    None => t!("co.needs_you").into_owned(),
+                };
+                probed(
+                    "approval-back",
+                    link_text("approval-back", label)
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_color(theme.foreground)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(icon(CHEVRON_LEFT).size(px(14.0)).text_color(theme.foreground))
+                        .on_click(cx.listener(move |this, _, _, cx| match chat.clone() {
+                            Some(page) => this.back_to_chat(page, cx),
+                            None => this.go(Page::Inbox, cx),
+                        })),
+                )
+            })
             .child(div().text_color(theme.muted_foreground).child("/"))
             .child(div().text_color(theme.muted_foreground).child(if item.kind == Kind::Access {
                 t!("appr.access_for", who = who).into_owned()
@@ -1545,6 +1588,8 @@ impl Shell {
             let always = checked.is_some() && ask.always;
             // Or Always allow for the connector this call goes to: every tool of it, this call too.
             let connector = (checked.is_some() && !ask.always && !ask.connector.is_empty()).then(|| ask.connector_name.clone());
+            // Or for every call of the agent's own tool this is (an edit, a web fetch).
+            let tool_rule = (checked.is_some() && !ask.always && connector.is_none() && !ask.tool_rule.is_empty()).then(|| ask.tool_rule.clone());
             let command_text = loomfox_core::approval::command_rules::simple_command(&ask.target).unwrap_or_default().to_string();
             div()
                 .flex()
@@ -1568,10 +1613,11 @@ impl Shell {
                                     .on_click(cx.listener(move |this, _, _, cx| this.decide_here(n, Status::Approved, cx)))
                             },
                         ))
-                        .when(always || connector.is_some(), |this| {
-                            let label = match &connector {
-                                Some(name) => t!("needs.always_allow_connector", name = name),
-                                None => t!("needs.always_allow"),
+                        .when(always || connector.is_some() || tool_rule.is_some(), |this| {
+                            let label = match (&connector, &tool_rule) {
+                                (Some(name), _) => t!("needs.always_allow_connector", name = name).into_owned(),
+                                (None, Some(tool)) => crate::shell::templates::companies::tool_always_label(tool, &ask.tool_folder),
+                                (None, None) => t!("needs.always_allow").into_owned(),
                             };
                             this.child(probed(
                                 "card-always",
@@ -1591,14 +1637,20 @@ impl Shell {
                                 .on_click(cx.listener(move |this, _, _, cx| this.decide_here(n, Status::Declined, cx))),
                         )),
                 )
+                // What a connector's Always allow reaches: its URL or command, as the bot was started with it.
+                .when(connector.is_some() && !ask.connector_shown.is_empty(), |this| {
+                    this.child(probed("card-reaches", div().text_size(px(12.5)).text_color(theme.muted_foreground).whitespace_normal().child(t!("ch.reaches", what = loomfox_core::visible::escaped(&ask.connector_shown)).into_owned())))
+                })
                 .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(match checked {
                     Some(_) if connector.is_some() => t!("appr.cmd_footnote_connector", who = who, name = connector.as_deref().unwrap_or_default()).into_owned(),
+                    Some(_) if tool_rule.is_some() => t!("appr.cmd_footnote_tool", who = who, what = crate::shell::templates::companies::tool_always_label(tool_rule.as_deref().unwrap_or_default(), &ask.tool_folder)).into_owned(),
                     Some(_) if always => t!("appr.cmd_footnote_always", who = who, command = command_text, folder = loomfox_core::visible::escaped(&ask.cwd)).into_owned(),
                     // Why there is no Always allow, in a line.
+                    // Not a shell command: none is offered for this one (the connector is read-only or
+                    // Ask first, or the run loads your own setup).
+                    Some(_) if ask.tool != "Bash" => t!("appr.cmd_footnote", who = who).into_owned(),
                     Some(_) => {
-                        let why = if ask.tool != "Bash" {
-                            t!("appr.cmd_always_shell")
-                        } else if !ask.plain {
+                        let why = if !ask.plain {
                             t!("appr.cmd_always_no")
                         } else {
                             t!("appr.cmd_always_elsewhere")
@@ -1922,6 +1974,7 @@ impl Shell {
         let text = match (item.status, note.as_str()) {
             (Status::Approved, loomfox_core::approval::ALWAYS_ALLOWED) => match command_ask(item).map(|ask| ask.connector_name.as_str()).filter(|name| !name.is_empty()) {
                 Some(name) => t!("appr.cmd_always_connector", at = at, who = who, name = name).into_owned(),
+                None if command_ask(item).is_some_and(|ask| ask.tool != "Bash") => t!("appr.cmd_always_tool", at = at, who = who).into_owned(),
                 None => t!("appr.cmd_always", at = at, who = who).into_owned(),
             },
             (Status::Approved, _) => t!("appr.cmd_once", at = at, who = who).into_owned(),
@@ -2457,6 +2510,15 @@ pub(in crate::shell) fn meter(share: f32, theme: &Theme) -> AnyElement {
         .overflow_hidden()
         .child(div().h_full().rounded(px(2.0)).bg(fill).w(gpui::relative(share.max(0.01))))
         .into_any_element()
+}
+
+/// A chat's name, as Back says it: the bot's for a DM, "#launch" for a channel.
+fn chat_name(company: &CompanyView, page: &Page) -> String {
+    match page {
+        Page::Direct(id) => company.fox_name(id),
+        Page::Channel(name) => format!("#{name}"),
+        _ => String::new(),
+    }
 }
 
 #[cfg(test)]

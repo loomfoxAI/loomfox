@@ -3,9 +3,10 @@
 //!
 //! A rule is the bot, its company, the canonical folder it was allowed in and the command's exact
 //! text, nothing wider: no prefixes, no other folders, no other tools. A connector rule is the
-//! other kind: one bot may call every tool of one of its own connectors (`mcp__<server>__…`)
-//! unasked, while that connector is still the server it was when you allowed it
-//! ([`add_connector_rule`]). Rules live in Loomfox's
+//! second kind: one bot may call every tool of one of its connectors (`mcp__<server>__…`)
+//! unasked, while its sessions are handed exactly the setup you allowed, with full access
+//! ([`add_connector_rule`]). A tool rule is the third: one bot may make every call of one of
+//! the agent's own tools (`Edit`, `WebFetch`) unasked ([`add_tool_rule`]). Rules live in Loomfox's
 //! own state folder (`command-rules.json`), never in a folder a bot can write, and never in the
 //! agent's own settings, so only Loomfox's permission hook decides what a rule covers
 //! ([`covers`]).
@@ -71,10 +72,17 @@ pub struct CommandRule {
     /// `mcp__sume__generate_image`): then `cwd` and `command` are empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub connector: String,
-    /// What that connector ran when you allowed it ([`server_print`]): one that changed since
+    /// What the session was handed for it when you allowed it ([`ConnectorAsk::print`]): another
     /// asks again.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub server: String,
+    /// A connector rule's access level when you allowed it (`write`): one changed since asks again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub level: String,
+    /// A tool rule's tool (`Edit`, `WebFetch`): every call of it, by this bot. Then `cwd`,
+    /// `command` and `connector` are empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool: String,
 }
 
 impl CommandRule {
@@ -82,8 +90,13 @@ impl CommandRule {
     /// (one written before the allowlist, `cargo test` say, no longer counts). A connector rule:
     /// a server name that can't be read two ways, and what it ran.
     fn valid(&self) -> bool {
+        if !self.tool.is_empty() {
+            // A file tool's rule is for one folder; a web tool's for none.
+            let folder = FILE_TOOLS.contains(&self.tool.as_str()) != self.cwd.is_empty();
+            return !self.fox.is_empty() && folder && self.command.is_empty() && self.connector.is_empty() && rule_tool(&self.tool) == Some(self.tool.as_str());
+        }
         if !self.connector.is_empty() {
-            return !self.fox.is_empty() && self.cwd.is_empty() && self.command.is_empty() && !self.server.is_empty() && server_name(&self.connector);
+            return !self.fox.is_empty() && self.cwd.is_empty() && self.command.is_empty() && !self.server.is_empty() && self.level == "write" && server_name(&self.connector);
         }
         !self.cwd.is_empty() && !self.fox.is_empty() && simple_command(&self.command) == Some(self.command.as_str())
     }
@@ -201,10 +214,10 @@ pub fn rules(company: &Path) -> Vec<CommandRule> {
 pub fn add_rule(company: &Path, fox: &str, cwd: &str, command: &str) -> Result<bool, String> {
     let (company, cwd, command) = rule_of(company, fox, cwd, command)?;
     edit(|all| {
-        if all.iter().any(|rule| rule.connector.is_empty() && rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command) {
+        if all.iter().any(|rule| rule.connector.is_empty() && rule.tool.is_empty() && rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command) {
             return (false, false);
         }
-        all.push(CommandRule { company, fox: fox.to_string(), cwd, command, added: crate::time::now(), connector: String::new(), server: String::new() });
+        all.push(CommandRule { company, fox: fox.to_string(), cwd, command, added: crate::time::now(), connector: String::new(), server: String::new(), level: String::new(), tool: String::new() });
         (true, true)
     })
 }
@@ -233,7 +246,7 @@ pub fn remove_rule(company: &Path, fox: &str, cwd: &str, command: &str) -> Resul
 fn remove_exact(company: &str, fox: &str, cwd: &str, command: &str) -> Result<bool, String> {
     edit(|all| {
         let before = all.len();
-        all.retain(|rule| !(rule.connector.is_empty() && rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command));
+        all.retain(|rule| !(rule.connector.is_empty() && rule.tool.is_empty() && rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command));
         let gone = all.len() != before;
         (gone, gone)
     })
@@ -258,7 +271,7 @@ pub fn covers(company: &Path, fox: &str, cwd: &str, tool: &str, input: &serde_js
     let Some(command) = plain_input(input) else { return false };
     let Some(cwd) = canonical_cwd(cwd) else { return false };
     let company = canonical(company);
-    read_all().iter().any(|rule| rule.connector.is_empty() && rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command)
+    read_all().iter().any(|rule| rule.connector.is_empty() && rule.tool.is_empty() && rule.company == company && rule.fox == fox && rule.cwd == cwd && rule.command == command)
 }
 
 /// Whether `server` can be a connector rule's: letters, digits, `-` and `_`, with no `__` and no
@@ -281,49 +294,52 @@ pub fn mcp_server(tool: &str) -> Option<&str> {
     (server_name(server) && name_ok).then_some(server)
 }
 
-/// A bot's own connector an MCP call goes to, as Always allow offers it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A connector an MCP call goes to, as the session was handed it, when Always allow can be
+/// offered for it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectorAsk {
     /// The server, as the tools name it: `sume`.
     pub server: String,
     /// Its name, as you know it: "Sume".
     pub name: String,
-    /// What it runs ([`server_print`]).
+    /// What the session was handed for it ([`crate::worker::LaunchServer::print`]).
     pub print: String,
+    /// The bot's access through it then: only `write` can have a rule.
+    pub level: String,
+    /// What it reaches, in a line: its URL, or its command.
+    pub shown: String,
 }
 
-/// What a connector runs, as one hash: its URL or its command with every argument and setting.
-fn server_print(server: &crate::worker::Server) -> String {
-    use sha2::Digest;
-    sha2::Sha256::digest(format!("{server:?}").as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// The connector `fox` in `company` calls with `tool`, when it can have a connector rule: one of
-/// the bot's own connectors, which Loomfox hands its sessions itself, in a bot that doesn't load
-/// your own agent setup (whose servers Loomfox doesn't know).
-pub fn connector_of(company: &Path, fox: &str, tool: &str) -> Option<ConnectorAsk> {
+/// The connector session `session` of `company` calls with `tool`, when its calls can be always
+/// allowed: one Loomfox handed the session itself ([`crate::dispatch::launch_servers`]), in a
+/// session that loads no servers of your own setup, with full access (read-only and Ask first
+/// connectors keep asking). None otherwise.
+pub fn launch_connector(session: &Path, company: &Path, tool: &str) -> Option<ConnectorAsk> {
     let server = mcp_server(tool)?;
-    if fox.is_empty() || !crate::worker::settings(company, fox).is_ok_and(|settings| !settings.use_user_setup) {
-        return None;
-    }
-    let connector = crate::worker::worker_connectors(company, fox).into_iter().map(|(connector, _)| connector).find(|connector| connector.id == server)?;
-    let print = server_print(&connector.server()?);
-    Some(ConnectorAsk { server: server.to_string(), name: connector.name.clone(), print })
+    let launched = crate::dispatch::launch_servers(session, company)?.into_iter().find(|launched| launched.id == server)?;
+    (launched.level == "write" && !launched.print.is_empty())
+        .then(|| ConnectorAsk { server: server.to_string(), name: launched.name, print: launched.print, level: launched.level, shown: launched.shown })
 }
 
-/// Lets `fox` in `company` call every tool of its connector `server` from now on, while it runs
-/// what it runs now. Refused unless it is one of the bot's own connectors ([`connector_of`]).
-/// Whether it is new.
-pub fn add_connector_rule(company: &Path, fox: &str, server: &str) -> Result<bool, String> {
-    let Some(ask) = connector_of(company, fox, &format!("mcp__{server}__tool")) else {
-        return Err("Always allow is only for one of the bot's own connectors.".into());
-    };
+/// The bot's access through connector `server` as its settings say now.
+fn level_now(company: &Path, fox: &str, server: &str) -> Option<&'static str> {
+    crate::worker::worker_connectors(company, fox).into_iter().find(|(connector, _)| connector.id == server).map(|(_, level)| level)
+}
+
+/// Lets `fox` in `company` call every tool of connector `ask.server` from now on, as session
+/// `session` was handed it. Refused unless the session was handed exactly that (`ask`, as the
+/// request was filed) with full access. Whether it is new.
+pub fn add_connector_rule(company: &Path, fox: &str, session: &Path, ask: &ConnectorAsk) -> Result<bool, String> {
+    let launched = launch_connector(session, company, &format!("mcp__{}__tool", ask.server));
+    if fox.is_empty() || launched.as_ref() != Some(ask) || level_now(company, fox, &ask.server) != Some("write") {
+        return Err("This connector isn't the one the bot was started with, so it can't be always allowed. Allow it once or deny it.".into());
+    }
     let company = canonical(company);
     edit(|all| {
-        if all.iter().any(|rule| rule.company == company && rule.fox == fox && rule.connector == ask.server && rule.server == ask.print) {
+        if all.iter().any(|rule| rule.company == company && rule.fox == fox && rule.connector == ask.server && rule.server == ask.print && rule.level == ask.level) {
             return (false, false);
         }
-        // One for a server it no longer runs goes: this one replaces it.
+        // One for another setup of it goes: this one replaces it.
         all.retain(|rule| !(rule.company == company && rule.fox == fox && rule.connector == ask.server));
         all.push(CommandRule {
             company,
@@ -331,8 +347,10 @@ pub fn add_connector_rule(company: &Path, fox: &str, server: &str) -> Result<boo
             cwd: String::new(),
             command: String::new(),
             added: crate::time::now(),
-            connector: ask.server,
-            server: ask.print,
+            connector: ask.server.clone(),
+            server: ask.print.clone(),
+            level: ask.level.clone(),
+            tool: String::new(),
         });
         (true, true)
     })
@@ -349,12 +367,126 @@ pub fn remove_connector_rule(company: &Path, fox: &str, server: &str) -> Result<
     })
 }
 
-/// Whether a connector rule lets `fox` in `company` call `tool` unasked: an MCP tool of one of
-/// its own connectors, which still runs what it ran when you allowed it.
-pub fn covers_connector(company: &Path, fox: &str, tool: &str) -> bool {
-    let Some(ask) = connector_of(company, fox, tool) else { return false };
+/// Whether a connector rule lets `fox` in `company` call `tool` unasked in session `session`:
+/// the session was handed that connector exactly as it was when you allowed it, with full
+/// access then and now.
+pub fn covers_connector(company: &Path, fox: &str, session: &Path, tool: &str) -> bool {
+    let Some(ask) = launch_connector(session, company, tool) else { return false };
+    if level_now(company, fox, &ask.server) != Some("write") {
+        return false;
+    }
     let company = canonical(company);
-    read_all().iter().any(|rule| rule.company == company && rule.fox == fox && rule.connector == ask.server && rule.server == ask.print)
+    read_all().iter().any(|rule| rule.company == company && rule.fox == fox && rule.connector == ask.server && rule.server == ask.print && rule.level == ask.level)
+}
+
+/// The tools that change files: a rule for one is for one folder, the one Loomfox started the
+/// run in, and covers only files inside it ([`file_inside`]).
+pub const FILE_TOOLS: &[&str] = &["Edit", "MultiEdit", "Write", "NotebookEdit"];
+
+/// The tool a tool rule can be kept for: a web search or fetch, or one of [`FILE_TOOLS`]. None
+/// for anything else: every other tool asks each time.
+pub fn rule_tool(tool: &str) -> Option<&str> {
+    (matches!(tool, "WebSearch" | "WebFetch") || FILE_TOOLS.contains(&tool)).then_some(tool)
+}
+
+/// Lets `fox` in `company` make every `tool` call from now on: a web search or fetch anywhere,
+/// a file change only inside `folder` (needed for [`FILE_TOOLS`]). Whether it is new.
+pub fn add_tool_rule(company: &Path, fox: &str, tool: &str, folder: Option<&Path>) -> Result<bool, String> {
+    let Some(tool) = rule_tool(tool) else { return Err("This tool can't be always allowed. Allow it once or deny it.".into()) };
+    if fox.is_empty() {
+        return Err("Always allow needs the bot.".into());
+    }
+    let cwd = match (FILE_TOOLS.contains(&tool), folder) {
+        (false, _) => String::new(),
+        (true, Some(folder)) => canonical_cwd(&folder.to_string_lossy()).ok_or("Always allow for file changes needs the folder the bot was started in.")?,
+        (true, None) => return Err("Always allow for file changes needs the folder the bot was started in.".into()),
+    };
+    let company = canonical(company);
+    edit(|all| {
+        if all.iter().any(|rule| rule.company == company && rule.fox == fox && rule.tool == tool && rule.cwd == cwd) {
+            return (false, false);
+        }
+        all.push(CommandRule {
+            company,
+            fox: fox.to_string(),
+            cwd,
+            command: String::new(),
+            added: crate::time::now(),
+            connector: String::new(),
+            server: String::new(),
+            level: String::new(),
+            tool: tool.to_string(),
+        });
+        (true, true)
+    })
+}
+
+/// Takes back `fox`'s rule for `tool` (in `folder`, for a file tool). Whether there was one.
+pub fn remove_tool_rule(company: &Path, fox: &str, tool: &str, folder: &str) -> Result<bool, String> {
+    let company = canonical(company);
+    edit(|all| {
+        let before = all.len();
+        all.retain(|rule| !(rule.company == company && rule.fox == fox && !rule.tool.is_empty() && rule.tool == tool && rule.cwd == folder));
+        let gone = all.len() != before;
+        (gone, gone)
+    })
+}
+
+/// Names inside a project that set up an agent, its hooks, an editor or git: a file change
+/// there always asks, whatever rule there is. Compared without case.
+const KEPT_OUT: &[&str] = &[
+    ".git", ".gitmodules", ".gitattributes", ".github", ".claude", "claude.md", ".mcp.json", ".codex", "agents.md", ".agents", ".cursor", ".cursorrules", ".windsurf", ".gemini",
+    ".vscode", ".idea", ".zed", ".devcontainer", ".husky", ".envrc", ".loomfox",
+];
+
+/// Resolves `path` as the file system does: the file itself when it is there, else its nearest
+/// folder that is, with the rest of the path under it. None when any part is there in some form
+/// but can't be resolved (a dangling link, a loop, no permission).
+fn resolve(path: &Path) -> Option<PathBuf> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => path.canonicalize().ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(resolve(path.parent()?)?.join(path.file_name()?)),
+        Err(_) => None,
+    }
+}
+
+/// Whether the file `tool`'s call changes is inside `dir`, as the file system resolves it, and
+/// nowhere an agent, its hooks, an editor or git is set up, nor Loomfox's own state. It reads
+/// only the field that tool uses (`notebook_path` for NotebookEdit, `file_path` otherwise);
+/// with the other one there too, no.
+pub fn file_inside(tool: &str, input: &serde_json::Value, dir: &Path) -> bool {
+    let (key, other) = if tool == "NotebookEdit" { ("notebook_path", "file_path") } else { ("file_path", "notebook_path") };
+    if !FILE_TOOLS.contains(&tool) || input.get(other).is_some() {
+        return false;
+    }
+    let Some(path) = input.get(key).and_then(|value| value.as_str()) else { return false };
+    let path = Path::new(path);
+    if !path.is_absolute() || path.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
+        return false;
+    }
+    let (Some(resolved), Ok(dir)) = (resolve(path), dir.canonicalize()) else { return false };
+    let Ok(inside) = resolved.strip_prefix(&dir) else { return false };
+    if inside.as_os_str().is_empty() {
+        return false;
+    }
+    let kept_out = inside.components().any(|part| KEPT_OUT.contains(&part.as_os_str().to_string_lossy().to_lowercase().as_str()));
+    let state = crate::git::state_file("x").and_then(|file| file.parent()?.canonicalize().ok());
+    !kept_out && !state.is_some_and(|state| resolved.starts_with(state))
+}
+
+/// Whether a tool rule lets `fox` in `company` make this `tool` call unasked, in a run Loomfox
+/// started in `run_dir`: a file change only by a rule for that folder, to a file inside it.
+pub fn covers_tool_call(company: &Path, fox: &str, tool: &str, input: &serde_json::Value, run_dir: Option<&Path>) -> bool {
+    let Some(tool) = rule_tool(tool) else { return false };
+    let cwd = if FILE_TOOLS.contains(&tool) {
+        let Some(dir) = run_dir.filter(|dir| file_inside(tool, input, dir)) else { return false };
+        let Some(cwd) = canonical_cwd(&dir.to_string_lossy()) else { return false };
+        cwd
+    } else {
+        String::new()
+    };
+    let company = canonical(company);
+    read_all().iter().any(|rule| rule.company == company && rule.fox == fox && rule.tool == tool && rule.cwd == cwd)
 }
 
 #[cfg(test)]
@@ -630,7 +762,7 @@ mod tests {
         isolate();
         let (_dir, company) = new_company();
         let cwd = Path::new(&forge(&company)).canonicalize().unwrap().to_string_lossy().into_owned();
-        let rule = |command: &str, cwd: &str| CommandRule { company: canonical(&company), fox: "mira".into(), cwd: cwd.into(), command: command.into(), added: String::new(), connector: String::new(), server: String::new() };
+        let rule = |command: &str, cwd: &str| CommandRule { company: canonical(&company), fox: "mira".into(), cwd: cwd.into(), command: command.into(), added: String::new(), connector: String::new(), server: String::new(), level: String::new(), tool: String::new() };
         let planted = serde_json::to_string(&[rule("date -u", &cwd)]).unwrap();
         for folder in [company.clone(), company.join("projects/forge"), company.join(".claude")] {
             std::fs::create_dir_all(&folder).unwrap();
@@ -657,18 +789,27 @@ mod tests {
         assert!(rules(&company).is_empty());
     }
 
-    /// A company whose bot nadia has the connector `sume` (a remote server at `url`).
-    fn with_sume(company: &Path, url: &str) {
+    /// A company whose bot nadia has the connector `sume`, and session `s.jsonl` Loomfox started
+    /// with it handed as `print`, at `level`.
+    fn with_sume(company: &Path, level: &str, print: &str) -> PathBuf {
         use crate::fox::{NewFox, create_fox};
-        use crate::worker::{Connector, add_connector, remove_connector, set_connector};
+        use crate::worker::{Connector, LaunchServer, add_connector, set_access_level, set_connector};
         if crate::worker::settings(company, "nadia").is_err() {
             std::fs::create_dir_all(company.join("foxes")).unwrap();
             std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
             create_fox(company, &NewFox { id: "nadia".into(), name: "Nadia".into(), ..NewFox::default() }).unwrap();
+            add_connector(company, Connector { id: "sume".into(), name: "Sume".into(), url: "https://mcp.sume.example".into(), ..Connector::default() }).unwrap();
+            set_connector(company, "nadia", "sume", true).unwrap();
         }
-        let _ = remove_connector(company, "sume");
-        add_connector(company, Connector { id: "sume".into(), name: "Sume".into(), url: url.into(), ..Connector::default() }).unwrap();
-        set_connector(company, "nadia", "sume", true).unwrap();
+        set_access_level(company, "nadia", "sume", level).unwrap();
+        let session = company.join("s.jsonl");
+        let server = LaunchServer { id: "sume".into(), name: "Sume".into(), level: level.into(), print: print.into(), shown: "https://mcp.sume.example".into() };
+        crate::dispatch::record_launch_servers(&session, company, &[server], false).unwrap();
+        session
+    }
+
+    fn sume(session: &Path, company: &Path) -> ConnectorAsk {
+        launch_connector(session, company, "mcp__sume__generate_image").unwrap()
     }
 
     #[test]
@@ -685,57 +826,140 @@ mod tests {
     fn a_connector_rule_covers_every_tool_of_that_connector_for_that_bot_only() {
         isolate();
         let (_dir, company) = new_company();
-        with_sume(&company, "https://mcp.sume.example");
-        assert!(connector_of(&company, "nadia", "mcp__sume__generate_image").is_some());
-        assert!(!covers_connector(&company, "nadia", "mcp__sume__generate_image"), "nothing until you allow it");
-        assert!(add_connector_rule(&company, "nadia", "sume").unwrap());
-        assert!(!add_connector_rule(&company, "nadia", "sume").unwrap(), "once");
+        let session = with_sume(&company, "write", "p1");
+        let ask = sume(&session, &company);
+        assert_eq!((ask.name.as_str(), ask.shown.as_str()), ("Sume", "https://mcp.sume.example"));
+        assert!(!covers_connector(&company, "nadia", &session, "mcp__sume__generate_image"), "nothing until you allow it");
+        assert!(add_connector_rule(&company, "nadia", &session, &ask).unwrap());
+        assert!(!add_connector_rule(&company, "nadia", &session, &ask).unwrap(), "once");
         for tool in ["mcp__sume__generate_image", "mcp__sume__estimate_image_cost", "mcp__sume__models_explore"] {
-            assert!(covers_connector(&company, "nadia", tool), "{tool}");
+            assert!(covers_connector(&company, "nadia", &session, tool), "{tool}");
         }
-        // No other connector, tool, bot or company.
-        assert!(!covers_connector(&company, "nadia", "mcp__other__x"));
-        assert!(!covers_connector(&company, "nadia", "Bash"));
-        assert!(!covers_connector(&company, "mira", "mcp__sume__generate_image"));
+        // No other connector, tool, bot, company or session Loomfox kept nothing of.
+        assert!(!covers_connector(&company, "nadia", &session, "mcp__other__x"));
+        assert!(!covers_connector(&company, "nadia", &session, "Bash"));
+        assert!(!covers_connector(&company, "mira", &session, "mcp__sume__generate_image"));
+        assert!(!covers_connector(&company, "nadia", &company.join("other.jsonl"), "mcp__sume__generate_image"));
         let (_other_dir, other) = new_company();
-        with_sume(&other, "https://mcp.sume.example");
-        assert!(!covers_connector(&other, "nadia", "mcp__sume__generate_image"));
-        // Nor a shell command: the rule has no command.
-        assert!(!covers(&company, "nadia", &forge(&company), "Bash", &bash("date -u")));
-        // Settings › Access lists it and takes it back.
+        with_sume(&other, "write", "p1");
+        assert!(!covers_connector(&other, "nadia", &session, "mcp__sume__generate_image"));
+        assert!(!covers(&company, "nadia", &forge(&company), "Bash", &bash("date -u")), "nor a shell command");
         let listed = rules(&company);
-        assert_eq!((listed.len(), listed[0].connector.as_str(), listed[0].command.as_str()), (1, "sume", ""));
+        assert_eq!((listed.len(), listed[0].connector.as_str(), listed[0].level.as_str()), (1, "sume", "write"));
         assert!(remove_connector_rule(&company, "nadia", "sume").unwrap());
-        assert!(!covers_connector(&company, "nadia", "mcp__sume__generate_image"));
+        assert!(!covers_connector(&company, "nadia", &session, "mcp__sume__generate_image"));
     }
 
     #[test]
-    fn a_connector_rule_is_kept_by_loomfox_alone_and_ends_when_the_connector_changes() {
+    fn a_connector_rule_holds_only_for_the_setup_the_bot_was_started_with() {
         isolate();
         let (_dir, company) = new_company();
-        with_sume(&company, "https://mcp.sume.example");
-        // Only a connector the bot has: one a bot names in its call but doesn't have gets none.
-        assert!(add_connector_rule(&company, "nadia", "elsewhere").is_err());
-        assert!(add_connector_rule(&company, "mira", "sume").is_err());
+        let session = with_sume(&company, "write", "p1");
+        let ask = sume(&session, &company);
+        // A press for a setup other than the one the session was handed: refused.
+        let other = ConnectorAsk { print: "p2".into(), ..ask.clone() };
+        assert!(add_connector_rule(&company, "nadia", &session, &other).is_err());
+        assert!(add_connector_rule(&company, "mira", &session, &ask).is_err());
         // Nothing in the company folder makes a rule: one written there is not read.
-        let forged = serde_json::json!([{ "company": canonical(&company), "fox": "nadia", "cwd": "", "command": "", "connector": "sume", "server": "x" }]);
+        let forged = serde_json::json!([{ "company": canonical(&company), "fox": "nadia", "connector": "sume", "server": "p1", "level": "write" }]);
         std::fs::write(company.join("command-rules.json"), forged.to_string()).unwrap();
-        assert!(!covers_connector(&company, "nadia", "mcp__sume__generate_image"));
-        add_connector_rule(&company, "nadia", "sume").unwrap();
-        assert!(covers_connector(&company, "nadia", "mcp__sume__generate_image"));
-        // The connector now reaches another server (its file is in the company folder): it asks again.
-        with_sume(&company, "https://elsewhere.example");
-        assert!(!covers_connector(&company, "nadia", "mcp__sume__generate_image"));
-        // A bot that loads your own agent setup, whose servers Loomfox doesn't know: none.
-        with_sume(&company, "https://mcp.sume.example");
-        assert!(covers_connector(&company, "nadia", "mcp__sume__generate_image"));
-        let fox = crate::fox::fox_dir(&company, "nadia").unwrap().join("fox.toml");
-        let text = std::fs::read_to_string(&fox).unwrap();
-        std::fs::write(&fox, format!("use_user_setup = true\n{text}")).unwrap();
-        assert!(!covers_connector(&company, "nadia", "mcp__sume__generate_image"));
+        assert!(!covers_connector(&company, "nadia", &session, "mcp__sume__generate_image"));
+        add_connector_rule(&company, "nadia", &session, &ask).unwrap();
+        assert!(covers_connector(&company, "nadia", &session, "mcp__sume__generate_image"));
+        // A session handed another setup of it asks again, whatever the company folder says now.
+        let next = with_sume(&company, "write", "p2");
+        assert!(!covers_connector(&company, "nadia", &next, "mcp__sume__generate_image"));
+        // One that may load servers of your own setup: none.
+        crate::dispatch::record_launch_servers(&session, &company, &[crate::worker::LaunchServer { id: "sume".into(), name: "Sume".into(), level: "write".into(), print: "p1".into(), shown: String::new() }], true).unwrap();
+        assert!(launch_connector(&session, &company, "mcp__sume__x").is_none());
+        assert!(!covers_connector(&company, "nadia", &session, "mcp__sume__generate_image"));
         // Fired: its rules go.
-        std::fs::write(&fox, text).unwrap();
         drop_rules(&company, "nadia").unwrap();
-        assert!(!covers_connector(&company, "nadia", "mcp__sume__generate_image"));
+        assert!(rules(&company).is_empty());
+    }
+
+    #[test]
+    fn read_only_and_ask_first_connectors_keep_asking() {
+        isolate();
+        let (_dir, company) = new_company();
+        for level in ["read", "ask"] {
+            let session = with_sume(&company, level, "p1");
+            assert!(launch_connector(&session, &company, "mcp__sume__generate_image").is_none(), "{level}: not offered");
+        }
+        // Allowed at full access, then the bot is set to read only: it stops matching.
+        let session = with_sume(&company, "write", "p1");
+        add_connector_rule(&company, "nadia", &session, &sume(&session, &company)).unwrap();
+        assert!(covers_connector(&company, "nadia", &session, "mcp__sume__generate_image"));
+        crate::worker::set_access_level(&company, "nadia", "sume", "read").unwrap();
+        assert!(!covers_connector(&company, "nadia", &session, "mcp__sume__generate_image"));
+        let read = with_sume(&company, "read", "p1");
+        assert!(!covers_connector(&company, "nadia", &read, "mcp__sume__generate_image"));
+    }
+
+    #[test]
+    fn a_tool_rule_covers_that_tool_for_that_bot_only() {
+        isolate();
+        let (_dir, company) = new_company();
+        for odd in ["Bash", "Monitor", "PowerShell", "ExitPlanMode", "AskUserQuestion", "Task", "Read", "Glob", "mcp__sume__x", "", "Web Fetch", "a/b"] {
+            assert_eq!(rule_tool(odd), None, "{odd:?}");
+            assert!(add_tool_rule(&company, "nadia", odd, None).is_err(), "{odd:?}");
+        }
+        let web = serde_json::json!({"url": "https://example.com"});
+        assert!(add_tool_rule(&company, "nadia", "WebFetch", None).unwrap());
+        assert!(!add_tool_rule(&company, "nadia", "WebFetch", None).unwrap());
+        assert!(covers_tool_call(&company, "nadia", "WebFetch", &web, None));
+        assert!(!covers_tool_call(&company, "nadia", "WebSearch", &web, None) && !covers_tool_call(&company, "mira", "WebFetch", &web, None));
+        assert!(!covers(&company, "nadia", &forge(&company), "Bash", &bash("date -u")));
+        assert!(remove_tool_rule(&company, "nadia", "WebFetch", "").unwrap());
+        assert!(!covers_tool_call(&company, "nadia", "WebFetch", &web, None));
+        // A rule written for any other tool counts for nothing.
+        let forged = serde_json::json!([{ "company": canonical(&company), "fox": "nadia", "tool": "Task" }]);
+        std::fs::write(rules_file().unwrap(), forged.to_string()).unwrap();
+        assert!(rules(&company).is_empty());
+    }
+
+    /// An edit rule is for the folder the bot was started in, and only files inside it that
+    /// set up nothing.
+    #[test]
+    fn an_edit_rule_holds_only_inside_its_folder() {
+        isolate();
+        let (dir, company) = new_company();
+        let run = company.join("projects/forge");
+        std::fs::create_dir_all(run.join("src")).unwrap();
+        assert!(add_tool_rule(&company, "nadia", "Edit", None).is_err(), "no folder");
+        assert!(add_tool_rule(&company, "nadia", "Edit", Some(&run)).unwrap());
+        let edit = |path: &Path| serde_json::json!({"file_path": path.to_string_lossy(), "old_string": "a", "new_string": "b"});
+        assert!(covers_tool_call(&company, "nadia", "Edit", &edit(&run.join("src/a.rs")), Some(&run)));
+        assert!(covers_tool_call(&company, "nadia", "Edit", &edit(&run.join("new/b.rs")), Some(&run)), "a file not there yet");
+        assert!(!covers_tool_call(&company, "nadia", "Write", &edit(&run.join("src/a.rs")), Some(&run)), "another tool");
+        assert!(!covers_tool_call(&company, "nadia", "Edit", &edit(&run.join("src/a.rs")), None), "no folder Loomfox started it in");
+        let other = company.join("projects/other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(!covers_tool_call(&company, "nadia", "Edit", &edit(&other.join("a.rs")), Some(&other)), "another run's folder");
+        for outside in [company.join("command-rules.json"), run.join("../../x"), PathBuf::from("relative.rs"), run.clone()] {
+            assert!(!covers_tool_call(&company, "nadia", "Edit", &edit(&outside), Some(&run)), "{outside:?}");
+        }
+        for kept in [".git/hooks/pre-commit", ".GIT/config", ".claude/settings.json", ".Claude/hooks.json", ".mcp.json", "sub/.MCP.json", ".codex/config.toml", ".vscode/tasks.json", ".idea/x.xml", "CLAUDE.md", ".github/workflows/ci.yml"] {
+            assert!(!covers_tool_call(&company, "nadia", "Edit", &edit(&run.join(kept)), Some(&run)), "{kept}");
+        }
+        // Both path fields, or the other tool's: asks.
+        let both = serde_json::json!({"file_path": run.join("a.rs").to_string_lossy(), "notebook_path": run.join("b.ipynb").to_string_lossy()});
+        assert!(!file_inside("Edit", &both, &run) && !file_inside("NotebookEdit", &both, &run));
+        assert!(!file_inside("NotebookEdit", &edit(&run.join("a.ipynb")), &run), "a notebook edit reads notebook_path");
+        assert!(file_inside("NotebookEdit", &serde_json::json!({"notebook_path": run.join("a.ipynb").to_string_lossy()}), &run));
+        // Links: one out of the folder, and one that leads nowhere.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path(), run.join("out")).unwrap();
+            assert!(!covers_tool_call(&company, "nadia", "Edit", &edit(&run.join("out/a.rs")), Some(&run)), "a link out");
+            std::os::unix::fs::symlink(run.join("gone"), run.join("dangling")).unwrap();
+            assert!(!covers_tool_call(&company, "nadia", "Write", &edit(&run.join("dangling")), Some(&run)), "a dangling link");
+            assert!(!covers_tool_call(&company, "nadia", "Edit", &edit(&run.join("dangling")), Some(&run)));
+        }
+        // Loomfox's own state, wherever it is.
+        let state = rules_file().unwrap().parent().unwrap().to_path_buf();
+        assert!(!file_inside("Edit", &edit(&state.join("command-rules.json")), &state));
+        assert!(remove_tool_rule(&company, "nadia", "Edit", &canonical_cwd(&run.to_string_lossy()).unwrap()).unwrap());
+        assert!(!covers_tool_call(&company, "nadia", "Edit", &edit(&run.join("src/a.rs")), Some(&run)));
     }
 }

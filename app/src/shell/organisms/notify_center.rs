@@ -391,10 +391,10 @@ impl Shell {
                         Some((project, key)) => (t!("notify.open_task").into(), Act::OpenTask(co.clone(), project.clone(), key.clone())),
                         None => (t!("notify.open").into(), Act::OpenNeed(co.clone(), parts.open.clone(), parts.act.clone())),
                     });
-                    // Always allow for its connector in Open's place: the toast itself opens it.
-                    if let Some(name) = crate::shell::templates::companies::connector_always_name(approval) {
+                    // Always allow in Open's place: the toast itself opens it.
+                    if let Some(label) = crate::shell::templates::companies::always_label(approval) {
                         actions.truncate(1);
-                        actions.push((t!("needs.always_allow_connector", name = name).into_owned(), Act::Need(co.clone(), NeedAction::AlwaysAllow(approval.n))));
+                        actions.push((label, Act::Need(co.clone(), NeedAction::AlwaysAllow(approval.n))));
                     }
                     let at = approval.questions.iter().rev().find_map(|asked| asked.answered_at.as_deref()).and_then(loomfox_core::time::parse_rfc3339).map_or(at, |at| at as i64);
                     // An access request: under it, what waits on your answer.
@@ -405,6 +405,10 @@ impl Shell {
                             (true, false) => t!("notify.asks_once_run", agent = ask.agent).into_owned(),
                             (false, _) => t!("notify.one_answer_all").into_owned(),
                         }];
+                    }
+                    // What its Always allow is for: the server a connector reaches, the file a change is to.
+                    if let Some(reaches) = crate::shell::templates::companies::always_reaches(approval, false) {
+                        place.push(reaches);
                     }
                     Item { text, quote: answer, place, task_id, task, at, actions, access: approval.kind == Kind::Access, ..base }
                 },
@@ -882,11 +886,27 @@ impl Shell {
             // A reply box, a bot's memory, a task's page: Companies, as the menu bar's fox does.
             Act::Need(company, act) => {
                 self.show_company_for_notice(&company, window, cx);
+                // Review on a request's toast: Back, and answering it, go to the chat it came from.
+                let chat = match &act {
+                    NeedAction::ReadFirst(n) => self.company_view().and_then(|view| view.home.approvals.iter().find(|item| item.n == *n)).and_then(chat_of).map(|chat| (*n, chat)),
+                    _ => None,
+                };
                 self.need_action(act, window, cx);
+                if let Some((n, chat)) = chat.filter(|(n, _)| self.co.page == Page::Approval(*n)) {
+                    self.co.nyd.came_from = Some((n, chat));
+                }
             },
             Act::OpenNeed(company, page, act) => {
                 self.show_company_for_notice(&company, window, cx);
+                let chat = match &page {
+                    Page::Approval(n) => self.company_view().and_then(|view| view.home.approvals.iter().find(|item| item.n == *n)).and_then(chat_of).map(|chat| (*n, chat)),
+                    _ => None,
+                };
                 self.open_need(page, act, window, cx);
+                // A request opened from its toast: Back, and answering it, go to the chat it came from.
+                if let Some((n, chat)) = chat.filter(|(n, _)| self.co.page == Page::Approval(*n)) {
+                    self.co.nyd.came_from = Some((n, chat));
+                }
             },
             Act::OpenTask(company, project, key) => {
                 self.show_company_for_notice(&company, window, cx);
@@ -1076,6 +1096,16 @@ fn event_items(company: &CompanyView, now: i64, items: &mut Vec<Item<Act>>) {
         });
     }
     items.extend(out);
+}
+
+/// The chat a request came from: its channel, or the DM of the bot that asked when it came
+/// from no channel, task or project.
+fn chat_of(item: &loomfox_core::approval::Approval) -> Option<Page> {
+    match (&item.channel, &item.task, &item.project) {
+        (Some(channel), _, _) => Some(Page::Channel(channel.clone())),
+        (None, None, None) if !item.requested_by.is_empty() => Some(Page::Direct(item.requested_by.clone())),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
