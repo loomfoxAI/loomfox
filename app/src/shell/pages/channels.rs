@@ -350,6 +350,8 @@ pub(in crate::shell) struct ChannelUi {
     pub skill_runs: std::collections::HashMap<String, SkillRun>,
     /// What the last post couldn't do (a mention that failed).
     pub notice: Option<String>,
+    /// Loomfox's notes whose Try again is under way (by post id): another press waits for it.
+    pub retrying: std::collections::HashSet<String>,
     /// What the last post did that isn't an answer yet: a bot it called is mid-run and reads it
     /// between steps. Whether it was posted in the thread, and the line.
     pub heads_up: Option<(bool, String)>,
@@ -425,6 +427,7 @@ impl ChannelUi {
             skills: Vec::new(),
             skill_runs: std::collections::HashMap::new(),
             notice: None,
+            retrying: std::collections::HashSet::new(),
             heads_up: None,
             new: None,
             task_new: None,
@@ -1532,14 +1535,13 @@ impl Shell {
             let Wake { globe, company, item, post, workers, busy, replied } = wake;
             let reached = crate::host::actions::answer_busy(crate::host::dir().as_deref(), &company, &item, &post, &busy);
             // Those that can't be woken get the post as mail, and one note in the thread says
-            // why for all of them (once, should each fail the same way); it is shown under the
-            // composer too.
+            // why for all of them (once, should each fail the same way), under the post.
             let env = crate::host::AppEnv { no_host: t!("ch.no_host").to_string() };
             let woke = crate::host::actions::wake_post(&env, &globe, &company, &item, &post, &workers, replied);
-            (post, reached, woke.started, woke.failed)
+            (post, reached, woke.started)
         });
         cx.spawn(async move |this, cx| {
-            let (post, reached, woke, failed) = job.await;
+            let (post, reached, woke) = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.ch.sending = false;
                 let thread = post.thread.clone().unwrap_or_else(|| post.id.clone());
@@ -1575,13 +1577,8 @@ impl Shell {
                     if in_thread { &this.ch.thread_scroll } else { &this.ch.scroll }.yours();
                 }
                 this.tick_while_live(cx);
-                if !failed.is_empty() {
-                    let line = failed.join(" ");
-                    this.ch.notice = Some(match this.ch.notice.take() {
-                        Some(before) => format!("{before} {line}"),
-                        None => line,
-                    });
-                }
+                // Why some couldn't be woken is Loomfox's note under the post (kept, with Try
+                // again), not a line under the box.
                 this.load_channel(cx);
                 this.send_queued(cx);
                 cx.notify();
@@ -1631,13 +1628,13 @@ impl Shell {
                     Woken::Waiting(_) => None,
                 })
                 .collect();
-            Ok::<_, String>((key, note, woke, answered.notes))
+            Ok::<_, String>((key, note, woke))
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok((key, note, woke, notes)) => {
+                    Ok((key, note, woke)) => {
                         let (post, thread) = match &note.needs_ok {
                             Some(ask) => (ask.post.clone(), note.thread.clone().unwrap_or_else(|| ask.post.clone())),
                             None => (note.id.clone(), note.id.clone()),
@@ -1656,11 +1653,70 @@ impl Shell {
                             });
                         }
                         this.tick_while_live(cx);
-                        this.ch.notice = (!notes.is_empty()).then(|| notes.join(" "));
+                        // Those still not woken: Loomfox's note under the post says why.
+                        this.ch.notice = None;
                     },
                     Err(error) => this.ch.notice = Some(error),
                 }
                 this.reload(cx);
+                this.load_channel(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// You pressed Try again on Loomfox's note that bots couldn't be woken for a post: those
+    /// whose agent didn't start are woken for it again ([`summon::retry`]); should they still not
+    /// start, a new note says why.
+    fn retry_bots(&mut self, note: Post, cx: &mut Context<Self>) {
+        let (Some(company), Some(key)) = (self.current_company(), self.shown_key()) else { return };
+        let (company_path, globe, note_id) = (company.path.clone(), company.globe.clone(), note.id.clone());
+        if !self.ch.retrying.insert(note_id.clone()) {
+            return;
+        }
+        let job = cx.background_executor().spawn(async move {
+            let company = loomfox_core::Company::open(&company_path).ok_or_else(|| t!("ch.folder_gone").to_string())?;
+            let item = channel::get(&company_path, &key).ok_or_else(|| t!("ch.channel_gone", name = key).into_owned())?;
+            let host = || crate::host::shared().ok_or_else(|| t!("ch.no_host").to_string());
+            let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
+            let answered = summon::retry(host, &globe, &company, &item, &note, &claude_json)?;
+            let woke: Vec<(String, u32)> = answered
+                .each
+                .into_iter()
+                .filter_map(|(worker, woken)| match woken {
+                    Woken::Started(n) => Some((worker, n)),
+                    Woken::Waiting(_) => None,
+                })
+                .collect();
+            Ok::<_, String>((key, note, woke))
+        });
+        cx.spawn(async move |this, cx| {
+            let (result, id) = (job.await, note_id);
+            let _ = this.update(cx, |this, cx| {
+                this.ch.retrying.remove(&id);
+                match result {
+                    Ok((key, note, woke)) => {
+                        let post = note.not_woken.as_ref().map_or_else(|| note.id.clone(), |ask| ask.post.clone());
+                        let thread = note.thread.clone().unwrap_or_else(|| post.clone());
+                        for (worker, n) in woke {
+                            this.ch.reading.retain(|item| item.n != n || item.worker != worker);
+                            this.ch.reading.push(Reading {
+                                channel: key.clone(),
+                                post: post.clone(),
+                                thread: thread.clone(),
+                                worker,
+                                n,
+                                since: loomfox_core::time::now_secs(),
+                                talking: false,
+                                session: None,
+                                given: None,
+                            });
+                        }
+                        this.tick_while_live(cx);
+                    },
+                    Err(error) => this.ch.notice = Some(error),
+                }
                 this.load_channel(cx);
                 cx.notify();
             });
@@ -3893,6 +3949,46 @@ impl Shell {
                 )
                 .into_any_element();
             }
+            // Bots the post called couldn't be woken: why, in the error colour, and Try again on
+            // the newest post of its thread.
+            if let Some(ask) = &post.not_woken {
+                let thread = post.thread.as_deref().unwrap_or(&post.id);
+                let later: Vec<&Post> = self.ch.data.as_ref().map_or_else(Vec::new, |data| {
+                    data.posts.iter().skip_while(|each| each.id != post.id).skip(1).filter(|each| each.thread.as_deref() == Some(thread)).collect()
+                });
+                let reading: Vec<&str> = self.ch.reading.iter().filter(|item| item.channel == channel && item.post == ask.post).map(|item| item.worker.as_str()).collect();
+                let offered = offers_try_again(post, &later, &reading) && !self.ch.retrying.contains(&post.id);
+                let retry = offered.then(|| {
+                    let note = post.clone();
+                    probed(
+                        format!("ch-retry-{ix}"),
+                        Button::new(SharedString::from(format!("ch-retry-{ix}")), t!("ch.try_again").to_string())
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Xs)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.retry_bots(note.clone(), cx);
+                            })),
+                    )
+                });
+                return probed(
+                    format!("ch-not-woken-{ix}"),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .pl(px(40.0))
+                        .text_sm()
+                        .text_color(theme.destructive)
+                        .child(div().flex_1().min_w_0().child(selectable_text::text(
+                            &self.ch.select,
+                            format!("post-{}", post.id),
+                            StyledText::new(SharedString::from(format!("{} · {}", post.text, clock(when)))),
+                        )))
+                        .children(retry),
+                )
+                .into_any_element();
+            }
             let allow = granted.then(|| div().flex_none().child(t!("ch.allowed").to_string()));
             return div()
                 .flex()
@@ -4952,6 +5048,18 @@ pub(in crate::shell) fn who_answers(company: &CompanyView, channel: &channel::Ch
     if called.is_empty() { Answers::Nobody } else { Answers::Bots(called) }
 }
 
+/// Whether Loomfox's note that bots couldn't be woken (`note`) offers Try again: it names some
+/// whose agent didn't start, and since it (`later`, the thread's posts after it) there is no
+/// newer such note for the same post, not every one of them has answered, and none is reading
+/// the post now (`reading`, the bots woken for it).
+fn offers_try_again(note: &Post, later: &[&Post], reading: &[&str]) -> bool {
+    let Some(ask) = note.not_woken.as_ref().filter(|ask| note.by == channel::LOOMFOX && !ask.bots.is_empty()) else { return false };
+    let newer = later.iter().any(|post| post.by == channel::LOOMFOX && post.not_woken.as_ref().is_some_and(|other| other.post == ask.post));
+    let answered = ask.bots.iter().all(|bot| later.iter().any(|post| post.by == *bot));
+    let woken = ask.bots.iter().any(|bot| reading.contains(&bot.as_str()));
+    !newer && !answered && !woken
+}
+
 /// A thread's replies split for the main column: those shown under its post (each bot's first
 /// answer, an answer made into a task (`made`), and Loomfox's ask for your OK while a bot waits
 /// on it) and the rest, in thread order.
@@ -4967,6 +5075,8 @@ fn inline_answers<'a>(
         let first = company.profile(&post.by).is_some() && answered.insert(post.by.as_str());
         let held = post.by == channel::LOOMFOX
             && post.needs_ok.as_ref().is_some_and(|ask| !ask.bots.iter().all(|bot| company.allows_in(bot, channel)));
+        // Why bots it called couldn't be woken stays in sight, with Try again.
+        let held = held || (post.by == channel::LOOMFOX && post.not_woken.is_some());
         // An answer made into a task stays in sight, with the task's card.
         let tasked = company.profile(&post.by).is_some() && made.contains_key(&post.id);
         if first || held || tasked { inline.push(*post) } else { rest.push(*post) }
@@ -5156,6 +5266,34 @@ mod tests {
         let (inline, rest) = inline_answers(&company, "contribution", &thread, &made);
         assert_eq!(ids(inline), ["p1", "p2", "p3", "p5"]);
         assert_eq!(ids(rest), ["p4", "p6"]);
+        // Why bots couldn't be woken for the post stays under it too, even after others answered.
+        let failed = Post { not_woken: Some(channel::NeedsOk { post: "p0".into(), bots: vec!["piper".into()] }), ..post("p7", channel::LOOMFOX) };
+        let thread = vec![&a, &you, &c, &failed];
+        let (inline, rest) = inline_answers(&company, "contribution", &thread, &std::collections::HashMap::new());
+        assert_eq!(ids(inline), ["p1", "p7"]);
+        assert_eq!(ids(rest), ["p4", "p5"]);
+    }
+
+    /// Try again on a note for bots that didn't start: still there once another bot answered;
+    /// gone once each of them answered, on the older note once a newer one says it again, and
+    /// while one of them is reading the post.
+    #[test]
+    fn try_again_stays_until_the_bot_it_names_answers() {
+        let at = |id: &str, by: &str| Post { id: id.into(), by: by.into(), thread: Some("p0".into()), ..Post::default() };
+        let failed = |id: &str| Post { not_woken: Some(channel::NeedsOk { post: "p0".into(), bots: vec!["mira".into()] }), ..at(id, channel::LOOMFOX) };
+        let note = failed("n1");
+        assert!(offers_try_again(&note, &[], &[]));
+        let nadia = at("p2", "nadia");
+        assert!(offers_try_again(&note, &[&nadia], &[]), "another bot answered");
+        let mira = at("p3", "mira");
+        assert!(!offers_try_again(&note, &[&nadia, &mira], &[]), "Mira answered");
+        let again = failed("n2");
+        assert!(!offers_try_again(&note, &[&again], &[]) && offers_try_again(&again, &[], &[]), "only on the newest");
+        assert!(!offers_try_again(&note, &[], &["mira"]), "Mira is reading it");
+        let paused = Post { not_woken: Some(channel::NeedsOk { post: "p0".into(), bots: Vec::new() }), ..at("n3", channel::LOOMFOX) };
+        assert!(!offers_try_again(&paused, &[], &[]), "nobody to try again");
+        let by_a_bot = Post { not_woken: note.not_woken.clone(), ..at("n4", "mira") };
+        assert!(!offers_try_again(&by_a_bot, &[], &[]), "only a note of Loomfox's offers it");
     }
 
     fn studio() -> CompanyView {

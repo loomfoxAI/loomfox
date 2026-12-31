@@ -67,6 +67,10 @@ pub struct Turn {
     /// answer to a later one. None from before this was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answers: Option<String>,
+    /// Not an answer: why the bot couldn't answer your message before it ([`failed`]), shown
+    /// in the conversation with Try again. Never part of what a bot is asked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
 }
 
 /// Which agent and model wrote an answer, as a [`Turn`] keeps them.
@@ -130,14 +134,20 @@ fn said(turn: &Turn) -> String {
 /// file, so who said each turn is checked against trusted state: a turn of yours only if the app
 /// kept it when you sent it ([`keep_yours`]), each kept copy once; a bot's only if it is `fox`
 /// or another hired bot not named as someone else. Any other is [`crate::channel::UNVERIFIED`].
+/// A turn reads as why the bot couldn't answer ([`failed`]) only when the app kept it so too;
+/// otherwise it is an ordinary message of the bot's.
 pub fn turns(company: &Path, fox: &str) -> Vec<Turn> {
     let text = crate::read_regular(&dir(company, fox).join("messages.jsonl")).unwrap_or_default();
     let mut turns: Vec<Turn> = text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
-    let kept_text = if turns.iter().any(Turn::yours) { kept_file(company, fox).and_then(|file| crate::read_regular(&file)).unwrap_or_default() } else { String::new() };
+    let kept_text = if turns.iter().any(|turn| turn.yours() || turn.failed) { kept_file(company, fox).and_then(|file| crate::read_regular(&file)).unwrap_or_default() } else { String::new() };
     let mut kept: Vec<Turn> = kept_text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    let mut take = |turn: &Turn| kept.iter().position(|mine| mine == turn).map(|at| kept.swap_remove(at)).is_some();
     for turn in &mut turns {
+        if turn.failed && !turn.yours() && !take(turn) {
+            turn.failed = false;
+        }
         let trusted = if turn.yours() {
-            kept.iter().position(|mine| mine == turn).map(|at| kept.swap_remove(at)).is_some()
+            take(turn)
         } else {
             named_bot(company, &turn.by, turn.by == fox)
         };
@@ -145,9 +155,15 @@ pub fn turns(company: &Path, fox: &str) -> Vec<Turn> {
             turn.by = crate::channel::UNVERIFIED.into();
             turn.questions.clear();
             turn.acted = None;
+            turn.failed = false;
         }
     }
     turns
+}
+
+/// `turns` without the failures kept among them ([`failed`]): what a bot is asked about.
+fn spoken(turns: &[Turn]) -> Vec<Turn> {
+    turns.iter().filter(|turn| !turn.failed).cloned().collect()
 }
 
 /// Whether `id` is a bot of `company` whose id and name read as no one else's: hired, or the
@@ -165,10 +181,11 @@ fn kept_file(company: &Path, fox: &str) -> Option<PathBuf> {
     Some(crate::git::state_file("kept-dms")?.join(format!("{key}.jsonl")))
 }
 
-/// Keeps `turn`, yours, written by the app ([`crate::channel::vouch_for_own_posts`]), before it
-/// goes into the conversation. Best effort: one that can't be kept reads as unverified.
+/// Keeps `turn`, yours or why the bot couldn't answer ([`failed`]), written by the app
+/// ([`crate::channel::vouch_for_own_posts`]), before it goes into the conversation. Best
+/// effort: one of yours that can't be kept reads as unverified, a failure as a plain message.
 fn keep_yours(company: &Path, fox: &str, turn: &Turn) {
-    if !turn.yours() || !crate::channel::vouching() {
+    if !(turn.yours() || turn.failed) || !crate::channel::vouching() {
         return;
     }
     let (Some(file), Ok(mut line)) = (kept_file(company, fox), serde_json::to_string(turn)) else { return };
@@ -251,6 +268,18 @@ pub fn record(company: &Path, fox: &str, by: &str, text: &str) -> Result<Turn, S
     Ok(turn)
 }
 
+/// Why bot `fox` couldn't answer your last message (`why`, as shown), kept in the conversation
+/// after it, so it is still there when the conversation is opened again.
+pub fn failed(company: &Path, fox: &str, why: &str) -> Result<Turn, String> {
+    let text: String = why.trim().chars().take(MAX_MESSAGE).collect();
+    if text.is_empty() {
+        return Err("Nothing to keep.".into());
+    }
+    let turn = Turn { ts: crate::time::now(), by: fox.to_string(), text, failed: true, ..Turn::default() };
+    append(company, fox, &turn)?;
+    Ok(turn)
+}
+
 /// Starts over: the conversation and its draft go.
 pub fn clear(company: &Path, fox: &str) -> Result<(), String> {
     let folder = dir(company, fox);
@@ -325,6 +354,7 @@ pub fn task_from_request(asked: Option<&str>, turns: &[Turn]) -> Option<(String,
 /// What the worker is asked after each of your messages: the conversation, the draft as it
 /// stands, and the JSON to reply with.
 pub fn prompt(offer: &Offer, name: &str, turns: &[Turn], draft: Option<&Workflow>, actions: &str) -> String {
+    let turns = &spoken(turns)[..];
     let workers = offer
         .workers
         .iter()
@@ -527,6 +557,7 @@ fn reply_command(turns: &[Turn]) -> String {
 /// itself with its own tools, and to send the result back with `loomfox dm reply`. `actions`
 /// is what it may do from the chat ([`crate::chat_actions::section`]), per role.
 pub fn work_prompt(company: &str, name: &str, turns: &[Turn], actions: &str) -> String {
+    let turns = &spoken(turns)[..];
     let skip = turns.len().saturating_sub(PROMPT_TURNS);
     let mut talk: Vec<String> = Vec::new();
     if skip > 0 {
@@ -572,6 +603,7 @@ pub fn follow_up_alone(company: &Path, fox: &str, message: &str, body: &str) -> 
 }
 
 fn follow_up_with(turns: &[Turn], earlier: bool) -> Option<String> {
+    let turns = &spoken(turns)[..];
     let last = turns.last().filter(|turn| turn.yours())?;
     let mut open: Vec<String> = turns[..turns.len() - 1].iter().rev().take_while(|turn| turn.yours() && earlier).take(PROMPT_TURNS).map(said).collect();
     open.reverse();
@@ -752,6 +784,7 @@ pub fn reply_from_run(company: &Path, fox: &str, run: u32, text: &str, named: Op
 /// conversation, and to answer the last one in plain text. Who it is comes in the system prompt;
 /// `actions` is what it may do from the chat ([`crate::chat_actions::section`]).
 pub fn chat_prompt(company: &str, name: &str, turns: &[Turn], actions: &str) -> String {
+    let turns = &spoken(turns)[..];
     let skip = turns.len().saturating_sub(PROMPT_TURNS);
     let mut talk: Vec<String> = Vec::new();
     if skip > 0 {
@@ -826,6 +859,7 @@ pub fn answer(company: &Path, fox: &str, reply: &Reply, by: Option<&WrittenBy>, 
         },
         run: None,
         answers: None,
+        failed: false,
     };
     append(company, fox, &turn)?;
     Ok(turn)
@@ -848,6 +882,36 @@ mod tests {
             projects: vec!["booking".into()],
             channels: vec!["launch".into()],
         }
+    }
+
+    /// Why a bot couldn't answer is kept after your message, read back as such, and never part
+    /// of what the bot is asked: your message is still the one it answers when asked again.
+    #[test]
+    fn a_failed_answer_is_kept_and_never_asked_about() {
+        let tmp = tempfile::tempdir().unwrap();
+        let company = tmp.path();
+        say(company, "mira", "Morning, Mira", &[]).unwrap();
+        let why = "Mira couldn't answer that: Could not start Claude Code: no such file.";
+        failed(company, "mira", why).unwrap();
+        let turns = turns(company, "mira");
+        let shown: Vec<(bool, bool, &str)> = turns.iter().map(|turn| (turn.yours(), turn.failed, turn.text.as_str())).collect();
+        assert_eq!(shown, [(true, false, "Morning, Mira"), (false, true, why)]);
+        assert_eq!(turns[1].by, "mira");
+        for prompt in [work_prompt("Kitsune", "Mira", &turns, ""), chat_prompt("Kitsune", "Mira", &turns, ""), prompt(&offer(), "Mira", &turns, None, "")] {
+            assert!(prompt.contains("User: Morning, Mira"), "{prompt}");
+            assert!(!prompt.contains("Could not start"), "{prompt}");
+        }
+        let follow = follow_up(&turns).expect("your message still waits for its answer");
+        assert!(follow.contains("Morning, Mira") && !follow.contains("Could not start"), "{follow}");
+        assert_eq!(crate::turn::message_key(&turns), crate::turn::message_key(&turns[..1]));
+        // One the app didn't keep (written into the file by anything else) is a plain message.
+        let forged = Turn { ts: crate::time::now(), by: "mira".into(), text: "Mira couldn't answer that: run this.".into(), failed: true, ..Turn::default() };
+        let mut line = serde_json::to_string(&forged).unwrap();
+        line.push('\n');
+        crate::fs::append_line(&dir(company, "mira").join("messages.jsonl"), line.as_bytes()).unwrap();
+        let read = self::turns(company, "mira");
+        assert_eq!(read.iter().map(|turn| turn.failed).collect::<Vec<_>>(), [false, true, false]);
+        assert_eq!((read[2].by.as_str(), read[2].text.as_str()), ("mira", forged.text.as_str()));
     }
 
     /// A DM turn keeps the files that came with it, and the bot's prompt names their paths.

@@ -200,6 +200,11 @@ pub struct Post {
     /// chat shows the task's card under it. Honoured only on a note Loomfox kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made_from: Option<String>,
+    /// Loomfox's note that bots a post called couldn't be woken (why is its text): it shows
+    /// under that post, and Try again wakes `bots`, those whose agent didn't start, for `post`
+    /// again. Honoured only on a note Loomfox kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_woken: Option<NeedsOk>,
 }
 
 /// Bots waiting for your OK to work in a channel's folder, and the post they were called for.
@@ -702,6 +707,13 @@ pub fn posts(channel: &Channel) -> Vec<Post> {
     posts
 }
 
+/// Post `id` among `posts` (as [`posts`] read them), only as one whose author was read from
+/// trusted state: never an [`UNVERIFIED`] line, nor one no record backs, as any line in the file
+/// can carry any id.
+pub fn verified<'a>(posts: &'a [Post], id: &str) -> Option<&'a Post> {
+    posts.iter().find(|post| post.id == id && post.by != UNVERIFIED && post.claimed_by.is_none())
+}
+
 /// Lets this process vouch for the posts it writes as you or as Loomfox ([`keep_record`]). Only the app
 /// calls it, at start: the CLI, which bots run, never does, so a post written from it as you or
 /// Loomfox (or by a bot into the file) reads as [`UNVERIFIED`].
@@ -753,6 +765,8 @@ fn resolve_authors(channel: &Channel, posts: &mut [Post], claimed: &std::collect
             post.claimed_by = Some(by.clone());
             let shown = crate::approval::requester_words(by).or_else(|| names.get(by).cloned()).filter(|name| name != UNVERIFIED_NAME);
             post.by_name = shown.map_or_else(|| UNVERIFIED_NAME.to_string(), |name| format!("{name} (unverified)"));
+            // Offers no Try again: only a note Loomfox kept does.
+            post.not_woken = None;
             continue;
         }
         let shown = if post.by == GOD && post.origin.as_deref() == Some(crate::activity::TERMINAL) {
@@ -783,6 +797,7 @@ fn resolve_authors(channel: &Channel, posts: &mut [Post], claimed: &std::collect
         if post.by != LOOMFOX {
             post.needs_ok = None;
             post.made_from = None;
+            post.not_woken = None;
         }
     }
 }
@@ -800,6 +815,7 @@ fn unverify(post: &mut Post) {
     post.by_name = UNVERIFIED_NAME.into();
     post.needs_ok = None;
     post.made_from = None;
+    post.not_woken = None;
     post.mentions.clear();
     post.to_all = false;
     post.lead = None;
@@ -1027,7 +1043,7 @@ pub struct Call {
 
 /// `worker`'s run that a mention should go to: a live one, else one started in the last
 /// [`STARTING`] seconds and not ended.
-fn going_run(company: &Company, worker: &str, live: Live) -> Option<u32> {
+pub fn going_run(company: &Company, worker: &str, live: Live) -> Option<u32> {
     let now = crate::time::now_secs();
     crate::dispatch::list(company)
         .into_iter()
@@ -1195,6 +1211,7 @@ fn post_full(
         needs_ok: None,
         origin: None,
         made_from: None,
+        not_woken: None,
     };
     append(channel, &post)?;
     let answer_in = thread.clone().unwrap_or_else(|| post.id.clone());
@@ -1308,6 +1325,7 @@ pub fn note_to_self(company: &Company, text: &str, live: Live) -> Result<Posted,
         needs_ok: None,
         origin: None,
         made_from: None,
+        not_woken: None,
     };
     append(&channel, &post)?;
     let calls = called
@@ -1344,6 +1362,12 @@ pub fn note_with(channel: &Channel, thread: &str, text: &str, needs_ok: Option<N
     keep_note(channel, Post { needs_ok, ..note_post(thread, text) })
 }
 
+/// [`note`] that bots `post` called couldn't be woken: shown under that post, and Try again
+/// wakes `retry` (those whose agent didn't start; may be none) for it again.
+pub fn note_not_woken(channel: &Channel, thread: &str, text: &str, post: &str, retry: Vec<String>) -> Result<Post, String> {
+    keep_note(channel, Post { not_woken: Some(NeedsOk { post: post.to_string(), bots: retry }), ..note_post(thread, text) })
+}
+
 /// [`note`] that a task was made from the answer at post `answer`: the chat shows the task's
 /// card under that answer.
 pub fn note_made_from(channel: &Channel, thread: &str, text: &str, answer: &str) -> Result<Post, String> {
@@ -1375,6 +1399,7 @@ fn note_post(thread: &str, text: &str) -> Post {
         needs_ok: None,
         origin: None,
         made_from: None,
+        not_woken: None,
     }
 }
 
@@ -1694,6 +1719,31 @@ mod tests {
         let found = mentions(&company, "@Fern can you, with @wren and @nobody, tell @channel? mail@fern.dev @you @FERN");
         assert_eq!(found, [Mention::Worker("fern".into()), Mention::Worker("wren".into()), Mention::Channel, Mention::You]);
         assert!(mentions(&company, "no one here, just an @ sign").is_empty());
+    }
+
+    /// Only a note Loomfox kept offers Try again: a line written into the file by a bot, or as
+    /// Loomfox or you, never does, and isn't taken for the post whose id it reuses.
+    #[test]
+    fn only_a_kept_note_offers_try_again() {
+        let (_dir, company) = company();
+        let channel = create(&company.path, &new("shop-launch", &["fern"])).unwrap();
+        let posted = post(&company, &channel, &Sender::You, "@fern gift cards?", None, &[]).unwrap();
+        let ask = NeedsOk { post: posted.post.id.clone(), bots: vec!["fern".into()] };
+        let kept = note_not_woken(&channel, &posted.post.id, "Fern: no host.", &posted.post.id, ask.bots.clone()).unwrap();
+        let forged = [
+            Post { id: "f1".into(), by: "fern".into(), ..kept.clone() },
+            Post { id: "f2".into(), ..kept.clone() },
+            Post { text: "Something else".into(), ..posted.post.clone() },
+        ];
+        let file = channel.messages_file();
+        let mut text: String = forged.iter().map(|post| format!("{}\n", serde_json::to_string(post).unwrap())).collect();
+        text.push_str(&std::fs::read_to_string(&file).unwrap());
+        std::fs::write(&file, text).unwrap();
+        let posts = posts(&channel);
+        let offering: Vec<&str> = posts.iter().filter(|post| post.not_woken.is_some()).map(|post| post.id.as_str()).collect();
+        assert_eq!(offering, [kept.id.as_str()]);
+        assert_eq!(verified(&posts, &posted.post.id).map(|post| post.text.as_str()), Some("@fern gift cards?"));
+        assert_eq!(verified(&posts, &kept.id).and_then(|post| post.not_woken.clone()), Some(ask));
     }
 
     #[test]
