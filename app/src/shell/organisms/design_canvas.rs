@@ -697,6 +697,47 @@ impl DesignCanvas {
         self.script(&format!("window.lf&&window.lf.refused({},{})", js_string(version), js_string(why)));
     }
 
+    /// Selects `layer` of `version` from outside the canvas (the Layers list), as a click there
+    /// would, and brings it into view. Only a layer of the scene shown: anything else (a list
+    /// drawn for a scene since replaced, a layer gone) is dropped. Whether it was selected.
+    pub fn select_layer(&mut self, scene: &str, version: &str, layer: &str, cx: &mut Context<Self>) -> bool {
+        if self.known.borrow().layer(scene, version, layer).is_err() {
+            return false;
+        }
+        let selection = Selection { version: version.to_string(), layer: layer.to_string() };
+        if self.selection.as_ref() != Some(&selection) {
+            self.selection = Some(selection.clone());
+            cx.emit(CanvasEvent::Selected(Some(selection)));
+        }
+        self.script(&format!("window.lf&&window.lf.pick({},{},{})", js_string(scene), js_string(version), js_string(layer)));
+        true
+    }
+
+    /// Locks or unlocks `layer` of `version` the way the canvas's Lock does: selected, then
+    /// toggled there, so a picked version or a locked parent refuses it the same way.
+    pub fn toggle_lock(&mut self, scene: &str, version: &str, layer: &str, cx: &mut Context<Self>) -> bool {
+        if !self.select_layer(scene, version, layer, cx) {
+            return false;
+        }
+        self.script(&format!("window.lf&&window.lf.lock({},{},{})", js_string(scene), js_string(version), js_string(layer)));
+        true
+    }
+
+    /// Brings `version`'s frame into view, selecting its top layer `root` when it has one.
+    /// Only a frame of the scene shown.
+    pub fn reveal(&mut self, scene: &str, version: &str, root: Option<&str>, cx: &mut Context<Self>) -> bool {
+        if scene != self.scene.key || !self.scene.frames.iter().any(|frame| frame.id == version) {
+            return false;
+        }
+        if let Some(root) = root
+            && self.select_layer(scene, version, root, cx)
+        {
+            return true;
+        }
+        self.script(&format!("window.lf&&window.lf.reveal({},{})", js_string(scene), js_string(version)));
+        true
+    }
+
     /// A short note at the bottom of the canvas.
     pub fn toast(&self, text: &str) {
         self.script(&format!("window.lf&&window.lf.toast({})", js_string(text)));

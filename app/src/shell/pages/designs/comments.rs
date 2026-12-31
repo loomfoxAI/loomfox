@@ -13,7 +13,7 @@ use loomfox_core::channel::{self, ChannelBot, Mention};
 use loomfox_core::design::records::{self, Anchor, Comment, Delivery, NewComment, Sent};
 use loomfox_core::design::{self, Author, Design};
 
-use super::{CARD, DIM, FG, LINE, MUTED, ORANGE, ago, comment_author, hex, prompt};
+use super::{CARD, DIM, FG, LINE, MUTED, ago, comment_author, hex, prompt};
 use crate::data::{CompanyView, DesignView};
 use crate::shell::Shell;
 use crate::shell::molecules::composer::picker_pill;
@@ -192,24 +192,7 @@ impl Shell {
                 )
             })
             .collect();
-        let tab = div()
-            .flex_none()
-            .px(px(12.0))
-            .pt(px(12.0))
-            .border_b_1()
-            .border_color(hex(LINE))
-            .child(
-                div()
-                    .pb(px(9.0))
-                    .border_b_2()
-                    .border_color(hex(ORANGE))
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hex(FG))
-                    .w_auto()
-                    .flex()
-                    .child(t!("ds.comments_tab").to_string()),
-            );
+        let tab = self.ds_side_tabs(cx);
         let open: Vec<&Comment> = all.iter().copied().filter(|comment| !comment.resolved).collect();
         let resolved: Vec<&Comment> = all.iter().copied().filter(|comment| comment.resolved).collect();
         let mut list: Vec<AnyElement> = Vec::new();

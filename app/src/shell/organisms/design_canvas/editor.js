@@ -250,6 +250,7 @@
     }
     followNew();
     settleView();
+    pickWanted();
   }
 
   // Selects the version an ask about a layer brought, once its document is in: the same layer
@@ -333,6 +334,7 @@
 
   function applyScene(next) {
     const fresh = next.key !== scene.key;
+    if (fresh) wanted = null;
     const copyChanged = JSON.stringify(next.copy) !== JSON.stringify(scene.copy);
     scene = next;
     if (copyChanged) translate();
@@ -460,6 +462,54 @@
     if (!sel) return;
     const r = sel.el.getBoundingClientRect();
     frameRect(sel.frame.x + r.left, r.top, Math.max(r.width, 1), Math.max(r.height, 1), 120, 160, 120);
+  }
+
+  // `frame` whole in view, as Fit would show it alone.
+  function showFrame(frame) {
+    frameRect(frame.x, 0, frame.w, frame.h, PAD + LABEL, 120, PAD, FIT_LEAST);
+  }
+
+  // The selected layer in view: panned to the middle at the same zoom, only when some of it
+  // is off screen.
+  function showSelection() {
+    if (!sel) return;
+    if (sel.root) return showFrame(sel.frame);
+    const r = sel.el.getBoundingClientRect();
+    const right = propsOpen ? PROPS_WIDTH : 0;
+    const width = canvas.clientWidth - right;
+    const left = view.x + (sel.frame.x + r.left) * view.zoom;
+    const top = view.y + r.top * view.zoom;
+    const w = r.width * view.zoom;
+    const h = r.height * view.zoom;
+    if (left >= 0 && top >= LABEL && left + w <= width && top + h <= canvas.clientHeight) return;
+    const cx = sel.frame.x + r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    setView(width / 2 - cx * view.zoom, canvas.clientHeight / 2 - cy * view.zoom, view.zoom);
+  }
+
+  // A layer the app asked for (the Layers list), once its frame's document is there.
+  let wanted = null;
+
+  function pickWanted() {
+    if (!wanted) return;
+    // Asked for on a page since replaced: version and layer ids repeat across pages.
+    if (wanted.scene !== scene.key) {
+      wanted = null;
+      return;
+    }
+    const f = frames.get(wanted.frame);
+    if (!f) {
+      wanted = null;
+      return;
+    }
+    if (!f.doc) return;
+    const el = findLayer(f.doc, wanted.layer);
+    const lock = wanted.lock;
+    wanted = null;
+    if (!el) return;
+    select(f, el);
+    showSelection();
+    if (lock) toggleLock();
   }
 
   function applyView() {
@@ -1831,6 +1881,22 @@
       }
     },
     toast: (text) => toast(text),
+    // Select a layer the app names, as a click on it would, and bring it into view.
+    pick: (key, frame, layer) => {
+      wanted = { scene: key, frame, layer, lock: false };
+      pickWanted();
+    },
+    // Lock or unlock a layer the app names, as its Lock button would.
+    lock: (key, frame, layer) => {
+      wanted = { scene: key, frame, layer, lock: true };
+      pickWanted();
+    },
+    // Bring a version into view.
+    reveal: (key, frame) => {
+      if (key !== scene.key) return;
+      const f = frames.get(frame);
+      if (f) showFrame(f);
+    },
   };
 
   send({ kind: 'hello' });

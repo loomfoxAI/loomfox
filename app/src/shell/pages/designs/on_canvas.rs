@@ -222,7 +222,7 @@ impl Shell {
 
     /// The design and page shown (Companies' design page, or the Design tab in front in Code
     /// mode), with its company.
-    fn ds_on_canvas<'a>(&'a self, cx: &App) -> Option<(&'a CompanyView, &'a DesignView, &'a design::Page)> {
+    pub(super) fn ds_on_canvas<'a>(&'a self, cx: &App) -> Option<(&'a CompanyView, &'a DesignView, &'a design::Page)> {
         let (_, id) = self.shown_design_key(cx)?;
         let company = self.current_company()?;
         let view = company.designs.iter().find(|view| view.design.id == id)?;

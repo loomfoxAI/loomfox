@@ -88,6 +88,8 @@ pub struct Layer {
     pub text: String,
     /// The nearest layer it is in.
     pub parent: Option<String>,
+    /// Locked itself (a layer in a locked one is locked too, though not marked).
+    pub locked: bool,
 }
 
 /// How long a layer's text snippet is at most, in characters.
@@ -130,7 +132,8 @@ pub fn layers(html: &str) -> Vec<Layer> {
         let tag = tag_of(&node);
         let text = if tag == "img" { node.attr("alt").map(|alt| alt.to_string()).unwrap_or_default() } else { node.immediate_text().to_string() };
         let parent = node.ancestors(None).into_iter().find_map(|up| up.attr(LAYER_ATTR).map(|id| id.to_string()).filter(|id| well_formed(id)));
-        out.push(Layer { id, tag, text: snippet(&text), parent });
+        let locked = node.has_attr(super::edit::LOCKED_ATTR);
+        out.push(Layer { id, tag, text: snippet(&text), parent, locked });
     }
     out
 }
@@ -706,5 +709,13 @@ mod tests {
         assert_eq!(layers[0].text.chars().count(), SNIPPET);
         assert!(layers[0].text.ends_with('…'));
         assert_eq!(layers[1].text, "A photo");
+    }
+
+    #[test]
+    fn layers_say_which_are_locked() {
+        let html = prepare("<div data-lf-id=\"card\" data-lf-locked><p data-lf-id=\"line\">In it</p></div><p data-lf-id=\"free\">Free</p>").html;
+        let layers = layers(&html);
+        let marks: Vec<(&str, bool)> = layers.iter().map(|layer| (layer.id.as_str(), layer.locked)).collect();
+        assert_eq!(marks, vec![("card", true), ("line", false), ("free", false)], "only its own mark: {html}");
     }
 }
