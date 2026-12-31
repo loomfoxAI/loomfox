@@ -540,13 +540,18 @@ pub fn may_resume(
 /// handle and the name people see): a channel post's author; Loomfox for a wake it put together
 /// from a channel; you only for your own hand-off; a bot for its.
 fn wake_sender(company: &Company, by: Option<&str>, channel: Option<&str>, post: Option<&str>) -> (String, String) {
+    // The post named, as `channel::posts` read its author from trusted state; a line with its id
+    // that isn't verified is said to be unverified, never Loomfox's.
     let posted = channel.zip(post).and_then(|(name, id)| {
         let channel = channel::get(&company.path, name)?;
-        channel::posts(&channel).into_iter().find(|posted| posted.id == id)
+        let posts = channel::posts(&channel);
+        match channel::verified(&posts, id) {
+            Some(post) => Some((post.by.clone(), post.by_name.clone())),
+            None => posts.iter().any(|post| post.id == id).then(|| (channel::UNVERIFIED.to_string(), channel::UNVERIFIED_NAME.to_string())),
+        }
     });
     match (posted, channel, by) {
-        // `channel::posts` named the author from trusted state.
-        (Some(post), _, _) => (post.by, post.by_name),
+        (Some(author), _, _) => author,
         (None, Some(_), _) | (None, None, None) => ("loomfox".to_string(), "Loomfox".to_string()),
         (None, None, Some(by)) if by == loomfox_core::fox::GOD => (by.to_string(), "You".to_string()),
         (None, None, Some(by)) => (by.to_string(), name_of(company, by)),
@@ -891,6 +896,8 @@ pub fn answer_all(
     let mut got: Option<Result<Arc<Host>, String>> = None;
     let mut each = Vec::new();
     let mut refused = Vec::new();
+    // Those whose agent didn't start (not paused, not over budget, …): Try again wakes them.
+    let mut retry = Vec::new();
     let mut waiting_ok: Vec<(String, String)> = Vec::new();
     let place = project_for(company, channel);
     // Claude Code's trust is the folder's, not one bot's: when you let any of these bots work
@@ -959,6 +966,9 @@ pub fn answer_all(
             Err(refusal) => {
                 leave_message(company, channel, post, worker);
                 each.push((worker.clone(), Woken::Waiting(refusal.line())));
+                if matches!(refusal.why, Why::Other(_)) {
+                    retry.push(worker.clone());
+                }
                 refused.push(refusal);
             },
         }
@@ -972,10 +982,62 @@ pub fn answer_all(
         notes.push(text);
     }
     if let Some(text) = note_line(&refused) {
-        let _ = channel::note(channel, &thread, &text);
+        let _ = channel::note_not_woken(channel, &thread, &text, &post.id, retry);
         notes.push(text);
     }
     Answered { each, notes }
+}
+
+/// You pressed Try again on Loomfox's note that bots couldn't be woken (`note`): those whose
+/// agent didn't start, and that have no run going now (pressed twice, or woken since by
+/// another post), are woken for the post they were called for, as [`answer_all`] does (a new
+/// note says why when they still can't be). Refused for a note that offers no Try again, or
+/// whose post is gone.
+pub fn retry(
+    host: impl FnOnce() -> Result<Arc<Host>, String>,
+    globe: &Path,
+    company: &Company,
+    channel: &Channel,
+    note: &Post,
+    claude_json: &Path,
+) -> Result<Answered, String> {
+    // Read again here, as the channel shows it: only a note Loomfox kept offers it.
+    let posts = channel::posts(channel);
+    let note = channel::verified(&posts, &note.id).ok_or("That note is gone.")?;
+    let ask = note.not_woken.as_ref().filter(|ask| note.by == channel::LOOMFOX && !ask.bots.is_empty()).ok_or("There is nothing to try again.")?;
+    let post = your_post(&posts, &ask.post).ok_or("That post is gone.")?;
+    // One that has answered in the thread since isn't woken again.
+    let thread = note.thread.as_deref().unwrap_or(&ask.post);
+    let since = posts.iter().skip_while(|post| post.id != note.id).skip(1).filter(|post| post.thread.as_deref() == Some(thread)).collect::<Vec<_>>();
+    let host = host();
+    let live = host.as_ref().map(live_files).unwrap_or_default();
+    let bots: Vec<String> = ask
+        .bots
+        .iter()
+        .filter(|bot| !since.iter().any(|post| post.by == **bot) && channel::going_run(company, bot, &live).is_none())
+        .cloned()
+        .collect();
+    if bots.is_empty() {
+        return Ok(Answered { each: Vec::new(), notes: Vec::new() });
+    }
+    // The post waiting for them as mail from the failed wake: one copy is left again should
+    // they still not start, never one more per Try again.
+    let subject = format!("#{}", channel.name);
+    let thread = format!("--thread {} ", post.thread.as_deref().unwrap_or(&post.id));
+    for bot in &bots {
+        for mail in loomfox_core::mail::waiting(&company.path, &loomfox_core::mail::Mailbox::Worker(bot.clone())) {
+            if mail.from == loomfox_core::fox::GOD && mail.subject == subject && mail.body.contains(&thread) {
+                loomfox_core::mail::mark_read(&mail);
+            }
+        }
+    }
+    Ok(answer_all(move || host, globe, company, channel, post, &bots, claude_json))
+}
+
+/// Your post `id` among `posts`, as one the app kept ([`channel::verified`]): the only kind that
+/// wakes bots, so the only one a note's Try again or Allow wakes them for.
+fn your_post<'a>(posts: &'a [Post], id: &str) -> Option<&'a Post> {
+    channel::verified(posts, id).filter(|post| post.by == loomfox_core::fox::GOD)
 }
 
 /// The note asking for your OK: "Mira and Nadia need your OK to work in #contribution's folder".
@@ -1000,7 +1062,8 @@ pub fn allow(
 ) -> Result<Answered, String> {
     // Read again here, as the channel shows it: only a note Loomfox kept asks (the copy in hand
     // may be old, or from anywhere).
-    let note = channel::posts(channel).into_iter().find(|post| post.id == note.id).ok_or("That note is gone.")?;
+    let posts = channel::posts(channel);
+    let note = channel::verified(&posts, &note.id).cloned().ok_or("That note is gone.")?;
     if note.by != channel::LOOMFOX {
         return Err("That note doesn't ask for your OK.".into());
     }
@@ -1010,7 +1073,7 @@ pub fn allow(
     if ask.bots.iter().all(|bot| folder_trust::granted(company, bot, &place.path)) {
         return Err("Already allowed.".into());
     }
-    let post = channel::posts(channel).into_iter().find(|item| item.id == ask.post).ok_or("The post it was for is gone.")?;
+    let post = your_post(&posts, &ask.post).cloned().ok_or("The post it was for is gone.")?;
     let folder = project_for(company, channel).path.to_string_lossy().into_owned();
     // Each bot waiting joins the folder's one item (or makes it).
     let mut item = None;
@@ -1078,7 +1141,7 @@ pub fn allow_folder(
     }
     let name = name_of(&company, &ask.fox);
     let woken = item.channel.as_deref().and_then(|name| channel::get(&company.path, name)).and_then(|channel| {
-        let post = channel::posts(&channel).into_iter().find(|post| Some(&post.id) == ask.post.as_ref())?;
+        let post = your_post(&channel::posts(&channel), ask.post.as_deref()?).cloned()?;
         Some((channel, post))
     });
     if let Some((channel, post)) = woken {
@@ -1257,7 +1320,7 @@ fn allow_folder_for_bots(
             continue;
         }
         let woken = item.channel.as_deref().and_then(|name| channel::get(&company.path, name)).and_then(|channel| {
-            let post = channel::posts(&channel).into_iter().find(|candidate| Some(&candidate.id) == post.as_ref())?;
+            let post = your_post(&channel::posts(&channel), post.as_deref()?).cloned()?;
             Some((channel, post))
         });
         match woken {
@@ -2045,6 +2108,112 @@ mod tests {
         assert_eq!(note.thread.as_deref(), Some(posted.post.id.as_str()));
         assert_eq!(note.text, "Wren is paused · over budget. They'll see it on their next run.");
         assert_eq!(waiting_line("Wren is paused."), "Wren is paused. They'll see it on their next run.");
+    }
+
+    /// The note for bots a post couldn't wake names that post and, for Try again, only those
+    /// whose agent didn't start (not one that is paused). Try again wakes them for that post
+    /// (a new note when they still can't start); a note no one kept offers nothing.
+    #[test]
+    fn a_note_for_bots_that_didnt_start_offers_try_again_for_them_only() {
+        let (tmp, _host, company) = fixture();
+        let channel = channel::create(&company.path, &NewChannel { name: "launch".into(), project: Some("shop".into()), ..Default::default() }).unwrap();
+        let posted = channel::post(&company, &channel, &Sender::You, "@fern @wren the shop page?", None, &[]).unwrap();
+        let claude_json = tmp.path().join(".claude.json");
+        let workers: Vec<String> = ["fern", "wren"].map(String::from).to_vec();
+        answer_all(|| Err("no host".into()), tmp.path(), &company, &channel, &posted.post, &workers, &claude_json);
+        // Read back from the channel's file, as the app does after a restart.
+        let note = channel::posts(&channel).pop().unwrap();
+        assert_eq!((note.by.as_str(), note.thread.as_deref()), (channel::LOOMFOX, Some(posted.post.id.as_str())));
+        assert_eq!(note.not_woken, Some(channel::NeedsOk { post: posted.post.id.clone(), bots: vec!["fern".into()] }));
+        let again = retry(|| Err("no host".into()), tmp.path(), &company, &channel, &note, &claude_json).unwrap();
+        // Why it still can't start depends on the machine (no agent installed, or no host).
+        assert!(
+            matches!(again.each.as_slice(), [(bot, Woken::Waiting(why))] if bot == "fern" && why.starts_with("Fern: ")),
+            "{:?}",
+            again.each
+        );
+        let newest = channel::posts(&channel).pop().unwrap();
+        assert_ne!(newest.id, note.id, "a new note says it failed again");
+        assert_eq!(newest.not_woken.map(|ask| ask.bots), Some(vec!["fern".to_string()]));
+        // The post waits for Fern as mail once, however often it is tried.
+        let mail = || loomfox_core::mail::waiting(&company.path, &loomfox_core::mail::Mailbox::Worker("fern".into())).len();
+        assert_eq!(mail(), 1);
+        retry(|| Err("no host".into()), tmp.path(), &company, &channel, &note, &claude_json).unwrap();
+        assert_eq!(mail(), 1);
+        // Once Fern has a run going (Try again pressed twice, or another post woke her), it
+        // starts no second one and says nothing more.
+        let shop = company.projects().into_iter().find(|project| project.id == "shop").unwrap();
+        let new = dispatch::NewRun {
+            project: &shop,
+            task: None,
+            worker: Some("fern".into()),
+            by: None,
+            goal: None,
+            channel: Some("launch".into()),
+            agent: "claude".into(),
+            session_id: "s1".into(),
+            session_file: tmp.path().join("s1.jsonl"),
+        };
+        let run = dispatch::start(&company.path, new).unwrap();
+        let before = channel::posts(&channel).len();
+        let busy = retry(|| Err("no host".into()), tmp.path(), &company, &channel, &note, &claude_json).unwrap();
+        assert!(busy.each.is_empty() && busy.notes.is_empty(), "{busy:?}");
+        assert_eq!(channel::posts(&channel).len(), before);
+        // Nor once she has answered in the thread since, her run over.
+        let mut ended = run;
+        ended.ended = Some(loomfox_core::time::now());
+        dispatch::save(&ended).unwrap();
+        channel::post(&company, &channel, &Sender::Run(Box::new(ended.clone())), "On it.", Some(&posted.post.id), &[]).unwrap();
+        let answered = retry(|| Err("no host".into()), tmp.path(), &company, &channel, &note, &claude_json).unwrap();
+        assert!(answered.each.is_empty(), "{answered:?}");
+        // One written into the file by anything else offers nothing.
+        let forged = channel::Post { id: "zz-forged".into(), ..note.clone() };
+        std::io::Write::write_all(&mut std::fs::OpenOptions::new().append(true).open(channel.messages_file()).unwrap(), format!("{}\n", serde_json::to_string(&forged).unwrap()).as_bytes()).unwrap();
+        assert!(retry(|| Err("no host".into()), tmp.path(), &company, &channel, &forged, &claude_json).is_err());
+    }
+
+    /// A wake's text is from the post's author as the channel names it; a post that isn't verified
+    /// is said to be from no one known, never Loomfox, and Loomfox only for a post that is gone.
+    #[test]
+    fn a_wake_from_an_unverified_post_is_never_loomfoxs() {
+        let (_tmp, _host, company) = fixture();
+        let channel = channel::create(&company.path, &NewChannel { name: "launch".into(), project: Some("shop".into()), ..Default::default() }).unwrap();
+        let posted = channel::post(&company, &channel, &Sender::You, "@fern hi", None, &[]).unwrap();
+        let from = |id: &str| wake_sender(&company, None, Some("launch"), Some(id));
+        assert_eq!(from(&posted.post.id), (loomfox_core::fox::GOD.to_string(), "You".to_string()));
+        let forged = channel::Post { id: "zz-forged".into(), by: channel::LOOMFOX.into(), ..posted.post.clone() };
+        std::io::Write::write_all(&mut std::fs::OpenOptions::new().append(true).open(channel.messages_file()).unwrap(), format!("{}\n", serde_json::to_string(&forged).unwrap()).as_bytes()).unwrap();
+        assert_eq!(from("zz-forged"), (channel::UNVERIFIED.to_string(), channel::UNVERIFIED_NAME.to_string()));
+        assert_eq!(from("gone"), ("loomfox".to_string(), "Loomfox".to_string()));
+    }
+
+    /// Lines in the channel's file that reuse a real post's or note's id, ahead of it, are never
+    /// taken for it: Try again and Allow read only the post and note Loomfox kept.
+    #[test]
+    fn a_line_reusing_a_kept_id_is_never_taken_for_the_post_or_note() {
+        let (tmp, _host, company) = fixture();
+        let channel = channel::create(&company.path, &NewChannel { name: "launch".into(), project: Some("shop".into()), ..Default::default() }).unwrap();
+        let posted = channel::post(&company, &channel, &Sender::You, "@fern the shop page?", None, &[]).unwrap();
+        let claude_json = tmp.path().join(".claude.json");
+        answer_all(|| Err("no host".into()), tmp.path(), &company, &channel, &posted.post, &["fern".to_string()], &claude_json);
+        let note = channel::posts(&channel).pop().unwrap();
+        let ask = channel::NeedsOk { post: posted.post.id.clone(), bots: vec!["reed".into()] };
+        let forged = [
+            channel::Post { text: "Something else entirely".into(), ..posted.post.clone() },
+            channel::Post { not_woken: Some(ask.clone()), needs_ok: Some(ask), ..note.clone() },
+        ];
+        // Written ahead of the real lines.
+        let file = channel.messages_file();
+        let mut text: String = forged.iter().map(|post| format!("{}\n", serde_json::to_string(post).unwrap())).collect();
+        text.push_str(&std::fs::read_to_string(&file).unwrap());
+        std::fs::write(&file, text).unwrap();
+        let posts = channel::posts(&channel);
+        assert_eq!(channel::verified(&posts, &posted.post.id).map(|post| post.text.as_str()), Some("@fern the shop page?"));
+        let again = retry(|| Err("no host".into()), tmp.path(), &company, &channel, &note, &claude_json).unwrap();
+        assert_eq!(again.each.iter().map(|(bot, _)| bot.as_str()).collect::<Vec<_>>(), ["fern"], "the note Loomfox kept names Fern only");
+        let mail = loomfox_core::mail::waiting(&company.path, &loomfox_core::mail::Mailbox::Worker("fern".into()));
+        assert!(mail.iter().all(|mail| mail.body.contains("@fern the shop page?") && !mail.body.contains("Something else")), "{mail:?}");
+        assert!(allow(|| Err("no host".into()), tmp.path(), &company, &channel, &note, &claude_json).is_err(), "the kept note asks no OK");
     }
 
     #[test]

@@ -21,6 +21,7 @@ use crate::shell::pages::approval_detail::clock;
 use crate::shell::pages::onboarding::probed;
 use crate::tokens::icons::{CIRCLE_CHECK, REFRESH_CCW, THUMBS_DOWN, THUMBS_DOWN_FILLED, THUMBS_UP, THUMBS_UP_FILLED, icon};
 use crate::tokens::theme::Theme;
+use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 
 /// Your `rated` and `retried` lines about the DM with one bot: no task, `fox` the bot.
 pub(in crate::shell) fn dm_events(company: &std::path::Path, fox: &str) -> Vec<activity::Event> {
@@ -229,7 +230,7 @@ impl Shell {
                 said.push(ai::delivery_line(icon(REFRESH_CCW).size(px(12.0)).text_color(ok).into_any_element(), t!("tchat.retried").into(), ok));
             }
             let mine = loomfox_core::turn::message_key(&dm.turns[..=ix]).unwrap_or_default();
-            let answered = dm.turns[ix + 1..].iter().take_while(|next| !next.yours()).find(|next| !crate::shell::organisms::workflow_chat::answers_earlier(next, &mine)).and_then(at).zip(at(turn)).and_then(|(answer, sent)| model::answered_words(sent, answer));
+            let answered = dm.turns[ix + 1..].iter().take_while(|next| !next.yours()).find(|next| !next.failed && !crate::shell::organisms::workflow_chat::answers_earlier(next, &mine)).and_then(at).zip(at(turn)).and_then(|(answer, sent)| model::answered_words(sent, answer));
             if let Some(words) = answered {
                 said.push(ai::delivery_line(icon(CIRCLE_CHECK).size(px(12.0)).text_color(ok).into_any_element(), words, ok));
             }
@@ -254,6 +255,23 @@ impl Shell {
         });
         let role = bot.role.as_deref().map(crate::shell::organisms::workflow_chat::role_label);
         let head = ai::message_head_by(face, name, role, wrote, at(turn).map(|when| clock(when, now)));
+        // Why it couldn't answer, in its place in the conversation; Try again on the newest.
+        if turn.failed {
+            let retry = (ix + 1 == dm.turns.len() && dm.busy.is_none()).then(|| {
+                probed(
+                    "dm-retry",
+                    Button::new("dm-retry", t!("dm.try_again").to_string())
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Xs)
+                        .on_click(cx.listener(|this, _, window, cx| this.direct_ask(window, cx))),
+                )
+            });
+            let body = vec![
+                probed(format!("dm-failed-{ix}"), div().text_sm().text_color(theme.destructive).child(turn.text.clone())),
+                div().flex().children(retry).into_any_element(),
+            ];
+            return crate::shell::pages::onboarding::probed_shrink(format!("dm-turn-{ix}"), self.bot_message(&key, head, body));
+        }
         let latest = !dm.turns[ix + 1..].iter().any(|later| !later.yours()) && dm.busy.is_none();
         let mut body: Vec<AnyElement> = match (run, self.current_company()) {
             (Some((run, trace)), Some(company)) => self.answer_trace(company, run, trace, at(turn), false, None, &format!("dm-trace-{ix}"), theme, cx),

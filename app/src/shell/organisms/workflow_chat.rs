@@ -678,6 +678,8 @@ impl Shell {
         if !self.direct_here() {
             return;
         }
+        // Why it couldn't answer before is never part of what it is asked.
+        let turns: Vec<Turn> = turns.into_iter().filter(|turn| !turn.failed).collect();
         if let Some(at) = self.direct.asking.iter().position(|asking| asking.fox == self.direct.fox && asking.path == self.direct.company) {
             let earlier = self.direct.asking.remove(at);
             *earlier.newer.lock().unwrap_or_else(PoisonError::into_inner) = loomfox_core::turn::message_key(&turns);
@@ -688,6 +690,7 @@ impl Shell {
         let Some(company) = self.current_company() else { return };
         let path = company.path.clone();
         let fox = self.direct.fox.clone();
+        let known = company.profile(&fox).is_some();
         let mut refused = None;
         let mut written = None;
         let started = company
@@ -710,7 +713,11 @@ impl Shell {
                 // The one it overrode answers an older message: it isn't waited for.
                 self.direct.run += 1;
                 self.direct.busy = None;
-                self.direct.error = Some(error);
+                if known {
+                    self.direct_failed(&path, &fox, error);
+                } else {
+                    self.direct.error = Some(error);
+                }
                 cx.notify();
                 return;
             },
@@ -746,6 +753,9 @@ impl Shell {
         // company and its tasks made there (data only: nothing starts, nothing opens).
         if self.direct.left == Some(run) {
             self.direct.left = None;
+            if let Err(why) = &reply {
+                self.direct_failed(&path, &fox, dm_error(&who, &first_line(why)));
+            }
             let kept = reply.ok().and_then(|reply| workflow_chat::parse_reply(&reply, &offer).ok()).and_then(|reply| keep(reply).ok());
             if let Some(acted) = kept.and_then(|turn| turn.acted) {
                 self.chat_elsewhere(&place, &acted, cx);
@@ -758,7 +768,7 @@ impl Shell {
         self.direct.busy = None;
         let before = self.direct.draft.clone();
         let read = reply
-            .map_err(|error| error.lines().next().unwrap_or_default().chars().take(160).collect::<String>())
+            .map_err(|error| first_line(&error))
             .and_then(|reply| workflow_chat::parse_reply(&reply, &offer))
             .and_then(keep);
         match read {
@@ -775,9 +785,23 @@ impl Shell {
                     self.direct.dry = false;
                 }
             },
-            Err(why) => self.direct.error = Some(dm_error(&who, &why)),
+            Err(why) => self.direct_failed(&path, &fox, dm_error(&who, &why)),
         }
         cx.notify();
+    }
+
+    /// Keeps why `fox` couldn't answer (`line`, as shown) in its conversation in `path`, after
+    /// your message, and shows it there while that conversation is on screen: it is still there
+    /// when the conversation is opened again. Only when it can't be kept does it show under the
+    /// box instead.
+    fn direct_failed(&mut self, path: &std::path::Path, fox: &str, line: String) {
+        let shown = self.direct.fox == fox && self.direct.company == path;
+        match workflow_chat::failed(path, fox, &line) {
+            Ok(turn) if shown => self.direct.turns.push(turn),
+            Ok(_) => {},
+            Err(_) if shown => self.direct.error = Some(line),
+            Err(_) => {},
+        }
     }
 
     /// What a DM call with attachments is made from: the turns with their files' paths pointing
@@ -972,6 +996,13 @@ impl Shell {
         // otherwise. So does one that isn't, by its key and the saved conversation, the answer
         // to exactly this message.
         let overridden = asking.newer().is_some();
+        // Why it couldn't answer is kept in its conversation, wherever you are now.
+        if !overridden
+            && let Err(why) = &reply
+            && !why.is_empty()
+        {
+            self.direct_failed(&path, &fox, dm_error(&who, why));
+        }
         let acts = !overridden && reply.as_ref().is_ok_and(|(turn, _)| workflow_chat::may_act(&path, &fox, turn, message.as_deref()));
         let acted = reply.as_ref().ok().and_then(|(turn, said)| {
             let asked = asked.as_deref()?;
@@ -1012,17 +1043,15 @@ impl Shell {
             return;
         }
         self.direct.busy = None;
-        match reply {
-            Ok((mut turn, _)) => {
-                turn.acted = acted.clone();
-                self.direct.ledger = place.ledger();
-                self.direct.turns.push(turn);
-                // Only offered: its card opens what it asks for, when you press it.
-                if acts {
-                    self.chat_after_answer(place, acted.as_ref(), window, cx);
-                }
-            },
-            Err(why) => self.direct.error = Some(dm_error(&who, &why)),
+        // Why there is none was kept and shown above.
+        if let Ok((mut turn, _)) = reply {
+            turn.acted = acted.clone();
+            self.direct.ledger = place.ledger();
+            self.direct.turns.push(turn);
+            // Only offered: its card opens what it asks for, when you press it.
+            if acts {
+                self.chat_after_answer(place, acted.as_ref(), window, cx);
+            }
         }
         cx.notify();
     }
@@ -1787,6 +1816,11 @@ fn no_reply_on_ollama(model: &str) -> String {
         return t!("dm.no_reply_ollama_plain").into_owned();
     }
     t!("dm.no_reply_ollama", model = model).into_owned()
+}
+
+/// The first line of an error, at most 160 characters: what a failed answer shows of it.
+fn first_line(error: &str) -> String {
+    error.lines().next().unwrap_or_default().chars().take(160).collect()
 }
 
 fn dm_error(who: &str, why: &str) -> String {
@@ -2959,6 +2993,65 @@ mod tests {
                 assert_eq!(typed(&shell, cx), "ok", "{opens:?}");
                 shell.update_in(cx, |shell, window, cx| shell.direct.input.text.update(cx, |input, cx| input.set_text("", window, cx)));
             }
+        }
+
+        /// The bot's run couldn't start (no session host here): why shows in the conversation as
+        /// its entry after your message, not under the box, and is kept, so it is still there
+        /// when the conversation is opened again. Try again from it asks about your message
+        /// alone: as you sent it while the app is open, with nothing taken as asked after.
+        #[gpui::test]
+        fn a_run_that_could_not_start_is_an_entry_in_the_conversation(cx: &mut TestAppContext) {
+            let (_dir, company, shell, cx) = open_dm(cx, "reed");
+            shell.update_in(cx, |shell, window, cx| send(shell, "Morning, Reed", window, cx));
+            cx.run_until_parked();
+            let entries = |turns: &[Turn]| turns.iter().map(|turn| (turn.by.clone(), turn.failed)).collect::<Vec<_>>();
+            let after = vec![(loomfox_core::fox::GOD.to_string(), false), ("reed".to_string(), true)];
+            assert_eq!(shell.read_with(cx, |shell, _| entries(&shell.direct.turns)), after, "shown after your message");
+            assert_eq!(shell.read_with(cx, |shell, _| shell.direct.error.clone()), None, "nothing under the box");
+            let kept = workflow_chat::turns(&company, "reed");
+            assert_eq!(entries(&kept), after, "kept");
+            assert_eq!(kept[1].text, "Reed couldn't answer that: The session host isn't running.");
+            // Try again, from the entry: your message as you sent it.
+            shell.update_in(cx, |shell, window, cx| shell.direct_ask(window, cx));
+            cx.run_until_parked();
+            let asked = shell.read_with(cx, |shell, _| shell.direct.last_ask.clone());
+            assert_eq!(asked, Some((Some("Morning, Reed".to_string()), vec!["Morning, Reed".to_string()])));
+            assert_eq!(workflow_chat::turns(&company, "reed").iter().filter(|turn| turn.failed).count(), 2, "it failed again, and says so again");
+            // Opened again later (as after a restart): still there, and Try again works from it.
+            shell.update_in(cx, |shell, _, cx| {
+                shell.direct.last_sent = None;
+                shell.open_direct("nadia".into(), cx);
+                shell.open_direct("reed".into(), cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(shell.read_with(cx, |shell, _| shell.direct.turns.iter().filter(|turn| turn.failed).count()), 2, "read back");
+            shell.update_in(cx, |shell, window, cx| shell.direct_ask(window, cx));
+            cx.run_until_parked();
+            let asked = shell.read_with(cx, |shell, _| shell.direct.last_ask.clone());
+            assert_eq!(asked, Some((None, vec!["Morning, Reed".to_string()])), "nothing from disk is asked, nor why it failed");
+        }
+
+        /// A failed answer is kept in its bot's conversation even when you moved to another
+        /// meanwhile (shown there, not in the one on screen); one you overrode isn't kept.
+        #[gpui::test]
+        fn a_failed_answer_is_kept_where_it_was_asked(cx: &mut TestAppContext) {
+            let (_dir, company, shell, cx) = open_dm(cx, "reed");
+            workflow_chat::say(&company, "reed", "Morning, Reed", &[]).unwrap();
+            shell.update_in(cx, |shell, window, cx| {
+                let ask = waits_for(shell, &company, "m");
+                shell.open_direct("nadia".into(), cx);
+                shell.direct_answered(ask, Err("Could not start Claude Code: no such file".into()), window, cx);
+            });
+            let failed = |fox: &str| workflow_chat::turns(&company, fox).into_iter().filter(|turn| turn.failed).map(|turn| turn.text).collect::<Vec<_>>();
+            assert_eq!(failed("reed"), ["Reed couldn't answer that: Could not start Claude Code: no such file."]);
+            assert!(shell.read_with(cx, |shell, _| shell.direct.turns.iter().all(|turn| !turn.failed)), "not in Nadia's");
+            shell.update_in(cx, |shell, window, cx| {
+                shell.open_direct("reed".into(), cx);
+                let ask = waits_for(shell, &company, "m");
+                *ask.asking.newer.lock().unwrap() = Some("newer".into());
+                shell.direct_answered(ask, Err(String::new()), window, cx);
+            });
+            assert_eq!(failed("reed").len(), 1, "an overridden ask keeps nothing");
         }
     }
 }
