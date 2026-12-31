@@ -630,7 +630,7 @@ mod tests {
         isolate();
         let (_dir, company) = new_company();
         let cwd = Path::new(&forge(&company)).canonicalize().unwrap().to_string_lossy().into_owned();
-        let rule = |command: &str, cwd: &str| CommandRule { company: canonical(&company), fox: "mira".into(), cwd: cwd.into(), command: command.into(), added: String::new() };
+        let rule = |command: &str, cwd: &str| CommandRule { company: canonical(&company), fox: "mira".into(), cwd: cwd.into(), command: command.into(), added: String::new(), connector: String::new(), server: String::new() };
         let planted = serde_json::to_string(&[rule("date -u", &cwd)]).unwrap();
         for folder in [company.clone(), company.join("projects/forge"), company.join(".claude")] {
             std::fs::create_dir_all(&folder).unwrap();

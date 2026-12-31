@@ -1544,7 +1544,7 @@ impl Shell {
             let checked = Some(&ask.hash).filter(|hash| !hash.is_empty());
             let always = checked.is_some() && ask.always;
             // Or Always allow for the connector this call goes to: every tool of it, this call too.
-            let connector = Some(ask.connector_name.clone()).filter(|_| checked.is_some() && !ask.always && !ask.connector.is_empty());
+            let connector = (checked.is_some() && !ask.always && !ask.connector.is_empty()).then(|| ask.connector_name.clone());
             let command_text = loomfox_core::approval::command_rules::simple_command(&ask.target).unwrap_or_default().to_string();
             div()
                 .flex()
