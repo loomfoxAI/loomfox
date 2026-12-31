@@ -34,6 +34,17 @@
   const ask = $('ask');
   const askIn = $('ask-in');
   const props = $('props');
+  const toolsEl = $('tools');
+  const hintEl = $('hint');
+  const ghost = $('ghost');
+  const ghostLine = $('ghost-line');
+  const textNew = $('text-new');
+  // Drawn layers: the text a placed layer starts at, the most points a line keeps, and how far
+  // apart its points must be (in the document's pixels).
+  const TEXT_SIZE = 16;
+  const TEXT_LINE = 22;
+  const POINTS_MOST = 400;
+  const POINT_STEP = 2;
 
   const send = (message) => {
     try {
@@ -76,6 +87,12 @@
   let pair = '';
   let beforeCompare = null;
   let laid = [];
+  // A frame or line being dragged out: { frame, kind, from: {x, y}, to, points }; a text being
+  // typed: { frame, x, y }; a drawn layer waiting for its version to come back: { frame, id }.
+  let making = null;
+  let placing = null;
+  let drawnLayer = null;
+  let textComposing = false;
 
   // Copy
 
@@ -211,6 +228,16 @@
     frame.doc = frame.iframe.contentDocument;
     measure(frame);
     layout();
+    if (drawnLayer && drawnLayer.frame === frame.def.id && frame.doc) {
+      const drawn = findLayer(frame.doc, drawnLayer.id);
+      if (drawn) {
+        drawnLayer = null;
+        hideGhost();
+        select(frame, drawn);
+        settleView();
+        return;
+      }
+    }
     if (sel && sel.frame === frame) {
       // The document came again (an edit saved, a bot's change): keep the same layer selected.
       const again = frame.doc && findLayer(frame.doc, sel.id);
@@ -321,6 +348,10 @@
       selEl.hidden = true;
       setCommenting(false);
       askIn.value = '';
+      cancelMaking();
+      if (placing) closeText();
+      drawnLayer = null;
+      hideGhost();
       for (const f of frames.values()) {
         f.wrap.remove();
         f.label.remove();
@@ -440,6 +471,7 @@
       f.label.style.maxWidth = Math.max(0, f.w * view.zoom) + 'px';
     }
     draw();
+    placeText();
     clearTimeout(saveTimer);
     // Compare's view is its own: the page's saved view stays as it was.
     if (!scene.key || !viewed || pair) return;
@@ -497,6 +529,9 @@
   function setCommenting(on) {
     commenting = on;
     $('chint').hidden = !on;
+    // The palette's Comment tool is this mode.
+    if (on && tool !== 'comment') showTool('comment');
+    else if (!on && tool === 'comment') showTool('select');
     if (sel) syncBars();
   }
 
@@ -561,7 +596,8 @@
     let askTop;
     if (sel.root) {
       // A frame's toolbar sits under it, the prompt under that.
-      barTop = Math.min(top + h + 36, canvas.clientHeight - 90);
+      // Clear of the tools at the bottom.
+      barTop = Math.min(top + h + 36, canvas.clientHeight - 150);
       askTop = barTop + 50;
     } else {
       barTop = top - 58;
@@ -574,7 +610,7 @@
     bar.style.left = barLeft + 'px';
     bar.style.top = barTop + 'px';
     ask.style.left = clamp(left, 8, right - ask.offsetWidth) + 'px';
-    ask.style.top = Math.min(askTop, canvas.clientHeight - 42) + 'px';
+    ask.style.top = Math.min(askTop, canvas.clientHeight - 100) + 'px';
   }
 
   function clamp(value, lo, hi) {
@@ -928,6 +964,7 @@
       return;
     } else send({ kind: 'prompt', scene: scene.key, frame: sel.frame.def.id, layer: sel.id, text, bot: askBot });
     askIn.value = '';
+    if (tool === 'comment') setTool('select');
   });
 
   function toast(text) {
@@ -1314,6 +1351,263 @@
     });
   }
 
+
+  // Drawing: Frame, Text and Draw. The page shows what is being drawn over the canvas; on
+  // release it tells the app the numbers (and the text) and the app writes the layer, last in
+  // the version's page, then shows the version again with it, selected.
+
+  // The ready version under a point on the screen.
+  function frameAt(clientX, clientY) {
+    for (const f of order) {
+      if (!f.doc || f.def.state !== 'ready') continue;
+      const r = f.body.getBoundingClientRect();
+      if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) return f;
+    }
+    return null;
+  }
+
+  // Why nothing may be drawn on `frame`, if it may not.
+  function drawRefusal(frame) {
+    if (frame.def.refusal) return frame.def.refusal;
+    const root = rootLayer(frame);
+    if (!root) return t('drawing_wait');
+    if (root.hasAttribute('data-lf-locked')) return t('locked_layer');
+    return null;
+  }
+
+  // A point on the screen in `frame`'s document pixels, where a layer put last in its body
+  // would be placed (a positioned body moves the corner).
+  function docPoint(frame, clientX, clientY) {
+    if (!frame.doc) return null;
+    const r = frame.body.getBoundingClientRect();
+    const scale = r.width / frame.w;
+    let x = (clientX - r.left) / scale;
+    let y = (clientY - r.top) / scale;
+    const doc = frame.doc;
+    const win = doc.defaultView;
+    for (const el of [doc.body, doc.documentElement]) {
+      const style = win.getComputedStyle(el);
+      if (style.position !== 'static' || style.transform !== 'none') {
+        const box = el.getBoundingClientRect();
+        x -= box.left + el.clientLeft;
+        y -= box.top + el.clientTop;
+        break;
+      }
+    }
+    return { x: Math.round(Math.max(0, x) * 10) / 10, y: Math.round(Math.max(0, y) * 10) / 10 };
+  }
+
+  // A point in `frame`'s document back on the screen.
+  function screenPoint(frame, point) {
+    if (!frame.doc) return null;
+    const r = frame.body.getBoundingClientRect();
+    const c = canvas.getBoundingClientRect();
+    const scale = r.width / frame.w;
+    const doc = frame.doc;
+    let ox = 0;
+    let oy = 0;
+    for (const el of [doc.body, doc.documentElement]) {
+      const style = doc.defaultView.getComputedStyle(el);
+      if (style.position !== 'static' || style.transform !== 'none') {
+        const box = el.getBoundingClientRect();
+        ox = box.left + el.clientLeft;
+        oy = box.top + el.clientTop;
+        break;
+      }
+    }
+    return { x: r.left - c.left + (point.x + ox) * scale, y: r.top - c.top + (point.y + oy) * scale, scale };
+  }
+
+  function newId() {
+    const bytes = new Uint8Array(5);
+    crypto.getRandomValues(bytes);
+    return 'n' + [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function hideGhost() {
+    ghost.hidden = true;
+    // An <svg> has no `hidden` property: the attribute itself.
+    ghostLine.toggleAttribute('hidden', true);
+    $('ghost-path').setAttribute('d', '');
+  }
+
+  function cancelMaking() {
+    if (!making) return;
+    making = null;
+    if (!drawnLayer) hideGhost();
+  }
+
+  function showFrameGhost(m) {
+    const a = screenPoint(m.frame, m.from);
+    const b = screenPoint(m.frame, m.to);
+    if (!a || !b) return;
+    Object.assign(ghost.style, { left: Math.min(a.x, b.x) + 'px', top: Math.min(a.y, b.y) + 'px', width: Math.abs(b.x - a.x) + 'px', height: Math.abs(b.y - a.y) + 'px' });
+    ghost.hidden = false;
+  }
+
+  function showLineGhost() {
+    if (!making.frame.doc) return;
+    const d = making.points.map((p, n) => {
+      const s = screenPoint(making.frame, p);
+      return (n ? 'L' : 'M') + s.x.toFixed(1) + ' ' + s.y.toFixed(1);
+    }).join(' ');
+    $('ghost-path').setAttribute('d', d);
+    ghostLine.toggleAttribute('hidden', false);
+  }
+
+  // Fewer points for a long line: every other one until it fits, keeping both ends.
+  function thin(points) {
+    let out = points;
+    while (out.length > POINTS_MOST) out = out.filter((_, n) => n % 2 === 0 || n === out.length - 1);
+    return out;
+  }
+
+  function sendAdd(frame, shape) {
+    const root = rootLayer(frame);
+    if (!root) return;
+    const id = newId();
+    drawnLayer = { frame: frame.def.id, id };
+    send({ kind: 'edit', scene: scene.key, frame: frame.def.id, layer: root.getAttribute('data-lf-id'), change: { add: { id, shape } } });
+  }
+
+  function startMaking(event) {
+    const frame = frameAt(event.clientX, event.clientY);
+    if (!frame) {
+      toast(t('draw_on_version'));
+      return;
+    }
+    const why = drawRefusal(frame);
+    if (why) {
+      toast(why);
+      return;
+    }
+    closePops();
+    const from = docPoint(frame, event.clientX, event.clientY);
+    if (tool === 'text') {
+      // A click away from a box with words in it puts them in; an empty box moves.
+      if (placing && textNew.value.trim()) return commitText();
+      openText(frame, from);
+      return;
+    }
+    drawnLayer = null;
+    making = { frame, kind: tool, from, to: from, points: [from] };
+  }
+
+  window.addEventListener('mousemove', (event) => {
+    if (!making) return;
+    const to = docPoint(making.frame, event.clientX, event.clientY);
+    // The version came again under the pointer (a bot changed it): this drag is over.
+    if (!to) return cancelMaking();
+    making.to = to;
+    if (making.kind === 'frame') showFrameGhost(making);
+    else {
+      const last = making.points[making.points.length - 1];
+      if (Math.hypot(to.x - last.x, to.y - last.y) >= POINT_STEP) making.points.push(to);
+      showLineGhost();
+    }
+  });
+
+  window.addEventListener('mouseup', () => {
+    if (!making) return;
+    const done = making;
+    making = null;
+    if (!done.frame.doc) return hideGhost();
+    if (done.kind === 'frame') {
+      const x = Math.min(done.from.x, done.to.x);
+      const y = Math.min(done.from.y, done.to.y);
+      let width = Math.abs(done.to.x - done.from.x);
+      let height = Math.abs(done.to.y - done.from.y);
+      // A click without a drag draws a frame of a set size.
+      if (width < 4 && height < 4) {
+        width = 120;
+        height = 80;
+        showFrameGhost({ frame: done.frame, from: { x, y }, to: { x: x + width, y: y + height } });
+      }
+      sendAdd(done.frame, { frame: { x, y, width: Math.max(1, width), height: Math.max(1, height) } });
+    } else {
+      const points = thin(done.points);
+      if (points.length < 2) {
+        hideGhost();
+        return;
+      }
+      sendAdd(done.frame, { path: { points: points.map((p) => [p.x, p.y]) } });
+    }
+    setTool('select');
+  });
+
+  // Text: a box over the version where it was clicked, in the layer's own look; Enter (not
+  // while composing) or a click elsewhere puts it in the version, an empty one is dropped.
+  function openText(frame, at) {
+    placing = { frame, x: at.x, y: at.y };
+    textNew.value = '';
+    textNew.placeholder = t('text_new');
+    textNew.hidden = false;
+    placeText();
+    textNew.focus();
+  }
+
+  function placeText() {
+    if (!placing) return;
+    const s = screenPoint(placing.frame, placing);
+    if (!s) return;
+    const lines = textNew.value.split('\n').length;
+    Object.assign(textNew.style, {
+      left: s.x + 'px',
+      top: s.y + 'px',
+      fontSize: TEXT_SIZE * s.scale + 'px',
+      lineHeight: TEXT_LINE * s.scale + 'px',
+      height: lines * TEXT_LINE * s.scale + 'px',
+      width: '1px',
+    });
+    // As wide as what is typed (or the placeholder), whatever the script.
+    textNew.style.width = Math.max(40, textNew.scrollWidth + 4 * s.scale) + 'px';
+  }
+
+  function closeText() {
+    placing = null;
+    textNew.hidden = true;
+    textNew.value = '';
+    textNew.blur();
+  }
+
+  function commitText() {
+    if (!placing) return;
+    const at = placing;
+    const text = textNew.value.replace(/\r\n?/g, '\n').replace(/\t/g, '    ').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '');
+    closeText();
+    if (!text.trim()) return;
+    sendAdd(at.frame, { text: { x: at.x, y: at.y, text } });
+    setTool('select');
+  }
+
+  textNew.addEventListener('compositionstart', () => { textComposing = true; });
+  textNew.addEventListener('compositionend', () => { setTimeout(() => { textComposing = false; }, 0); });
+  textNew.addEventListener('input', placeText);
+  textNew.addEventListener('keydown', (event) => {
+    if (event.isComposing || event.keyCode === 229 || textComposing) return;
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      commitText();
+    }
+  });
+  textNew.addEventListener('blur', () => {
+    // Clicking another tool or the canvas puts the text in (after a composition ends, so its
+    // last syllable is kept); a closed box stays closed.
+    if (placing) setTimeout(() => { textComposing = false; commitText(); }, 0);
+  });
+
+  canvas.addEventListener('mousedown', (event) => {
+    if (chrome(event.target)) return;
+    // A press that never became a click (released off the canvas) holds no click back.
+    suppressClick = false;
+    if (event.button !== 0 || spaceDown) return;
+    if (tool !== 'frame' && tool !== 'text' && tool !== 'draw') return;
+    event.preventDefault();
+    event.stopPropagation();
+    suppressClick = true;
+    startMaking(event);
+  }, true);
+
   // Keys and clicks
 
   canvas.addEventListener('wheel', (event) => {
@@ -1346,7 +1640,7 @@
   canvas.addEventListener('mouseleave', () => { pointer = null; });
 
   function chrome(target) {
-    return layerBar.contains(target) || frameBar.contains(target) || ask.contains(target) || labelsEl.contains(target) || compare.contains(target);
+    return layerBar.contains(target) || frameBar.contains(target) || ask.contains(target) || labelsEl.contains(target) || compare.contains(target) || toolsEl.contains(target) || target === textNew;
   }
 
   canvas.addEventListener('mousedown', (event) => {
@@ -1381,13 +1675,54 @@
   }, true);
   canvas.addEventListener('auxclick', (event) => event.preventDefault());
 
-  function setTool(next) {
+  // Shows `next` as the tool in use: the palette, the cursor and the hint.
+  function showTool(next) {
     tool = next;
     canvas.classList.toggle('hand', tool === 'hand');
+    canvas.classList.toggle('drawing', tool === 'frame' || tool === 'draw');
+    canvas.classList.toggle('typing-tool', tool === 'text');
+    canvas.classList.toggle('commenting-tool', tool === 'comment');
+    for (const b of toolsEl.children) b.setAttribute('aria-pressed', String(b.dataset.tool === tool));
+    // Comment mode has its own hint.
+    const hint = { frame: 'hint_frame', text: 'hint_text', draw: 'hint_draw' }[tool];
+    hintEl.hidden = !hint;
+    if (hint) hintEl.textContent = t(hint);
+  }
+
+  function setTool(next) {
+    if (placing && next !== 'text') commitText();
+    cancelMaking();
+    const leaving = tool === 'comment' && next !== 'comment';
+    showTool(next);
+    if (leaving && commenting) {
+      // A comment not posted isn't sent on as a prompt.
+      askIn.value = '';
+      if (document.activeElement === askIn) askIn.blur();
+    }
+    if (commenting !== (next === 'comment')) setCommenting(next === 'comment');
+  }
+
+  for (const b of toolsEl.children) {
+    b.addEventListener('mousedown', (event) => event.preventDefault());
+    b.addEventListener('click', () => {
+      setTool(b.dataset.tool);
+      if (tool === 'comment' && sel) askIn.focus();
+    });
   }
 
   function typing(target) {
     return target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement;
+  }
+
+  const SHORTCUTS = { h: 'hand', v: 'select', f: 'frame', t: 'text', p: 'draw', c: 'comment' };
+
+  // The tool a key picks: by the letter typed, or, when that isn't a Latin letter (a Korean
+  // keyboard types jamo), by the key's place.
+  function shortcut(event) {
+    const key = (event.key || '').toLowerCase();
+    if (/^[a-z]$/.test(key)) return SHORTCUTS[key] || null;
+    const code = /^Key([A-Z])$/.exec(event.code || '');
+    return code ? SHORTCUTS[code[1].toLowerCase()] || null : null;
   }
 
   document.addEventListener('keydown', (event) => {
@@ -1405,8 +1740,7 @@
     else if ((event.key === 'Enter' || event.key === ' ') && event.target instanceof HTMLButtonElement) return;
     else if (event.shiftKey && event.code === 'Digit1') fit();
     else if (event.shiftKey && event.code === 'Digit2') zoomToSelection();
-    else if (event.key === 'h' || event.key === 'H') setTool('hand');
-    else if (event.key === 'v' || event.key === 'V') setTool('select');
+    else if (shortcut(event)) setTool(shortcut(event));
     else if (event.key === 'Enter' && sel) askIn.focus();
     else if (event.key === ' ') {
       spaceDown = true;
@@ -1427,6 +1761,19 @@
     const pops = [...document.querySelectorAll('.tb .pop, .ask .pop')].some((pop) => !pop.hidden);
     if (pops) {
       closePops();
+      return;
+    }
+    if (making) {
+      cancelMaking();
+      return;
+    }
+    if (placing) {
+      commitText();
+      setTool('select');
+      return;
+    }
+    if (tool !== 'select' && tool !== 'hand') {
+      setTool('select');
       return;
     }
     if (compare.escape()) return;
@@ -1466,6 +1813,10 @@
     // An edit wasn't saved: say why and show the version as it is.
     refused: (frame, why) => {
       toast(why);
+      if (drawnLayer && drawnLayer.frame === frame) {
+        drawnLayer = null;
+        hideGhost();
+      }
       const f = frames.get(frame);
       if (f && f.iframe) {
         f.doc = null;

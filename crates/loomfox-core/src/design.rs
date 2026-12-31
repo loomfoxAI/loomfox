@@ -25,6 +25,7 @@
 //! picked for each page and what was built. Those live in Loomfox's state folder and only the
 //! app writes them; a design's [`Status`] comes from them.
 
+pub mod add;
 pub mod asking;
 mod css;
 pub mod edit;

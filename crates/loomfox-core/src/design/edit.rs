@@ -40,6 +40,9 @@ pub enum Change {
     /// Where the layer links to (an `http` or `https` address), or no link.
     Link(Option<String>),
     Locked(bool),
+    /// A new layer drawn by hand, put last in the document (the layer named is the version's
+    /// own top one, which must not be locked).
+    Add(super::add::NewLayer),
 }
 
 impl Change {
@@ -49,6 +52,7 @@ impl Change {
             Change::Style(set) => !set.is_empty() && set.len() <= 16 && set.iter().all(|(property, value)| value.is_empty() && known(property) || allowed(property, value)),
             Change::Link(Some(link)) => link_ok(link),
             Change::Link(None) | Change::Locked(_) => true,
+            Change::Add(layer) => layer.valid(),
         }
     }
 }
@@ -202,6 +206,7 @@ pub fn apply(html: &str, layer: &str, change: &Change) -> Result<String, String>
         Change::Link(None) => node.remove_attr(LINK_ATTR),
         Change::Locked(true) => node.set_attr(LOCKED_ATTR, ""),
         Change::Locked(false) => node.remove_attr(LOCKED_ATTR),
+        Change::Add(layer) => super::add::insert(&document, layer)?,
     }
     Ok(html::prepare(&document.html()).html)
 }

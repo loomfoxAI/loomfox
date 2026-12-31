@@ -27,7 +27,8 @@ const COPY: &[&str] = &[
     "width", "wrap", "absolute", "block", "grid", "stack", "in_flow", "fixed", "fill_parent", "fit_content", "small", "medium", "large", "ask_layer",
     "ask_version", "ask_no_bot", "comment_layer", "comment_version", "comment_hint", "kind_button", "kind_field", "kind_group", "kind_heading", "kind_image", "kind_text",
     "link_bad", "locked_layer", "locked_parent", "locked_now", "unlocked_now", "unlock", "weight_100", "weight_200", "weight_300", "weight_400", "weight_500",
-    "weight_600", "weight_700", "weight_800", "weight_900",
+    "weight_600", "weight_700", "weight_800", "weight_900", "tool_select", "tool_frame", "tool_text", "tool_draw", "tool_comment", "tools", "hint_frame",
+    "hint_text", "hint_draw", "text_new", "draw_on_version", "drawing_wait",
 ];
 
 /// The names the font menu shows for [`FONTS`], in order.
@@ -301,6 +302,8 @@ impl Shell {
         let Some((company, view, page)) = self.ds_on_canvas(cx) else { return };
         let (path, id, page) = (company.path.clone(), view.design.id.clone(), page.id.clone());
         match edit::edit_layer(&path, &id, &page, version, layer, change) {
+            // A drawn layer isn't on the page yet: the scene brings the document again, with it.
+            Ok(_) if matches!(change, Change::Add(_)) => self.reload(cx),
             Ok(saved) => {
                 self.ds.canvas.read(cx).saved(version, &document_src(&page, version, stamp(&saved)));
                 self.reload(cx);
