@@ -508,11 +508,18 @@
     sel = { frame, el, id, root: el === rootLayer(frame) };
     if (!same) {
       askIn.value = '';
-      askBot = frame.def.bot || null;
+      askBot = botFor(frame);
     }
     selEl.hidden = false;
     refresh();
     send({ kind: 'select', scene: scene.key, frame: frame.def.id, layer: id });
+  }
+
+  // Who a layer's words go to: the bot named for its version, else the first who can be asked.
+  function botFor(frame) {
+    const bots = scene.bots || [];
+    if (bots.some((bot) => bot.id === frame.def.bot)) return frame.def.bot;
+    return bots.length ? bots[0].id : null;
   }
 
   function deselect() {
