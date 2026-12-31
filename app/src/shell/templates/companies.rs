@@ -1835,7 +1835,9 @@ impl Shell {
             // Always allow for a connector or a tool covers every call of it, so this one needs no
             // reading first: its button is on the row, the toast and the card too.
             let for_connector = self.co.nyd.always_here && shown.as_ref().is_some_and(offers_always);
-            if status == Status::Approved && shown.as_ref().is_some_and(command_to_read) && !self.co.nyd.deciding_here && !for_connector {
+            // Or one whose card showed it whole, opened with its Details.
+            let read_on_card = shown.as_ref().is_some_and(|item| self.ch.card_details == Some(item.n) && crate::shell::organisms::chat_cards::card_whole(item));
+            if status == Status::Approved && shown.as_ref().is_some_and(command_to_read) && !self.co.nyd.deciding_here && !for_connector && !read_on_card {
                 self.co.error = Some(t!("needs.read_first_why").into_owned());
                 cx.notify();
                 return false;
@@ -2430,7 +2432,7 @@ pub(in crate::shell) fn decide_route(displayed: Option<&Approval>, on_disk: Opti
 
 /// Whether a call's other fields ([`loomfox_core::approval::command_rules::extra_fields`]) hold
 /// anything besides `timeout`: then it is read on its own page before it is answered.
-fn asks_more(extra: &str) -> bool {
+pub(in crate::shell) fn asks_more(extra: &str) -> bool {
     !extra.is_empty() && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(extra).map_or(true, |fields| fields.keys().any(|key| key != "timeout"))
 }
 
@@ -2460,6 +2462,13 @@ pub(in crate::shell) fn tool_always_label(tool: &str) -> String {
         "WebSearch" => t!("needs.always_allow_search").into_owned(),
         _ => t!("needs.always_allow_tool", tool = tool).into_owned(),
     }
+}
+
+/// "Reaches https://mcp.sume.example": what a connector's Always allow reaches, as the bot was
+/// started with it, beside every one of its buttons.
+pub(in crate::shell) fn always_reaches(item: &loomfox_core::approval::Approval) -> Option<String> {
+    let ask = crate::shell::pages::approval_detail::command_ask(item).filter(|ask| !ask.connector.is_empty() && !ask.connector_shown.is_empty())?;
+    always_label(item).map(|_| t!("ch.reaches", what = loomfox_core::visible::escaped(&ask.connector_shown)).into_owned())
 }
 
 /// Whether `item` offers an Always allow off its page ([`always_label`]).

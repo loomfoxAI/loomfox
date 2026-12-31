@@ -297,9 +297,6 @@ pub fn target_of(tool: &str, input: &serde_json::Value) -> String {
     }
 }
 
-/// The hash a request is bound to: of the tool, the folder it runs in, the exact text you are
-/// shown, and every other field of its input ([`super::command_rules::extra_fields`]), so a call
-/// whose input changed in any way isn't the one you pressed for.
 /// [`call_hash`], bound to the connector setup an MCP call goes to too, when it has one: a
 /// press is for that setup only.
 pub fn ask_hash(tool: &str, cwd: &str, target: &str, input: &serde_json::Value, connector: Option<&super::command_rules::ConnectorAsk>) -> String {
@@ -314,6 +311,9 @@ pub fn ask_hash(tool: &str, cwd: &str, target: &str, input: &serde_json::Value, 
     hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// The hash a request is bound to: of the tool, the folder it runs in, the exact text you are
+/// shown, and every other field of its input ([`super::command_rules::extra_fields`]), so a call
+/// whose input changed in any way isn't the one you pressed for.
 pub fn call_hash(tool: &str, cwd: &str, target: &str, input: &serde_json::Value) -> String {
     use sha2::Digest;
     let extra = super::command_rules::extra_fields(input);
@@ -651,7 +651,7 @@ pub fn answer_command(company: &Path, n: u32, answer: CommandAnswer, shown_hash:
             }
             let covered = match super::command_rules::mcp_server(&other.tool) {
                 Some(_) => super::command_rules::mcp_server(&other.tool) == super::command_rules::mcp_server(&tool) && super::command_rules::covers_connector(company, &other.fox, Path::new(&other.session), &other.tool),
-                None => other.tool == tool && super::command_rules::covers_tool(company, &other.fox, &other.tool),
+                None => other.tool == tool && super::command_rules::covers_tool_call(company, &other.fox, &other.tool, &other.input, crate::dispatch::launch_dir(Path::new(&other.session)).as_deref()),
             };
             if covered {
                 let _ = answer_one(company, item.n, CommandAnswer::Always, &other.hash);
@@ -1293,14 +1293,22 @@ mod tests {
         use super::super::command_rules::{covers_tool, rules};
         let (dir, company) = company();
         crate::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+        // The run's folder, as Loomfox launched it: an edit is always allowed only inside it.
+        let run = dir.path().join("forge");
+        std::fs::create_dir_all(&run).unwrap();
+        let session = dir.path().join("e.jsonl");
+        crate::dispatch::record_launch_dir(&session, &run).unwrap();
+        let session_text = session.to_string_lossy().into_owned();
         let call = |tool: &str, input: serde_json::Value, bound: bool| {
             let target = target_of(tool, &input);
-            NewCommandAsk { tool: tool.into(), target, input, bound, cwd_usual: true, ..ask() }
+            NewCommandAsk { tool: tool.into(), target, input, bound, cwd_usual: true, session: Some(session_text.clone()), ..ask() }
         };
         let hash_of = |new: &NewCommandAsk| call_hash(&new.tool, &new.cwd, &new.target, &new.input);
-        let (edit, other_edit, fetch) = (call("Edit", json!({"file_path": "/a", "old_string": "x", "new_string": "y"}), true), call("Edit", json!({"file_path": "/b"}), true), call("WebFetch", json!({"url": "https://example.com"}), true));
-        let unbound = call("Write", json!({"file_path": "/c"}), false);
-        let items: Vec<Approval> = [&edit, &other_edit, &fetch, &unbound].iter().map(|new| ask_command(&company, new).unwrap()).collect();
+        let file = |name: &str| run.join(name).to_string_lossy().into_owned();
+        let (edit, other_edit, fetch) = (call("Edit", json!({"file_path": file("a"), "old_string": "x", "new_string": "y"}), true), call("Edit", json!({"file_path": file("b")}), true), call("WebFetch", json!({"url": "https://example.com"}), true));
+        let elsewhere = call("Edit", json!({"file_path": dir.path().join("state/command-rules.json").to_string_lossy()}), true);
+        let unbound = call("Write", json!({"file_path": file("c")}), false);
+        let items: Vec<Approval> = [&edit, &other_edit, &fetch, &unbound, &elsewhere].iter().map(|new| ask_command(&company, new).unwrap()).collect();
         assert_eq!(shown(&company, items[0].clone()).access.unwrap().tool_rule, "Edit");
         assert!(shown(&company, items[3].clone()).access.unwrap().tool_rule.is_empty());
         assert!(answer_command(&company, items[3].n, CommandAnswer::Always, &hash_of(&unbound)).is_err());
@@ -1308,6 +1316,7 @@ mod tests {
         assert!(covers_tool(&company, "nadia", "Edit") && !covers_tool(&company, "nadia", "WebFetch"));
         assert_eq!(get(&company, items[1].n).status, Status::Approved, "the other edit waiting too");
         assert_eq!(get(&company, items[2].n).status, Status::Pending, "not the web fetch");
+        assert_eq!(get(&company, items[4].n).status, Status::Pending, "nor an edit outside the run's folder");
         assert_eq!(rules(&company).len(), 1);
     }
 }

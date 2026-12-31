@@ -140,7 +140,12 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
     // Always allow for a connector: a rule you kept lets this bot call any tool of one of its
     // own connectors, in a run Loomfox launched for it, however long the call.
     // Or one of the agent's own tools (an edit, a web fetch) you always allowed for this bot.
-    if bound && (loomfox_core::approval::command_rules::covers_connector(&company, &fox, session, tool) || loomfox_core::approval::command_rules::covers_tool(&company, &fox, tool)) {
+    // A file it changes only inside the folder Loomfox started the run in.
+    let run_dir = loomfox_core::dispatch::launch_dir(session);
+    if bound
+        && (loomfox_core::approval::command_rules::covers_connector(&company, &fox, session, tool)
+            || loomfox_core::approval::command_rules::covers_tool_call(&company, &fox, tool, &input, run_dir.as_deref()))
+    {
         return Some(permission_output(true, ""));
     }
     // What you are shown is the whole call, never cut: one too long to read is refused.

@@ -882,7 +882,15 @@ impl Shell {
             // A reply box, a bot's memory, a task's page: Companies, as the menu bar's fox does.
             Act::Need(company, act) => {
                 self.show_company_for_notice(&company, window, cx);
+                // Review on a request's toast: Back, and answering it, go to the chat it came from.
+                let chat = match &act {
+                    NeedAction::ReadFirst(n) => self.company_view().and_then(|view| view.home.approvals.iter().find(|item| item.n == *n)).and_then(chat_of).map(|chat| (*n, chat)),
+                    _ => None,
+                };
                 self.need_action(act, window, cx);
+                if let Some((n, chat)) = chat.filter(|(n, _)| self.co.page == Page::Approval(*n)) {
+                    self.co.nyd.came_from = Some((n, chat));
+                }
             },
             Act::OpenNeed(company, page, act) => {
                 self.show_company_for_notice(&company, window, cx);

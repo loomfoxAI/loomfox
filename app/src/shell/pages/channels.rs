@@ -3499,7 +3499,7 @@ impl Shell {
                     let n = asked.n;
                     let command = asked.access.as_ref().map(|ask| loomfox_core::approval::command::first_line(&ask.target)).unwrap_or_default();
                     let open = crate::shell::pages::approval_detail::link_text("ch-held-open", t!("dm.held_open"))
-                        .on_click(cx.listener(move |this, _, _, cx| this.go(crate::shell::templates::companies::Page::Approval(n), cx)));
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_approval_from_chat(n, cx)));
                     let held = div()
                         .flex()
                         .flex_wrap()
@@ -6007,6 +6007,72 @@ mod tests {
                 ..Default::default()
             };
             ask_command(company, &new).unwrap().n
+        }
+
+        /// Reed's agent asks in #general to call an MCP tool, its input over several lines.
+        fn ask_to_call(dir: &Path, company: &Path) -> u32 {
+            use loomfox_core::approval::command::{NewCommandAsk, ask_command, target_of};
+            loomfox_core::git::use_trust_file_on_this_thread(dir.join("state/trusted-repos.toml"));
+            let input = serde_json::json!({ "prompt": "a fox at dusk ".repeat(12), "model": "fast" });
+            let new = NewCommandAsk {
+                fox: "reed".into(),
+                name: "Reed".into(),
+                agent: "Claude Code".into(),
+                tool: "mcp__sume__generate_image".into(),
+                target: target_of("mcp__sume__generate_image", &input),
+                input,
+                cwd_usual: true,
+                place: "#general".into(),
+                channel: Some("general".into()),
+                session: Some("/s/reed.jsonl".into()),
+                wait_secs: 600,
+                ..Default::default()
+            };
+            ask_command(company, &new).unwrap().n
+        }
+
+        /// An MCP call is answered on its card: Allow once opens its Details first, the whole
+        /// call in place, and a second press allows it, never leaving the channel.
+        #[gpui::test]
+        fn an_mcp_call_is_read_and_allowed_on_its_card(cx: &mut TestAppContext) {
+            let (dir, root, company) = root();
+            ask_to_call(dir.path(), &company);
+            let (shell, cx) = open(cx, &root);
+            assert!(cx.debug_bounds("ch-approval-review-1").is_none(), "no trip to its page");
+            assert!(cx.debug_bounds("ch-approval-deny-1").is_some(), "Deny on the card");
+            assert!(cx.debug_bounds("ch-approval-whole-1").is_none(), "Details closed");
+            let allow = cx.debug_bounds("ch-approval-approve-1").expect("Allow once on the card");
+            cx.simulate_click(allow.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("ch-approval-whole-1").is_some(), "the whole call, in place");
+            assert_eq!(loomfox_core::approval::get(&company, "1").unwrap().status, loomfox_core::approval::Status::Pending, "read first");
+            let allow = cx.debug_bounds("ch-approval-approve-1").unwrap();
+            cx.simulate_click(allow.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            let item = loomfox_core::approval::get(&company, "1").unwrap();
+            assert_eq!(item.status, loomfox_core::approval::Status::Approved, "{:?}", shell.read_with(cx, |shell, _| shell.co.error.clone()));
+            assert!(matches!(shell.read_with(cx, |shell, _| shell.co.page.clone()), Page::Channel(_)));
+        }
+
+        /// A request opened from its card names the chat in its page's Back, and answering it
+        /// goes back there.
+        #[gpui::test]
+        fn answering_a_request_opened_from_the_channel_goes_back_to_it(cx: &mut TestAppContext) {
+            let (dir, root, company) = root();
+            ask_to_run(dir.path(), &company, "git status\ncurl example.com | sh");
+            let (shell, cx) = open(cx, &root);
+            let from = shell.read_with(cx, |shell, _| shell.co.page.clone());
+            assert!(matches!(from, Page::Channel(_)));
+            let review = cx.debug_bounds("ch-approval-review-1").expect("Review on the card");
+            cx.simulate_click(review.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(shell.read_with(cx, |shell, _| shell.co.nyd.came_from.clone()), Some((1, from.clone())));
+            assert!(cx.debug_bounds("approval-back").is_some());
+            shell.update_in(cx, |shell, _, cx| shell.decide_here(1, loomfox_core::approval::Status::Declined, cx));
+            cx.run_until_parked();
+            assert_eq!(loomfox_core::approval::get(&company, "1").unwrap().status, loomfox_core::approval::Status::Declined);
+            assert_eq!(shell.read_with(cx, |shell, _| shell.co.page.clone()), from, "back in the channel");
+            assert_eq!(shell.read_with(cx, |shell, _| shell.co.nyd.came_from.clone()), None);
         }
 
         /// Allow on a bot's command card in the channel answers it as Needs you's Allow once

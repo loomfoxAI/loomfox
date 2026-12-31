@@ -617,13 +617,16 @@ impl Shell {
         }
         self.co.nyd.changes = false;
         self.co.nyd.asking = false;
+        // Read before deciding: the chat it was opened from, to go back to once it is answered.
+        let came_from = self.co.nyd.came_from.clone().filter(|(at, _)| *at == n).map(|(_, page)| page);
         self.co.nyd.deciding_here = true;
         // The press was checked above.
         self.decide_step(n, status, note.as_deref(), cx);
         self.co.nyd.deciding_here = false;
-        // Answered, it goes back to the chat it was opened from, at its live turn.
-        let answered = self.co.error.is_none() && self.current_company().and_then(|company| company.home.approvals.iter().find(|item| item.n == n)).is_none_or(|item| item.status != Status::Pending);
-        if answered && let Some((_, page)) = self.co.nyd.came_from.clone().filter(|(at, _)| *at == n) {
+        let under_way = self.current_company().is_some_and(|company| self.co.nyd.decisions.busy(&company.path, n));
+        // Answered (or a folder's Allow on its way), it goes back to that chat, at its live turn.
+        let answered = under_way || (self.co.error.is_none() && self.current_company().and_then(|company| company.home.approvals.iter().find(|item| item.n == n)).is_none_or(|item| item.status != Status::Pending));
+        if answered && let Some(page) = came_from {
             self.back_to_chat(page, cx);
             return;
         }
@@ -637,8 +640,12 @@ impl Shell {
     /// Back to the chat a request was opened from, scrolled to its newest turn.
     pub(in crate::shell) fn back_to_chat(&mut self, page: Page, cx: &mut Context<Self>) {
         self.co.nyd.came_from = None;
+        let now = loomfox_core::time::now_secs();
+        let dm = matches!(page, Page::Direct(_));
         self.go(page, cx);
-        self.ch.scroll.to_latest(loomfox_core::time::now_secs());
+        // Everything in it read, so its first frame goes to the bottom, not the New line.
+        self.ch.opened.1 = now;
+        if dm { &self.direct.scroll } else { &self.ch.scroll }.to_latest(now);
     }
 
     /// Opens request `n`'s page from the chat on screen: its Back, and answering it, come back here.
@@ -1639,6 +1646,9 @@ impl Shell {
                     Some(_) if tool_rule.is_some() => t!("appr.cmd_footnote_tool", who = who, what = crate::shell::templates::companies::tool_always_label(tool_rule.as_deref().unwrap_or_default())).into_owned(),
                     Some(_) if always => t!("appr.cmd_footnote_always", who = who, command = command_text, folder = loomfox_core::visible::escaped(&ask.cwd)).into_owned(),
                     // Why there is no Always allow, in a line.
+                    // Not a shell command: none is offered for this one (the connector is read-only or
+                    // Ask first, or the run loads your own setup).
+                    Some(_) if ask.tool != "Bash" => t!("appr.cmd_footnote", who = who).into_owned(),
                     Some(_) => {
                         let why = if !ask.plain {
                             t!("appr.cmd_always_no")
