@@ -1865,3 +1865,38 @@ fn view_of_version(shell: &Shell, id: &str) -> design::Version {
     let view = shell.current_company().unwrap().designs.iter().find(|view| view.design.id == "booking-form").unwrap();
     view.design.page("pick-a-time").unwrap().version(id).unwrap().clone()
 }
+
+/// Versions: Use and Compare under each ready version; Compare only while the page has two
+/// ready versions, and neither moves the canvas's selection as a press on the row would.
+#[gpui::test]
+fn versions_rows_use_and_compare(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    click(cx, "ds-tab-versions");
+    assert!(shown(cx, "ds-version-use-0") && shown(cx, "ds-version-compare-0") && shown(cx, "ds-version-compare-1"));
+
+    click(cx, "ds-version-compare-1");
+    let comparing = shell.read_with(cx, |shell, _| shell.ds.compare.as_ref().map(|comparing| (comparing.page.clone(), comparing.left.clone(), comparing.right.clone())));
+    assert_eq!(comparing, Some(("pick-a-time".into(), "a".into(), "b".into())));
+    assert_eq!(selected(&shell, cx), None, "the row's own press didn't run");
+    shell.update_in(cx, |shell, _, cx| shell.ds_compare_close(cx));
+
+    click(cx, "ds-version-use-1");
+    let using = shell.read_with(cx, |shell, _| shell.ds.use_a.as_ref().map(|using| (using.page.clone(), using.version.clone())));
+    assert_eq!(using, Some(("pick-a-time".into(), "b".into())));
+    shell.update_in(cx, |shell, _, cx| {
+        shell.ds.use_a = None;
+        cx.notify();
+    });
+
+    // Your details has one ready version: Use, and nothing to compare it with.
+    shell.update_in(cx, |shell, _, cx| {
+        shell.ds.page = Some("your-details".into());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(shown(cx, "ds-version-use-0") && !shown(cx, "ds-version-compare-0"));
+}

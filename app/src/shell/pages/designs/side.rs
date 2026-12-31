@@ -18,6 +18,7 @@ use crate::shell::pages::onboarding::probed;
 use crate::shell::templates::companies::probed_wide;
 use crate::tokens::icons::{CHEVRON_DOWN, CHEVRON_RIGHT, HASH, HEADING, IMAGE, LAYOUT, LOCK, RECTANGLE_HORIZONTAL, TEXT_CURSOR_INPUT, TYPE, icon};
 use crate::tokens::theme::Theme;
+use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::tooltip::Tooltip;
 
 /// Which tab the right column shows.
@@ -265,6 +266,7 @@ impl Shell {
         let built = view.tasks.get(&page.id).is_some_and(|(_, done)| *done);
         let selected = self.ds.selection.as_ref().map(|selection| selection.version.as_str());
         let now = loomfox_core::time::now_secs();
+        let comparable = page.versions.iter().filter(|version| version.state == VersionState::Ready).count() >= 2;
         let cards: Vec<AnyElement> = page
             .versions
             .iter()
@@ -329,6 +331,7 @@ impl Shell {
                             )
                         })
                         .children(version.note.as_ref().filter(|note| !note.trim().is_empty()).map(|note| div().truncate().text_size(px(12.0)).line_height(px(17.0)).text_color(hex(MUTED)).child(note.trim().to_string())))
+                        .children(self.version_actions(view, page, version, ix, comparable, cx))
                         .on_click(cx.listener(move |this, _, _, cx| this.ds_show_version(&scene, &id, cx))),
                 )
             })
@@ -345,6 +348,50 @@ impl Shell {
             .children(cards)
             .child(probed_wide("ds-versions-note", div().w_full().text_size(px(12.0)).line_height(px(17.0)).text_color(hex(DIM)).child(t!("ds.versions_note").to_string())))
             .into_any_element()
+    }
+
+    /// Under a ready version in Versions: Use A (Make the task once picked, nothing once its
+    /// task is made), and Compare while the page has two ready versions.
+    fn version_actions(&self, view: &DesignView, page: &design::Page, version: &Version, ix: usize, comparable: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if version.state != VersionState::Ready {
+            return None;
+        }
+        let use_label = if view.records.is_err() {
+            None
+        } else if view.picked.get(&page.id) != Some(&version.id) {
+            Some(t!("ds.use", version = version.label.clone()).to_string())
+        } else {
+            (!view.tasks.contains_key(&page.id)).then(|| t!("ds.make_task").to_string())
+        };
+        if use_label.is_none() && !comparable {
+            return None;
+        }
+        let (page_id, use_id, compare_id) = (page.id.clone(), version.id.clone(), version.id.clone());
+        Some(
+            div()
+                .flex()
+                .gap(px(6.0))
+                .pt(px(4.0))
+                .children(use_label.map(|label| {
+                    probed(
+                        format!("ds-version-use-{ix}"),
+                        Button::new(("ds-version-use", ix), label).variant(ButtonVariant::Default).size(ButtonSize::Sm).on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.ds_use_open(&page_id, &use_id, cx);
+                        })),
+                    )
+                }))
+                .when(comparable, |this| {
+                    this.child(probed(
+                        format!("ds-version-compare-{ix}"),
+                        Button::new(("ds-version-compare", ix), t!("ds.compare").to_string()).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.ds_compare_open(Some(&compare_id), cx);
+                        })),
+                    ))
+                })
+                .into_any_element(),
+        )
     }
 
     /// A Layers row pressed: its layer selected on the canvas, while `scene` is still shown.
