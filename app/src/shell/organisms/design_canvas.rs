@@ -1094,7 +1094,8 @@ mod tests {
     }
 
     /// A frame's label is as wide as the frame, and when it must shorten the version's name gives
-    /// way before who drew it, so "Fern, edited by you" stays whole while the name still has room.
+    /// way before who drew it, down to its letter ("A…"); only then does "Fern, edited by you"
+    /// shorten.
     #[test]
     fn a_label_shortens_the_name_before_who_drew_it() {
         let rule = |selector: &str| {
@@ -1107,7 +1108,7 @@ mod tests {
             flex.split_whitespace().nth(1).unwrap().parse().unwrap()
         };
         assert!(shrink(".fn b") >= 100 * shrink(".fn .who"), "the name gives way first");
-        assert!(rule(".fn b").contains("min-width:min(100%,56px)"), "the name keeps a little room");
+        assert!(EDITOR_JS.contains("name.style.minWidth = 'min(100%, ' + letterWidth(def.short"), "the name shortens down to its letter, no further");
         assert!(rule(".fn .who").contains("text-overflow:ellipsis"), "who drew it shortens only after the name");
         assert!(EDITOR_JS.contains("f.label.style.maxWidth = Math.max(0, f.w * view.zoom) + 'px';"), "the label may use the frame's width");
     }
