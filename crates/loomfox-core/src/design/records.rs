@@ -589,6 +589,14 @@ mod tests {
         (dir, company, design)
     }
 
+    /// Records kept before edits were marked by their content (a bare list of versions) still
+    /// load, with no version marked.
+    #[test]
+    fn records_with_the_old_edit_list_still_load() {
+        let old: Records = serde_json::from_str(r#"{"comments":[],"edited":{"page-1":["a"]}}"#).unwrap();
+        assert!(old.hand_edits.is_empty());
+    }
+
     #[test]
     fn comments_threads_and_choices_round_trip() {
         let (_dir, company, booking) = design();

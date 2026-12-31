@@ -231,11 +231,22 @@ pub fn edit_layer(company: &Path, design: &str, page: &str, version: &str, layer
     let out = apply(&text, layer, change)?;
     // Marked edited by you first, as the version will be; the document is written only once the
     // mark is saved, and the mark is taken back if the document can't be.
-    let digest = super::content_digest_of(&super::html::clean(&out).html, &shown.assets_dir()).ok_or_else(|| format!("{} can't be changed by hand.", shown.label))?;
+    let digest = super::content_digest_of(&super::html::clean(&out).html, &shown.assets_dir())
+        .ok_or_else(|| format!("{} can't be changed by hand: its assets folder holds more than a saved version may, or something a save doesn't make.", shown.label))?;
     super::records::hand_edit(company, &whole, &found.id, &shown.id, digest, || {
+        #[cfg(test)]
+        BEFORE_WRITE.with(|hook| hook.borrow().as_ref().map(|hook| hook()));
+        // The folder is checked again right before the write: still a plain folder in its page.
+        let dir = super::version_dir(&found.path, &shown.id)?;
         crate::write_atomic(&dir.join("index.html"), out.as_bytes()).map_err(|error| format!("Couldn't write the version: {error}"))
     })?;
     Ok(shown.clone())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run by a hand edit right before it writes the document: for tests.
+    static BEFORE_WRITE: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -433,6 +444,66 @@ mod tests {
         assert_eq!(std::fs::read(a.html_path()).unwrap(), before);
         assert_eq!(std::fs::read(&kept).unwrap(), records_before, "the records are as they were");
         assert!(records::read(&company, &design).edited_by_you(&design, "page-1", "a"), "still as your last edit left it");
+    }
+
+    /// A version whose folder is swapped for a link after the edit began is refused at the
+    /// write: nothing is written through the link, and no mark is kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_hand_edit_checks_its_folder_again_right_before_writing() {
+        use crate::design::{Author, Draft, NewDesign, Target, create, open, records, save_version};
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path().join("co");
+        std::fs::create_dir_all(company.join("projects/booking")).unwrap();
+        std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
+        create(&company, NewDesign { name: "X".into(), project: "booking".into(), created_from: None, first_page: None }).unwrap();
+        save_version(&company, "x", "page-1", Draft { target: Target::Next, html: DOC, assets: None, title: None, author: Author::Bot("fern".into()) }).unwrap();
+        let design = open(&company, "x").unwrap();
+        let folder = design.pages[0].version("a").unwrap().html_path().parent().unwrap().to_path_buf();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("index.html"), DOC).unwrap();
+        let (from, to, moved) = (folder.clone(), elsewhere.clone(), folder.with_file_name("a-moved"));
+        super::BEFORE_WRITE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::rename(&from, &moved).unwrap();
+                std::os::unix::fs::symlink(&to, &from).unwrap();
+            }))
+        });
+        let gap = Change::Style(vec![("gap".into(), "12px".into())]);
+        let refused = edit_layer(&company, "x", "page-1", "a", "root", &gap);
+        super::BEFORE_WRITE.with(|hook| *hook.borrow_mut() = None);
+        assert!(refused.unwrap_err().contains("isn't a plain folder"));
+        assert_eq!(std::fs::read_to_string(elsewhere.join("index.html")).unwrap(), DOC, "nothing written through the link");
+        assert!(records::read(&company, &design).hand_edits.is_empty(), "no mark kept");
+    }
+
+    /// A version whose assets folder holds more files than a save copies can't be changed by
+    /// hand, and its document stays as it was.
+    #[test]
+    fn a_hand_edit_is_refused_over_the_assets_limit() {
+        use crate::design::{Author, Draft, NewDesign, Target, create, open, records, save_version};
+        let dir = tempfile::tempdir().unwrap();
+        let company = dir.path().join("co");
+        std::fs::create_dir_all(company.join("projects/booking")).unwrap();
+        std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
+        create(&company, NewDesign { name: "X".into(), project: "booking".into(), created_from: None, first_page: None }).unwrap();
+        save_version(&company, "x", "page-1", Draft { target: Target::Next, html: DOC, assets: None, title: None, author: Author::Bot("fern".into()) }).unwrap();
+        let design = open(&company, "x").unwrap();
+        let a = design.pages[0].version("a").unwrap().clone();
+        std::fs::create_dir_all(a.assets_dir()).unwrap();
+        for n in 0..=super::super::ASSET_FILES_MAX {
+            std::fs::write(a.assets_dir().join(format!("f{n}.png")), b"x").unwrap();
+        }
+        assert_eq!(crate::design::content_digest(&a), None);
+        let before = std::fs::read(a.html_path()).unwrap();
+        let gap = Change::Style(vec![("gap".into(), "12px".into())]);
+        assert!(edit_layer(&company, "x", "page-1", "a", "root", &gap).unwrap_err().contains("can't be changed by hand"));
+        assert_eq!(std::fs::read(a.html_path()).unwrap(), before);
+        assert!(records::read(&company, &design).hand_edits.is_empty());
+        // Within the limit it can.
+        std::fs::remove_file(a.assets_dir().join("f0.png")).unwrap();
+        assert!(edit_layer(&company, "x", "page-1", "a", "root", &gap).is_ok());
     }
 
     #[test]

@@ -754,7 +754,8 @@ fn write_saved(page: &Path, id: &str, old: Option<&Version>, cleaned: &Cleaned, 
 
 /// A digest of what version shows: its cleaned HTML and every file in its `assets/` (by path
 /// and content). None when it has no HTML, or its `assets/` holds anything a save wouldn't
-/// have made: then it can't be picked, and a pick of it is stale.
+/// have made, or more than a save copies ([`ASSET_FILES_MAX`] files, [`ASSETS_MAX`] bytes):
+/// then it can't be picked, and a pick of it is stale.
 pub fn content_digest(version: &Version) -> Option<String> {
     content_digest_of(&read_html(version)?, &version.assets_dir())
 }
@@ -774,9 +775,15 @@ pub fn content_digest_of(html: &str, assets: &Path) -> Option<String> {
         _ => return None,
     };
     // Anything a save wouldn't have made (a link, something other than a file or a folder,
-    // folders deeper than a save copies) means the content can't be vouched for.
+    // folders deeper than a save copies, more files or bytes than it copies) means the content
+    // can't be vouched for. Folders count towards the files, so a folder of folders stops too.
+    let (mut seen, mut total) = (0usize, 0u64);
     while let Some((dir, prefix, depth)) = stack.pop() {
         for entry in std::fs::read_dir(&dir).ok()? {
+            seen += 1;
+            if seen > 2 * ASSET_FILES_MAX {
+                return None;
+            }
             let entry = entry.ok()?;
             let name = entry.file_name().into_string().ok()?;
             let shown = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
@@ -784,6 +791,10 @@ pub fn content_digest_of(html: &str, assets: &Path) -> Option<String> {
             if meta.file_type().is_dir() && depth + 1 < ASSET_DEPTH {
                 stack.push((entry.path(), shown, depth + 1));
             } else if meta.file_type().is_file() {
+                total += meta.len();
+                if files.len() >= ASSET_FILES_MAX || total > ASSETS_MAX {
+                    return None;
+                }
                 files.push((shown, entry.path()));
             } else {
                 return None;
@@ -791,8 +802,14 @@ pub fn content_digest_of(html: &str, assets: &Path) -> Option<String> {
         }
     }
     files.sort();
+    let mut read = 0u64;
     for (shown, path) in files {
         let bytes = std::fs::read(&path).ok()?;
+        // A file that grew since it was counted still keeps to the limit.
+        read += bytes.len() as u64;
+        if read > ASSETS_MAX {
+            return None;
+        }
         hash.update((shown.len() as u64).to_le_bytes());
         hash.update(shown.as_bytes());
         hash.update((bytes.len() as u64).to_le_bytes());
