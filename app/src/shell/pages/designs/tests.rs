@@ -1815,9 +1815,10 @@ fn layers_select_on_the_canvas_and_follow_it(cx: &mut TestAppContext) {
     assert_eq!(shown_version.as_deref(), Some("b"));
 
     // A page no longer shown, or a layer it doesn't have: nothing changes.
-    shell.update_in(cx, |shell, _, cx| shell.ds_pick_layer("booking-form/your-details", "a", &button, cx));
-    shell.update_in(cx, |shell, _, cx| shell.ds_pick_layer("booking-form/pick-a-time", "a", "lf-nothing", cx));
-    shell.update_in(cx, |shell, _, cx| shell.ds_show_version("booking-form/pick-a-time", "zz", cx));
+    let (here, other) = (scene(&shell, cx, "booking-form", "pick-a-time"), scene(&shell, cx, "booking-form", "your-details"));
+    shell.update_in(cx, |shell, _, cx| shell.ds_pick_layer(&other, "a", &button, cx));
+    shell.update_in(cx, |shell, _, cx| shell.ds_pick_layer(&here, "a", "lf-nothing", cx));
+    shell.update_in(cx, |shell, _, cx| shell.ds_show_version(&here, "zz", cx));
     cx.run_until_parked();
     assert_eq!(selected(&shell, cx), Some(("b".into(), field)));
 }
@@ -1838,7 +1839,7 @@ fn versions_list_who_drew_them_and_show_one_pressed(cx: &mut TestAppContext) {
 
     let button = layer_of(&company, "pick-a-time", "a", "button");
     let change = loomfox_core::design::edit::Change::Style(vec![("color".into(), "#ffffff".into())]);
-    let edit = CanvasEvent::Edit { scene: "booking-form/pick-a-time".into(), version: "a".into(), layer: button, change };
+    let edit = CanvasEvent::Edit { scene: scene(&shell, cx, "booking-form", "pick-a-time"), version: "a".into(), layer: button, change };
     shell.update_in(cx, |shell, _, cx| shell.ds_canvas_event(&edit, cx));
     cx.run_until_parked();
     let view = view_of(&shell, cx, "booking-form");
@@ -1850,7 +1851,7 @@ fn versions_list_who_drew_them_and_show_one_pressed(cx: &mut TestAppContext) {
 
     // Locked on the canvas: the Layers tree reads it locked once saved.
     let heading = layer_of(&company, "pick-a-time", "a", "h1");
-    let lock = CanvasEvent::Edit { scene: "booking-form/pick-a-time".into(), version: "a".into(), layer: heading.clone(), change: loomfox_core::design::edit::Change::Locked(true) };
+    let lock = CanvasEvent::Edit { scene: scene(&shell, cx, "booking-form", "pick-a-time"), version: "a".into(), layer: heading.clone(), change: loomfox_core::design::edit::Change::Locked(true) };
     let before = shell.read_with(cx, |shell, _| super::side::tree(&shell.outline(&view_of_version(shell, "a"))));
     assert!(before.iter().all(|row| !row.locked), "nothing locked yet");
     shell.update_in(cx, |shell, _, cx| shell.ds_canvas_event(&lock, cx));

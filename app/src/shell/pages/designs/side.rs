@@ -93,11 +93,6 @@ pub(in crate::shell) fn byline(who: Option<String>, edited: bool, when: String) 
     who.into_iter().chain((!when.is_empty()).then_some(when)).collect::<Vec<_>>().join(" · ")
 }
 
-/// The canvas's key for `page` of `view`: `design/page`.
-fn scene_key(view: &DesignView, page: &design::Page) -> String {
-    format!("{}/{}", view.design.id, page.id)
-}
-
 impl Shell {
     /// The right column's tab row.
     pub(super) fn ds_side_tabs(&self, cx: &mut Context<Self>) -> Div {
@@ -158,7 +153,7 @@ impl Shell {
         }
         let selected = self.ds.selection.as_ref().filter(|selection| page.version(&selection.version).is_some());
         let shown = layers_version(view, page, selected.map(|selection| selection.version.as_str()));
-        let scene = scene_key(view, page);
+        let scene = super::on_canvas::scene_key(company, view, page);
         let now = loomfox_core::time::now_secs();
         let mut list: Vec<AnyElement> = Vec::new();
         for (ix, version) in page.versions.iter().enumerate() {
@@ -264,7 +259,7 @@ impl Shell {
 
     /// Versions: each version of the page, newest last as on the canvas, then how to use it.
     fn design_version_list(&self, company: &CompanyView, view: &DesignView, page: &design::Page, cx: &mut Context<Self>) -> AnyElement {
-        let scene = scene_key(view, page);
+        let scene = super::on_canvas::scene_key(company, view, page);
         let comments: Vec<&Comment> = view.records.as_ref().map(|records| records.comments.iter().filter(|comment| comment.page == page.id && !comment.resolved).collect()).unwrap_or_default();
         let picked = view.picked.get(&page.id);
         let built = view.tasks.get(&page.id).is_some_and(|(_, done)| *done);
