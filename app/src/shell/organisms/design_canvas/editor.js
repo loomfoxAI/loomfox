@@ -134,12 +134,21 @@
     return frame;
   }
 
+  // How wide a version's letter is with the ellipsis after it, in the label's own font.
+  const measureCtx = document.createElement('canvas').getContext('2d');
+  function letterWidth(letter) {
+    measureCtx.font = '600 12px Inter, sans-serif';
+    return Math.ceil(measureCtx.measureText(letter + '\u2026').width) + 2;
+  }
+
   function fillLabel(frame) {
     const def = frame.def;
     const label = frame.label;
     label.textContent = '';
     const name = document.createElement('b');
     name.textContent = def.name;
+    // The name gives way first, but never past its letter ("A…").
+    name.style.minWidth = 'min(100%, ' + letterWidth(def.short || def.name.slice(0, 1)) + 'px)';
     label.append(name);
     if (def.face) {
       const face = document.createElement('img');
