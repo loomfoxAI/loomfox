@@ -333,7 +333,12 @@ pub fn dm_wake(
                 // Handed to its open session: nothing kept for an Allow to start again.
                 loomfox_core::workflow_chat::drop_held(&company.path, worker);
                 let from = wake_sender(company, Some(loomfox_core::fox::GOD), None, None);
+                // One started idle for a command of yours ([`dm_command`]) has had no prompt yet:
+                // it gets the whole one, the conversation and how to reply in it.
+                let unprompted = unprompted_mark(&run);
+                let text = if unprompted.exists() { prompt.clone() } else { text };
                 hand_dm(company, &run, from, text, message.as_deref())?;
+                let _ = std::fs::remove_file(&unprompted);
                 drop(one);
                 crate::wake::answer_now(&host.dir, &run.session_file, turn::DM);
                 return Ok(DmStart::Run(run.n));
@@ -383,6 +388,93 @@ pub fn dm_wake(
         // It didn't start: nothing kept for an Allow to start later.
         loomfox_core::workflow_chat::drop_held(&company.path, worker);
     })
+}
+
+/// Where one of its agent's own commands you sent from a bot's chat went ([`dm_command`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandIn {
+    /// The session it is for: the one whose terminal you answer the command in.
+    pub session_file: PathBuf,
+    /// Whether it was typed in, and why not.
+    pub typed: crate::wake::Command,
+}
+
+/// Types `command` (`/mcp`), one of bot `worker`'s agent's own commands you sent from its chat,
+/// into the bot's DM session: its open one; else its session cut off with the host, resumed in
+/// place; else a fresh one started idle in its DM folder, with the same setup its DM runs get
+/// (model, instructions, MCP servers, skills, folder trust). The same gates as a DM: a paused,
+/// over-budget or unhired bot, or a folder you haven't allowed, gets nothing. Only an agent that
+/// says when it is up and when its turns end (Claude Code's hooks) is started idle: another's
+/// next message would wait on a turn it can't tell has ended. `sign_in`: it is for an MCP sign-in
+/// the session waits on ([`crate::wake::type_command`]). Never mail, never a prompt kept for an
+/// Allow: you send it again once its folder is allowed.
+pub fn dm_command(host: &Arc<Host>, company: &Company, worker: &str, spec: AgentSpec, claude_json: &Path, command: &str, sign_in: bool) -> Result<CommandIn, String> {
+    let session_file = dm_command_session(host, company, worker, spec, claude_json, command)?;
+    let typed = crate::wake::type_command(&host.dir, &session_file, command, sign_in, crate::wake::COMMAND_WAIT);
+    Ok(CommandIn { session_file, typed })
+}
+
+/// The session [`dm_command`] types into, started or resumed for it if need be.
+fn dm_command_session(host: &Arc<Host>, company: &Company, worker: &str, spec: AgentSpec, claude_json: &Path, command: &str) -> Result<PathBuf, String> {
+    let one = crate::recover::claim_in(&host.dir.join("direct"), &loomfox_core::workflow_chat::dir(&company.path, worker), Duration::from_secs(60))?;
+    if let Some(why) = refusal(company, worker) {
+        return Err(why);
+    }
+    if !company.foxes().iter().any(|fox| fox.id == worker) {
+        return Err("The bot is gone.".into());
+    }
+    let name = name_of(company, worker);
+    let project = loomfox_core::workflow_chat::folder(&company.path, worker);
+    std::fs::create_dir_all(project.sessions_dir()).map_err(|error| format!("{}: {error}", project.path.display()))?;
+    let first = match trust_for(claude_json, company, &project, worker, &spec) {
+        Ok(first) => first,
+        Err(Why::NeedsOk) => return Err(format!("{name} needs your OK to work in its folder first. Send {name} a message, allow it in Needs you, then send {command} again.")),
+        Err(why) => return Err(Refusal { name, why }.line()),
+    };
+    if let Some(run) = open_dm_run(host, company, worker, &spec, None) {
+        return Ok(run.session_file);
+    }
+    let folder = project.work_dir();
+    if let Ok(listed) = host.list()
+        && let Some(run) = crate::recover::waiting_run(company, worker, Some(&folder), &listed)
+    {
+        let gate = |spec: &AgentSpec, folder: &Path| may_resume(claude_json, company, &run, spec, folder, approval::AccessRequest::default(), None);
+        match crate::recover::resume_run(host, company, &run, gate) {
+            Ok(()) | Err(crate::recover::NotResumed::Live) => return Ok(run.session_file),
+            Err(crate::recover::NotResumed::Held(why) | crate::recover::NotResumed::Failed(why)) => return Err(why),
+            Err(crate::recover::NotResumed::Cannot(_)) => {},
+        }
+    }
+    if spec.hooks != catalog::Hooks::Claude {
+        return Err(format!("{name} has no session open for {command}. Send {name} a message first, then send {command} again."));
+    }
+    let mut spec = spec;
+    spec.args.splice(0..0, first);
+    let n = start(host, company, spec, Start {
+        project: &project,
+        worker,
+        prompt: String::new(),
+        task: None,
+        by: Some(loomfox_core::fox::GOD.to_string()),
+        goal: None,
+        channel: None,
+        thread: None,
+        post: None,
+        message: None,
+        claude_json,
+    })?;
+    drop(one);
+    let run = dispatch::get(company, n).ok_or_else(|| format!("{name}'s session wasn't recorded."))?;
+    // Your next message hands it the whole prompt, not a follow-up ([`dm_wake`]).
+    if let Err(error) = std::fs::write(unprompted_mark(&run), b"") {
+        eprintln!("loomfox: {error}");
+    }
+    Ok(run.session_file)
+}
+
+/// Loomfox's note, beside `run`'s record, that it was started idle with no prompt.
+fn unprompted_mark(run: &dispatch::Run) -> PathBuf {
+    run.file.with_extension("unprompted")
 }
 
 /// Puts your direct message `text` in the mail of `run`, the bot's open DM session, unless it
@@ -627,7 +719,11 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
     // A run for your direct message likewise only its bot's DM session: `loomfox dm reply`
     // answers from there only.
     let same_folder = (task.is_some() || (project.id.is_empty() && channel.is_none())).then_some(folder.as_path());
-    if let Ok(listed) = host.list()
+    // Started idle (no prompt, [`dm_command`]): never in place of a waiting session, which would
+    // get an empty mail.
+    let idle = prompt.trim().is_empty();
+    if !idle
+        && let Ok(listed) = host.list()
         && let Some(run) = crate::recover::waiting_run(company, worker, same_folder, &listed)
     {
         let subject = match (channel, task) {
@@ -668,7 +764,11 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
     let prompt = setup.prompt(Some(prompt)).unwrap_or_default();
     spec.args.splice(0..0, trusted);
     // An agent that takes the first prompt as an argument gets it there; others get it typed in.
-    let typed = if loomfox_agents::catalog::takes_prompt(&spec) {
+    // Started idle with nothing to say (no instructions to tell it first either): nothing.
+    let in_args = !prompt.trim().is_empty() && loomfox_agents::catalog::takes_prompt(&spec);
+    let typed = if prompt.trim().is_empty() {
+        None
+    } else if in_args {
         spec.args.push(prompt);
         None
     } else {
@@ -722,7 +822,7 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
         company: Some(company.name.clone()),
         project: Some(project.id.clone()).filter(|id| !id.is_empty()),
         task: task.map(|task| task.key.clone()),
-        prompt_arg: typed.is_none(),
+        prompt_arg: in_args,
     };
     let fail = |run: dispatch::Run, why: String| {
         loomfox_core::run_end::end(&company.path, run, loomfox_core::run_end::How::SpawnFailed);
@@ -1851,6 +1951,98 @@ mod tests {
         assert!(matches!(again[0], Outcome::Sent(_)), "{again:?}");
         assert_eq!(dispatch::list(&company).iter().filter(|run| run.worker.as_deref() == Some("fern")).count(), 1);
         assert_eq!(loomfox_core::mail::waiting(&company.path, &loomfox_core::mail::Mailbox::Dispatch(n)).len(), 1);
+    }
+
+    /// A stand-in agent at its prompt (Claude Code's box between two rules) that says each line
+    /// it reads, reporting as `hooks` says. `/mcp` opens its list of servers in the box's place,
+    /// which Enter closes.
+    #[cfg(unix)]
+    fn at_its_prompt(hooks: Hooks) -> AgentSpec {
+        let rule = "\\342\\224\\200\\342\\224\\200\\342\\224\\200\\342\\224\\200";
+        let script = format!(
+            "draw() {{ printf '\\033[2J\\033[H{rule}\\n\\342\\235\\257 \\n{rule}\\n'; }}; draw; \
+             while read line; do case \"$line\" in /mcp*) printf '\\033[2J\\033[H Manage MCP servers\\n  sume  needs authentication\\n';; '') draw;; *) echo \"seen: $line\";; esac; done"
+        );
+        AgentSpec { id: "boxed".into(), args: vec!["-c".into(), script], hooks, ..stub() }
+    }
+
+    /// You, at the session's terminal: `bytes` typed as a person types them.
+    #[cfg(unix)]
+    fn you_type(host: &Arc<Host>, file: &Path, bytes: &[u8]) -> loomfox_term::Terminal {
+        let info = host.list().unwrap().into_iter().find(|info| info.meta["session"].as_str() == file.to_str()).unwrap();
+        let terminal = host.attach(&info).unwrap();
+        terminal.write(bytes.to_vec());
+        terminal
+    }
+
+    /// `/mcp` from a bot's chat goes into its open DM session, typed, never as mail, and starts
+    /// nothing beside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_goes_into_the_bots_open_dm_session() {
+        let (tmp, host, company) = fixture();
+        let claude_json = tmp.path().join("claude.json");
+        let spec = at_its_prompt(Hooks::None);
+        let DmStart::Run(n) = dm_wake(&host, &company, "fern", "hello".into(), None, None, spec.clone(), &claude_json, None).unwrap() else { panic!("held") };
+        let file = dispatch::get(&company, n).unwrap().session_file;
+        let sent = dm_command(&host, &company, "fern", spec, &claude_json, "/mcp", false).unwrap();
+        assert_eq!(sent, CommandIn { session_file: file, typed: crate::wake::Command::Typed });
+        assert_eq!(dispatch::list(&company).len(), 1, "no second run");
+        assert!(loomfox_core::mail::waiting(&company.path, &loomfox_core::mail::Mailbox::Dispatch(n)).is_empty(), "never mail");
+        assert_eq!(dm_command(&host, &company, "wren", at_its_prompt(Hooks::None), &claude_json, "/mcp", false).unwrap_err(), "Wren is paused · over budget");
+    }
+
+    /// With no session open, an agent that reports its state (Claude Code) is started idle in the
+    /// bot's DM folder, with no prompt on its command line, and gets the command. Your next
+    /// message waits while what the command opened is on screen, even after you typed there,
+    /// then goes in as the whole prompt (that session has had none). One that can't say when
+    /// its turn ends (Codex) isn't started for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_starts_an_idle_dm_session_that_your_next_message_reaches() {
+        let (tmp, host, company) = fixture();
+        let claude_json = tmp.path().join("claude.json");
+        let codex = at_its_prompt(Hooks::Codex);
+        let refused = dm_command(&host, &company, "fern", codex, &claude_json, "/mcp", false).unwrap_err();
+        assert!(refused.contains("Send Fern a message first"), "{refused}");
+        assert!(dispatch::list(&company).is_empty());
+
+        let spec = at_its_prompt(Hooks::Claude);
+        let sent = dm_command(&host, &company, "fern", spec.clone(), &claude_json, "/mcp", false).unwrap();
+        assert_eq!(sent.typed, crate::wake::Command::Typed);
+        let runs = loomfox_core::workflow_chat::dm_runs(&company, "fern");
+        assert_eq!(runs.len(), 1, "one DM session");
+        assert_eq!(runs[0].session_file, sent.session_file);
+        let records = loomfox_agents::session::read(&sent.session_file).unwrap();
+        let args = records.iter().find_map(|record| match &record.event {
+            loomfox_agents::session::SessionEvent::Start { args, .. } => Some(args.clone()),
+            _ => None,
+        });
+        assert!(args.is_some_and(|args| !args.iter().any(String::is_empty)), "no empty prompt argument");
+        // Its SessionStart hook, as Claude Code writes it.
+        loomfox_agents::session::append(&sent.session_file, loomfox_agents::session::SessionEvent::Status { status: loomfox_agents::SessionStatus::Idle, detail: Some("SessionStart".into()) }).unwrap();
+        let (prompt, follow_up) = ("the whole prompt".to_string(), "only the follow-up".to_string());
+        let DmStart::Run(n) = dm_wake(&host, &company, "fern", prompt, Some(follow_up), None, spec, &claude_json, None).unwrap() else { panic!("held") };
+        assert_eq!(n, runs[0].n, "your message goes to that session");
+        let mailbox = loomfox_core::mail::Mailbox::Dispatch(n);
+        // Its list is open: nothing goes in.
+        std::thread::sleep(crate::wake::QUIET_FOR);
+        assert!(matches!(crate::wake::answer_now(&host.dir, &sent.session_file, turn::DM), crate::wake::Delivery::Waiting(..)));
+        assert_eq!(loomfox_core::mail::waiting(&company.path, &mailbox).len(), 1, "it waits while the list is open");
+        // You close it there: an Enter of yours, and no turn of the agent's ends after it.
+        let terminal = you_type(&host, &sent.session_file, b"\r");
+        let start = Instant::now();
+        while !loomfox_core::mail::waiting(&company.path, &mailbox).is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(20), "your message never went in");
+            crate::wake::answer_now(&host.dir, &sent.session_file, turn::DM);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let start = Instant::now();
+        while !terminal.snapshot().text().contains("the whole prompt") {
+            assert!(start.elapsed() < Duration::from_secs(5), "{}", terminal.snapshot().text());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!terminal.snapshot().text().contains("only the follow-up"));
     }
 
     /// A direct message starts the bot's own run, with its tools, in its DM folder: a run

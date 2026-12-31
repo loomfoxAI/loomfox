@@ -806,6 +806,27 @@ impl Shell {
         let waiting = run.session.as_ref().filter(|_| !hidden).and_then(|session| company.home.runs.iter().find(|view| view.file == session.file)).cloned();
         // A question is read whole; a command is one line, as its row was.
         let question = verb.is_empty();
+        // Its agent waits on an MCP sign-in: Sign in types its sign-in command (`/mcp`) into this
+        // run's own session and opens its terminal, where you pick the server.
+        let sign_in = run
+            .session
+            .as_ref()
+            .filter(|_| question)
+            .and_then(|session| {
+                let caps = self.agents.spec(&session.agent)?.caps;
+                let (label, command) = crate::shell::organisms::workflow_chat::sign_in_for(caps, &company.path, run.worker.as_deref(), what)?;
+                Some((label, command, session.file.clone()))
+            })
+            .map(|(label, command, file)| {
+                let name = if who.is_empty() { t!("turn.its_terminal").into_owned() } else { who.clone() };
+                probed(
+                    format!("{key}-sign-in"),
+                    Button::new(SharedString::from(format!("{key}-sign-in")), label).size(ButtonSize::Sm).rounded_full().on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.session_sign_in(file.clone(), command.clone(), name.clone(), window, cx);
+                    })),
+                )
+            });
         let answer = (terminal.is_some() || waiting.is_some()).then(|| {
             probed(
                 format!("{key}-answer"),
@@ -867,7 +888,7 @@ impl Shell {
                         )
                         .children(outside.then(|| probed(format!("{key}-outside"), div().mt_0p5().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(brand::fox_orange()).child(t!("turn.outside_project").into_owned()))))
                         .child(div().mt_0p5().text_xs().text_color(theme.muted_foreground).child(line))
-                        .children(answer.map(|answer| div().mt(px(10.0)).flex().gap_2().child(answer))),
+                        .when(answer.is_some() || sign_in.is_some(), |this| this.child(div().mt(px(10.0)).flex().gap_2().children(sign_in).children(answer))),
                 )
                 .child(div().flex_none().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(brand::fox_orange()).child("Needs you")),
         )

@@ -1310,18 +1310,24 @@ impl Shell {
     }
 
     /// `/name …` sent from a DM: a skill of yours runs in your notes, as from a channel (its
-    /// answer is kept there, never sent to the bot); an unknown `/name` is refused. False when
-    /// `text` is an ordinary message.
-    pub(in crate::shell) fn send_slash_from(&mut self, text: &str, clear: Entity<TextInput>, cx: &mut Context<Self>) -> bool {
-        match slash_command(text, &self.ch.skills) {
+    /// answer is kept there, never sent to the bot); else a command of the bot's agent (`/mcp`)
+    /// is typed into the bot's session, whose terminal opens; any other `/name` is refused.
+    /// False when `text` is an ordinary message.
+    pub(in crate::shell) fn send_slash_from(&mut self, text: &str, clear: Entity<TextInput>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let agent = self.dm_agent();
+        match dm_slash(text, &self.ch.skills, agent.as_ref().map(|(name, caps)| (name.as_str(), *caps))) {
             None => false,
-            Some(Err(refused)) => {
+            Some(Slash::Refused(refused)) => {
                 self.ch.notice = Some(refused);
                 cx.notify();
                 true
             },
-            Some(Ok(_)) => {
+            Some(Slash::Skill(_)) => {
                 self.post_text(NOTES.to_string(), text.trim().to_string(), None, Some(clear), cx);
+                true
+            },
+            Some(Slash::Agent(_)) => {
+                self.direct_agent_command(text.trim().to_string(), false, window, cx);
                 true
             },
         }
@@ -4646,19 +4652,54 @@ impl Shell {
     }
 
     /// The `/` picker over a box whose text starts `/word`: your skills whose names start with
-    /// it (picking one fills the box with `/name `), or "No skill by that name". `place` keeps
-    /// two boxes on one screen apart (a channel's and the DM beside it).
+    /// it (picking one fills the box with `/name `), then, in a bot's chat, its `agent`'s own
+    /// commands (its name and caps), each with the agent's name; or "No skill by that name".
+    /// `place` keeps two boxes on one screen apart (a channel's and the DM beside it).
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::shell) fn skills_picker(
         &self,
         company: &CompanyView,
         input: &Entity<TextInput>,
         text: &str,
         place: &str,
+        agent: Option<(String, &'static loomfox_core::agents::Caps)>,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         text.strip_prefix('/').filter(|word| !word.contains(char::is_whitespace)).map(|word| {
-            let rows = self.ch.skills.iter().filter(|(name, _)| name.starts_with(word)).take(8).enumerate().map(|(ix, (name, description))| {
+            let skills: Vec<&(String, String)> = self.ch.skills.iter().filter(|(name, _)| name.starts_with(word)).take(8).collect();
+            // The bot's agent's own commands after your skills, a name of yours left out.
+            let commands: Vec<(&'static str, &'static str)> = agent
+                .as_ref()
+                .map(|(_, caps)| caps.commands.iter().copied().filter(|(name, _)| name.starts_with(word) && !self.ch.skills.iter().any(|(skill, _)| skill == name)).take(8).collect())
+                .unwrap_or_default();
+            let agent_name = agent.as_ref().map(|(name, _)| name.clone()).unwrap_or_default();
+            let command_rows = commands.into_iter().enumerate().map(|(ix, (name, description))| {
+                let input = input.clone();
+                probed(
+                    format!("{place}-command-{ix}"),
+                    div()
+                        .id((SharedString::from(format!("{place}-command")), ix))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|this| this.bg(theme.accent))
+                        .child(div().flex_none().text_sm().font_family(crate::tokens::fonts::SANS).child(format!("/{name}")))
+                        .child(div().flex_1().min_w_0().text_xs().text_color(theme.muted_foreground).truncate().child(description))
+                        .child(div().flex_none().text_xs().text_color(theme.muted_foreground).font_family(crate::tokens::fonts::SANS).child(agent_name.clone()))
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            input.update(cx, |input, cx| input.set_text(format!("/{name} "), window, cx));
+                            let handle = input.focus_handle(cx);
+                            window.focus(&handle, cx);
+                        })),
+                )
+            });
+            let command_rows: Vec<AnyElement> = command_rows.collect();
+            let rows = skills.into_iter().enumerate().map(|(ix, (name, description))| {
                 let input = input.clone();
                 let name = name.clone();
                 probed(
@@ -4682,7 +4723,8 @@ impl Shell {
                         })),
                 )
             });
-            let rows: Vec<AnyElement> = rows.collect();
+            let mut rows: Vec<AnyElement> = rows.collect();
+            rows.extend(command_rows);
             let folder = company.globe.join("skills");
             let shown = match loomfox_core::platform::home().map(std::path::PathBuf::from) {
                 Some(home) if folder.starts_with(&home) => format!("~/{}", folder.strip_prefix(&home).unwrap_or(&folder).display()),
@@ -4854,7 +4896,7 @@ impl Shell {
         });
         let slash = picker
             .is_none()
-            .then(|| self.skills_picker(company, &input, &text, if in_thread { "nt-thread" } else { "nt" }, theme, cx))
+            .then(|| self.skills_picker(company, &input, &text, if in_thread { "nt-thread" } else { "nt" }, None, theme, cx))
             .flatten();
         let id: &'static str = if in_thread { "ch-thread-send" } else { "ch-send" };
         // The + menu: Photos & Files (⌘U), Screenshot, Mention a bot. Files go into the channel's
@@ -5153,6 +5195,32 @@ pub(in crate::shell) fn slash_command<'a>(text: &'a str, skills: &[(String, Stri
     Some(if skills.iter().any(|(skill, _)| skill == name) { Ok(name) } else { Err(t!("ch.no_skill", name = name).into_owned()) })
 }
 
+/// What `/name …` sent in a bot's chat is ([`dm_slash`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::shell) enum Slash<'a> {
+    /// One of your skills, which runs in your notes.
+    Skill(&'a str),
+    /// A command of the bot's agent, typed into the bot's session.
+    Agent(&'a str),
+    /// Neither: why.
+    Refused(String),
+}
+
+/// What sending `text` in a bot's chat does with a `/name` at its start: `None` for an ordinary
+/// message; else one of your `skills` (they come first, whatever the agent has), else a command
+/// of the bot's `agent` (its name and caps), else refused, saying what can be typed.
+pub(in crate::shell) fn dm_slash<'a>(text: &'a str, skills: &[(String, String)], agent: Option<(&str, &loomfox_core::agents::Caps)>) -> Option<Slash<'a>> {
+    let (name, _) = loomfox_core::notes_skill::parse(text)?;
+    if skills.iter().any(|(skill, _)| skill == name) {
+        return Some(Slash::Skill(name));
+    }
+    Some(match agent {
+        Some((_, caps)) if loomfox_core::agents::command(caps, name).is_some() => Slash::Agent(name),
+        Some((agent, caps)) if !caps.commands.is_empty() => Slash::Refused(t!("dm.no_command", name = name, agent = agent).into_owned()),
+        _ => Slash::Refused(t!("ch.no_skill", name = name).into_owned()),
+    })
+}
+
 /// What New channel will name the channel, as typed so far.
 pub(in crate::shell) fn clean_preview(text: &str) -> String {
     channel::clean_name(text)
@@ -5416,6 +5484,28 @@ mod tests {
         assert_eq!(slash_command("hi /summarize", &skills), None, "only a / at the start is a command");
         assert_eq!(slash_command("plain words", &skills), None);
         assert_eq!(slash_command("/ alone", &skills), None);
+    }
+
+    /// In a bot's chat `/name` is your skill first, else its agent's own command, else refused
+    /// with what can be typed. Each agent has its own commands.
+    #[test]
+    fn a_slash_command_in_a_dm_is_your_skill_then_the_agents_command() {
+        use loomfox_core::agents::{CLAUDE, CODEX, GEMINI};
+        let skills = vec![("mcp".to_string(), "Mine".to_string()), ("summarize".to_string(), String::new())];
+        let claude = Some(("Claude Code", &CLAUDE));
+        assert_eq!(dm_slash("/mcp", &skills, claude), Some(Slash::Skill("mcp")), "yours win a clash");
+        assert_eq!(dm_slash("/mcp", &[], claude), Some(Slash::Agent("mcp")));
+        assert_eq!(dm_slash("/login", &skills, claude), Some(Slash::Agent("login")));
+        assert_eq!(dm_slash("  /model opus", &skills, claude), Some(Slash::Agent("model")));
+        let refused = "/exit isn't one of your skills or a Claude Code command. Type / to see what you can use.";
+        assert_eq!(dm_slash("/exit", &skills, claude), Some(Slash::Refused(refused.into())), "one that ends the session isn't offered");
+        let codex = Some(("Codex", &CODEX));
+        assert_eq!(dm_slash("/mcp login sume", &[], codex), Some(Slash::Agent("mcp")));
+        assert_eq!(dm_slash("/login", &[], codex), Some(Slash::Refused("/login isn't one of your skills or a Codex command. Type / to see what you can use.".into())));
+        assert_eq!(dm_slash("/mcp", &[], Some(("Gemini CLI", &GEMINI))), Some(Slash::Refused("No skill named /mcp".into())), "no commands known");
+        assert_eq!(dm_slash("/mcp", &[], None), Some(Slash::Refused("No skill named /mcp".into())));
+        assert_eq!(dm_slash("use /mcp", &skills, claude), None, "only a / at the start");
+        assert_eq!(dm_slash("/Users/me/notes", &skills, claude), None, "a path is a message");
     }
 
     #[test]
