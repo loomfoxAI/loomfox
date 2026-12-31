@@ -1843,7 +1843,7 @@ fn versions_list_who_drew_them_and_show_one_pressed(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let view = view_of(&shell, cx, "booking-form");
     let records = view.records.as_ref().unwrap();
-    assert!(records.edited_by_you("pick-a-time", "a") && !records.edited_by_you("pick-a-time", "b"));
+    assert!(records.edited_by_you(&view.design, "pick-a-time", "a") && !records.edited_by_you(&view.design, "pick-a-time", "b"));
     let a = view.design.page("pick-a-time").unwrap().version("a").unwrap();
     assert_eq!(a.author, Author::Bot("fern".into()), "an edit keeps who drew it");
     assert_eq!(super::side::byline(Some("Fern".into()), true, String::new()), "Fern, edited by you");

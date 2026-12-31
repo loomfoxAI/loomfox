@@ -280,7 +280,7 @@ impl Shell {
                     Some(title) => format!("{} · {title}", version.label),
                     None => version.label.clone(),
                 };
-                let edited = view.records.as_ref().is_ok_and(|records| records.edited_by_you(&page.id, &version.id));
+                let edited = view.records.as_ref().is_ok_and(|records| records.edited_by_you(&view.design, &page.id, &version.id));
                 let byline = byline(drawn_by(company, &version.author).map(|(name, _)| name), edited, ago(&version.created));
                 let open = comments.iter().filter(|comment| comment.version == version.id).count();
                 let state = if is_picked && built {
