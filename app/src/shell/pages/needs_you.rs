@@ -1705,12 +1705,12 @@ impl Shell {
     }
 
     /// Always allow for the connector a command request's MCP call goes to, when it is offered
-    /// ([`crate::shell::templates::companies::connector_always_name`]): beside Allow once.
+    /// ([`crate::shell::templates::companies::always_label`]): beside Allow once.
     fn ny_always(&self, row: &Row) -> Option<Btn> {
         let ItemId::Approval(n) = &row.id else { return None };
         let item = self.company_view()?.home.approvals.iter().find(|item| item.n == *n)?;
-        let name = crate::shell::templates::companies::connector_always_name(item)?;
-        Some(btn(t!("needs.always_allow_connector", name = name), Act::Do(NeedAction::AlwaysAllow(*n))))
+        let label = crate::shell::templates::companies::always_label(item)?;
+        Some(btn(label, Act::Do(NeedAction::AlwaysAllow(*n))))
     }
 
     fn ny_row(&self, ix: usize, row: &Row, selected: bool, wide: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {

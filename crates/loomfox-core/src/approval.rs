@@ -300,6 +300,14 @@ pub struct AccessRequest {
     pub connector: String,
     #[serde(default, skip)]
     pub connector_name: String,
+    /// What that connector reaches, in a line (its URL, or its command): shown beside its
+    /// Always allow.
+    #[serde(default, skip)]
+    pub connector_shown: String,
+    /// When Always allow is offered for every call of the agent's own tool this asks for
+    /// instead (`Edit`, `WebFetch`): that tool. Only from the record.
+    #[serde(default, skip)]
+    pub tool_rule: String,
     /// Whether the call itself could have an Always allow rule (a plain call of a read-only
     /// program), wherever it runs: only from the record.
     #[serde(default, skip)]

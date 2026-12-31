@@ -61,6 +61,8 @@ enum Revoke {
     Left(String),
     /// A bot's Always allow for one exact command in one folder (bot, folder, command).
     Command(String, String, String),
+    /// A bot's Always allow for one of the agent's own tools (bot, tool).
+    Tool(String, String),
     /// A bot's Always allow for one of its connectors (bot, server, its name).
     Connector(String, String, String),
 }
@@ -1285,6 +1287,15 @@ impl Shell {
         }
         // Always allow: one row per bot and exact command, in the UI font like the card shows it.
         for (ix, rule) in loomfox_core::approval::command_rules::rules(&path).into_iter().enumerate() {
+            if !rule.tool.is_empty() {
+                rows.push((
+                    format!("tool-{ix}"),
+                    t!("access.tool_title", who = name_of(&rule.fox), tool = rule.tool).into_owned(),
+                    t!("access.tool_line", tool = rule.tool).into_owned(),
+                    Revoke::Tool(rule.fox, rule.tool),
+                ));
+                continue;
+            }
             if !rule.connector.is_empty() {
                 let connectors = loomfox_core::worker::worker_connectors(&path, &rule.fox);
                 let name = connectors.iter().find(|(connector, _)| connector.id == rule.connector).map_or_else(|| rule.connector.clone(), |(connector, _)| connector.name.clone());
@@ -1351,6 +1362,17 @@ impl Shell {
                 let who = self.current_company().map(|company| company.fox_name(bot)).unwrap_or_else(|| loomfox_core::fox::UNKNOWN_NAME.to_string());
                 let line = match loomfox_core::approval::command_rules::remove_connector_rule(company, bot, server) {
                     Ok(_) => t!("access.connector_removed", who = who, name = name).into_owned(),
+                    Err(error) => error,
+                };
+                self.flash(line, cx);
+                self.reload(cx);
+                cx.notify();
+                return;
+            },
+            Revoke::Tool(bot, tool) => {
+                let who = self.current_company().map(|company| company.fox_name(bot)).unwrap_or_else(|| loomfox_core::fox::UNKNOWN_NAME.to_string());
+                let line = match loomfox_core::approval::command_rules::remove_tool_rule(company, bot, tool) {
+                    Ok(_) => t!("access.tool_removed", who = who, tool = tool).into_owned(),
                     Err(error) => error,
                 };
                 self.flash(line, cx);

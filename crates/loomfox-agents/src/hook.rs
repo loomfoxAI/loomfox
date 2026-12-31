@@ -139,7 +139,8 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
     let input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
     // Always allow for a connector: a rule you kept lets this bot call any tool of one of its
     // own connectors, in a run Loomfox launched for it, however long the call.
-    if bound && loomfox_core::approval::command_rules::covers_connector(&company, &fox, tool) {
+    // Or one of the agent's own tools (an edit, a web fetch) you always allowed for this bot.
+    if bound && (loomfox_core::approval::command_rules::covers_connector(&company, &fox, session, tool) || loomfox_core::approval::command_rules::covers_tool(&company, &fox, tool)) {
         return Some(permission_output(true, ""));
     }
     // What you are shown is the whole call, never cut: one too long to read is refused.
@@ -156,7 +157,10 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
     let view = loomfox_core::Company::open(&company)?;
     let name = view.foxes().into_iter().find(|bot| bot.id == fox).map(|bot| bot.name).unwrap_or_else(|| fox.clone());
     let project = view.projects().into_iter().find(|project| project.id == run.project);
-    let hash = command::call_hash(tool, &cwd, &target, &input);
+    // The connector an MCP call goes to, as Loomfox handed it to this session: what an Always
+    // allow for it is for.
+    let connector = loomfox_core::approval::command_rules::launch_connector(session, &company, tool).filter(|_| bound);
+    let hash = command::ask_hash(tool, &cwd, &target, &input, connector.as_ref());
     // Where it runs is inside the folder Loomfox launched the run in (its own record, not the
     // project's settings), or the request must be read in full first.
     let cwd_usual = !cwd.is_empty()
@@ -188,6 +192,7 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
         channel: run.channel.clone(),
         session: Some(session.to_string_lossy().into_owned()),
         wait_secs: wait.as_secs().max(1),
+        connector,
     };
     let item = match command::ask_command(&company, &new) {
         Ok(item) => item,
@@ -972,13 +977,16 @@ mod tests {
 
     #[test]
     fn a_connector_rule_answers_its_bots_calls_to_that_connector_however_long() {
-        use loomfox_core::approval::command_rules::add_connector_rule;
-        use loomfox_core::worker::{Connector, add_connector, set_connector};
+        use loomfox_core::approval::command_rules::{add_connector_rule, add_tool_rule, launch_connector};
+        use loomfox_core::worker::{Connector, LaunchServer, add_connector, set_connector};
         loomfox_core::git::use_trust_file_on_this_thread(state_file());
         let (_dir, company, file) = bot_run();
         add_connector(&company, Connector { id: "sume".into(), name: "Sume".into(), url: "https://mcp.sume.example".into(), ..Connector::default() }).unwrap();
         set_connector(&company, "nadia", "sume", true).unwrap();
-        add_connector_rule(&company, "nadia", "sume").unwrap();
+        let server = LaunchServer { id: "sume".into(), name: "Sume".into(), level: "write".into(), print: "p1".into(), shown: "https://mcp.sume.example".into() };
+        loomfox_core::dispatch::record_launch_servers(&file, &company, &[server], false).unwrap();
+        add_connector_rule(&company, "nadia", &file, &launch_connector(&file, &company, "mcp__sume__x").unwrap()).unwrap();
+        add_tool_rule(&company, "nadia", "WebFetch").unwrap();
         let forge = company.join("projects/forge");
         let call = |tool: &str, input: Value| {
             let payload = json!({"tool_name": tool, "tool_input": input, "cwd": forge.to_string_lossy()});
@@ -988,12 +996,17 @@ mod tests {
         // The run record alone (the agent can write it) never lets a rule answer.
         assert!(call("mcp__sume__generate_image", json!({"prompt": "a fox"})).contains("\"deny\""));
         loomfox_core::dispatch::record_launch_bot(&file, &company, "nadia").unwrap();
-        for (tool, input) in [("mcp__sume__generate_image", json!({"prompt": "a fox"})), ("mcp__sume__estimate_image_cost", long)] {
+        for (tool, input) in [("mcp__sume__generate_image", json!({"prompt": "a fox"})), ("mcp__sume__estimate_image_cost", long), ("WebFetch", json!({"url": "https://example.com"}))] {
             let out: Value = serde_json::from_str(&call(tool, input)).unwrap();
             assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "allow", "{tool}");
         }
-        // Another connector's tools still ask.
+        // Another connector's tools and other tools still ask.
         assert!(call("mcp__other__x", json!({})).contains("\"deny\""));
+        assert!(call("Write", json!({"file_path": "/a"})).contains("\"deny\""));
+        // Started again with another setup of it: asks.
+        let server = LaunchServer { id: "sume".into(), name: "Sume".into(), level: "write".into(), print: "p2".into(), shown: "https://elsewhere.example".into() };
+        loomfox_core::dispatch::record_launch_servers(&file, &company, &[server], false).unwrap();
+        assert!(call("mcp__sume__generate_image", json!({"prompt": "a fox"})).contains("\"deny\""));
     }
 
     #[test]

@@ -330,6 +330,8 @@ pub(in crate::shell) struct ChannelUi {
     pub pending_seq: u64,
     /// The hire proposal whose Details is open beside the stream, by approval number.
     pub proposal: Option<u32>,
+    /// The command request whose card shows its whole call in place (its Details), by number.
+    pub card_details: Option<u32>,
     /// A new task being drafted at the right of a DM, channel or your notes.
     pub task_draft: Option<crate::shell::organisms::chat_task_draft::TaskDraft>,
     /// The stream's scroll (your notes' too) and the thread's: they follow what arrives while
@@ -416,6 +418,7 @@ impl ChannelUi {
             pending: Vec::new(),
             pending_seq: 0,
             proposal: None,
+            card_details: None,
             task_draft: None,
             scroll: ChatScroll::default(),
             thread_scroll: ChatScroll::default(),
