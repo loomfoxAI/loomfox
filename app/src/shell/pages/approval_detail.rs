@@ -749,7 +749,7 @@ impl Shell {
         match keys.key.as_str() {
             // A command: ⌘↵ (or ↵ outside the note) is Allow once; A is Always allow, when it is
             // offered; D is Deny. A and D never fire while a text box has focus.
-            "a" if command_open && command_ask(&item).is_some_and(|ask| ask.always && !ask.hash.is_empty()) && plain && !keys.modifiers.shift && !composing && !crate::shell::molecules::attachments::typing(window) => {
+            "a" if command_open && command_ask(&item).is_some_and(|ask| (ask.always || !ask.connector.is_empty()) && !ask.hash.is_empty()) && plain && !keys.modifiers.shift && !composing && !crate::shell::molecules::attachments::typing(window) => {
                 self.always_allow_here(n, cx)
             },
             "enter" if command_open && !composing && (keys.modifiers.platform || !self.note_focused(window, cx)) => {
@@ -1543,6 +1543,8 @@ impl Shell {
         } else if let Some(ask) = command_ask(item) {
             let checked = Some(&ask.hash).filter(|hash| !hash.is_empty());
             let always = checked.is_some() && ask.always;
+            // Or Always allow for the connector this call goes to: every tool of it, this call too.
+            let connector = (checked.is_some() && !ask.always && !ask.connector.is_empty()).then(|| ask.connector_name.clone());
             let command_text = loomfox_core::approval::command_rules::simple_command(&ask.target).unwrap_or_default().to_string();
             div()
                 .flex()
@@ -1566,10 +1568,14 @@ impl Shell {
                                     .on_click(cx.listener(move |this, _, _, cx| this.decide_here(n, Status::Approved, cx)))
                             },
                         ))
-                        .when(always, |this| {
+                        .when(always || connector.is_some(), |this| {
+                            let label = match &connector {
+                                Some(name) => t!("needs.always_allow_connector", name = name),
+                                None => t!("needs.always_allow"),
+                            };
                             this.child(probed(
                                 "card-always",
-                                Button::new("card-always", t!("needs.always_allow"))
+                                Button::new("card-always", label)
                                     .variant(ButtonVariant::Outline)
                                     .disabled(deciding)
                                     .trailing(Kbd::new("A"))
@@ -1586,6 +1592,7 @@ impl Shell {
                         )),
                 )
                 .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(match checked {
+                    Some(_) if connector.is_some() => t!("appr.cmd_footnote_connector", who = who, name = connector.as_deref().unwrap_or_default()).into_owned(),
                     Some(_) if always => t!("appr.cmd_footnote_always", who = who, command = command_text, folder = loomfox_core::visible::escaped(&ask.cwd)).into_owned(),
                     // Why there is no Always allow, in a line.
                     Some(_) => {
@@ -1913,7 +1920,10 @@ impl Shell {
         let at = item.decided_at.as_deref().and_then(loomfox_core::time::parse_rfc3339).map(|at| clock(at, now)).unwrap_or_default();
         let note = item.decision_note.clone().unwrap_or_default();
         let text = match (item.status, note.as_str()) {
-            (Status::Approved, loomfox_core::approval::ALWAYS_ALLOWED) => t!("appr.cmd_always", at = at, who = who).into_owned(),
+            (Status::Approved, loomfox_core::approval::ALWAYS_ALLOWED) => match command_ask(item).map(|ask| ask.connector_name.as_str()).filter(|name| !name.is_empty()) {
+                Some(name) => t!("appr.cmd_always_connector", at = at, who = who, name = name).into_owned(),
+                None => t!("appr.cmd_always", at = at, who = who).into_owned(),
+            },
             (Status::Approved, _) => t!("appr.cmd_once", at = at, who = who).into_owned(),
             (_, loomfox_core::approval::command::DENIED) => t!("appr.cmd_denied", at = at, who = who).into_owned(),
             (_, note) if note.starts_with(loomfox_core::approval::command::TIMED_OUT) => t!("appr.cmd_timed_out", why = note).into_owned(),

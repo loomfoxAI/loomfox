@@ -523,6 +523,12 @@ pub fn post(level: Level, permission: Permission) -> Post {
     }
 }
 
+/// Whether two requests read the same on a toast: in one company, from one bot, with the same
+/// words (a bot's calls to one tool at once, whose differences only their pages show).
+pub fn looks_same<A>(a: &Item<A>, b: &Item<A>) -> bool {
+    a.access && b.access && a.key != b.key && a.level == b.level && a.company == b.company && a.who == b.who && a.text == b.text && a.place == b.place
+}
+
 /// One toast on screen.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Toast {
@@ -597,6 +603,12 @@ impl Toasts {
         self.list.iter().any(|toast| toast.left.is_some() && toast.since.is_some())
     }
 
+    /// Whether a toast already on screen reads the same as `item` ([`looks_same`]), out of
+    /// `items`: then `item` waits for it to go instead of showing it twice.
+    pub fn has_twin<A>(&self, item: &Item<A>, items: &[Item<A>]) -> bool {
+        self.list.iter().any(|toast| toast.key != item.key && items.iter().any(|other| other.key == toast.key && looks_same(other, item)))
+    }
+
     /// What is drawn: up to [`MAX_TOASTS`], Needs you pinned to the top, newest first within
     /// each; and how many more wait.
     pub fn visible(&self) -> (Vec<&Toast>, usize) {
@@ -635,6 +647,23 @@ mod tests {
             actions: Vec::new(),
             open: None,
         }
+    }
+
+    /// Requests that read the same toast once: the next shows when the one on screen goes.
+    #[test]
+    fn requests_that_read_the_same_toast_one_at_a_time() {
+        let now = Instant::now();
+        let ask = |key: &str| Item { access: true, text: "wants to run mcp__sume__estimate_image_cost…".into(), ..item(key, Level::NeedsYou, 1) };
+        let items = vec![ask("co#approval-1"), ask("co#approval-2"), Item { who: "Reed".into(), ..ask("co#approval-3") }, item("co#done-4", Level::NeedsYou, 1)];
+        let mut toasts = Toasts::default();
+        assert!(!toasts.has_twin(&items[0], &items));
+        toasts.push(&items[0].key, Level::NeedsYou, now);
+        assert!(!toasts.has_twin(&items[0], &items), "itself is no twin");
+        assert!(toasts.has_twin(&items[1], &items), "the same words from the same bot wait");
+        assert!(!toasts.has_twin(&items[2], &items), "another bot's shows");
+        assert!(!toasts.has_twin(&items[3], &items), "only requests fold");
+        toasts.remove(&items[0].key);
+        assert!(!toasts.has_twin(&items[1], &items), "its turn once the first goes");
     }
 
     fn day(at: i64) -> String {

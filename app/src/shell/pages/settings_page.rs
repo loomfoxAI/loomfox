@@ -61,6 +61,8 @@ enum Revoke {
     Left(String),
     /// A bot's Always allow for one exact command in one folder (bot, folder, command).
     Command(String, String, String),
+    /// A bot's Always allow for one of its connectors (bot, server, its name).
+    Connector(String, String, String),
 }
 
 impl Shell {
@@ -1283,6 +1285,17 @@ impl Shell {
         }
         // Always allow: one row per bot and exact command, in the UI font like the card shows it.
         for (ix, rule) in loomfox_core::approval::command_rules::rules(&path).into_iter().enumerate() {
+            if !rule.connector.is_empty() {
+                let connectors = loomfox_core::worker::worker_connectors(&path, &rule.fox);
+                let name = connectors.iter().find(|(connector, _)| connector.id == rule.connector).map_or_else(|| rule.connector.clone(), |(connector, _)| connector.name.clone());
+                rows.push((
+                    format!("connector-{ix}"),
+                    t!("access.connector_title", who = name_of(&rule.fox), name = name).into_owned(),
+                    t!("access.connector_line", name = name).into_owned(),
+                    Revoke::Connector(rule.fox, rule.connector, name),
+                ));
+                continue;
+            }
             rows.push((
                 format!("command-{ix}"),
                 t!("access.cmd_title", who = name_of(&rule.fox), command = rule.command).into_owned(),
@@ -1334,6 +1347,17 @@ impl Shell {
             Revoke::Bot(bot) => revoke_bot(company, bot, &claude_json),
             Revoke::Folder(bot, folder) => revoke_folder(company, bot, folder, &claude_json),
             Revoke::Left(folder) => loomfox_core::folder_trust::remove_left(company, folder, &claude_json).map(|()| Default::default()),
+            Revoke::Connector(bot, server, name) => {
+                let who = self.current_company().map(|company| company.fox_name(bot)).unwrap_or_else(|| loomfox_core::fox::UNKNOWN_NAME.to_string());
+                let line = match loomfox_core::approval::command_rules::remove_connector_rule(company, bot, server) {
+                    Ok(_) => t!("access.connector_removed", who = who, name = name).into_owned(),
+                    Err(error) => error,
+                };
+                self.flash(line, cx);
+                self.reload(cx);
+                cx.notify();
+                return;
+            },
             Revoke::Command(bot, folder, command) => {
                 let who = self.current_company().map(|company| company.fox_name(bot)).unwrap_or_else(|| loomfox_core::fox::UNKNOWN_NAME.to_string());
                 let line = match loomfox_core::approval::command_rules::remove_rule(company, bot, folder, command) {

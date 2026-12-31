@@ -293,6 +293,13 @@ pub struct AccessRequest {
     /// ([`command::CommandRecord::can_always`]), never the company folder.
     #[serde(default, skip)]
     pub always: bool,
+    /// When Always allow is offered for the connector this MCP call goes to instead, its server
+    /// (`sume`) and its name ("Sume"): only from the record
+    /// ([`command::CommandRecord::connector`]), never the company folder.
+    #[serde(default, skip)]
+    pub connector: String,
+    #[serde(default, skip)]
+    pub connector_name: String,
     /// Whether the call itself could have an Always allow rule (a plain call of a read-only
     /// program), wherever it runs: only from the record.
     #[serde(default, skip)]

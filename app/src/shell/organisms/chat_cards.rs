@@ -418,6 +418,22 @@ impl Shell {
                         })),
                     )
                 });
+                // Always allow for the connector its MCP call goes to: every call to it, so this one
+                // needs no reading first.
+                let company_path = company.path.clone();
+                let always = crate::shell::templates::companies::connector_always_name(item).filter(|_| asks).map(|name| {
+                    probed(
+                        format!("ch-approval-always-{n}"),
+                        Button::new(("ch-approval-always", n as usize), t!("needs.always_allow_connector", name = name).into_owned())
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .rounded_full()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.always_allow_connector(company_path.clone(), n, cx);
+                            })),
+                    )
+                });
                 // A command shows whole and wrapped above its Allow: what you allow is what you read.
                 let lines = match whole.filter(|_| asks) {
                     Some(target) => {
@@ -439,6 +455,7 @@ impl Shell {
                     .children(done.map(|(glyph, word)| glyph_badge(glyph, word, format!("ch-approval-{n}"), theme, cx)))
                     .children(preview)
                     .children(review)
+                    .children(always)
                     .children(approve)
                     .into_any_element()
             },
@@ -1020,6 +1037,23 @@ impl Shell {
             return;
         }
         self.decide(n, Status::Approved, None, cx);
+    }
+
+    /// Always allow for the connector request `n`'s MCP call goes to, from its row, toast or
+    /// card: this call, and the bot's calls to that connector from now on.
+    pub(in crate::shell) fn always_allow_connector(&mut self, company: std::path::PathBuf, n: u32, cx: &mut Context<Self>) {
+        let offered = self
+            .companies
+            .iter()
+            .find(|view| view.path == company)
+            .and_then(|view| view.home.approvals.iter().find(|item| item.n == n))
+            .is_some_and(crate::shell::templates::companies::connector_always);
+        if !offered {
+            return;
+        }
+        self.co.nyd.always_here = true;
+        self.decide_in(company, n, Status::Approved, None, cx);
+        self.co.nyd.always_here = false;
     }
 }
 

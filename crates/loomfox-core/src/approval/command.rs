@@ -229,6 +229,16 @@ impl CommandRecord {
     pub fn can_always(&self) -> bool {
         self.bound && self.cwd_usual && super::command_rules::can_always(&self.tool, &self.input) && super::command_rules::plain_input(&self.input) == super::command_rules::simple_command(&self.target)
     }
+
+    /// The connector Always allow can be offered for instead: an MCP call to one of the bot's
+    /// own connectors ([`super::command_rules::connector_of`]), by a bot Loomfox's own launch
+    /// record names.
+    pub fn connector(&self) -> Option<super::command_rules::ConnectorAsk> {
+        if !self.bound {
+            return None;
+        }
+        super::command_rules::connector_of(Path::new(&self.company), &self.fox, &self.tool)
+    }
 }
 
 /// A line break, by any name: `\n`, `\r`, and U+2028 / U+2029, which break a line on screen.
@@ -507,6 +517,10 @@ pub fn shown(company: &Path, mut item: Approval) -> Approval {
     match record {
         Some(record) => {
             ask.always = record.can_always();
+            if let Some(connector) = record.connector() {
+                ask.connector = connector.server;
+                ask.connector_name = connector.name;
+            }
             ask.plain = super::command_rules::can_always(&record.tool, &record.input);
             ask.extra = if record.tool == "Bash" { super::command_rules::extra_fields(&record.input) } else { String::new() };
             item.title = record.title();
@@ -536,6 +550,8 @@ pub fn shown(company: &Path, mut item: Approval) -> Approval {
                 item.project = copy.project.clone();
                 item.task = copy.task.clone();
                 item.channel = copy.channel;
+                // Only its name, for what came of it: an answered request offers nothing.
+                ask.connector_name = super::command_rules::connector_of(company, &copy.fox, &copy.tool).map(|connector| connector.name).unwrap_or_default();
                 ask.fox = copy.fox;
                 ask.agent = copy.agent;
                 ask.tool = copy.tool;
@@ -581,7 +597,29 @@ pub fn expired(item: &Approval, now: u64) -> bool {
 /// is refused too unless the record's call can have a rule ([`CommandRecord::can_always`]), and
 /// stores the rule before it lets the call through. A request already answered, timed out or
 /// gone can't be answered again.
+///
+/// An Always allow for a connector answers the bot's other requests for that connector too:
+/// the rule covers them, and their hooks only wait for an answer.
 pub fn answer_command(company: &Path, n: u32, answer: CommandAnswer, shown_hash: &str) -> Result<Approval, String> {
+    let decided = answer_one(company, n, answer, shown_hash)?;
+    if answer == CommandAnswer::Always
+        && decided.decision_note.as_deref() == Some(ALWAYS_ALLOWED)
+        && let Some((fox, tool)) = record(company, n).map(|asked| (asked.fox, asked.tool)).or_else(|| shown_copy(company, n).map(|asked| (asked.fox, asked.tool)))
+        && let Some(server) = super::command_rules::mcp_server(&tool)
+    {
+        let now = time::now_secs();
+        for item in super::list(company).into_iter().filter(|item| item.n != n && is_command(item) && item.status == Status::Pending && !expired(item, now)) {
+            let Some(other) = record(company, item.n) else { continue };
+            let same = other.bound && other.fox == fox && super::command_rules::mcp_server(&other.tool) == Some(server);
+            if same && super::command_rules::covers_connector(company, &other.fox, &other.tool) {
+                let _ = answer_one(company, item.n, CommandAnswer::Always, &other.hash);
+            }
+        }
+    }
+    Ok(decided)
+}
+
+fn answer_one(company: &Path, n: u32, answer: CommandAnswer, shown_hash: &str) -> Result<Approval, String> {
     // Held to the end, so what the bot is told is what the request shows.
     let _lock = super::lock(&super::dir(company))?;
     let current = super::get(company, &n.to_string())?;
@@ -603,8 +641,8 @@ pub fn answer_command(company: &Path, n: u32, answer: CommandAnswer, shown_hash:
                 return Err("This request changed since it was shown, so it wasn't allowed. Open it again.".into());
             }
             if answer == CommandAnswer::Always {
-                if !record.can_always() {
-                    return Err("Always allow is only for one plain command run in the bot's own folder. Allow it once or deny it.".into());
+                if !record.can_always() && record.connector().is_none() {
+                    return Err("Always allow is only for one plain command run in the bot's own folder, or for one of the bot's own connectors. Allow it once or deny it.".into());
                 }
                 (Status::Approved, ALWAYS_ALLOWED)
             } else {
@@ -623,10 +661,15 @@ pub fn answer_command(company: &Path, n: u32, answer: CommandAnswer, shown_hash:
     })?;
     super::outcome::stop_here("answer-saved");
     let mut added = false;
+    // A connector's Always allow keeps a rule for the connector, never for this call's words.
+    let connector = record.as_ref().filter(|record| !record.can_always()).and_then(CommandRecord::connector);
     let mut tell = || {
         let Some(record) = &record else { return Ok(()) };
         if note == ALWAYS_ALLOWED {
-            added = super::command_rules::add_rule(company, &record.fox, &record.cwd, &record.target)?;
+            added = match &connector {
+                Some(connector) => super::command_rules::add_connector_rule(company, &record.fox, &connector.server)?,
+                None => super::command_rules::add_rule(company, &record.fox, &record.cwd, &record.target)?,
+            };
         }
         super::outcome::fault("tell")?;
         let file = answer_file(company, n, &record.session).ok_or("No folder for Loomfox's own settings: set HOME.")?;
@@ -635,9 +678,13 @@ pub fn answer_command(company: &Path, n: u32, answer: CommandAnswer, shown_hash:
     if let Err(mut why) = tell() {
         // The bot heard nothing, so nothing was answered: a rule this answer made goes too. One
         // that was there before stays.
+        let take_back = |record: &CommandRecord| match &connector {
+            Some(connector) => super::command_rules::remove_connector_rule(company, &record.fox, &connector.server),
+            None => super::command_rules::take_back(company, &record.fox, &record.cwd, &record.target),
+        };
         if added
             && let Some(record) = &record
-            && let Err(kept) = super::command_rules::take_back(company, &record.fox, &record.cwd, &record.target)
+            && let Err(kept) = take_back(record)
         {
             why = format!("{why} The rule to always allow it couldn't be taken back either, so remove it in Settings: {kept}");
         }
@@ -1134,5 +1181,50 @@ mod tests {
         let item = ask_command(&company, &NewCommandAsk { wait_secs: 1, ..ask() }).unwrap();
         assert!(!item.waiting(time::now_secs() + 5));
         assert!(expired(&item, time::now_secs() + 5));
+    }
+
+    /// Always allow on one MCP call allows the bot's connector: the rule, this call, and its other
+    /// calls to that connector waiting now. Never for a bot Loomfox's launch record doesn't name,
+    /// nor a connector the bot doesn't have.
+    #[test]
+    fn always_allow_on_an_mcp_call_allows_its_connector_and_its_waiting_calls() {
+        use super::super::command_rules::{covers_connector, rules};
+        use crate::fox::{NewFox, create_fox};
+        use crate::worker::{Connector, add_connector, set_connector};
+        let (dir, company) = company();
+        crate::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+        create_fox(&company, &NewFox { id: "nadia".into(), name: "Nadia".into(), ..NewFox::default() }).unwrap();
+        add_connector(&company, Connector { id: "sume".into(), name: "Sume".into(), url: "https://mcp.sume.example".into(), ..Connector::default() }).unwrap();
+        set_connector(&company, "nadia", "sume", true).unwrap();
+        let mcp = |tool: &str, input: serde_json::Value, bound: bool, session: &str| {
+            let target = target_of(tool, &input);
+            NewCommandAsk { tool: tool.into(), target, input, bound, cwd_usual: true, session: Some(session.into()), ..ask() }
+        };
+        let hash_of = |new: &NewCommandAsk| call_hash(&new.tool, &new.cwd, &new.target, &new.input);
+        let cost = |model: &str| mcp("mcp__sume__estimate_image_cost", json!({"model": model, "prompt": "a fox at dusk ".repeat(12)}), true, "/s/a.jsonl");
+        let (one, two, three) = (cost("a"), cost("b"), cost("c"));
+        let elsewhere = mcp("mcp__other__x", json!({}), true, "/s/a.jsonl");
+        let unbound = mcp("mcp__sume__generate_image", json!({"prompt": "x"}), false, "/s/b.jsonl");
+        let items: Vec<Approval> = [&one, &two, &three, &elsewhere, &unbound].iter().map(|new| ask_command(&company, new).unwrap()).collect();
+        let shown_ask = |item: &Approval| shown(&company, item.clone()).access.unwrap();
+        let first = shown_ask(&items[0]);
+        assert_eq!((first.connector.as_str(), first.connector_name.as_str(), first.always), ("sume", "Sume", false), "offered for Sume");
+        // Not for a connector it doesn't have, nor a bot only the company folder names.
+        for item in &items[3..] {
+            assert!(shown_ask(item).connector.is_empty());
+            assert!(answer_command(&company, item.n, CommandAnswer::Always, &shown_ask(item).hash).is_err());
+        }
+        assert!(rules(&company).is_empty());
+        let decided = answer_command(&company, items[0].n, CommandAnswer::Always, &hash_of(&one)).unwrap();
+        assert_eq!((decided.status, decided.decision_note.as_deref()), (Status::Approved, Some(ALWAYS_ALLOWED)));
+        assert!(covers_connector(&company, "nadia", "mcp__sume__generate_image"), "every tool of it from now on");
+        assert_eq!(rules(&company).len(), 1);
+        // This call and the two waiting beside it run; the others still wait.
+        for (item, new) in items.iter().zip([&one, &two, &three]) {
+            assert_eq!(get(&company, item.n).status, Status::Approved);
+            assert_eq!(private_decision(&company, item.n, "/s/a.jsonl", &hash_of(new)), Some(true));
+        }
+        assert_eq!(get(&company, items[3].n).status, Status::Pending);
+        assert_eq!(get(&company, items[4].n).status, Status::Pending);
     }
 }
