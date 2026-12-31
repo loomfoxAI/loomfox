@@ -300,6 +300,28 @@ const DM_QUIET_SECS: u64 = 3;
 /// block it may have ended its turn with instead ([`said_after_reply`]).
 const DM_SAID_WAIT_SECS: u64 = 30;
 /// How often a message the bot couldn't be given yet is tried again.
+/// What Sign in says and types when `text` (a run's Needs you line, a bot's words) says the
+/// agent with `caps` waits on an MCP sign-in: "Sign in to sume" when it names one of `worker`'s
+/// MCP servers in `company` (never a name taken from the words alone), else "Sign in"; and its
+/// agent's sign-in command (`/mcp`). None when it isn't about that, or its agent has no such
+/// command (or needs the server named, and none is).
+pub(in crate::shell) fn sign_in_for(caps: &loomfox_core::agents::Caps, company: &std::path::Path, worker: Option<&str>, text: &str) -> Option<(String, String)> {
+    caps.mcp_sign_in?;
+    if !loomfox_core::agents::asks_mcp_sign_in(text) {
+        return None;
+    }
+    let servers: Vec<String> = worker.map(|id| loomfox_core::worker::worker_connectors(company, id).into_iter().map(|(connector, _)| connector.id).collect()).unwrap_or_default();
+    let server = loomfox_core::agents::named_server(text, &servers);
+    let command = loomfox_core::agents::sign_in_command(caps, server)?;
+    let label = match server {
+        Some(server) => t!("dm.sign_in_to", server = server).into_owned(),
+        None => t!("dm.sign_in").into_owned(),
+    };
+    Some((label, command))
+}
+
+/// How many times (every quarter second) a terminal a command went into is looked for to open.
+const OPEN_TRIES: u32 = 60;
 const DM_TRY_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether a DM's answer is over though its run is still open: its turn ended (`ended_at`, its
@@ -452,13 +474,139 @@ impl Shell {
         // `/name …` runs a skill of yours in your notes, as from a channel; it never reaches the bot.
         self.ch.notice = None;
         let input = self.direct.input.text.clone();
-        if held.is_empty() && self.send_slash_from(&text, input, cx) {
+        if held.is_empty() && self.send_slash_from(&text, input, window, cx) {
             return;
         }
         if self.direct_say(text, &held, window, cx) {
             self.direct.input.text.update(cx, |input, cx| input.set_text("", window, cx));
             self.direct.input.files.clear();
         }
+    }
+
+    /// This DM's bot's agent: its name, and what it can be handed (its own commands among it).
+    pub(in crate::shell) fn dm_agent(&self) -> Option<(String, &'static loomfox_core::agents::Caps)> {
+        let fox = self.current_company()?.profile(&self.direct.fox)?;
+        let spec = self.agents.spec(&self.agents.worker_agent(&fox.agent))?;
+        Some((spec.name.clone(), spec.caps))
+    }
+
+    /// Types `command` (`/mcp`), one of this DM's bot's agent's own commands, into the bot's
+    /// session ([`loomfox_host::summon::dm_command`]: its open one, else resumed or started idle),
+    /// off the UI thread, then opens that session's terminal over the chat, where you answer
+    /// what it shows. The box is emptied once it is typed in, and keeps it, with why, when it
+    /// couldn't be. `sign_in`: for an MCP sign-in the bot waits on (its Sign in), not the box.
+    pub(in crate::shell) fn direct_agent_command(&mut self, command: String, sign_in: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(company) = self.current_company() else { return };
+        let (path, fox) = (company.path.clone(), self.direct.fox.clone());
+        let name = company.profile(&fox).map(|bot| bot.name.clone()).unwrap_or_else(|| fox.clone());
+        self.ch.notice = Some(t!("dm.command_sending", command = command, name = name).into_owned());
+        cx.notify();
+        let (keep_fox, typed) = (fox.clone(), command.clone());
+        let job = cx.background_executor().spawn(async move {
+            let open = loomfox_core::Company::open(&path).ok_or_else(|| t!("chat.gone").into_owned())?;
+            let host = crate::host::shared().ok_or_else(|| t!("co.no_host").into_owned())?;
+            let globe = loomfox_core::worker::globe_of(&open.path).unwrap_or_default();
+            let claude_json = loomfox_core::folder_trust::user_claude_json().unwrap_or_default();
+            let spec = crate::host::summon::agent_for(&globe, &open, &keep_fox)?;
+            crate::host::summon::dm_command(&host, &open, &keep_fox, spec, &claude_json, &typed, sign_in)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let sent = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let file = match sent {
+                    Ok(sent) => this.agent_command_said(&command, &name, sent.typed, (!sign_in).then_some(fox.as_str()), window, cx).then_some(sent.session_file),
+                    Err(why) => {
+                        this.ch.notice = Some(why);
+                        None
+                    },
+                };
+                if let Some(file) = file {
+                    this.open_run_terminal(file, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Says how `command` for `name`'s agent went, and empties the DM box of `typed_from` (the
+    /// bot whose DM it was sent from) once it went in, if it still holds just that. Whether its terminal opens: not while
+    /// its agent is in the middle of a turn.
+    fn agent_command_said(&mut self, command: &str, name: &str, typed: crate::host::wake::Command, typed_from: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        use crate::host::wake::Command;
+        self.ch.notice = match &typed {
+            Command::Typed => None,
+            Command::AsksYou => Some(t!("dm.command_asks", name = name, command = command).into_owned()),
+            Command::Busy => Some(t!("dm.command_busy", name = name, command = command).into_owned()),
+            Command::NotNow(why) => Some(t!("dm.command_not_now", command = command, why = why).into_owned()),
+        };
+        // Only what was sent: anything typed there since stays.
+        if typed == Command::Typed
+            && let Some(fox) = typed_from
+            && self.direct.fox == fox
+            && self.direct.input.text.read(cx).text().trim() == command
+        {
+            self.direct.input.text.update(cx, |input, cx| input.set_text("", window, cx));
+        }
+        typed != Command::Busy
+    }
+
+    /// Types `command`, its agent's MCP sign-in command, into the session in `file` (a run's own,
+    /// waiting on that sign-in), then opens its terminal over the chat.
+    pub(in crate::shell) fn session_sign_in(&mut self, file: std::path::PathBuf, command: String, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.ch.notice = Some(t!("dm.command_sending", command = command, name = name).into_owned());
+        cx.notify();
+        let (at, typed) = (file.clone(), command.clone());
+        let job = cx.background_executor().spawn(async move {
+            let host = crate::host::shared().ok_or_else(|| t!("co.no_host").into_owned())?;
+            Ok::<_, String>(crate::host::wake::type_command(&host.dir, &at, &typed, true, crate::host::wake::COMMAND_WAIT))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let typed = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let open = match typed {
+                    Ok(typed) => this.agent_command_said(&command, &name, typed, None, window, cx),
+                    Err(why) => {
+                        this.ch.notice = Some(why);
+                        false
+                    },
+                };
+                if open {
+                    this.open_run_terminal(file, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the terminal of the session in `file` over the chat, once this app has it (a session
+    /// just started is picked up within a few seconds). Every key is the terminal's.
+    pub(in crate::shell) fn open_run_terminal(&mut self, file: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.run_terminal(&file, cx) {
+            window.focus(&view.focus_handle(cx), cx);
+            self.co.run_terminal = Some(view);
+            cx.notify();
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            for _ in 0..OPEN_TRIES {
+                cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                let opened = this
+                    .update_in(cx, |this, window, cx| {
+                        let Some(view) = this.run_terminal(&file, cx) else { return false };
+                        window.focus(&view.focus_handle(cx), cx);
+                        this.co.run_terminal = Some(view);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(true);
+                if opened {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Writes `text` down as your message, with `held` files saved in the conversation's folder
@@ -1269,6 +1417,28 @@ impl Shell {
                     let place = crate::shell::organisms::chat_actions::Place::dm(dm.company.clone(), &dm.fox);
                     extra.extend(self.acted_card(&format!("dm-acted-{ix}"), place, &turn.ts, acted, &dm.ledger, theme, cx));
                 }
+                // The bot says its agent waits on an MCP sign-in ("Use /mcp to sign in"): Sign in
+                // types that into its session and opens its terminal.
+                if !turn.yours()
+                    && !turn.failed
+                    && ix == last
+                    && dm.busy.is_none()
+                    && let Some((_, caps)) = self.dm_agent()
+                    && caps.mcp_sign_in.and_then(|command| command.split_whitespace().next()).is_some_and(|word| turn.text.contains(&format!("/{word}")))
+                    && let Some((label, command)) = sign_in_for(caps, &dm.company, Some(&dm.fox), &turn.text)
+                {
+                    extra.push(
+                        div()
+                            .flex()
+                            .child(probed(
+                                "dm-sign-in",
+                                Button::new("dm-sign-in", label).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(cx.listener(move |this, _, window, cx| {
+                                    this.direct_agent_command(command.clone(), true, window, cx);
+                                })),
+                            ))
+                            .into_any_element(),
+                    );
+                }
                 if !turn.yours() && ix == last && dm.busy.is_none() && !turn.questions.is_empty() {
                     extra.push(
                         div()
@@ -1316,6 +1486,10 @@ impl Shell {
             rows
         };
         let status = match (&dm.busy, &dm.error) {
+            // How a command of its agent's went (`/mcp` while it answers): said even then.
+            (Some(_), _) if !narrow && self.co.error.is_none() && self.ch.notice.is_some() => {
+                self.ch.notice.clone().map(|notice| probed("dm-notice", div().text_sm().text_color(brand::fox_orange()).child(notice)))
+            },
             // The answer on its way shows in the conversation, as its last row.
             (Some(_), _) if self.co.error.is_none() || narrow => None,
             (None, Some(error)) => Some(probed(
@@ -1351,7 +1525,7 @@ impl Shell {
             .then(|| probed("dm-model-hint", div().text_xs().text_color(theme.muted_foreground).child(t!("dm.applies_next", name = lead.name).into_owned())));
         let typed = dm.input.text.read(cx).text().to_string();
         let company = self.current_company();
-        let skills = company.and_then(|company| self.skills_picker(company, &dm.input.text, &typed, if narrow { "dm-side" } else { "dm" }, theme, cx));
+        let skills = company.and_then(|company| self.skills_picker(company, &dm.input.text, &typed, if narrow { "dm-side" } else { "dm" }, self.dm_agent(), theme, cx));
         let send = cx.entity().downgrade();
         let weak = cx.entity().downgrade();
         let (pick, remove, add, shot, change, draft) = (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak);
@@ -1838,6 +2012,19 @@ fn only_if_asked(reply: workflow_chat::Reply, asked: &Option<String>) -> workflo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sign in shows only for a wait on an MCP sign-in, with its agent's own sign-in command;
+    /// Codex's names the server, so with none of the bot's named it has none.
+    #[test]
+    fn sign_in_is_offered_only_for_an_mcp_sign_in() {
+        use loomfox_core::agents::{CLAUDE, CODEX, GEMINI};
+        let tmp = tempfile::tempdir().unwrap();
+        let waits = "Claude is waiting on the sign-in to an MCP server";
+        assert_eq!(sign_in_for(&CLAUDE, tmp.path(), Some("fern"), waits), Some(("Sign in".to_string(), "/mcp".to_string())));
+        assert_eq!(sign_in_for(&CLAUDE, tmp.path(), None, "Claude needs your permission to use Bash"), None);
+        assert_eq!(sign_in_for(&CODEX, tmp.path(), Some("fern"), "Use /mcp login sume to sign in"), None, "sume isn't one of Fern's");
+        assert_eq!(sign_in_for(&GEMINI, tmp.path(), None, waits), None);
+    }
 
     #[test]
     fn a_dm_turn_that_ends_without_a_reply_is_over_after_a_quiet_moment() {

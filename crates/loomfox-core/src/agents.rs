@@ -203,6 +203,51 @@ pub struct Caps {
     /// Whether its bots may run on a local Ollama model instead of the agent's own cloud, and
     /// how it is pointed there ([`crate::ollama`]). Every other agent hides the option.
     pub ollama: Ollama,
+    /// Its own slash commands that can be typed into its session from the bot's chat, as
+    /// (name without the `/`, what it does). Only those its docs list, and none that ends,
+    /// replaces or moves the session (exit, clear, resume, fork, cd and the like).
+    pub commands: &'static [(&'static str, &'static str)],
+    /// What of those signs it in to an MCP server, without the `/`: Claude Code's `mcp` (pick
+    /// the server there), Codex's `mcp login {server}` (the server named in it).
+    pub mcp_sign_in: Option<&'static str>,
+}
+
+/// The command `name` (without the `/`) of an agent with `caps`, and what it does.
+pub fn command(caps: &Caps, name: &str) -> Option<(&'static str, &'static str)> {
+    caps.commands.iter().copied().find(|(command, _)| *command == name)
+}
+
+/// What to type to sign an agent with `caps` in to an MCP server, `server` if known: `/mcp`
+/// for Claude Code, `/mcp login sume` for Codex. None when it has no such command, or its
+/// command needs the server's name and none is known.
+pub fn sign_in_command(caps: &Caps, server: Option<&str>) -> Option<String> {
+    let template = caps.mcp_sign_in?;
+    match (template.contains("{server}"), server) {
+        (true, Some(server)) if valid_conversation_id(server) => Some(format!("/{}", template.replace("{server}", server))),
+        (true, _) => None,
+        (false, _) => Some(format!("/{template}")),
+    }
+}
+
+/// Whether `text`, an agent's Needs you line or a bot's words, says it waits on a sign-in to an
+/// MCP server ("Claude is waiting on the sign-in to an MCP server", "Use /mcp to sign in").
+pub fn asks_mcp_sign_in(text: &str) -> bool {
+    let text = text.to_lowercase();
+    let mcp = text.contains("mcp");
+    let sign_in = ["sign in", "sign-in", "signin", "log in", "login", "authenticat"].iter().any(|word| text.contains(word));
+    mcp && sign_in
+}
+
+/// The one of `servers` (a bot's MCP servers) that `text` names as a whole word, case
+/// ignored: the server a sign-in is for. None when it names none, or more than one.
+pub fn named_server<'a>(text: &str, servers: &'a [String]) -> Option<&'a str> {
+    let text = text.to_lowercase();
+    let words: Vec<&str> = text.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_')).filter(|word| !word.is_empty()).collect();
+    let mut named = servers.iter().filter(|server| !server.is_empty() && words.contains(&server.to_lowercase().as_str()));
+    match (named.next(), named.next()) {
+        (Some(one), None) => Some(one.as_str()),
+        _ => None,
+    }
 }
 
 /// How an agent is pointed at an Ollama server.
@@ -395,6 +440,24 @@ pub const CLAUDE: Caps = Caps {
     resume: Resume::Flag("--resume"),
     session_id_flag: Some("--session-id"),
     ollama: Ollama::AnthropicEnv,
+    // https://code.claude.com/docs/en/commands
+    commands: &[
+        ("mcp", "Manage MCP servers and sign in to them"),
+        ("login", "Sign in to your Anthropic account"),
+        ("logout", "Sign out of your Anthropic account"),
+        ("model", "Switch the model"),
+        ("effort", "Set the effort level"),
+        ("compact", "Summarize the conversation to free context"),
+        ("context", "Show how much context is used"),
+        ("cost", "Show the session's cost and usage"),
+        ("config", "Open its settings"),
+        ("permissions", "Manage allow, ask and deny rules"),
+        ("memory", "Edit its memory files"),
+        ("hooks", "Show its hooks"),
+        ("notifications", "List its notices, such as an MCP sign-in needed"),
+        ("help", "Show help and its commands"),
+    ],
+    mcp_sign_in: Some("mcp"),
 };
 
 /// Codex: `-m`, `-c developer_instructions`, `-c mcp_servers.…`, `codex exec`. Its read-only
@@ -420,6 +483,20 @@ pub const CODEX: Caps = Caps {
     resume: Resume::Subcommand("resume"),
     session_id_flag: None,
     ollama: Ollama::CodexOss,
+    // https://developers.openai.com/codex/cli/slash-commands and its `slash_command.rs`:
+    // "list MCP tools; /mcp verbose or /mcp login <name>".
+    commands: &[
+        ("mcp", "List its MCP tools, or sign in to one"),
+        ("model", "Choose the model and reasoning effort"),
+        ("permissions", "Set what it may do without asking"),
+        ("status", "Show the session's settings and token use"),
+        ("compact", "Summarize the chat to free tokens"),
+        ("diff", "Show the Git diff"),
+        ("review", "Review the working tree"),
+        ("init", "Write an AGENTS.md"),
+        ("logout", "Sign out of Codex"),
+    ],
+    mcp_sign_in: Some("mcp login {server}"),
 };
 
 /// Gemini CLI (`gemini --help`, 0.72.0): `-m, --model`. No system-prompt or MCP flag (servers
@@ -476,6 +553,8 @@ pub const NONE: Caps = Caps {
     resume: Resume::None,
     session_id_flag: None,
     ollama: Ollama::None,
+    commands: &[],
+    mcp_sign_in: None,
 };
 
 /// Devin cloud (`loomfox devin run "<task>"`): Loomfox's own command, which takes the task as
@@ -579,5 +658,39 @@ mod tests {
     fn ids_from_names() {
         assert_eq!(agent_id("My Agent!"), "my-agent");
         assert_eq!(agent_id("  Local LLM 2 "), "local-llm-2");
+    }
+
+    /// Each agent's own commands, from its docs: Claude Code's (its Agent Teams mode too) sign in
+    /// to MCP servers with `/mcp`; Codex's with `/mcp login <server>`, so only once the server is
+    /// known; an agent with none known has none.
+    #[test]
+    fn each_agent_has_its_own_commands_and_sign_in() {
+        assert_eq!(command(&CLAUDE, "mcp").map(|(name, _)| name), Some("mcp"));
+        assert!(command(&CLAUDE, "login").is_some() && command(&CODEX, "login").is_none());
+        assert!(command(&CODEX, "mcp").is_some() && command(&CODEX, "status").is_some());
+        for (caps, gone) in [(&CLAUDE, ["exit", "clear", "resume"]), (&CODEX, ["quit", "new", "resume"])] {
+            assert!(gone.iter().all(|name| command(caps, name).is_none()), "nothing that ends or swaps the session");
+        }
+        assert!(NONE.commands.is_empty() && GEMINI.commands.is_empty());
+        assert_eq!(sign_in_command(&CLAUDE, None).as_deref(), Some("/mcp"));
+        assert_eq!(sign_in_command(&CLAUDE, Some("sume")).as_deref(), Some("/mcp"), "picked in its own list");
+        assert_eq!(sign_in_command(&CODEX, Some("sume")).as_deref(), Some("/mcp login sume"));
+        assert_eq!(sign_in_command(&CODEX, None), None);
+        assert_eq!(sign_in_command(&CODEX, Some("a b; rm")), None, "only a plain name goes in");
+        assert_eq!(sign_in_command(&GEMINI, None), None);
+    }
+
+    #[test]
+    fn an_mcp_sign_in_is_told_and_its_server_named_only_from_the_bots_own() {
+        assert!(asks_mcp_sign_in("Claude is waiting on the sign-in to an MCP server"));
+        assert!(asks_mcp_sign_in("This sign-in isn't asked for again in this session. Use /mcp to sign in."));
+        assert!(asks_mcp_sign_in("The sume MCP server needs authentication"));
+        assert!(!asks_mcp_sign_in("Claude needs your permission to use Bash"));
+        assert!(!asks_mcp_sign_in("Sign in to GitHub first"));
+        let servers = vec!["sume".to_string(), "linear".to_string()];
+        assert_eq!(named_server("Use /mcp to sign in to Sume.", &servers), Some("sume"));
+        assert_eq!(named_server("Use /mcp to sign in to notion", &servers), None, "not one of the bot's");
+        assert_eq!(named_server("sume and linear both need it", &servers), None, "two: neither");
+        assert_eq!(named_server("resumed", &servers), None, "a whole word only");
     }
 }

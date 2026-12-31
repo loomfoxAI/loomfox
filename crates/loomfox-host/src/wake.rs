@@ -387,6 +387,129 @@ pub fn answer_now(host_dir: &Path, session_file: &Path, conversation: &str) -> D
     }
 }
 
+/// What typing one of its agent's own commands (`/mcp`) into a session did ([`type_command`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// It went in, then Enter.
+    Typed,
+    /// Its agent asks you something (a choice on screen, its trust prompt, a question): nothing
+    /// was typed, and you answer it in its terminal.
+    AsksYou,
+    /// It is in the middle of a turn: nothing was typed.
+    Busy,
+    /// Not typed, for the reason given (still starting, someone typing, something in its box).
+    NotNow(std::borrow::Cow<'static, str>),
+}
+
+/// How long [`type_command`] keeps trying while the session is starting or someone types.
+pub const COMMAND_WAIT: Duration = Duration::from_secs(20);
+
+/// Types `command`, one of its agent's own commands that you sent from the bot's chat, into the
+/// session in `session_file`, then Enter: only at its prompt with nothing in its box, never into a
+/// choice, a question or its trust prompt (Enter there would answer it), never mid-turn, never
+/// while someone types, and never as mail. A session waiting on an MCP sign-in (`sign_in`, its
+/// Needs you line says so) is at its prompt, and gets it if its screen shows nothing asked. Tries
+/// for up to `wait` while it starts or someone types.
+pub fn type_command(host_dir: &Path, session_file: &Path, command: &str, sign_in: bool, wait: Duration) -> Command {
+    let line: String = command.lines().next().unwrap_or_default().chars().filter(|c| !c.is_control()).collect();
+    if line.trim().is_empty() {
+        return Command::NotNow("there is nothing to type".into());
+    }
+    let start = std::time::Instant::now();
+    loop {
+        let tried = try_command(host_dir, session_file, line.trim(), sign_in);
+        if !matches!(tried, Command::NotNow(_)) || start.elapsed() >= wait {
+            return tried;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+fn try_command(host_dir: &Path, session_file: &Path, line: &str, sign_in: bool) -> Command {
+    let Ok(host) = Host::connect(host_dir) else { return Command::NotNow("no session host".into()) };
+    let done = |host: Arc<Host>, said: Command| {
+        host.close();
+        said
+    };
+    // One at a time per session, as mail is typed in: nothing lands between its letters and Enter.
+    let Ok(_typing) = crate::recover::claim_in(&host_dir.join("typing"), session_file, Duration::from_secs(5)) else {
+        return done(host, Command::NotNow(TAKEN.into()));
+    };
+    let Some(info) = live_session(&host, session_file) else { return done(host, Command::NotNow(NOT_OPEN.into())) };
+    if info.at_trust {
+        return done(host, Command::AsksYou);
+    }
+    let records = session::read(session_file).unwrap_or_default();
+    if !agent_back(&records, epoch_now()) {
+        return done(host, Command::NotNow(STARTING.into()));
+    }
+    let status = Turn::of(&records).status;
+    match status {
+        Some(SessionStatus::Working) => return done(host, Command::Busy),
+        Some(SessionStatus::NeedsYou) if !(sign_in && latest_detail(&records).as_deref().is_some_and(loomfox_core::agents::asks_mcp_sign_in)) => {
+            return done(host, Command::AsksYou);
+        },
+        _ => {},
+    }
+    // Handed something whose turn hasn't ended by its agent's word (Codex never says it works).
+    if let Some((company, run)) = dispatch::by_session_file(session_file) {
+        let on = turn::of(&company, &run);
+        if !on.about.is_empty() && !on.over(session_file) {
+            return done(host, Command::Busy);
+        }
+    }
+    match info.input_idle_ms {
+        Some(idle) if u128::from(idle) >= QUIET_FOR.as_millis() => {},
+        _ => return done(host, Command::NotNow(TYPING.into())),
+    }
+    if info.draft == Some(true) {
+        return done(host, Command::NotNow(DRAFT.into()));
+    }
+    let Ok(mut terminal) = host.attach(&info) else { return done(host, Command::NotNow("no session host".into())) };
+    let shot = settled(&mut terminal);
+    let screen = shot.text();
+    if shows_choice(&screen) {
+        return done(host, Command::AsksYou);
+    }
+    if says(&outside_the_box(&screen), "esc to interrupt") {
+        return done(host, Command::Busy);
+    }
+    if !prompt_is_empty(&shot) {
+        // Waiting on the sign-in, not at its empty prompt: it shows you something.
+        let why = if status == Some(SessionStatus::NeedsYou) { Command::AsksYou } else { Command::NotNow(DRAFT.into()) };
+        return done(host, why);
+    }
+    // Nobody may have typed while the screen was read either.
+    if !live_session(&host, session_file).is_some_and(|now| now.input_idle_ms >= info.input_idle_ms && !now.at_trust) {
+        return done(host, Command::NotNow(TYPING.into()));
+    }
+    if host.inject(info.id, line.as_bytes()).is_err() {
+        return done(host, Command::NotNow(NOT_TYPED.into()));
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    if host.inject(info.id, b"\r").is_err() {
+        return done(host, Command::NotNow(NOT_TYPED.into()));
+    }
+    // Sent before the connection closes: a list goes out after them, and comes back.
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = host.list();
+    let mark = commanded_mark(host_dir, session_file);
+    if let Some(dir) = mark.parent() {
+        let _ = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&mark, b""));
+    }
+    done(host, Command::Typed)
+}
+
+/// Where Loomfox notes that a command of yours went into the session in `session_file`
+/// ([`type_command`]): until mail next goes in, its screen says whether that is done with.
+fn commanded_mark(host_dir: &Path, session_file: &Path) -> PathBuf {
+    let name = session_file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    host_dir.join("commanded").join(name)
+}
+
+/// Why mail waits after a command of yours: what it opened is still on the screen.
+const COMMAND_OPEN: &str = "what your command opened is still on its screen";
+
 /// How the agent of the session in `session_file` reports, by its start record (a custom agent's
 /// from its globe).
 fn hooks_of(records: &[session::Record], session_file: &Path) -> loomfox_agents::catalog::Hooks {
@@ -478,9 +601,11 @@ fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) 
         turn = Turn::of(&session::read(session_file).unwrap_or_default());
         seen = Some((terminal, shot));
     }
-    // A draft may have been deleted since: the screen says.
+    // A draft may have been deleted since: the screen says. So may what you typed for a command
+    // of yours (below).
+    let commanded = commanded_mark(host_dir, session_file).exists();
     if let Err(reason) = may_type_after(&info, turn, stops, quiet)
-        && (reason != DRAFT || info.draft != Some(true))
+        && (reason != DRAFT || (info.draft != Some(true) && !commanded))
     {
         host.close();
         return Delivery::Waiting(waiting, reason.into());
@@ -504,6 +629,16 @@ fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) 
         });
         host.close();
         return Delivery::Waiting(waiting, asking.into());
+    }
+    // After a command of yours (`/mcp`), what you typed on its screen was for that command, and
+    // is done with once the screen is back at its empty prompt with nothing under way: no turn
+    // ends to say so. Until then (its list still open, whatever it shows) nothing goes in.
+    if commanded {
+        if !prompt_is_empty(&shot) || says(&outside_the_box(&screen), "esc to interrupt") {
+            host.close();
+            return Delivery::Waiting(waiting, COMMAND_OPEN.into());
+        }
+        turn.ended_at = Some(epoch_now() + 1);
     }
     // Nobody may have typed while the screen was read either.
     let still = live_session(&host, session_file).filter(|now| now.input_idle_ms >= info.input_idle_ms);
@@ -619,6 +754,9 @@ fn deliver_how(host_dir: &Path, session_file: &Path, how: How, quiet: Duration) 
     });
     if let (Some(esc), Delivery::Waiting(..)) = (stopped_at, &delivery) {
         say_stopped(session_file, esc);
+    }
+    if commanded && matches!(delivery, Delivery::Typed(_)) {
+        let _ = std::fs::remove_file(commanded_mark(host_dir, session_file));
     }
     std::thread::sleep(Duration::from_millis(100));
     host.close();
@@ -1477,5 +1615,82 @@ mod tests {
         // Another agent's, or none.
         assert!(!empty("> "));
         assert!(!empty(""));
+    }
+
+    /// A stand-in agent at its prompt (Claude Code's box between two rules), with `above` drawn
+    /// over it, that says each line it reads; its session record holds `records`.
+    #[cfg(unix)]
+    fn agent_at_prompt(above: &str, records: &[loomfox_agents::session::SessionEvent]) -> (tempfile::TempDir, PathBuf, PathBuf, loomfox_term::Terminal) {
+        use std::time::Instant;
+        let tmp = tempfile::Builder::new().prefix("lfc").tempdir_in(short_tmp()).unwrap();
+        let host_dir = tmp.path().join("h");
+        let run_dir = host_dir.clone();
+        std::thread::spawn(move || crate::server::run(&run_dir).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !host_dir.join("host.sock").exists() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let file = tmp.path().join("s.jsonl");
+        std::fs::write(&file, "").unwrap();
+        for event in records {
+            session::append(&file, event.clone()).unwrap();
+        }
+        let rule = "\\342\\224\\200\\342\\224\\200\\342\\224\\200\\342\\224\\200\\342\\224\\200\\342\\224\\200";
+        let script = format!("printf '{above}{rule}\\n\\342\\235\\257 \\n{rule}\\n'; while read line; do echo \"seen: $line\"; done");
+        let spec = loomfox_term::SpawnSpec { program: "/bin/sh".into(), args: vec!["-c".into(), script], cwd: std::env::temp_dir(), ..Default::default() };
+        let app = Host::connect(&host_dir).unwrap();
+        let (terminal, _) = app.spawn(&spec, loomfox_term::GridSize::default(), serde_json::json!({ "session": file })).unwrap();
+        (tmp, host_dir, file, terminal)
+    }
+
+    #[cfg(unix)]
+    fn seen(terminal: &loomfox_term::Terminal) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = terminal.snapshot().text();
+            if text.contains("seen:") || std::time::Instant::now() > deadline {
+                return text;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Your `/mcp` goes into the session at its empty prompt, as typed, then Enter: never as mail.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_goes_in_at_its_empty_prompt() {
+        let (_tmp, host_dir, file, terminal) = agent_at_prompt("", &[]);
+        assert_eq!(type_command(&host_dir, &file, "/mcp\u{1b}[A\nrm -rf x", false, Duration::from_secs(10)), Command::Typed);
+        assert!(seen(&terminal).contains("seen: /mcp[A"), "one line, control keys left out: {}", terminal.snapshot().text());
+    }
+
+    /// Nothing is typed over a choice on screen, a turn under way, or a question it asks; a wait
+    /// on an MCP sign-in is its prompt, typed into only for the sign-in.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_never_goes_into_a_choice_a_turn_or_a_question() {
+        use loomfox_agents::session::SessionEvent;
+        let status = |status, detail: &str| SessionEvent::Status { status, detail: Some(detail.to_string()) };
+        let wait = Duration::from_secs(10);
+        let (_tmp, dir, file, terminal) = agent_at_prompt(" Do you want to proceed?\\n \\342\\235\\257 1. Yes\\n   2. No\\n", &[]);
+        assert_eq!(type_command(&dir, &file, "/mcp", false, wait), Command::AsksYou);
+        let (_tmp2, dir2, file2, terminal2) = agent_at_prompt("", &[status(SessionStatus::Working, "Bash")]);
+        assert_eq!(type_command(&dir2, &file2, "/mcp", false, wait), Command::Busy);
+        // An agent that never says it works (Codex): its screen does.
+        let (_tmp5, dir5, file5, terminal5) = agent_at_prompt(" Working (3s - esc to interrupt)\\n", &[]);
+        assert_eq!(type_command(&dir5, &file5, "/mcp", false, wait), Command::Busy);
+        let asks = status(SessionStatus::NeedsYou, "Claude needs your permission to use Bash");
+        let (_tmp3, dir3, file3, terminal3) = agent_at_prompt("", &[asks]);
+        assert_eq!(type_command(&dir3, &file3, "/mcp", true, wait), Command::AsksYou, "a permission prompt, sign-in or not");
+        let mcp = status(SessionStatus::NeedsYou, "Claude is waiting on the sign-in to an MCP server");
+        let (_tmp4, dir4, file4, terminal4) = agent_at_prompt("", &[mcp]);
+        assert_eq!(type_command(&dir4, &file4, "/model", false, wait), Command::AsksYou, "not for the sign-in");
+        std::thread::sleep(Duration::from_millis(300));
+        for terminal in [&terminal, &terminal2, &terminal3, &terminal4, &terminal5] {
+            assert!(!terminal.snapshot().text().contains("seen:"), "nothing typed: {}", terminal.snapshot().text());
+        }
+        assert_eq!(type_command(&dir4, &file4, "/mcp", true, wait), Command::Typed);
+        assert!(seen(&terminal4).contains("seen: /mcp"));
     }
 }
