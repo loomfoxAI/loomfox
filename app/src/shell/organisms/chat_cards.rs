@@ -479,6 +479,22 @@ impl Shell {
                         .child(probed(format!("ch-approval-whole-{n}"), div().w_full().min_w_0().whitespace_normal().text_color(theme.foreground).child(loomfox_core::visible::escaped(&ask.target))))
                         .when(!ask.cwd.is_empty(), |this| this.child(t!("ch.runs_in", folder = loomfox_core::visible::escaped(&ask.cwd)).into_owned()))
                 });
+                // A command shows whole and wrapped above its Allow: what you allow is what you read.
+                let lines = match whole.filter(|_| asks) {
+                    Some(target) => {
+                        let who = company.profile(&item.requested_by).map(|fox| fox.name.clone()).unwrap_or_else(|| item.requested_by.clone());
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("ch.wants_to_run", name = who).into_owned()))
+                            .child(probed(format!("ch-approval-command-{n}"), div().w_full().min_w_0().text_xs().whitespace_normal().child(target)))
+                            .into_any_element()
+                    },
+                    None => two_lines(item.title.clone(), line, theme),
+                };
                 let buttons = div()
                     .flex()
                     .flex_wrap()
