@@ -2126,7 +2126,12 @@ mod tests {
         assert_eq!((note.by.as_str(), note.thread.as_deref()), (channel::LOOMFOX, Some(posted.post.id.as_str())));
         assert_eq!(note.not_woken, Some(channel::NeedsOk { post: posted.post.id.clone(), bots: vec!["fern".into()] }));
         let again = retry(|| Err("no host".into()), tmp.path(), &company, &channel, &note, &claude_json).unwrap();
-        assert_eq!(again.each, [("fern".to_string(), Woken::Waiting("Fern: no host".into()))]);
+        // Why it still can't start depends on the machine (no agent installed, or no host).
+        assert!(
+            matches!(again.each.as_slice(), [(bot, Woken::Waiting(why))] if bot == "fern" && why.starts_with("Fern: ")),
+            "{:?}",
+            again.each
+        );
         let newest = channel::posts(&channel).pop().unwrap();
         assert_ne!(newest.id, note.id, "a new note says it failed again");
         assert_eq!(newest.not_woken.map(|ask| ask.bots), Some(vec!["fern".to_string()]));
