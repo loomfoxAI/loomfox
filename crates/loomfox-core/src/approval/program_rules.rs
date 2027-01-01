@@ -144,6 +144,10 @@ const GH_ACTIONS: &[(&str, &[&str])] = &[
     ("label", &["list"]),
 ];
 
+/// gh's own flags whose names begin another's (`--body`, `--body-file`): written whole, they are
+/// themselves, never a shortening of the other.
+const GH_PLAIN_FLAGS: &[&str] = &["body"];
+
 /// How many words a leading `-R`/`--repo` or `--hostname` option takes at `words[0]` (with its
 /// value), or None when it is any other option.
 fn gh_option(words: &[&str], hostname: bool) -> Option<usize> {
@@ -188,7 +192,7 @@ fn gh_ok(words: &[&str]) -> bool {
     let writes = rest.iter().any(|word| {
         *word == "--"
             || short_letters(word).is_some_and(|letters| letters.contains(['O', 'D', 'F']))
-            || ["output", "dir", "input", "body-file", "field", "raw-field"].iter().any(|name| long_is(word, name))
+            || (["output", "dir", "input", "body-file", "field", "raw-field"].iter().any(|name| long_is(word, name)) && !GH_PLAIN_FLAGS.iter().any(|flag| long_is(word, flag) && word.trim_start_matches('-').split('=').next() == Some(flag)))
     });
     allowed && !writes
 }
@@ -930,6 +934,7 @@ mod tests {
             "gh pr view 3 -- x",
             "gh pr create -F body.md",
             "gh pr create --body-file body.md",
+            "gh pr create --body-f body.md",
             "gh --version",
             "gh --foo pr list",
             "gh -X pr list",
@@ -979,6 +984,7 @@ mod tests {
             "gh run view 3 --log-failed",
             "gh pr create --fill --draft",
             "gh pr comment 3 --body hi",
+            "gh pr comment 3 --body=hi",
             "gh pr checks 3",
             "gh pr status",
             "gh pr -R o/r view 1",
