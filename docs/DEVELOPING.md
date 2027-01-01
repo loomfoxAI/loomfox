@@ -784,11 +784,11 @@ loomfox hook --session <file> --status needs_you [--detail <text>]
   Always allow (A) or Deny (D). Always allow (`approval::program_rules`) is named for the
   program it saves ("Always allow gh"). Only `gh` and `loomfox` can have a rule
   (`program_rules::ELIGIBLE`), and only for everyday calls: `gh` with its `-R`/`--repo` and
-  `--hostname` options read as gh reads them, a subcommand on a short list (`pr`, `issue`, `run`,
-  `search`, `status`, `browse`, `api` for GET only, and `view`/`list` of `workflow`, `repo`,
-  `release` and `label`), and no word that writes or uploads a file or ends the options;
-  `loomfox` with `--json` and `--company` read as its command line reads them and a subcommand on
-  `program_rules::LOOMFOX_OK`. A command is read the way the shell splits it (parts joined by
+  `--hostname` options read as gh reads them, `search`, `status`, `browse`, `api` for GET only,
+  or a group and one of its reading actions (`program_rules::GH_ACTIONS`: `pr view`,
+  `pr comment`, `issue list`, `run watch` and the like), and no word that writes or uploads a
+  file or ends the options; `loomfox` with `--json` and `--company` read as its command line reads
+  them and a subcommand and action on `program_rules::LOOMFOX_CALLS`, never with `--force`. A command is read the way the shell splits it (parts joined by
   `;`, `&&`, `||`, `|`, `&` or a line break; quotes and escapes taken out). A rule is kept per
   person in Loomfox's state folder (`program-rules.json`), never in Claude Code's `--settings`,
   and it answers every bot Loomfox launched (`dispatch::record_launch_bot`), in any company,

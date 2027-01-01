@@ -132,31 +132,58 @@ fn short_letters(word: &str) -> Option<&str> {
     (word.len() > 1 && word.starts_with('-') && !word.starts_with("--")).then(|| &word[1..])
 }
 
+/// The actions a rule covers in each `gh` group: reading, and commenting on or opening a pull
+/// request. Any other action, or none, asks.
+const GH_ACTIONS: &[(&str, &[&str])] = &[
+    ("pr", &["view", "list", "diff", "checks", "status", "comment", "create"]),
+    ("issue", &["view", "list", "status"]),
+    ("run", &["view", "list", "watch"]),
+    ("workflow", &["view", "list"]),
+    ("repo", &["view", "list"]),
+    ("release", &["view", "list"]),
+    ("label", &["list"]),
+];
+
+/// How many words a leading `-R`/`--repo` or `--hostname` option takes at `words[0]` (with its
+/// value), or None when it is any other option.
+fn gh_option(words: &[&str], hostname: bool) -> Option<usize> {
+    let word = *words.first()?;
+    match word {
+        "-R" | "--repo" => (words.len() > 1).then_some(2),
+        "--hostname" if hostname => (words.len() > 1).then_some(2),
+        _ if word.starts_with("--repo=") || (word.starts_with("-R") && word.len() > 2) => Some(1),
+        _ if hostname && word.starts_with("--hostname=") => Some(1),
+        _ => None,
+    }
+}
+
 /// Whether a `gh` call's words (after `gh`) only read or do everyday work on pull requests,
-/// issues and runs. Its options before the subcommand must be `-R`/`--repo` or `--hostname`
-/// with a value; the subcommand must be on a short list; no word writes a file (`-O`, `-D`,
-/// `--output`, `--dir`), uploads one (`-F`, `--body-file`, `--input`) or ends the options
-/// (`--`); `delete` and `download` always ask; `gh api` only reads (GET, no fields or headers).
+/// issues and runs. Its options before the subcommand, and between a group and its action, must
+/// be `-R`/`--repo` (or `--hostname` before the subcommand) with a value; the subcommand, and for
+/// a group its action ([`GH_ACTIONS`]), must be on a short list; no word writes a file (`-O`,
+/// `-D`, `--output`, `--dir`), uploads one (`-F`, `--body-file`, `--input`) or ends the options
+/// (`--`); `gh api` only reads (GET, no fields or headers).
 fn gh_ok(words: &[&str]) -> bool {
     let mut at = 0;
-    while let Some(word) = words.get(at) {
-        match *word {
-            "-R" | "--repo" | "--hostname" => at += 2,
-            _ if word.starts_with("--repo=") || word.starts_with("--hostname=") => at += 1,
-            _ if word.starts_with('-') => return false,
-            _ => break,
-        }
+    while words.get(at).is_some_and(|word| word.starts_with('-')) {
+        let Some(taken) = gh_option(&words[at..], true) else { return false };
+        at += taken;
     }
     let Some(sub) = words.get(at).copied() else { return false };
-    let rest = words.get(at + 1..).unwrap_or_default();
-    let next = rest.first().copied().unwrap_or_default();
+    let mut rest = words.get(at + 1..).unwrap_or_default();
     let allowed = match sub {
-        "pr" | "issue" | "run" => !matches!(next, "delete" | "download"),
-        "workflow" | "repo" | "release" => matches!(next, "view" | "list"),
-        "label" => next == "list",
         "search" | "status" | "browse" => true,
-        "api" => next != "graphql" && api_reads(rest),
-        _ => false,
+        "api" => rest.first() != Some(&"graphql") && api_reads(rest),
+        _ => match GH_ACTIONS.iter().find(|(group, _)| *group == sub) {
+            Some((_, actions)) => {
+                while rest.first().is_some_and(|word| word.starts_with('-')) {
+                    let Some(taken) = gh_option(rest, false) else { return false };
+                    rest = &rest[taken..];
+                }
+                rest.first().is_some_and(|action| actions.contains(action))
+            },
+            None => false,
+        },
     };
     let writes = rest.iter().any(|word| {
         *word == "--"
@@ -184,32 +211,59 @@ fn api_reads(words: &[&str]) -> bool {
     }) && !method_next
 }
 
-/// `loomfox` subcommands a rule may answer: working on tasks, designs, channels and messages.
-/// Every other one (approvals, bots, projects, budgets, connectors, the browser, skills, setup
-/// and so on) always asks.
-const LOOMFOX_OK: &[&str] = &["status", "agent-context", "task", "design", "goal", "send", "ask", "reply", "done", "inbox", "channel", "dm"];
-
-/// Words that make a `loomfox` call ask wherever they stand.
-const LOOMFOX_NEVER: &[&str] = &[
-    "approval", "approvals", "approve", "trust", "remove", "delete", "land-on-main", "import", "export", "hire", "fire", "budget", "connector", "browser", "skills", "skill",
-    "setup", "bridge", "cleanup", "devin", "dispatch", "worker", "company", "project",
+/// The `loomfox` calls a rule covers: each subcommand, and for one with actions the actions,
+/// that read or send messages. Any other one (merge, discard, archive, approve, land-on-main,
+/// projects, bots, connectors, setup and so on) asks, and so does any call with `--force`.
+const LOOMFOX_CALLS: &[(&str, &[&str])] = &[
+    ("status", &[]),
+    ("inbox", &[]),
+    ("agent-context", &[]),
+    ("send", &[]),
+    ("ask", &[]),
+    ("reply", &[]),
+    ("task", &["list", "show", "diff", "say"]),
+    ("channel", &["list", "read", "post"]),
+    ("dm", &["reply"]),
+    ("goal", &["list"]),
+    ("design", &["list", "show"]),
 ];
 
-/// Whether a `loomfox` call's words (after `loomfox`) are everyday work: its options before the
-/// subcommand read the way the command line reads them (`--json`, `--company NAME`,
-/// `--company=NAME`), its subcommand on [`LOOMFOX_OK`], and no word on [`LOOMFOX_NEVER`].
-fn loomfox_ok(words: &[&str]) -> bool {
-    let mut at = 0;
-    while let Some(word) = words.get(at) {
-        match *word {
-            "--json" => at += 1,
-            "--company" => at += 2,
-            _ if word.starts_with("--company=") => at += 1,
-            _ if word.starts_with('-') => return false,
-            _ => break,
-        }
+/// How many words a `loomfox` option the command line reads anywhere (`--json`, `--company NAME`,
+/// `--company=NAME`) takes at `words[0]`, or None for any other option.
+fn loomfox_option(words: &[&str]) -> Option<usize> {
+    match *words.first()? {
+        "--json" => Some(1),
+        "--company" => (words.len() > 1).then_some(2),
+        word if word.starts_with("--company=") => Some(1),
+        _ => None,
     }
-    words.get(at).is_some_and(|sub| LOOMFOX_OK.contains(sub)) && !words.iter().any(|word| LOOMFOX_NEVER.contains(word))
+}
+
+/// Whether a `loomfox` call's words (after `loomfox`) are on [`LOOMFOX_CALLS`]: its options
+/// before the subcommand and before its action read the way the command line reads them, any
+/// other option there asks, and `--force` or `-f` anywhere asks.
+fn loomfox_ok(words: &[&str]) -> bool {
+    if words.iter().any(|word| long_is(word, "force") || short_letters(word).is_some_and(|letters| letters.contains('f'))) {
+        return false;
+    }
+    let mut rest = words;
+    let skip = |rest: &mut &[&str]| {
+        while rest.first().is_some_and(|word| word.starts_with('-')) {
+            let Some(taken) = loomfox_option(rest) else { return false };
+            *rest = &rest[taken..];
+        }
+        true
+    };
+    if !skip(&mut rest) {
+        return false;
+    }
+    let Some(sub) = rest.first().copied() else { return false };
+    rest = &rest[1..];
+    let Some((_, actions)) = LOOMFOX_CALLS.iter().find(|(name, _)| *name == sub) else { return false };
+    if actions.is_empty() {
+        return true;
+    }
+    skip(&mut rest) && rest.first().is_some_and(|action| actions.contains(action))
 }
 
 /// Every rule that can still cover something, in the order you added them.
@@ -893,6 +947,24 @@ mod tests {
             "gh api x -H 'X-Http-Method-Override: DELETE'",
             "gh api x --header y",
             "gh api graphql",
+            "gh pr -R o/r checkout 1",
+            "gh pr co 1",
+            "gh pr frobnicate",
+            "gh pr checkout 1",
+            "gh pr merge 3",
+            "gh pr close 3",
+            "gh pr reopen 3",
+            "gh pr edit 3",
+            "gh pr ready 3",
+            "gh pr review 3 --approve",
+            "gh pr --foo view 3",
+            "gh pr",
+            "gh issue create",
+            "gh issue close 3",
+            "gh issue comment 3",
+            "gh issue edit 3",
+            "gh run rerun 3",
+            "gh run cancel 3",
         ] {
             assert!(fx.offer(command).is_empty(), "{command:?}");
         }
@@ -906,6 +978,15 @@ mod tests {
             "gh --hostname=example.com run list",
             "gh run view 3 --log-failed",
             "gh pr create --fill --draft",
+            "gh pr comment 3 --body hi",
+            "gh pr checks 3",
+            "gh pr status",
+            "gh pr -R o/r view 1",
+            "gh pr --repo o/r diff 1",
+            "gh pr --repo=o/r list",
+            "gh pr -Ro/r list",
+            "gh issue status",
+            "gh run watch 3",
             "gh api repos/o/r/pulls",
             "gh api repos/o/r -X GET",
             "gh api -XGET x",
@@ -943,10 +1024,20 @@ mod tests {
             "loomfox browser open x",
             "loomfox setup",
             "loomfox",
+            "loomfox task merge 3",
+            "loomfox task discard 3 --force",
+            "loomfox task show 3 --force",
+            "loomfox task show 3 -f",
+            "loomfox task archive 3",
+            "loomfox task move 3 done",
+            "loomfox task --foo show 3",
+            "loomfox task",
+            "loomfox goal create x",
+            "loomfox done",
         ] {
             assert!(fx.offer(command).is_empty(), "{command:?}");
         }
-        for command in ["loomfox task show 3", "loomfox --json task list", "loomfox --company opn task show 3", "loomfox --company=opn --json inbox", "loomfox channel post general hi"] {
+        for command in ["loomfox task show 3", "loomfox task --json show 3", "loomfox task diff 3", "loomfox task say 3 hi", "loomfox dm reply --body hi", "loomfox send --to you --body hi", "loomfox --json task list", "loomfox --company opn task show 3", "loomfox --company=opn --json inbox", "loomfox channel post general hi"] {
             assert_eq!(fx.offer(command), ["loomfox"], "{command:?}");
         }
     }
@@ -1024,16 +1115,16 @@ mod tests {
         add(&["gh".to_string()]).unwrap();
         let settings = fx.home.path().join(".claude/settings.json");
         std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-        assert!(fx.covers("gh pr merge 3"));
-        std::fs::write(&settings, r#"{"permissions":{"allow":["Bash(gh:*)"],"deny":["Bash(gh pr merge:*)"]}}"#).unwrap();
-        assert!(!fx.covers("gh pr merge 3"));
-        assert!(!fx.covers("echo x | gh pr merge 3"));
+        assert!(fx.covers("gh pr comment 3 --body hi"));
+        std::fs::write(&settings, r#"{"permissions":{"allow":["Bash(gh:*)"],"deny":["Bash(gh pr comment:*)"]}}"#).unwrap();
+        assert!(!fx.covers("gh pr comment 3 --body hi"));
+        assert!(!fx.covers("echo x | gh pr comment 3 --body hi"));
         assert!(fx.covers("gh pr list"));
         std::fs::write(&settings, r#"{"permissions":{"ask":["Bash(gh pr:*)"]}}"#).unwrap();
         assert!(!fx.covers("gh pr list"), "an ask rule asks too");
         assert!(fx.covers("gh issue list"));
         std::fs::write(&settings, r#"{"permissions":{"deny":["Bash(gh * --admin)"]}}"#).unwrap();
-        assert!(!fx.covers("gh pr merge 3 --admin"));
+        assert!(!fx.covers("gh pr view 3 --admin"));
         std::fs::write(&settings, r#"{"permissions":{"ask":["Bash"]}}"#).unwrap();
         assert!(!fx.covers("gh pr list"));
         std::fs::write(&settings, "not json").unwrap();
