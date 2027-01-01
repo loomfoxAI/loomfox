@@ -464,8 +464,27 @@ fn links_to_protected(dir: &std::path::Path, word: &str) -> bool {
     }
     candidates.into_iter().filter(|text| !text.is_empty()).any(|text| {
         let path = dir.join(text);
-        protected(&path.to_string_lossy()) || path.canonicalize().is_ok_and(|real| protected(&real.to_string_lossy()))
+        protected(&path.to_string_lossy())
+            || match real_path(&path) {
+                Some(real) => protected(&real.to_string_lossy()),
+                // `..` past a part that isn't there: where it lands can't be told, so it asks.
+                None => text.split('/').any(|part| part == ".."),
+            }
     })
+}
+
+/// Where `path` really is, links followed, for a file that may not exist yet: its deepest part
+/// that does, resolved, with the rest put back.
+fn real_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut rest = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(real) = at.canonicalize() {
+            return Some(rest.iter().rev().fold(real, |real, part| real.join(part)));
+        }
+        rest.push(at.file_name()?);
+        at = at.parent()?;
+    }
 }
 
 /// `loomfox` subcommands a rule may answer: working on tasks, designs, channels and messages.
@@ -844,6 +863,7 @@ mod tests {
             assert!(to_offer("Bash", &bash("gh gist create notes/settings.json"), &cwd).is_empty());
             assert!(to_offer("Bash", &bash("gh api --input=notes/x y"), &cwd).is_empty());
             assert!(to_offer("Bash", &bash("cd notes && gh x"), &cwd).is_empty());
+            assert!(to_offer("Bash", &bash("gh gist create notes/new/../settings.json"), &cwd).is_empty());
             assert_eq!(to_offer("Bash", &bash("gh gist create readme.md"), &cwd), ["gh"]);
         }
         assert!(add(&["rm".to_string()]).is_err());
