@@ -235,19 +235,52 @@ fn read_launch_servers() -> serde_json::Map<String, serde_json::Value> {
         .unwrap_or_default()
 }
 
-/// Keeps the servers session `session` of `company` was launched with, and whether it may load
-/// others (`user_setup`).
-pub fn record_launch_servers(session: &Path, company: &Path, servers: &[crate::worker::LaunchServer], user_setup: bool) -> Result<(), String> {
+/// Keeps the servers session `session` of `company` was launched with, whether it may load
+/// others (`user_setup`), and the config file written for the launch (`config`). A launch of
+/// the same session before it had its own file: that one goes.
+pub fn record_launch_servers(session: &Path, company: &Path, servers: &[crate::worker::LaunchServer], user_setup: bool, config: Option<&Path>) -> Result<(), String> {
     let file = crate::git::state_file(LAUNCH_SERVERS).ok_or("No folder for Loomfox's own settings: set HOME.")?;
     let _lock = crate::record_lock::RecordLock::take_last("launch-servers", "the session's connectors")?;
     let mut all = read_launch_servers();
+    let key = session.to_string_lossy().into_owned();
+    let mut gone: Vec<serde_json::Value> = all.remove(&key).into_iter().collect();
     while all.len() >= 500 {
         let Some(first) = all.keys().next().cloned() else { break };
-        all.remove(&first);
+        gone.extend(all.remove(&first));
     }
     let company = crate::approval::command::canonical(company);
-    all.insert(session.to_string_lossy().into_owned(), serde_json::json!({ "company": company, "servers": servers, "user_setup": user_setup }));
-    crate::approval::command::write_private(&file, &serde_json::Value::Object(all))
+    let config = config.map(|config| config.to_string_lossy().into_owned());
+    all.insert(key, serde_json::json!({ "company": company, "servers": servers, "user_setup": user_setup, "config": config }));
+    crate::approval::command::write_private(&file, &serde_json::Value::Object(all))?;
+    for entry in gone {
+        remove_config(&entry);
+    }
+    Ok(())
+}
+
+/// Removes the connectors' config file a launch record names, if it is one of Loomfox's own
+/// (`mcp-….json` in its state folder): nothing else.
+fn remove_config(entry: &serde_json::Value) {
+    let Some(config) = entry["config"].as_str().map(PathBuf::from) else { return };
+    let ours = crate::git::state_file(LAUNCH_SERVERS).and_then(|file| file.parent().map(Path::to_path_buf));
+    let named = config.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("mcp-") && name.ends_with(".json"));
+    if named && config.parent() == ours.as_deref() {
+        let _ = std::fs::remove_file(&config);
+    }
+}
+
+/// The session ended: the connectors' config file written for its launch goes. Its record
+/// stays, so its pending requests still read what it was handed.
+pub fn forget_launch_config(session: &Path) {
+    let Some(file) = crate::git::state_file(LAUNCH_SERVERS) else { return };
+    let Ok(_lock) = crate::record_lock::RecordLock::take_last("launch-servers", "the session's connectors") else { return };
+    let mut all = read_launch_servers();
+    let Some(entry) = all.get_mut(session.to_string_lossy().as_ref()) else { return };
+    let old = entry.clone();
+    entry["config"] = serde_json::Value::Null;
+    if crate::approval::command::write_private(&file, &serde_json::Value::Object(all)).is_ok() {
+        remove_config(&old);
+    }
 }
 
 /// The servers Loomfox launched session `session` of `company` with, unless it may load

@@ -872,6 +872,22 @@ pub struct SessionSetup {
     /// Whether the session may load servers Loomfox didn't hand it (your own agent setup, or an
     /// agent that doesn't start clean): then no connector rule applies.
     pub user_setup: bool,
+    /// The connectors' config file written for this launch alone, in Loomfox's own state: kept
+    /// with the session's record and removed when the session ends
+    /// ([`crate::dispatch::forget_launch_config`]).
+    pub mcp_config: Option<PathBuf>,
+}
+
+/// A name for one launch's own files: of the company, the bot, the session and the moment, so
+/// two launches never share one.
+fn launch_key(company: &Path, id: &str, session: Option<&str>) -> String {
+    use sha2::Digest;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let company = crate::approval::command::canonical(company);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|at| at.as_nanos()).unwrap_or_default();
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let text = format!("{company}\0{id}\0{}\0{nanos}\0{}\0{seq}", session.unwrap_or_default(), std::process::id());
+    sha2::Sha256::digest(text.as_bytes()).iter().take(16).map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// One connector's server as a session was handed it.
@@ -1008,6 +1024,7 @@ pub fn session_args(
         Instructions::FirstPrompt => preface = Some(instructions),
     }
     let mut launched = Vec::new();
+    let mut mcp_config = None;
     match caps.mcp {
         Mcp::ClaudeConfig => {
             let servers: serde_json::Map<String, serde_json::Value> = connectors
@@ -1056,9 +1073,14 @@ pub fn session_args(
                 })
                 .collect();
             if !servers.is_empty() {
-                // In Loomfox's own state, where no bot can change it after it is hashed.
-                let path = crate::git::state_file(&format!("mcp-{id}.json")).ok_or("No folder for Loomfox's own settings: set HOME.")?;
+                // In Loomfox's own state, where no bot can change it after it is hashed, and one
+                // file for this launch alone: no other launch writes over what this one reads.
+                let path = crate::git::state_file(&format!("mcp-{}.json", launch_key(company, id, session.map(|(_, session)| session)))).ok_or("No folder for Loomfox's own settings: set HOME.")?;
+                if path.exists() {
+                    return Err(format!("{} is there already: not written over.", path.display()));
+                }
                 crate::approval::command::write_private(&path, &json!({ "mcpServers": servers }))?;
+                mcp_config = Some(path.clone());
                 args.push("--mcp-config".into());
                 args.push(path.to_string_lossy().into_owned());
             }
@@ -1105,7 +1127,7 @@ pub fn session_args(
         args.push(plugin.to_string_lossy().into_owned());
     }
     let user_setup = !caps.clean_settings || settings.use_user_setup;
-    Ok(SessionSetup { args, env, preface, servers: launched, user_setup })
+    Ok(SessionSetup { args, env, preface, servers: launched, user_setup, mcp_config })
 }
 
 
@@ -1153,6 +1175,31 @@ mod tests {
     /// [`session_args`]' arguments for `agent`, with its built-in capabilities.
     fn setup_args(co: &Path, id: &str, agent: &str, dir: &Path, session: Option<(&Path, &str)>) -> Result<Vec<String>, String> {
         session_args(co, id, agent, &caps(agent), dir, session).map(|setup| setup.args)
+    }
+
+    /// Every launch gets a connectors file of its own, out of any folder a bot can write, and it
+    /// goes when its session ends; another launch's stays.
+    #[test]
+    fn each_launch_gets_its_own_connectors_file_and_it_goes_when_the_session_ends() {
+        let (dir, co) = company();
+        add_connector(&co, Connector { id: "sume".into(), name: "Sume".into(), url: "https://mcp.sume.example".into(), ..Connector::default() }).unwrap();
+        set_connector(&co, "fern", "sume", true).unwrap();
+        let config = |args: &[String]| PathBuf::from(&args[args.iter().position(|a| a == "--mcp-config").unwrap() + 1]);
+        let sessions = dir.path().join("s");
+        let (one, two) = (setup_args(&co, "fern", "claude", &sessions, None).unwrap(), setup_args(&co, "fern", "claude", &sessions, None).unwrap());
+        let (a, b) = (config(&one), config(&two));
+        assert_ne!(a, b, "never one file for two launches");
+        assert!(a.exists() && b.exists());
+        assert!(!a.starts_with(dir.path()), "never in a folder a bot can write");
+        let session = sessions.join("x.jsonl");
+        crate::dispatch::record_launch_servers(&session, &co, &[], false, Some(&a)).unwrap();
+        crate::dispatch::forget_launch_config(&session);
+        assert!(!a.exists() && b.exists());
+        // Launched again as the same session: the file of the launch before goes.
+        crate::dispatch::record_launch_servers(&session, &co, &[], false, Some(&b)).unwrap();
+        let three = config(&setup_args(&co, "fern", "claude", &sessions, None).unwrap());
+        crate::dispatch::record_launch_servers(&session, &co, &[], false, Some(&three)).unwrap();
+        assert!(!b.exists() && three.exists());
     }
 
     fn company() -> (tempfile::TempDir, PathBuf) {

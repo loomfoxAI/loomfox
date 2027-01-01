@@ -1257,7 +1257,7 @@ mod tests {
         let session = dir.path().join("a.jsonl");
         let handed = |print: &str| {
             let server = LaunchServer { id: "sume".into(), name: "Sume".into(), level: "write".into(), print: print.into(), shown: "https://mcp.sume.example".into() };
-            crate::dispatch::record_launch_servers(&session, &company, &[server], false).unwrap();
+            crate::dispatch::record_launch_servers(&session, &company, &[server], false, None).unwrap();
         };
         handed("p1");
         let session_text = session.to_string_lossy().into_owned();

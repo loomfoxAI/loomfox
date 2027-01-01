@@ -351,7 +351,12 @@ fn build(host_dir: &Path, file: &Path, spec: AgentSpec, cwd: PathBuf, env: HashM
         let mut setup = loomfox_core::worker::session_args(company, worker, &spec.id, spec.caps, sessions, Some((&scratch, id.as_str())))?;
         // Comes back with the servers it is handed now: those are what its rules are checked
         // against. Not kept, it doesn't start: the old record would speak for it.
-        loomfox_core::dispatch::record_launch_servers(file, company, &setup.servers, setup.user_setup)?;
+        if let Err(error) = loomfox_core::dispatch::record_launch_servers(file, company, &setup.servers, setup.user_setup, setup.mcp_config.as_deref()) {
+            if let Some(config) = &setup.mcp_config {
+                let _ = std::fs::remove_file(config);
+            }
+            return Err(error);
+        }
         // The bot's settings and environment (a bot on Ollama's), as a fresh launch has them.
         setup.put_on(&mut started.args, &mut started.env);
     }

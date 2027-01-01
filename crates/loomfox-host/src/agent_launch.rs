@@ -222,6 +222,13 @@ pub fn launch(host: impl FnOnce() -> Result<Arc<Host>, String>, globe: &Path, co
         let skills = crate::dir().map(|dir| loomfox_core::session_skills::scratch(&dir));
         let session = skills.as_deref().map(|scratch| (scratch, file.id.as_str()));
         setup = loomfox_core::worker::session_args(&company.path, fox, &spec.id, spec.caps, &project.sessions_dir(), session)?;
+        // Kept with the session, so its connectors' config file goes when it ends.
+        if let Err(error) = loomfox_core::dispatch::record_launch_servers(&file.path, &company.path, &setup.servers, setup.user_setup, setup.mcp_config.as_deref()) {
+            if let Some(config) = &setup.mcp_config {
+                let _ = std::fs::remove_file(config);
+            }
+            return Err(error);
+        }
         setup.put_on(&mut spec.args, &mut spec.env);
     }
     spec.args.splice(0..0, trusted);
