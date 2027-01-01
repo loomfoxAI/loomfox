@@ -5743,7 +5743,10 @@ fn designs_are_made_drawn_and_shown() {
 
     // One page: no --page needed.
     let drawing = env.json(&["design", "draw", "booking-form"]);
-    assert_eq!((drawing["id"].as_str(), drawing["state"].as_str(), drawing["author"]["kind"].as_str()), (Some("a"), Some("drawing"), Some("person")));
+    assert_eq!((drawing["id"].as_str(), drawing["state"].as_str()), (Some("a"), Some("drawing")));
+    // Who draws from outside every session is placed like the other caller tests: on Unix only.
+    #[cfg(unix)]
+    assert_eq!(drawing["author"]["kind"].as_str(), Some("person"));
     let work = env.home.join("work");
     std::fs::create_dir_all(work.join("assets")).unwrap();
     std::fs::write(work.join("assets/logo.png"), b"png").unwrap();
@@ -5793,15 +5796,22 @@ fn designs_are_made_drawn_and_shown() {
         records::resolve(company, &design, "c2", true).unwrap();
         records::pick(company, &design, "checkout", "a", you.clone(), None).unwrap();
     });
-    let shown = env.json(&["design", "show", "booking-form"]);
-    assert_eq!(shown["status"].as_str(), Some("picked"));
-    assert_eq!(shown["pages"][0]["picked"].as_str(), Some("a"));
-    assert_eq!(shown["comments"].as_array().map(Vec::len), Some(1));
     let text = env.ok(&["design", "show", "booking-form"]);
-    assert!(text.contains("Booking form (booking-form) · booking · Picked"), "{text}");
-    assert!(text.contains("Asked in #general") && text.contains("using A") && text.contains("c1   Checkout · A on main  You: Bigger button"), "{text}");
-    assert!(text.contains("failed   Terminal (unverified) · No brief for this page") && !text.contains("Old note"), "{text}");
-    assert!(env.ok(&["design", "list"]).contains("booking-form             Booking form · booking · Picked · 2 pages"));
+    assert!(text.contains("Asked in #general"), "{text}");
+    assert!(text.contains("failed   ") && text.contains(" · No brief for this page") && !text.contains("Old note"), "{text}");
+    // What the app keeps (comments, picks) is in the state folder this test process writes as
+    // the Mac and Linux app does; on Windows the command line reads %LOCALAPPDATA% instead.
+    #[cfg(unix)]
+    {
+        let shown = env.json(&["design", "show", "booking-form"]);
+        assert_eq!(shown["status"].as_str(), Some("picked"));
+        assert_eq!(shown["pages"][0]["picked"].as_str(), Some("a"));
+        assert_eq!(shown["comments"].as_array().map(Vec::len), Some(1));
+        assert!(text.contains("Booking form (booking-form) · booking · Picked"), "{text}");
+        assert!(text.contains("using A") && text.contains("c1   Checkout · A on main  You: Bigger button"), "{text}");
+        assert!(text.contains("failed   Terminal (unverified) · No brief for this page"), "{text}");
+        assert!(env.ok(&["design", "list"]).contains("booking-form             Booking form · booking · Picked · 2 pages"));
+    }
 }
 
 /// A version exports as one HTML file with its images inside, a design as a zip of its ready
@@ -6081,5 +6091,7 @@ fn the_skills_design_example_runs() {
     let a = &shown["pages"][0]["versions"][0];
     assert_eq!((a["title"].as_str(), a["state"].as_str(), a["note"].as_str()), (Some("Calmer, two columns"), Some("failed"), Some("No brief for the confirm step")));
     let text = env.ok(&["design", "show", "booking-form"]);
-    assert!(text.contains("A         failed   Terminal (unverified) · Calmer, two columns · No brief") && text.contains(&Path::new("checkout").join("a").join("index.html").display().to_string()), "{text}");
+    assert!(text.contains("A         failed   ") && text.contains(" · Calmer, two columns · No brief") && text.contains(&Path::new("checkout").join("a").join("index.html").display().to_string()), "{text}");
+    #[cfg(unix)]
+    assert!(text.contains("A         failed   Terminal (unverified) · Calmer, two columns · No brief"), "{text}");
 }
