@@ -7,8 +7,8 @@
 //! launched in.
 //!
 //! Only two programs can have a rule ([`ELIGIBLE`]), and only for calls that read or do
-//! everyday work: `gh` with the subcommands [`gh_ok`] allows, and `loomfox` with those
-//! [`loomfox_ok`] allows. A shell command is read as the shell would split it ([`parse`]): parts
+//! everyday work: `gh` with the subcommands [`gh_call`] allows, and `loomfox` with those
+//! [`loomfox_call`] allows. A shell command is read as the shell would split it ([`parse`]): parts
 //! joined by `;`, `&&`, `||`, `|`, `&` or a line break, each a program and its words. Anything the
 //! shell would expand or that Loomfox can't read for sure (`$`, backticks, globs, braces,
 //! subshells, heredocs, redirects other than to `/dev/null` or another stream) makes the whole
@@ -49,8 +49,9 @@ struct Word {
 enum Part {
     /// A plain read-only command (`head -5`): it never needs a rule.
     ReadOnly(String),
-    /// Any other program, by its name.
-    Program(String),
+    /// A call of a program that can have a rule: the call as the program reads it
+    /// (`gh pr comment 3 --body x`, options before the action taken out), and the program.
+    Program(String, String),
 }
 
 /// Programs that start other programs, run code they are given, delete or move files, or act as
@@ -161,32 +162,69 @@ fn gh_option(words: &[&str], hostname: bool) -> Option<usize> {
     }
 }
 
-/// Whether a `gh` call's words (after `gh`) only read or do everyday work on pull requests,
-/// issues and runs. Its options before the subcommand, and between a group and its action, must
-/// be `-R`/`--repo` (or `--hostname` before the subcommand) with a value; the subcommand, and for
-/// a group its action ([`GH_ACTIONS`]), must be on a short list; no word writes a file (`-O`,
+/// An option by its short and long name, and whether it takes a value.
+type Flag = (char, &'static str, bool);
+
+/// The options a `gh` action that writes may take, each by its short and long name, and whether
+/// it takes a value. Any other option, or a shortened one, asks.
+const GH_WRITE_FLAGS: &[(&str, &str, &[Flag])] = &[
+    ("pr", "comment", &[('b', "body", true), ('R', "repo", true)]),
+    (
+        "pr",
+        "create",
+        &[('t', "title", true), ('b', "body", true), ('B', "base", true), ('H', "head", true), ('d', "draft", false), ('l', "label", true), ('a', "assignee", true), ('R', "repo", true)],
+    ),
+];
+
+/// Whether every option in `words` is one of `flags`, written whole: `--body x`, `--body=x`,
+/// `-b x`, `-bx`, or a flag that takes no value alone.
+fn only_flags(words: &[&str], flags: &[Flag]) -> bool {
+    let mut value_next = false;
+    words.iter().all(|word| {
+        if std::mem::take(&mut value_next) || !word.starts_with('-') {
+            return true;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            let (name, value) = long.split_once('=').map_or((long, None), |(name, value)| (name, Some(value)));
+            let Some((_, _, takes)) = flags.iter().find(|(_, flag, _)| *flag == name) else { return false };
+            value_next = *takes && value.is_none();
+            return *takes || value.is_none();
+        }
+        let mut letters = word[1..].chars();
+        let Some((_, _, takes)) = letters.next().and_then(|letter| flags.iter().find(|(short, _, _)| *short == letter)) else { return false };
+        let attached = letters.as_str();
+        value_next = *takes && attached.is_empty();
+        *takes || attached.is_empty()
+    }) && !value_next
+}
+
+/// A `gh` call's words (after `gh`) as gh reads them, when it only reads or does everyday work
+/// on pull requests, issues and runs: the subcommand, its action for a group, then the rest,
+/// with the options before them taken out (so your deny and ask rules see `gh pr comment 3`
+/// however it was written). Its options before the subcommand, and between a group and its
+/// action, must be `-R`/`--repo` (or `--hostname` before the subcommand) with a value; the
+/// subcommand, and for a group its action ([`GH_ACTIONS`]), must be on a short list; an action
+/// that writes takes only its own options ([`GH_WRITE_FLAGS`]); no word writes a file (`-O`,
 /// `-D`, `--output`, `--dir`), uploads one (`-F`, `--body-file`, `--input`) or ends the options
-/// (`--`); `gh api` only reads (GET, no fields or headers).
-fn gh_ok(words: &[&str]) -> bool {
+/// (`--`); `gh api` only reads (GET, no fields or headers). None otherwise.
+fn gh_call(words: &[&str]) -> Option<Vec<String>> {
     let mut at = 0;
     while words.get(at).is_some_and(|word| word.starts_with('-')) {
-        let Some(taken) = gh_option(&words[at..], true) else { return false };
-        at += taken;
+        at += gh_option(&words[at..], true)?;
     }
-    let Some(sub) = words.get(at).copied() else { return false };
+    let sub = *words.get(at)?;
     let mut rest = words.get(at + 1..).unwrap_or_default();
     let allowed = match sub {
         "search" | "status" | "browse" => true,
         "api" => rest.first() != Some(&"graphql") && api_reads(rest),
-        _ => match GH_ACTIONS.iter().find(|(group, _)| *group == sub) {
-            Some((_, actions)) => {
-                while rest.first().is_some_and(|word| word.starts_with('-')) {
-                    let Some(taken) = gh_option(rest, false) else { return false };
-                    rest = &rest[taken..];
-                }
-                rest.first().is_some_and(|action| actions.contains(action))
-            },
-            None => false,
+        _ => {
+            let (_, actions) = GH_ACTIONS.iter().find(|(group, _)| *group == sub)?;
+            while rest.first().is_some_and(|word| word.starts_with('-')) {
+                rest = &rest[gh_option(rest, false)?..];
+            }
+            let action = *rest.first()?;
+            actions.contains(&action)
+                && GH_WRITE_FLAGS.iter().find(|(group, name, _)| *group == sub && *name == action).is_none_or(|(_, _, flags)| only_flags(&rest[1..], flags))
         },
     };
     let writes = rest.iter().any(|word| {
@@ -194,7 +232,7 @@ fn gh_ok(words: &[&str]) -> bool {
             || short_letters(word).is_some_and(|letters| letters.contains(['O', 'D', 'F']))
             || (["output", "dir", "input", "body-file", "field", "raw-field"].iter().any(|name| long_is(word, name)) && !GH_PLAIN_FLAGS.iter().any(|flag| long_is(word, flag) && word.trim_start_matches('-').split('=').next() == Some(flag)))
     });
-    allowed && !writes
+    (allowed && !writes).then(|| std::iter::once(sub).chain(rest.iter().copied()).map(str::to_string).collect())
 }
 
 /// Whether a `gh api` call's words only read: no method but GET, no fields, input or headers.
@@ -243,31 +281,34 @@ fn loomfox_option(words: &[&str]) -> Option<usize> {
     }
 }
 
-/// Whether a `loomfox` call's words (after `loomfox`) are on [`LOOMFOX_CALLS`]: its options
-/// before the subcommand and before its action read the way the command line reads them, any
-/// other option there asks, and `--force` or `-f` anywhere asks.
-fn loomfox_ok(words: &[&str]) -> bool {
+/// A `loomfox` call's words (after `loomfox`) as its command line reads them, when they are on
+/// [`LOOMFOX_CALLS`]: the subcommand, its action, then the rest, with the options before them
+/// taken out. Its options before the subcommand and before its action must be ones the command
+/// line reads anywhere ([`loomfox_option`]); `--force` or `-f` anywhere asks. None otherwise.
+fn loomfox_call(words: &[&str]) -> Option<Vec<String>> {
     if words.iter().any(|word| long_is(word, "force") || short_letters(word).is_some_and(|letters| letters.contains('f'))) {
-        return false;
+        return None;
     }
-    let mut rest = words;
-    let skip = |rest: &mut &[&str]| {
+    let skip = |mut rest: &[&str]| -> Option<usize> {
+        let mut taken = 0;
         while rest.first().is_some_and(|word| word.starts_with('-')) {
-            let Some(taken) = loomfox_option(rest) else { return false };
-            *rest = &rest[taken..];
+            let one = loomfox_option(rest)?;
+            rest = &rest[one..];
+            taken += one;
         }
-        true
+        Some(taken)
     };
-    if !skip(&mut rest) {
-        return false;
+    let rest = &words[skip(words)?..];
+    let sub = *rest.first()?;
+    let (_, actions) = LOOMFOX_CALLS.iter().find(|(name, _)| *name == sub)?;
+    let mut rest = &rest[1..];
+    if !actions.is_empty() {
+        rest = &rest[skip(rest)?..];
+        if !rest.first().is_some_and(|action| actions.contains(action)) {
+            return None;
+        }
     }
-    let Some(sub) = rest.first().copied() else { return false };
-    rest = &rest[1..];
-    let Some((_, actions)) = LOOMFOX_CALLS.iter().find(|(name, _)| *name == sub) else { return false };
-    if actions.is_empty() {
-        return true;
-    }
-    skip(&mut rest) && rest.first().is_some_and(|action| actions.contains(action))
+    Some(std::iter::once(sub).chain(rest.iter().copied()).map(str::to_string).collect())
 }
 
 /// Every rule that can still cover something, in the order you added them.
@@ -619,7 +660,7 @@ fn real_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
 
 /// What each part of a shell command run in `cwd` is, or None when it can't have an Always allow
 /// rule at all: one Loomfox can't read for sure, a part that is neither read-only nor a call
-/// [`gh_ok`] or [`loomfox_ok`] allows, more than one such call, or a word [`path_ok`] refuses.
+/// [`gh_call`] or [`loomfox_call`] allows, more than one such call, or a word [`path_ok`] refuses.
 fn analyse(command: &str, cwd: &str) -> Option<Vec<Part>> {
     let parts = parse(command)?;
     let dir = std::path::Path::new(cwd).canonicalize().ok().filter(|dir| !protected(&dir.to_string_lossy()))?;
@@ -646,15 +687,16 @@ fn analyse(command: &str, cwd: &str) -> Option<Vec<Part>> {
             out.push(Part::ReadOnly(name));
             continue;
         }
-        let fine = match name.as_str() {
-            "gh" => gh_ok(&args),
-            "loomfox" => loomfox_ok(&args),
-            _ => false,
+        let call = match name.as_str() {
+            "gh" => gh_call(&args),
+            "loomfox" => loomfox_call(&args),
+            _ => None,
         };
-        if !fine || never(&name) || out.iter().any(|part| matches!(part, Part::Program(_))) {
+        let call = call?;
+        if never(&name) || out.iter().any(|part| matches!(part, Part::Program(..))) {
             return None;
         }
-        out.push(Part::Program(name));
+        out.push(Part::Program(format!("{name} {}", call.join(" ")), name));
     }
     Some(out)
 }
@@ -683,7 +725,7 @@ pub fn to_offer(tool: &str, input: &serde_json::Value, cwd: &str) -> Vec<String>
     parts
         .into_iter()
         .filter_map(|part| match part {
-            Part::Program(name) if !saved.contains(&name) => Some(name),
+            Part::Program(_, name) if !saved.contains(&name) => Some(name),
             _ => None,
         })
         .collect()
@@ -691,7 +733,7 @@ pub fn to_offer(tool: &str, input: &serde_json::Value, cwd: &str) -> Vec<String>
 
 /// Whether the call can have an Always allow rule at all, whatever is saved now.
 pub fn can_always(tool: &str, input: &serde_json::Value, cwd: &str) -> bool {
-    command_of(tool, input).is_some_and(|command| analyse(command, cwd).is_some_and(|parts| parts.iter().any(|part| matches!(part, Part::Program(_)))))
+    command_of(tool, input).is_some_and(|command| analyse(command, cwd).is_some_and(|parts| parts.iter().any(|part| matches!(part, Part::Program(..)))))
 }
 
 /// "gh", "gh and loomfox", "gh, jq and loomfox": the names as a button says them.
@@ -709,14 +751,15 @@ pub fn covers(tool: &str, input: &serde_json::Value, cwd: &str) -> bool {
     let Some(command) = command_of(tool, input) else { return false };
     let Some(parts) = analyse(command, cwd) else { return false };
     let saved = programs();
-    let ruled = parts.iter().any(|part| matches!(part, Part::Program(name) if saved.contains(name)));
-    ruled && !asks_first(command)
+    let ruled = parts.iter().any(|part| matches!(part, Part::Program(_, name) if saved.contains(name)));
+    let calls: Vec<String> = parts.into_iter().filter_map(|part| if let Part::Program(call, _) = part { Some(call) } else { None }).collect();
+    ruled && !asks_first(command, &calls)
 }
 
 /// Whether a deny or ask rule in your Claude Code settings (read now, so one added after a bot
 /// started still holds) matches the command or any part of it. Settings that can't be read, or
 /// a Bash rule Loomfox can't read, count as matching: then it asks.
-fn asks_first(command: &str) -> bool {
+fn asks_first(command: &str, calls: &[String]) -> bool {
     let Some(home) = settings_home() else { return true };
     let carried = crate::worker::carried(&home);
     if carried.unreadable {
@@ -725,7 +768,8 @@ fn asks_first(command: &str) -> bool {
     let permissions = &carried.settings["permissions"];
     let rules: Vec<String> = ["deny", "ask"].iter().flat_map(|key| permissions[key].as_array().into_iter().flatten().filter_map(|rule| rule.as_str().map(str::to_string))).collect();
     let Some(parts) = parse(command) else { return true };
-    let texts: Vec<String> = parts.iter().map(|words| words.iter().map(|word| word.text.as_str()).collect::<Vec<_>>().join(" ")).collect();
+    let mut texts: Vec<String> = parts.iter().map(|words| words.iter().map(|word| word.text.as_str()).collect::<Vec<_>>().join(" ")).collect();
+    texts.extend(calls.iter().cloned());
     rules.iter().any(|rule| {
         let rule = rule.trim();
         if rule == "Bash" || rule == "Bash()" || rule == "Bash(*)" {
@@ -970,6 +1014,16 @@ mod tests {
             "gh issue edit 3",
             "gh run rerun 3",
             "gh run cancel 3",
+            "gh pr comment 3 --delete-last --yes",
+            "gh pr comment 3 --edit-last --body x",
+            "gh pr comment 3 --bod x",
+            "gh pr comment 3 -e",
+            "gh pr create --fill",
+            "gh pr create --web",
+            "gh pr create --template x.md",
+            "gh pr create -T x.md",
+            "gh pr create --draft=true",
+            "gh pr create --recover x",
         ] {
             assert!(fx.offer(command).is_empty(), "{command:?}");
         }
@@ -982,9 +1036,12 @@ mod tests {
             "gh --hostname example.com pr list",
             "gh --hostname=example.com run list",
             "gh run view 3 --log-failed",
-            "gh pr create --fill --draft",
+            "gh pr create --title t --body b --base main --head x --draft --label l --assignee mira",
+            "gh pr create -t t -b b -d -R o/r",
             "gh pr comment 3 --body hi",
-            "gh pr comment 3 --body=hi",
+            "gh pr comment 3 --body=hi -R o/r",
+            "gh pr comment 3 -b hi",
+            "gh pr comment 3 -bhi",
             "gh pr checks 3",
             "gh pr status",
             "gh pr -R o/r view 1",
@@ -1126,6 +1183,16 @@ mod tests {
         assert!(!fx.covers("gh pr comment 3 --body hi"));
         assert!(!fx.covers("echo x | gh pr comment 3 --body hi"));
         assert!(fx.covers("gh pr list"));
+        // However options before the action are written, the rule sees the call as gh reads it.
+        assert!(!fx.covers("gh pr -R o/r comment 3 --body hi"));
+        assert!(!fx.covers("gh -R o/r pr comment 3 --body hi"));
+        assert!(!fx.covers("gh --repo=o/r pr --repo o/r comment 3 --body hi"));
+        add(&["loomfox".to_string()]).unwrap();
+        std::fs::write(&settings, r#"{"permissions":{"deny":["Bash(loomfox channel post:*)"]}}"#).unwrap();
+        assert!(!fx.covers("loomfox channel post general hi"));
+        assert!(!fx.covers("loomfox channel --json post general hi"));
+        assert!(!fx.covers("loomfox --company opn channel post general hi"));
+        assert!(fx.covers("loomfox channel read general"));
         std::fs::write(&settings, r#"{"permissions":{"ask":["Bash(gh pr:*)"]}}"#).unwrap();
         assert!(!fx.covers("gh pr list"), "an ask rule asks too");
         assert!(fx.covers("gh issue list"));
