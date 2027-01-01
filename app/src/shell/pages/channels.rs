@@ -5500,10 +5500,17 @@ mod tests {
         assert_eq!(dm_slash("/mcp", &[], claude), Some(Slash::Agent("mcp")));
         assert_eq!(dm_slash("/login", &skills, claude), Some(Slash::Agent("login")));
         assert_eq!(dm_slash("  /model opus", &skills, claude), Some(Slash::Agent("model")));
+        assert_eq!(dm_slash("/plugin install sume", &[], claude), Some(Slash::Agent("plugin")));
+        assert_eq!(dm_slash("/agents", &[], claude), Some(Slash::Agent("agents")));
+        assert_eq!(dm_slash("/skills", &[], claude), Some(Slash::Agent("skills")));
+        let mine = vec![("skills".to_string(), "Mine".to_string())];
+        assert_eq!(dm_slash("/skills", &mine, claude), Some(Slash::Skill("skills")), "a skill named like a command wins");
         let refused = "/exit isn't one of your skills or a Claude Code command. Type / to see what you can use.";
         assert_eq!(dm_slash("/exit", &skills, claude), Some(Slash::Refused(refused.into())), "one that ends the session isn't offered");
         let codex = Some(("Codex", &CODEX));
         assert_eq!(dm_slash("/mcp login sume", &[], codex), Some(Slash::Agent("mcp")));
+        assert_eq!(dm_slash("/plugins", &[], codex), Some(Slash::Agent("plugins")));
+        assert_eq!(dm_slash("/skills", &[], codex), Some(Slash::Agent("skills")));
         assert_eq!(dm_slash("/login", &[], codex), Some(Slash::Refused("/login isn't one of your skills or a Codex command. Type / to see what you can use.".into())));
         assert_eq!(dm_slash("/mcp", &[], Some(("Gemini CLI", &GEMINI))), Some(Slash::Refused("No skill named /mcp".into())), "no commands known");
         assert_eq!(dm_slash("/mcp", &[], None), Some(Slash::Refused("No skill named /mcp".into())));
