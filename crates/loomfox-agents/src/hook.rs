@@ -177,7 +177,7 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
     }
     // Always allow for a program: a rule you kept answers every bot Loomfox launched, when every
     // part of the command is covered ([`loomfox_core::approval::program_rules::covers`]).
-    if bound && loomfox_core::approval::program_rules::covers(tool, &input, &cwd) {
+    if bound && cwd_usual && loomfox_core::approval::program_rules::covers(tool, &input, &cwd) {
         return Some(permission_output(true, ""));
     }
     let place = match (&run.channel, &project) {
@@ -224,7 +224,7 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
             return Some(permission_output(allow, &why));
         }
         // Always allow pressed for the same program on another bot's card while this waited.
-        if bound && loomfox_core::approval::program_rules::covers(&rule_tool, &rule_input, &rule_cwd) && command::allowed_by_rule(&item).unwrap_or(false) {
+        if bound && cwd_usual && loomfox_core::approval::program_rules::covers(&rule_tool, &rule_input, &rule_cwd) && command::allowed_by_rule(&item).unwrap_or(false) {
             command::forget(&company, item.n);
             return Some(permission_output(true, ""));
         }
@@ -1048,24 +1048,26 @@ mod tests {
         assert!(allowed(call(&other_file, &other_company, "gh pr view 3 --json title --jq '.title | ascii' 2>&1 | head -5", Duration::from_millis(50))));
         assert_eq!(loomfox_core::approval::list(&other_company).len(), before);
         // A part no rule covers still asks.
-        for command in ["gh pr list && cargo test", "gh x && rm -rf y", "gh x | sh", "gh x > out"] {
+        for command in ["gh pr list && cargo test", "gh pr list && rm -rf y", "gh pr list | sh", "gh pr list > out", "gh repo delete x --yes"] {
             assert!(!allowed(call(&file, &forge, command, Duration::from_millis(50))), "{command}");
         }
+        // Outside the folder the bot was launched in: asks.
+        assert!(!allowed(call(&file, &company, "gh pr list", Duration::from_millis(50))), "not its own folder");
         // A card already waiting is answered once its program gets a rule.
         let waiting = {
             let (file, forge, state) = (file.clone(), forge.clone(), state_file());
             std::thread::spawn(move || {
                 loomfox_core::git::use_trust_file_on_this_thread(state);
-                let payload = json!({"tool_name":"Bash","tool_input":{"command": "jq . data"},"cwd": forge.to_string_lossy()});
+                let payload = json!({"tool_name":"Bash","tool_input":{"command": "loomfox task show 3"},"cwd": forge.to_string_lossy()});
                 bridge_permission(&file, &payload, Duration::from_secs(5), Duration::from_millis(10)).unwrap()
             })
         };
-        while !loomfox_core::approval::list(&company).iter().any(|item| item.status == loomfox_core::approval::Status::Pending && item.title.contains("jq")) {
+        while !loomfox_core::approval::list(&company).iter().any(|item| item.status == loomfox_core::approval::Status::Pending && item.title.contains("loomfox task")) {
             std::thread::sleep(Duration::from_millis(5));
         }
-        program_rules::add(&["jq".to_string()]).unwrap();
+        program_rules::add(&["loomfox".to_string()]).unwrap();
         assert!(allowed(waiting.join().unwrap()));
-        let item = loomfox_core::approval::list(&company).into_iter().find(|item| item.title.contains("jq")).unwrap();
+        let item = loomfox_core::approval::list(&company).into_iter().find(|item| item.title.contains("loomfox task")).unwrap();
         assert_eq!(item.status, loomfox_core::approval::Status::Approved);
         // Removed: it asks again.
         program_rules::remove("gh").unwrap();

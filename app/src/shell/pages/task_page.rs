@@ -4729,6 +4729,7 @@ mod tests {
                 tool: "Bash".into(),
                 input: serde_json::json!({ "command": command }),
                 target: command.into(),
+                cwd: company.to_string_lossy().into_owned(),
                 cwd_usual: true,
                 bound: true,
                 session: Some(session.to_string_lossy().into_owned()),

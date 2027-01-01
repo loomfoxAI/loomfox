@@ -782,26 +782,28 @@ loomfox hook --session <file> --status needs_you [--detail <text>]
 - **A bot's command requests** (`hook::bridge_permission`, `approval::command`): in a bot's run
   the `PermissionRequest` hook files the call to Needs you and waits for Allow once (⌘↵),
   Always allow (A) or Deny (D). Always allow (`approval::program_rules`) is named for the
-  programs it saves ("Always allow gh", "Always allow gh and loomfox"): each program in the
-  command that no rule covers yet, read the way the shell splits it (parts joined by `;`, `&&`,
-  `||`, `|`, `&` or a line break; quotes and escapes taken out). A rule is a program's name, kept
-  per person in Loomfox's state folder (`program-rules.json`), never in Claude Code's
-  `--settings`, and it answers every bot Loomfox launched (`dispatch::record_launch_bot`), in any
-  company and folder, running or new. The hook answers a call without filing it when every part
-  is a ruled program or a plain read-only command (`head`, `grep`, `sort`, `cd <folder>`, reading
-  only what is piped in, each with only flags known not to write or run anything) and at least
-  one part is ruled; a rule is only kept for a named tool (`program_rules::ELIGIBLE`: `gh`, `git`,
-  `cargo` and the like), and calls of it that change its own setup or run another program
-  (`git -c`, `git config`, `gh alias`, `cargo run`) still ask; while a request
-  waits, a rule saved for its programs on another card settles it too (`command::allowed_by_rule`).
-  It is never offered, and never answers, when a part's program can't have a rule
-  (`program_rules::NEVER`: shells, interpreters, programs that run other programs, `rm`, `sudo`,
-  builtins like `export`), when the command holds `$`, backticks, globs, braces, subshells,
-  heredocs or a redirect other than to `/dev/null` or another stream, when a program is given by
-  path or after `NAME=value`, when a word or a folder it runs in names Loomfox's records or an
-  agent's own settings, for a `loomfox` subcommand outside `program_rules::LOOMFOX_OK`, or for a
-  Bash input with `dangerouslyDisableSandbox: true`. A deny rule in your Claude Code settings,
-  read on every call, still wins; settings it can't read make it ask. Rules are listed in
+  program it saves ("Always allow gh"). Only `gh` and `loomfox` can have a rule
+  (`program_rules::ELIGIBLE`), and only for everyday calls: `gh` with its `-R`/`--repo` and
+  `--hostname` options read as gh reads them, a subcommand on a short list (`pr`, `issue`, `run`,
+  `search`, `status`, `browse`, `api` for GET only, and `view`/`list` of `workflow`, `repo`,
+  `release` and `label`), and no word that writes or uploads a file or ends the options;
+  `loomfox` with `--json` and `--company` read as its command line reads them and a subcommand on
+  `program_rules::LOOMFOX_OK`. A command is read the way the shell splits it (parts joined by
+  `;`, `&&`, `||`, `|`, `&` or a line break; quotes and escapes taken out). A rule is kept per
+  person in Loomfox's state folder (`program-rules.json`), never in Claude Code's `--settings`,
+  and it answers every bot Loomfox launched (`dispatch::record_launch_bot`), in any company,
+  running or new, in the folder it was launched in. The hook answers a call without filing it
+  when exactly one part is a ruled call and every other part is a plain read-only command
+  (`head`, `grep`, `sort`, reading only what is piped in, each with only flags known not to
+  write or run anything); while a request waits, a rule saved for its program on another card
+  settles it too (`command::allowed_by_rule`). It is never offered, and never answers, when the
+  command holds `$`, backticks, globs, braces, subshells, heredocs or a redirect other than to
+  `/dev/null` or another stream, changes folder, or has a word (or a value after `=` or a short
+  flag) that is an absolute path, holds `..`, starts with `@`, names Loomfox's records or an
+  agent's own settings, or leads outside the folder once links are followed (a link that can't
+  be followed counts as outside), or for a Bash input with `dangerouslyDisableSandbox: true`. A
+  deny or ask rule in your Claude Code settings, read on every call, still asks; settings it
+  can't read make it ask. Rules are listed in
   Settings › Access with Remove. Rules kept before for one bot's exact command
   (`approval::command_rules`, `command-rules.json`) still answer and stay listed until removed;
   firing a bot drops those (`fire::revoke_all`). Every change to `program-rules.json` (an Always

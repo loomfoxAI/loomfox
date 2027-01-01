@@ -231,10 +231,12 @@ impl CommandRecord {
         format!("{} wants to run {}", self.name, first_line(&self.target))
     }
 
-    /// Whether Always allow can be offered for it: a shell command whose programs can have rules
-    /// ([`super::program_rules::can_always`]), asked by a bot Loomfox's own launch record names.
+    /// Whether Always allow can be offered for it: a shell command whose program can have a rule
+    /// ([`super::program_rules::can_always`]), asked by a bot Loomfox's own launch record names,
+    /// in the folder it was launched in.
     pub fn can_always(&self) -> bool {
         self.bound
+            && self.cwd_usual
             && self.input.get("command").and_then(serde_json::Value::as_str) == Some(self.target.as_str())
             && super::program_rules::can_always(&self.tool, &self.input, &self.cwd)
     }
@@ -1107,36 +1109,43 @@ mod tests {
     }
 
     #[test]
-    fn always_allow_saves_a_rule_for_each_program_not_yet_allowed() {
+    fn always_allow_saves_a_rule_for_the_program_not_yet_allowed() {
         use super::super::program_rules::rules;
         let (_dir, company) = company();
         let cwd = company.join("projects").to_string_lossy().into_owned();
         let hash = |command: &str| call_hash("Bash", &cwd, command, &json!({"command": command}));
         let call = |input: serde_json::Value, bound: bool| {
             let target = input["command"].as_str().unwrap_or_default().to_string();
-            NewCommandAsk { target, input, bound, cwd: cwd.clone(), ..ask() }
+            NewCommandAsk { target, input, bound, cwd_usual: true, cwd: cwd.clone(), ..ask() }
         };
         let saved = || rules().into_iter().map(|rule| rule.program).collect::<Vec<_>>();
-        let item = ask_command(&company, &call(json!({"command": "gh pr view 3 && loomfox task show 2 | head -5"}), true)).unwrap();
+        let item = ask_command(&company, &call(json!({"command": "gh pr view 3 | head -5"}), true)).unwrap();
         let shown_ask = shown(&company, item.clone()).access.unwrap();
         assert!(shown_ask.always && shown_ask.plain && shown_ask.extra.is_empty(), "offered");
-        assert_eq!(shown_ask.programs, ["gh", "loomfox"]);
-        let decided = answer_command(&company, item.n, CommandAnswer::Always, &hash("gh pr view 3 && loomfox task show 2 | head -5")).unwrap();
+        assert_eq!(shown_ask.programs, ["gh"]);
+        let decided = answer_command(&company, item.n, CommandAnswer::Always, &hash("gh pr view 3 | head -5")).unwrap();
         assert_eq!((decided.status, decided.decision_note.as_deref()), (Status::Approved, Some(ALWAYS_ALLOWED)));
-        assert_eq!(private_decision(&company, item.n, "/s/a.jsonl", &hash("gh pr view 3 && loomfox task show 2 | head -5")), Some(true), "and this call runs");
-        assert_eq!(saved(), ["gh", "loomfox"]);
+        assert_eq!(private_decision(&company, item.n, "/s/a.jsonl", &hash("gh pr view 3 | head -5")), Some(true), "and this call runs");
+        assert_eq!(saved(), ["gh"]);
         // Only what isn't allowed yet is offered next time.
-        let item = ask_command(&company, &call(json!({"command": "gh pr list; cargo test"}), true)).unwrap();
-        assert_eq!(shown(&company, item).access.unwrap().programs, ["cargo"]);
-        // A program that never can, shell syntax Loomfox can't read, a bot only the company
-        // folder names, or another input key: never offered, and a press is refused with
-        // nothing stored.
+        let item = ask_command(&company, &call(json!({"command": "loomfox task show 2"}), true)).unwrap();
+        assert_eq!(shown(&company, item).access.unwrap().programs, ["loomfox"]);
+        let item = ask_command(&company, &call(json!({"command": "gh pr list"}), true)).unwrap();
+        let covered = shown(&company, item).access.unwrap();
+        assert!(covered.programs.is_empty() && covered.covered && !covered.always, "already allowed: nothing to offer");
+        // A program that never can, shell syntax Loomfox can't read, two ruled programs, a bot
+        // only the company folder names, a folder other than its own, or another input key:
+        // never offered, and a press is refused with nothing stored.
+        let mut elsewhere = call(json!({"command": "loomfox inbox"}), true);
+        elsewhere.cwd_usual = false;
         let cases = [
             call(json!({"command": "gh pr list && rm -rf build"}), true),
             call(json!({"command": "python3 x.py"}), true),
             call(json!({"command": "gh pr view $(id)"}), true),
-            call(json!({"command": "jq . x"}), false),
-            call(json!({"command": "jq . x", "dangerouslyDisableSandbox": true}), true),
+            call(json!({"command": "gh pr view 3 && loomfox inbox"}), true),
+            call(json!({"command": "loomfox inbox"}), false),
+            elsewhere,
+            call(json!({"command": "loomfox inbox", "dangerouslyDisableSandbox": true}), true),
         ];
         for new in cases {
             let item = ask_command(&company, &new).unwrap();
@@ -1148,9 +1157,9 @@ mod tests {
         let item = ask_command(&company, &call(json!({"command": "uname -a", "dangerouslyDisableSandbox": true}), true)).unwrap();
         assert_eq!(shown(&company, item).access.unwrap().extra, r#"{"dangerouslyDisableSandbox":true}"#);
         // A press for a call other than the one shown is refused too.
-        let item = ask_command(&company, &call(json!({"command": "jq . x"}), true)).unwrap();
-        assert!(answer_command(&company, item.n, CommandAnswer::Always, &hash("jq . y")).is_err());
-        assert_eq!(saved(), ["gh", "loomfox"]);
+        let item = ask_command(&company, &call(json!({"command": "loomfox inbox"}), true)).unwrap();
+        assert!(answer_command(&company, item.n, CommandAnswer::Always, &hash("loomfox task list")).is_err());
+        assert_eq!(saved(), ["gh"]);
     }
 
     #[test]
@@ -1162,9 +1171,9 @@ mod tests {
         // Its own answers and rules, so the ones below can be made to fail.
         crate::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
         let cwd = company.join("projects").to_string_lossy().into_owned();
-        let hash = call_hash("Bash", &cwd, "date -u", &json!({"command": "date -u"}));
+        let hash = call_hash("Bash", &cwd, "gh pr list", &json!({"command": "gh pr list"}));
         let asked = |session: &str| {
-            let new = NewCommandAsk { target: "date -u".into(), input: json!({"command": "date -u"}), bound: true, cwd_usual: true, cwd: cwd.clone(), session: Some(session.into()), ..ask() };
+            let new = NewCommandAsk { target: "gh pr list".into(), input: json!({"command": "gh pr list"}), bound: true, cwd_usual: true, cwd: cwd.clone(), session: Some(session.into()), ..ask() };
             ask_command(&company, &new).unwrap()
         };
         let fail = |points: &[&'static str]| FAULT.with_borrow_mut(|now| *now = points.to_vec());
@@ -1180,13 +1189,13 @@ mod tests {
 
         // A rule there before the answer stays.
         fail(&[]);
-        add(&["date".to_string()]).unwrap();
+        add(&["gh".to_string()]).unwrap();
         let item = asked("/s/b.jsonl");
         fail(&["tell"]);
         assert!(always(&item).is_err());
         assert_eq!(rules().len(), 1);
         fail(&[]);
-        remove("date").unwrap();
+        remove("gh").unwrap();
 
         // Nor could it wait again: it says allowed and cut short, never done, and the bot's wait,
         // once over, settles it as told no with the try kept.
