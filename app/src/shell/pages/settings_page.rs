@@ -1275,7 +1275,12 @@ impl Shell {
             rows.push((
                 format!("program-{}", rule.program),
                 t!("access.program_title", program = rule.program).into_owned(),
-                t!("access.program_line").into_owned(),
+                match rule.program.as_str() {
+                    "gh" => t!("access.program_line_gh"),
+                    "loomfox" => t!("access.program_line_loomfox"),
+                    _ => t!("access.program_line"),
+                }
+                .into_owned(),
                 Revoke::Program(rule.program),
             ));
         }

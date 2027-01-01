@@ -1644,7 +1644,7 @@ impl Shell {
                 .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(match checked {
                     Some(_) if connector.is_some() => t!("appr.cmd_footnote_connector", who = who, name = connector.as_deref().unwrap_or_default()).into_owned(),
                     Some(_) if tool_rule.is_some() => t!("appr.cmd_footnote_tool", who = who, what = crate::shell::templates::companies::tool_always_label(tool_rule.as_deref().unwrap_or_default(), &ask.tool_folder)).into_owned(),
-                    Some(_) if always => t!("appr.cmd_footnote_always", programs = programs).into_owned(),
+                    Some(_) if always => always_footnote(&ask.programs),
                     // Why there is no Always allow, in a line.
                     // Not a shell command: none is offered for this one (the connector is read-only or
                     // Ask first, or the run loads your own setup).
@@ -2522,6 +2522,15 @@ fn chat_name(company: &CompanyView, page: &Page) -> String {
         Page::Direct(id) => company.fox_name(id),
         Page::Channel(name) => format!("#{name}"),
         _ => String::new(),
+    }
+}
+
+/// What Always allow for `programs` lets bots run, and what still asks, under its button.
+fn always_footnote(programs: &[String]) -> String {
+    match programs {
+        [one] if one == "gh" => t!("appr.cmd_footnote_always_gh").into_owned(),
+        [one] if one == "loomfox" => t!("appr.cmd_footnote_always_loomfox").into_owned(),
+        _ => t!("appr.cmd_footnote_always", programs = program_names(programs)).into_owned(),
     }
 }
 
