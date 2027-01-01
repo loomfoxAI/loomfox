@@ -455,7 +455,7 @@ pub const CLAUDE: Caps = Caps {
         ("memory", "Edit its memory files"),
         ("hooks", "Show its hooks"),
         ("plugin", "Manage plugins and marketplaces"),
-        ("agents", "Manage its subagents"),
+        ("agents", "Show how to manage its subagents"),
         ("skills", "List its skills"),
         ("notifications", "List its notices, such as an MCP sign-in needed"),
         ("help", "Show help and its commands"),
