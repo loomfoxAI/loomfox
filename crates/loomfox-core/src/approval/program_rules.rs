@@ -50,7 +50,8 @@ enum Part {
     /// A plain read-only command (`head -5`): it never needs a rule.
     ReadOnly(String),
     /// A call of a program that can have a rule: the call as the program reads it
-    /// (`gh pr comment 3 --body x`, options before the action taken out), and the program.
+    /// (`gh pr comment 3 --body x -R o/r`, options before the action moved to the end), and the
+    /// program.
     Program(String, String),
 }
 
@@ -200,8 +201,8 @@ fn only_flags(words: &[&str], flags: &[Flag]) -> bool {
 
 /// A `gh` call's words (after `gh`) as gh reads them, when it only reads or does everyday work
 /// on pull requests, issues and runs: the subcommand, its action for a group, then the rest,
-/// with the options before them taken out (so your deny and ask rules see `gh pr comment 3`
-/// however it was written). Its options before the subcommand, and between a group and its
+/// with the options before them moved to the end (so your deny and ask rules see
+/// `gh pr comment 3 -R o/r` however it was written). Its options before the subcommand, and between a group and its
 /// action, must be `-R`/`--repo` (or `--hostname` before the subcommand) with a value; the
 /// subcommand, and for a group its action ([`GH_ACTIONS`]), must be on a short list; an action
 /// that writes takes only its own options ([`GH_WRITE_FLAGS`]); no word writes a file (`-O`,
@@ -212,6 +213,7 @@ fn gh_call(words: &[&str]) -> Option<Vec<String>> {
     while words.get(at).is_some_and(|word| word.starts_with('-')) {
         at += gh_option(&words[at..], true)?;
     }
+    let mut moved: Vec<&str> = words[..at].to_vec();
     let sub = *words.get(at)?;
     let mut rest = words.get(at + 1..).unwrap_or_default();
     let allowed = match sub {
@@ -220,7 +222,9 @@ fn gh_call(words: &[&str]) -> Option<Vec<String>> {
         _ => {
             let (_, actions) = GH_ACTIONS.iter().find(|(group, _)| *group == sub)?;
             while rest.first().is_some_and(|word| word.starts_with('-')) {
-                rest = &rest[gh_option(rest, false)?..];
+                let taken = gh_option(rest, false)?;
+                moved.extend_from_slice(&rest[..taken]);
+                rest = &rest[taken..];
             }
             let action = *rest.first()?;
             actions.contains(&action)
@@ -232,7 +236,7 @@ fn gh_call(words: &[&str]) -> Option<Vec<String>> {
             || short_letters(word).is_some_and(|letters| letters.contains(['O', 'D', 'F']))
             || (["output", "dir", "input", "body-file", "field", "raw-field"].iter().any(|name| long_is(word, name)) && !GH_PLAIN_FLAGS.iter().any(|flag| long_is(word, flag) && word.trim_start_matches('-').split('=').next() == Some(flag)))
     });
-    (allowed && !writes).then(|| std::iter::once(sub).chain(rest.iter().copied()).map(str::to_string).collect())
+    (allowed && !writes).then(|| std::iter::once(sub).chain(rest.iter().copied()).chain(moved).map(str::to_string).collect())
 }
 
 /// Whether a `gh api` call's words only read: no method but GET, no fields, input or headers.
@@ -283,7 +287,7 @@ fn loomfox_option(words: &[&str]) -> Option<usize> {
 
 /// A `loomfox` call's words (after `loomfox`) as its command line reads them, when they are on
 /// [`LOOMFOX_CALLS`]: the subcommand, its action, then the rest, with the options before them
-/// taken out. Its options before the subcommand and before its action must be ones the command
+/// moved to the end. Its options before the subcommand and before its action must be ones the command
 /// line reads anywhere ([`loomfox_option`]); `--force` or `-f` anywhere asks. None otherwise.
 fn loomfox_call(words: &[&str]) -> Option<Vec<String>> {
     if words.iter().any(|word| long_is(word, "force") || short_letters(word).is_some_and(|letters| letters.contains('f'))) {
@@ -298,17 +302,21 @@ fn loomfox_call(words: &[&str]) -> Option<Vec<String>> {
         }
         Some(taken)
     };
-    let rest = &words[skip(words)?..];
+    let leading = skip(words)?;
+    let mut moved: Vec<&str> = words[..leading].to_vec();
+    let rest = &words[leading..];
     let sub = *rest.first()?;
     let (_, actions) = LOOMFOX_CALLS.iter().find(|(name, _)| *name == sub)?;
     let mut rest = &rest[1..];
     if !actions.is_empty() {
-        rest = &rest[skip(rest)?..];
+        let before = skip(rest)?;
+        moved.extend_from_slice(&rest[..before]);
+        rest = &rest[before..];
         if !rest.first().is_some_and(|action| actions.contains(action)) {
             return None;
         }
     }
-    Some(std::iter::once(sub).chain(rest.iter().copied()).map(str::to_string).collect())
+    Some(std::iter::once(sub).chain(rest.iter().copied()).chain(moved).map(str::to_string).collect())
 }
 
 /// Every rule that can still cover something, in the order you added them.
@@ -1149,6 +1157,17 @@ mod tests {
     }
 
     #[test]
+    fn a_call_reads_with_its_options_moved_to_the_end() {
+        let gh = |words: &[&str]| gh_call(words).map(|call| call.join(" "));
+        assert_eq!(gh(&["-R", "o/r", "pr", "comment", "3"]).as_deref(), Some("pr comment 3 -R o/r"));
+        assert_eq!(gh(&["pr", "-R", "o/r", "comment", "3"]).as_deref(), Some("pr comment 3 -R o/r"));
+        assert_eq!(gh(&["--repo=o/r", "pr", "--repo", "x/y", "view", "3"]).as_deref(), Some("pr view 3 --repo=o/r --repo x/y"));
+        let loomfox = |words: &[&str]| loomfox_call(words).map(|call| call.join(" "));
+        assert_eq!(loomfox(&["channel", "--json", "post", "x"]).as_deref(), Some("channel post x --json"));
+        assert_eq!(loomfox(&["--company", "opn", "task", "--json", "show", "3"]).as_deref(), Some("task show 3 --company opn --json"));
+    }
+
+    #[test]
     fn a_saved_rule_answers_any_bot_and_only_what_it_covers() {
         let fx = isolate();
         assert!(!fx.covers("gh pr list"), "nothing saved yet");
@@ -1191,6 +1210,7 @@ mod tests {
         std::fs::write(&settings, r#"{"permissions":{"deny":["Bash(loomfox channel post:*)"]}}"#).unwrap();
         assert!(!fx.covers("loomfox channel post general hi"));
         assert!(!fx.covers("loomfox channel --json post general hi"));
+        assert!(!fx.covers("loomfox channel --json post x"));
         assert!(!fx.covers("loomfox --company opn channel post general hi"));
         assert!(fx.covers("loomfox channel read general"));
         std::fs::write(&settings, r#"{"permissions":{"ask":["Bash(gh pr:*)"]}}"#).unwrap();
