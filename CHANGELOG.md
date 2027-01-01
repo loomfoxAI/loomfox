@@ -2,6 +2,32 @@
 
 What changed in each Loomfox release. Every release's full list of commits, downloads and checksums is on its [GitHub release page](https://github.com/loomfoxAI/loomfox/releases).
 
+## [0.1.8](https://github.com/loomfoxAI/loomfox/releases/tag/v0.1.8) · 2027-01-01
+
+**Designs, more to Always allow, and agent commands in chat**
+
+Designs is a new place to ask your bots for a screen, see every version they draw on one canvas, and pick the one to build. Always allow now covers a bot's connectors and its agent's own tools as well as its commands, a bot's agent commands such as `/mcp` and `/login` run from its chat, and what you decide from your own terminal is confirmed in the app. Loomfox also no longer redraws the window over and over while nothing changes.
+
+#### New
+
+- 🎨 **Designs:** a new page in Companies mode. Ask a bot to draw a screen and each try becomes a version on one canvas. Select a layer to ask about it or edit it by hand, draw with the Frame, Text and Draw tools, leave comments the bot answers, compare two versions side by side, and press Use on the one you want to make its build task. A design also opens as a tab in Code mode.
+- 📤 **Export and import designs:** save a version as PNG, JPG, SVG, PDF or HTML, several as a zip, or copy one as an image. Import an HTML file or a picture as a new version. Pictures and PDF export on the Mac; Windows and Linux export HTML.
+- ✅ **More to Always allow:** besides its commands, a bot's calls to its connectors and its agent's own tools (edits, web fetch and others) can be always allowed for that bot, right on the chat card. A command card can also always allow `gh` or `loomfox` for every bot, for everyday commands in the bot's own folder; merges, checkouts, edits, deletes and the like still ask. Settings › Access lists every rule with Remove.
+- ⌨️ **Agent commands in chat:** type `/mcp`, `/login`, `/model` or another command of the bot's agent in its DM, and its terminal opens over the chat so you can answer what the command shows. A Sign in button does the same when a connector needs a sign-in.
+- 🔁 **Try again:** when a bot can't start on your message, the reason stays in the chat with Try again, in DMs and channels.
+- 🗂️ **Drag tasks between columns** on the board. A card slides to its new column whenever its task changes status, by you or a bot.
+- 🧾 **Tasks made from an answer** show as a live card under that answer.
+- 🖥️ **Your terminal, confirmed in the app:** approvals and other decisions you make with the `loomfox` command from your own terminal wait in Needs you for your yes. A task moved from the command line shows in Needs you as "Was this you?", and what you post from there reads "You, from Terminal". So a bot can't decide or post as you.
+- 🦊 **Bot card in Code mode:** Bot profile opens a card with the bot's purpose and skills, and See full profile opens its page in a sheet without leaving Code mode.
+- 📱 **Phone helper:** setup and Settings › Computers & phones can install a small background helper, so the Loomfox phone apps (coming soon) can reach this computer at home or over Tailscale. Over Tailscale, only your own devices get in.
+
+#### Fixes
+
+- **Speed:** the window no longer redraws over and over while nothing on it changes, and Code mode keeps its terminal, file, diff, Browser and Mobile tabs ready instead of drawing them again.
+- **Working status:** Home shows Working only while a task's session runs; a Doing task with nothing running reads "doing" in grey. The Tasks list drops its Cost column so titles have room.
+- **Who did what:** hires, folder access, approvals, mail, task chat and activity count as a bot's or yours only from Loomfox's own records, so bots can't post or decide as you.
+- **Layout:** headers stay clear of the window buttons, headers, composers and panels share one edge, Home, Bots, Needs you and Connectors have quieter controls, and setup's wording is plainer.
+
 ## [0.1.7](https://github.com/loomfoxAI/loomfox/releases/tag/v0.1.7) · 2026-12-26
 
 **Chats that show the work, MCP servers, and safer merges**
