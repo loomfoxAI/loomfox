@@ -438,7 +438,7 @@ const KEPT_OUT: &[&str] = &[
     ".git", ".gitmodules", ".gitattributes", ".github", ".claude", ".mcp.json", "mcp.json", ".codex", ".agents", ".agent", ".cursor", ".cursorrules", ".cursorignore", ".windsurf",
     ".windsurfrules", ".gemini", ".geminiignore", ".clinerules", ".cline", ".roo", ".roorules", ".roomodes", ".continue", ".goosehints", ".goose", ".junie", ".kiro", ".amazonq", ".opencode",
     "opencode.json", "opencode.jsonc", ".qwen", ".crush", "crush.json", ".augment", ".kilocode", ".trae", ".factory", ".devin", ".openhands", ".aiderignore", ".vscode", ".idea", ".zed",
-    ".fleet", ".devcontainer", ".husky", ".envrc", ".loomfox", ".lefthook", "lefthook.yml", "lefthook.yaml", ".pre-commit-config.yaml",
+    ".fleet", ".devcontainer", ".husky", ".envrc", ".loomfox", ".pre-commit-config.yaml",
 ];
 
 /// The starts of instruction files agents read by themselves, whatever follows before `.md`:
@@ -450,12 +450,20 @@ const KEPT_OUT_NOTES: &[&str] = &["claude", "agent", "gemini", "copilot", "codex
 /// instruction file ([`KEPT_OUT_NOTES`]), anything `.aider…`, or any name not plain ASCII
 /// (another spelling of one of those is then never told apart).
 fn kept_out(part: &str) -> bool {
-    if !part.is_ascii() {
+    if !part.is_ascii() || windows_alias(part) {
         return true;
     }
     let name = part.to_ascii_lowercase();
     let notes = [".md", ".mdc", ".markdown", ".txt"].iter().any(|end| name.ends_with(end)) && KEPT_OUT_NOTES.iter().any(|start| name.starts_with(start) || name.starts_with(&format!(".{start}")));
-    KEPT_OUT.contains(&name.as_str()) || notes || name.starts_with(".aider")
+    let hooks = ["lefthook", ".lefthook", ".aider"].iter().any(|start| name.starts_with(start));
+    KEPT_OUT.contains(&name.as_str()) || notes || hooks
+}
+
+/// A name Windows may read as another one: ending in a dot or a space (dropped there), with a
+/// colon (a stream of another file), or a short name (`CLAUDE~1.MD`).
+fn windows_alias(part: &str) -> bool {
+    let short = part.as_bytes().windows(2).any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit());
+    part.ends_with('.') || part.ends_with(' ') || part.contains(':') || short
 }
 
 /// Resolves `path` as the file system does: the file itself when it is there, else its nearest
@@ -965,6 +973,9 @@ mod tests {
             "CLAUDE.local.md", "docs/claude-notes.md", "AGENTS.override.md", "agents.md", "AGENT.md", "GEMINI.md", "gemini-extra.md", ".github/copilot-instructions.md", "copilot-instructions.md",
             "CONVENTIONS.md", ".cursor/rules/a.mdc", ".windsurfrules", ".clinerules", ".roo/rules.md", ".continue/config.json", ".goosehints", ".aider.conf.yml", "opencode.json",
             ".junie/guidelines.md", ".kiro/steering/a.md", ".amazonq/rules/a.md", "lefthook.yml", ".pre-commit-config.yaml", "sub/dir/Claude.Local.MD",
+            "lefthook-local.yml", ".lefthook.yml", "lefthook.toml", ".config/lefthook.yml", "Lefthook.YML",
+            // Windows spellings of another name: a trailing dot or space, a stream, a short name.
+            "CLAUDE.md.", "CLAUDE.md ", ".git./config", "src/a.rs:stream", "CLAUDE~1.MD", "docs/NOTES~2.MD",
         ] {
             assert!(!covers_tool_call(&company, "nadia", "Edit", &edit(&run.join(kept)), Some(&run)), "{kept}");
         }

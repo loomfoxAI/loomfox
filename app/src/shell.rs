@@ -1152,6 +1152,20 @@ impl Shell {
             let session = skills.as_deref().zip(record.as_ref().map(|record| record.file.id.as_str()));
             match loomfox_core::worker::session_args(&company.path, fox, &spec.id, spec.caps, &project.path.join("sessions"), session) {
                 Ok(mut got) => {
+                    // Its connectors' config file is kept with the tab's session, and goes when it
+                    // ends; a tab with no session record, or one whose record can't be kept,
+                    // starts without it.
+                    if let Some(config) = got.mcp_config.clone() {
+                        let kept = record.as_ref().map(|record| loomfox_core::dispatch::record_launch_servers(&record.file.path, &company.path, &got.servers, got.user_setup, Some(&config)));
+                        if !matches!(kept, Some(Ok(()))) {
+                            if let Some(Err(error)) = kept {
+                                eprintln!("loomfox: {fox}'s connectors weren't handed to the tab: {error}");
+                            }
+                            let _ = std::fs::remove_file(&config);
+                            got.mcp_config = None;
+                            strip_mcp_config(&mut got.args, &config);
+                        }
+                    }
                     got.put_on(&mut spec.args, &mut spec.env);
                     setup = got;
                 },
@@ -2777,6 +2791,24 @@ impl Shell {
             self.projects.state.window = Some(saved);
             self.projects.state.save();
         }
+    }
+}
+
+/// Takes `--mcp-config <config>` out of a launch's arguments: it starts without those servers.
+fn strip_mcp_config(args: &mut Vec<String>, config: &std::path::Path) {
+    let config = config.to_string_lossy();
+    if let Some(at) = args.windows(2).position(|pair| pair[0] == "--mcp-config" && pair[1] == config) {
+        args.drain(at..at + 2);
+    }
+}
+
+#[cfg(test)]
+mod strip_tests {
+    #[test]
+    fn a_tab_without_its_record_starts_without_its_connectors_file() {
+        let mut args: Vec<String> = ["--model", "x", "--mcp-config", "/s/mcp-a.json", "--strict-mcp-config"].iter().map(|arg| arg.to_string()).collect();
+        super::strip_mcp_config(&mut args, std::path::Path::new("/s/mcp-a.json"));
+        assert_eq!(args, ["--model", "x", "--strict-mcp-config"]);
     }
 }
 

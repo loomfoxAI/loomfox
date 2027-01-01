@@ -302,6 +302,8 @@ pub fn run_in(dir: &Path, root: Option<PathBuf>) -> io::Result<()> {
         // for this folder's runs only: another host's, or an app's own, end once that one is gone.
         let live = loomfox_core::run_end::LiveSet::default().of_host(dir);
         std::thread::spawn(move || {
+            // Connectors' config files no session's record names (a crash, an older version).
+            loomfox_core::dispatch::sweep_launch_configs(Duration::from_secs(10 * 60));
             let ended = loomfox_core::run_end::reconcile_root(&root, Some(&live));
             if !ended.is_empty() {
                 eprintln!("loomfox host: ended {} runs an earlier host left going", ended.len());

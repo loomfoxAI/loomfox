@@ -1200,6 +1200,12 @@ mod tests {
         let three = config(&setup_args(&co, "fern", "claude", &sessions, None).unwrap());
         crate::dispatch::record_launch_servers(&session, &co, &[], false, Some(&three)).unwrap();
         assert!(!b.exists() && three.exists());
+        // What an older version or a crash left, named by no session: swept. Young ones wait.
+        let left = three.with_file_name("mcp-fern.json");
+        std::fs::write(&left, "{}").unwrap();
+        assert_eq!(crate::dispatch::sweep_launch_configs(std::time::Duration::from_secs(3600)), 0, "too young");
+        crate::dispatch::sweep_launch_configs(std::time::Duration::ZERO);
+        assert!(!left.exists() && three.exists(), "the one a session names stays");
     }
 
     fn company() -> (tempfile::TempDir, PathBuf) {
