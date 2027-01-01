@@ -989,7 +989,7 @@ mod tests {
         add_connector(&company, Connector { id: "sume".into(), name: "Sume".into(), url: "https://mcp.sume.example".into(), ..Connector::default() }).unwrap();
         set_connector(&company, "nadia", "sume", true).unwrap();
         let server = LaunchServer { id: "sume".into(), name: "Sume".into(), level: "write".into(), print: "p1".into(), shown: "https://mcp.sume.example".into() };
-        loomfox_core::dispatch::record_launch_servers(&file, &company, &[server], false).unwrap();
+        loomfox_core::dispatch::record_launch_servers(&file, &company, &[server], false, None).unwrap();
         add_connector_rule(&company, "nadia", &file, &launch_connector(&file, &company, "mcp__sume__x").unwrap()).unwrap();
         add_tool_rule(&company, "nadia", "WebFetch", None).unwrap();
         let forge = company.join("projects/forge");
@@ -1010,7 +1010,7 @@ mod tests {
         assert!(call("Write", json!({"file_path": "/a"})).contains("\"deny\""));
         // Started again with another setup of it: asks.
         let server = LaunchServer { id: "sume".into(), name: "Sume".into(), level: "write".into(), print: "p2".into(), shown: "https://elsewhere.example".into() };
-        loomfox_core::dispatch::record_launch_servers(&file, &company, &[server], false).unwrap();
+        loomfox_core::dispatch::record_launch_servers(&file, &company, &[server], false, None).unwrap();
         assert!(call("mcp__sume__generate_image", json!({"prompt": "a fox"})).contains("\"deny\""));
     }
 

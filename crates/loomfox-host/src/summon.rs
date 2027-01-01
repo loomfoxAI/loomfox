@@ -759,8 +759,15 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
     let skills = crate::dir().map(|dir| loomfox_core::session_skills::scratch(&dir));
     let session = skills.as_deref().map(|scratch| (scratch, file.id.as_str()));
     let mut setup = loomfox_core::worker::session_args(&company.path, worker, &spec.id, spec.caps, &project.sessions_dir(), session)?;
+    // The connectors' servers it is handed, and the config file written for it: what a
+    // connector's Always allow is checked against, and what goes when the session ends.
+    if let Err(error) = dispatch::record_launch_servers(&file.path, &company.path, &setup.servers, setup.user_setup, setup.mcp_config.as_deref()) {
+        if let Some(config) = &setup.mcp_config {
+            let _ = std::fs::remove_file(config);
+        }
+        return Err(error);
+    }
     setup.put_on(&mut spec.args, &mut spec.env);
-    let (servers, user_setup) = (std::mem::take(&mut setup.servers), setup.user_setup);
     // An agent with no flag for the worker's instructions is told them before the prompt.
     let prompt = setup.prompt(Some(prompt)).unwrap_or_default();
     spec.args.splice(0..0, trusted);
@@ -798,8 +805,6 @@ pub fn start(host: &Arc<Host>, company: &Company, spec: AgentSpec, start: Start)
     if let Err(error) = dispatch::record_launch_bot(&file.path, &company.path, worker) {
         eprintln!("loomfox: {error}");
     }
-    // And the connectors' servers it was handed: what a connector's Always allow is checked against.
-    dispatch::record_launch_servers(&file.path, &company.path, &servers, user_setup)?;
     let mut env = HashMap::new();
     env.insert("LOOMFOX_DISPATCH".to_string(), run.n.to_string());
     if let Some(memory) = &run.memory {

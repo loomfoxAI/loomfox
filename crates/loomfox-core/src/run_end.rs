@@ -154,11 +154,15 @@ pub fn end(company: &Path, run: Run, how: How) -> Option<Run> {
 
 /// The exit line, unless the run only reported.
 fn exit(session_file: &Path, how: How) {
-    if how != How::Done
-        && let Err(error) = write_exit_line(session_file, how)
-    {
+    if how == How::Done {
+        return;
+    }
+    if let Err(error) = write_exit_line(session_file, how) {
         eprintln!("loomfox: could not write {}: {error}", session_file.display());
     }
+    // Its program is gone: the connectors' config written for its launch goes too. Recovered,
+    // it is handed a new one.
+    dispatch::forget_launch_config(session_file);
 }
 
 /// Marks `run` ended (`how`) unless it already is, as read from disk again: the host and the

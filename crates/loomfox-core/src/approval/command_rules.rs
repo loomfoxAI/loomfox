@@ -433,11 +433,30 @@ pub fn remove_tool_rule(company: &Path, fox: &str, tool: &str, folder: &str) -> 
 }
 
 /// Names inside a project that set up an agent, its hooks, an editor or git: a file change
-/// there always asks, whatever rule there is. Compared without case.
+/// there always asks, whatever rule there is ([`kept_out`]).
 const KEPT_OUT: &[&str] = &[
-    ".git", ".gitmodules", ".gitattributes", ".github", ".claude", "claude.md", ".mcp.json", ".codex", "agents.md", ".agents", ".cursor", ".cursorrules", ".windsurf", ".gemini",
-    ".vscode", ".idea", ".zed", ".devcontainer", ".husky", ".envrc", ".loomfox",
+    ".git", ".gitmodules", ".gitattributes", ".github", ".claude", ".mcp.json", "mcp.json", ".codex", ".agents", ".agent", ".cursor", ".cursorrules", ".cursorignore", ".windsurf",
+    ".windsurfrules", ".gemini", ".geminiignore", ".clinerules", ".cline", ".roo", ".roorules", ".roomodes", ".continue", ".goosehints", ".goose", ".junie", ".kiro", ".amazonq", ".opencode",
+    "opencode.json", "opencode.jsonc", ".qwen", ".crush", "crush.json", ".augment", ".kilocode", ".trae", ".factory", ".devin", ".openhands", ".aiderignore", ".vscode", ".idea", ".zed",
+    ".fleet", ".devcontainer", ".husky", ".envrc", ".loomfox", ".lefthook", "lefthook.yml", "lefthook.yaml", ".pre-commit-config.yaml",
 ];
+
+/// The starts of instruction files agents read by themselves, whatever follows before `.md`:
+/// CLAUDE.md, CLAUDE.local.md, AGENTS.override.md, GEMINI.md, copilot-instructions.md.
+const KEPT_OUT_NOTES: &[&str] = &["claude", "agent", "gemini", "copilot", "codex", "cursor", "windsurf", "cline", "warp", "qwen", "crush", "opencode", "conventions"];
+
+/// Whether one part of a path under the run's folder is somewhere a file change must always
+/// ask: a name that sets up an agent, its hooks, an editor or git ([`KEPT_OUT`]), an agent's
+/// instruction file ([`KEPT_OUT_NOTES`]), anything `.aider…`, or any name not plain ASCII
+/// (another spelling of one of those is then never told apart).
+fn kept_out(part: &str) -> bool {
+    if !part.is_ascii() {
+        return true;
+    }
+    let name = part.to_ascii_lowercase();
+    let notes = [".md", ".mdc", ".markdown", ".txt"].iter().any(|end| name.ends_with(end)) && KEPT_OUT_NOTES.iter().any(|start| name.starts_with(start) || name.starts_with(&format!(".{start}")));
+    KEPT_OUT.contains(&name.as_str()) || notes || name.starts_with(".aider")
+}
 
 /// Resolves `path` as the file system does: the file itself when it is there, else its nearest
 /// folder that is, with the rest of the path under it. None when any part is there in some form
@@ -469,9 +488,9 @@ pub fn file_inside(tool: &str, input: &serde_json::Value, dir: &Path) -> bool {
     if inside.as_os_str().is_empty() {
         return false;
     }
-    let kept_out = inside.components().any(|part| KEPT_OUT.contains(&part.as_os_str().to_string_lossy().to_lowercase().as_str()));
+    let refused = inside.components().any(|part| part.as_os_str().to_str().is_none_or(kept_out));
     let state = crate::git::state_file("x").and_then(|file| file.parent()?.canonicalize().ok());
-    !kept_out && !state.is_some_and(|state| resolved.starts_with(state))
+    !refused && !state.is_some_and(|state| resolved.starts_with(state))
 }
 
 /// Whether a tool rule lets `fox` in `company` make this `tool` call unasked, in a run Loomfox
@@ -804,7 +823,7 @@ mod tests {
         set_access_level(company, "nadia", "sume", level).unwrap();
         let session = company.join("s.jsonl");
         let server = LaunchServer { id: "sume".into(), name: "Sume".into(), level: level.into(), print: print.into(), shown: "https://mcp.sume.example".into() };
-        crate::dispatch::record_launch_servers(&session, company, &[server], false).unwrap();
+        crate::dispatch::record_launch_servers(&session, company, &[server], false, None).unwrap();
         session
     }
 
@@ -870,7 +889,7 @@ mod tests {
         let next = with_sume(&company, "write", "p2");
         assert!(!covers_connector(&company, "nadia", &next, "mcp__sume__generate_image"));
         // One that may load servers of your own setup: none.
-        crate::dispatch::record_launch_servers(&session, &company, &[crate::worker::LaunchServer { id: "sume".into(), name: "Sume".into(), level: "write".into(), print: "p1".into(), shown: String::new() }], true).unwrap();
+        crate::dispatch::record_launch_servers(&session, &company, &[crate::worker::LaunchServer { id: "sume".into(), name: "Sume".into(), level: "write".into(), print: "p1".into(), shown: String::new() }], true, None).unwrap();
         assert!(launch_connector(&session, &company, "mcp__sume__x").is_none());
         assert!(!covers_connector(&company, "nadia", &session, "mcp__sume__generate_image"));
         // Fired: its rules go.
@@ -941,6 +960,18 @@ mod tests {
         }
         for kept in [".git/hooks/pre-commit", ".GIT/config", ".claude/settings.json", ".Claude/hooks.json", ".mcp.json", "sub/.MCP.json", ".codex/config.toml", ".vscode/tasks.json", ".idea/x.xml", "CLAUDE.md", ".github/workflows/ci.yml"] {
             assert!(!covers_tool_call(&company, "nadia", "Edit", &edit(&run.join(kept)), Some(&run)), "{kept}");
+        }
+        for kept in [
+            "CLAUDE.local.md", "docs/claude-notes.md", "AGENTS.override.md", "agents.md", "AGENT.md", "GEMINI.md", "gemini-extra.md", ".github/copilot-instructions.md", "copilot-instructions.md",
+            "CONVENTIONS.md", ".cursor/rules/a.mdc", ".windsurfrules", ".clinerules", ".roo/rules.md", ".continue/config.json", ".goosehints", ".aider.conf.yml", "opencode.json",
+            ".junie/guidelines.md", ".kiro/steering/a.md", ".amazonq/rules/a.md", "lefthook.yml", ".pre-commit-config.yaml", "sub/dir/Claude.Local.MD",
+        ] {
+            assert!(!covers_tool_call(&company, "nadia", "Edit", &edit(&run.join(kept)), Some(&run)), "{kept}");
+        }
+        assert!(covers_tool_call(&company, "nadia", "Edit", &edit(&run.join("docs/notes.md")), Some(&run)), "an ordinary note");
+        // Any name not plain ASCII asks: a look-alike of a kept-out name can't slip by.
+        for odd in ["\u{0130}DEA/x.xml", ".c\u{006C}\u{0338}aude/x", "ＣＬＡＵＤＥ.md", ".git\u{200B}/config", "src/caf\u{e9}.rs"] {
+            assert!(!covers_tool_call(&company, "nadia", "Edit", &edit(&run.join(odd)), Some(&run)), "{odd:?}");
         }
         // Both path fields, or the other tool's: asks.
         let both = serde_json::json!({"file_path": run.join("a.rs").to_string_lossy(), "notebook_path": run.join("b.ipynb").to_string_lossy()});
