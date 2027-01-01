@@ -1809,6 +1809,7 @@ impl Shell {
                     })),
             )
         });
+        let three = self.ny_always(row).is_some();
         let always = self.ny_always(row).map(|always| {
             let row_c = row.clone();
             probed(
@@ -1857,7 +1858,14 @@ impl Shell {
                         .when_some(row.snippet.clone().filter(|_| replies), |this, snippet| {
                             this.child(div().text_size(px(12.5)).line_height(px(17.0)).text_color(theme.muted_foreground).max_h(px(36.0)).overflow_hidden().child(snippet))
                         })
-                        .child(div().mt(px(3.0)).min_h(px(28.0)).flex().items_center().child(meta).child(buttons))
+                        // Three buttons don't fit beside the wait: they get their own line.
+                        .map(|this| {
+                            if three {
+                                this.child(div().mt(px(3.0)).min_h(px(20.0)).flex().items_center().child(meta)).child(div().mt(px(6.0)).flex().items_center().child(buttons))
+                            } else {
+                                this.child(div().mt(px(3.0)).min_h(px(28.0)).flex().items_center().child(meta).child(buttons))
+                            }
+                        })
                         .children(self.ny_reaches(row).map(|reaches| probed(format!("ny-reaches-{ix}"), div().text_size(px(12.0)).text_color(theme.muted_foreground).whitespace_normal().child(reaches)))),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -2681,6 +2689,34 @@ mod tests {
         assert_eq!(filed_by(&company, &item, &ask).as_deref(), Some("filed by Reed"), "filed by one bot for another: both are said");
         item.requested_by = "copycat".into();
         assert_eq!(filed_by(&company, &item, &ask), None, "a bot asking for itself is said once");
+    }
+
+    #[test]
+    fn a_command_row_offers_always_allow_for_its_programs() {
+        let (root, _) = company();
+        let company = load(root.path());
+        let model = company.home.approvals.iter().find(|item| item.waiting(NOW * 2)).unwrap().clone();
+        let request = |n: u32, programs: &[&str]| loomfox_core::approval::Approval {
+            n,
+            kind: Kind::Access,
+            status: Status::Pending,
+            requested_by: "theo".into(),
+            access: Some(loomfox_core::approval::AccessRequest {
+                kind: loomfox_core::approval::AccessKind::Command,
+                fox: "theo".into(),
+                target: "gh pr view 3 && loomfox task show 2".into(),
+                hash: "h".into(),
+                cwd_usual: true,
+                always: !programs.is_empty(),
+                programs: programs.iter().map(|program| program.to_string()).collect(),
+                ..Default::default()
+            }),
+            ..model.clone()
+        };
+        let label = crate::shell::templates::companies::always_label;
+        assert_eq!(label(&request(910, &["gh", "loomfox"])).as_deref(), Some("Always allow gh and loomfox"));
+        assert_eq!(label(&request(912, &["gh", "jq", "loomfox"])).as_deref(), Some("Always allow gh, jq and loomfox"));
+        assert_eq!(label(&request(911, &[])), None);
     }
 
     #[test]

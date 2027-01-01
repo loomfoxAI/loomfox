@@ -5,8 +5,9 @@
 //! denies it and says why ([`expire_command`]).
 //!
 //! Loomfox never answers for you: Allow once lets one call through, Deny says no, and Always
-//! allow keeps a rule for that bot and that exact command ([`super::command_rules`]), which the
-//! hook then answers from without asking again.
+//! allow keeps a rule for each program the command runs ("gh") that has none yet
+//! ([`super::program_rules`]), which the hook then answers from for every bot without asking
+//! again. Rules for one bot's exact command kept before ([`super::command_rules`]) still hold.
 //!
 //! The agent can write the company folder, so nothing there is trusted. When the hook files a
 //! request it also writes the whole call (tool, input, folder, bot, session, number and a hash
@@ -230,11 +231,20 @@ impl CommandRecord {
         format!("{} wants to run {}", self.name, first_line(&self.target))
     }
 
-    /// Whether Always allow can be offered for it: a plain call of a read-only program
-    /// ([`super::command_rules::can_always`]), run in the bot's own folder, by a bot Loomfox's own
-    /// launch record names.
+    /// Whether Always allow can be offered for it: a shell command whose program can have a rule
+    /// ([`super::program_rules::can_always`]), asked by a bot Loomfox's own launch record names,
+    /// in the folder it was launched in.
     pub fn can_always(&self) -> bool {
-        self.bound && self.cwd_usual && super::command_rules::can_always(&self.tool, &self.input) && super::command_rules::plain_input(&self.input) == super::command_rules::simple_command(&self.target)
+        self.bound
+            && self.cwd_usual
+            && self.input.get("command").and_then(serde_json::Value::as_str) == Some(self.target.as_str())
+            && super::program_rules::can_always(&self.tool, &self.input, &self.cwd)
+    }
+
+    /// The programs Always allow would save for it now ([`super::program_rules::to_offer`]):
+    /// empty when it can't be offered.
+    pub fn always_programs(&self) -> Vec<String> {
+        if self.can_always() { super::program_rules::to_offer(&self.tool, &self.input, &self.cwd) } else { Vec::new() }
     }
 
     /// The connector Always allow can be offered for instead: an MCP call to one of the bot's
@@ -555,18 +565,22 @@ pub fn shown(company: &Path, mut item: Approval) -> Approval {
     let mut ask = AccessRequest { kind: AccessKind::Command, expires, ..AccessRequest::default() };
     match record {
         Some(record) => {
-            ask.always = record.can_always();
-            if let Some(connector) = record.connector() {
-                ask.connector = connector.server;
-                ask.connector_name = connector.name;
-                ask.connector_shown = connector.shown;
-            } else if let Some((tool, folder)) = record.tool_rule() {
-                ask.tool_rule = tool.to_string();
-                ask.tool_folder = folder.map(|folder| folder.to_string_lossy().into_owned()).unwrap_or_default();
-                let key = if tool == "NotebookEdit" { "notebook_path" } else { "file_path" };
-                ask.input_path = record.input.get(key).and_then(|path| path.as_str()).unwrap_or_default().to_string();
+            ask.programs = record.always_programs();
+            ask.always = !ask.programs.is_empty();
+            ask.covered = record.can_always() && ask.programs.is_empty();
+            if ask.programs.is_empty() && !ask.covered {
+                if let Some(connector) = record.connector() {
+                    ask.connector = connector.server;
+                    ask.connector_name = connector.name;
+                    ask.connector_shown = connector.shown;
+                } else if let Some((tool, folder)) = record.tool_rule() {
+                    ask.tool_rule = tool.to_string();
+                    ask.tool_folder = folder.map(|folder| folder.to_string_lossy().into_owned()).unwrap_or_default();
+                    let key = if tool == "NotebookEdit" { "notebook_path" } else { "file_path" };
+                    ask.input_path = record.input.get(key).and_then(|path| path.as_str()).unwrap_or_default().to_string();
+                }
             }
-            ask.plain = super::command_rules::can_always(&record.tool, &record.input);
+            ask.plain = super::program_rules::can_always(&record.tool, &record.input, &record.cwd);
             ask.extra = if record.tool == "Bash" { super::command_rules::extra_fields(&record.input) } else { String::new() };
             item.title = record.title();
             item.summary = record.summary.clone();
@@ -640,7 +654,7 @@ pub fn expired(item: &Approval, now: u64) -> bool {
 /// `shown_hash`. The bot, the session and the call come from its record, never the company
 /// folder; Allow once is refused unless the record matches what you were shown. Always allow
 /// is refused too unless the record's call can have a rule ([`CommandRecord::can_always`]), and
-/// stores the rule before it lets the call through. A request already answered, timed out or
+/// stores a rule for each of its programs that has none before it lets the call through. A request already answered, timed out or
 /// gone can't be answered again.
 ///
 /// An Always allow for a connector answers the bot's other requests for that connector too:
@@ -693,7 +707,7 @@ fn answer_one(company: &Path, n: u32, answer: CommandAnswer, shown_hash: &str) -
             }
             if answer == CommandAnswer::Always {
                 if !record.any_always() {
-                    return Err("Always allow is only for a run Loomfox started for this bot, and for a shell command only one plain read-only command in its own folder. Allow it once or deny it.".into());
+                    return Err("Always allow isn't offered for this request. Allow it once or deny it.".into());
                 }
                 (Status::Approved, ALWAYS_ALLOWED)
             } else {
@@ -712,17 +726,18 @@ fn answer_one(company: &Path, n: u32, answer: CommandAnswer, shown_hash: &str) -
     })?;
     super::outcome::stop_here("answer-saved");
     let mut added = false;
+    let mut added_programs: Vec<String> = Vec::new();
     // A connector's Always allow keeps a rule for the connector, never for this call's words.
     let connector = record.as_ref().filter(|record| !record.can_always()).and_then(CommandRecord::connector);
     let tool_rule = record.as_ref().filter(|record| !record.can_always() && connector.is_none()).and_then(|record| record.tool_rule().map(|(tool, folder)| (tool.to_string(), folder)));
     let mut tell = || {
         let Some(record) = &record else { return Ok(()) };
         if note == ALWAYS_ALLOWED {
-            added = match (&connector, &tool_rule) {
-                (Some(connector), _) => super::command_rules::add_connector_rule(company, &record.fox, Path::new(&record.session), connector)?,
-                (None, Some((tool, folder))) => super::command_rules::add_tool_rule(company, &record.fox, tool, folder.as_deref())?,
-                (None, None) => super::command_rules::add_rule(company, &record.fox, &record.cwd, &record.target)?,
-            };
+            match (&connector, &tool_rule) {
+                (Some(connector), _) => added = super::command_rules::add_connector_rule(company, &record.fox, Path::new(&record.session), connector)?,
+                (None, Some((tool, folder))) => added = super::command_rules::add_tool_rule(company, &record.fox, tool, folder.as_deref())?,
+                (None, None) => added_programs = super::program_rules::add(&record.always_programs())?,
+            }
         }
         super::outcome::fault("tell")?;
         let file = answer_file(company, n, &record.session).ok_or("No folder for Loomfox's own settings: set HOME.")?;
@@ -732,14 +747,14 @@ fn answer_one(company: &Path, n: u32, answer: CommandAnswer, shown_hash: &str) -
         // The bot heard nothing, so nothing was answered: a rule this answer made goes too. One
         // that was there before stays.
         let take_back = |record: &CommandRecord| match (&connector, &tool_rule) {
-            (Some(connector), _) => super::command_rules::remove_connector_rule(company, &record.fox, &connector.server),
+            (Some(connector), _) => super::command_rules::remove_connector_rule(company, &record.fox, &connector.server).map(drop),
             (None, Some((tool, folder))) => {
                 let folder = folder.as_deref().and_then(|folder| folder.canonicalize().ok()).map(|folder| folder.to_string_lossy().into_owned()).unwrap_or_default();
-                super::command_rules::remove_tool_rule(company, &record.fox, tool, &folder)
+                super::command_rules::remove_tool_rule(company, &record.fox, tool, &folder).map(drop)
             },
-            (None, None) => super::command_rules::take_back(company, &record.fox, &record.cwd, &record.target),
+            (None, None) => super::program_rules::take_back(&added_programs),
         };
-        if added
+        if (added || !added_programs.is_empty())
             && let Some(record) = &record
             && let Err(kept) = take_back(record)
         {
@@ -840,6 +855,23 @@ fn close(item: &Approval, meta: &mut super::Meta, why: String) {
 /// Loomfox stopped before the bot could be told: that bot is told no, so the request says so.
 pub fn expire_command(item: &Approval, minutes: u64) -> Result<Approval, String> {
     update(item, |meta| close(item, meta, timed_out_note(minutes)))
+}
+
+/// An Always allow rule saved while `item` waited now covers its call (another card's press):
+/// it is allowed with no answer from you. Whether it was: one you answered meanwhile is left as
+/// it is, and its answer is the one the bot gets.
+pub fn allowed_by_rule(item: &Approval) -> Result<bool, String> {
+    let mut allowed = false;
+    update(item, |meta| {
+        if meta.status == Status::Pending && meta.outcome.is_none() {
+            meta.status = Status::Approved;
+            meta.decision_note = Some(ALWAYS_ALLOWED.into());
+            meta.decided_at = Some(time::now());
+            meta.snoozed_until = None;
+            allowed = true;
+        }
+    })?;
+    Ok(allowed)
 }
 
 /// Session `session` ended its turn: its command requests still pending wait on nothing now.
@@ -1077,33 +1109,43 @@ mod tests {
     }
 
     #[test]
-    fn always_allow_keeps_a_rule_only_for_a_plain_read_only_command_of_a_bound_bot() {
-        use super::super::command_rules::{covers, rules};
+    fn always_allow_saves_a_rule_for_the_program_not_yet_allowed() {
+        use super::super::program_rules::rules;
         let (_dir, company) = company();
         let cwd = company.join("projects").to_string_lossy().into_owned();
         let hash = |command: &str| call_hash("Bash", &cwd, command, &json!({"command": command}));
-        let call = |input: serde_json::Value, bound: bool, cwd_usual: bool| {
+        let call = |input: serde_json::Value, bound: bool| {
             let target = input["command"].as_str().unwrap_or_default().to_string();
-            NewCommandAsk { target, input, bound, cwd_usual, cwd: cwd.clone(), ..ask() }
+            NewCommandAsk { target, input, bound, cwd_usual: true, cwd: cwd.clone(), ..ask() }
         };
-        let date = |command: &str, bound: bool, cwd_usual: bool| call(json!({"command": command}), bound, cwd_usual);
-        let item = ask_command(&company, &date("date -u", true, true)).unwrap();
+        let saved = || rules().into_iter().map(|rule| rule.program).collect::<Vec<_>>();
+        let item = ask_command(&company, &call(json!({"command": "gh pr view 3 | head -5"}), true)).unwrap();
         let shown_ask = shown(&company, item.clone()).access.unwrap();
         assert!(shown_ask.always && shown_ask.plain && shown_ask.extra.is_empty(), "offered");
-        let decided = answer_command(&company, item.n, CommandAnswer::Always, &hash("date -u")).unwrap();
+        assert_eq!(shown_ask.programs, ["gh"]);
+        let decided = answer_command(&company, item.n, CommandAnswer::Always, &hash("gh pr view 3 | head -5")).unwrap();
         assert_eq!((decided.status, decided.decision_note.as_deref()), (Status::Approved, Some(ALWAYS_ALLOWED)));
-        assert_eq!(private_decision(&company, item.n, "/s/a.jsonl", &hash("date -u")), Some(true), "and this call runs");
-        assert!(covers(&company, "nadia", &cwd, "Bash", &json!({"command": "date -u"})));
-        assert!(!covers(&company, "nadia", &company.to_string_lossy(), "Bash", &json!({"command": "date -u"})), "only in its folder");
-        // Chaining, a program that isn't read-only, a bot only the company folder names, another
-        // folder, or another input key: never offered, and a press is refused with nothing stored.
+        assert_eq!(private_decision(&company, item.n, "/s/a.jsonl", &hash("gh pr view 3 | head -5")), Some(true), "and this call runs");
+        assert_eq!(saved(), ["gh"]);
+        // Only what isn't allowed yet is offered next time.
+        let item = ask_command(&company, &call(json!({"command": "loomfox task show 2"}), true)).unwrap();
+        assert_eq!(shown(&company, item).access.unwrap().programs, ["loomfox"]);
+        let item = ask_command(&company, &call(json!({"command": "gh pr list"}), true)).unwrap();
+        let covered = shown(&company, item).access.unwrap();
+        assert!(covered.programs.is_empty() && covered.covered && !covered.always, "already allowed: nothing to offer");
+        // A program that never can, shell syntax Loomfox can't read, two ruled programs, a bot
+        // only the company folder names, a folder other than its own, or another input key:
+        // never offered, and a press is refused with nothing stored.
+        let mut elsewhere = call(json!({"command": "loomfox inbox"}), true);
+        elsewhere.cwd_usual = false;
         let cases = [
-            date("date -u; id", true, true),
-            date("cargo test", true, true),
-            date("git status", true, true),
-            date("uname -a", false, true),
-            date("uname -a", true, false),
-            call(json!({"command": "uname -a", "dangerouslyDisableSandbox": true}), true, true),
+            call(json!({"command": "gh pr list && rm -rf build"}), true),
+            call(json!({"command": "python3 x.py"}), true),
+            call(json!({"command": "gh pr view $(id)"}), true),
+            call(json!({"command": "gh pr view 3 && loomfox inbox"}), true),
+            call(json!({"command": "loomfox inbox"}), false),
+            elsewhere,
+            call(json!({"command": "loomfox inbox", "dangerouslyDisableSandbox": true}), true),
         ];
         for new in cases {
             let item = ask_command(&company, &new).unwrap();
@@ -1112,26 +1154,26 @@ mod tests {
             assert_eq!(get(&company, item.n).status, Status::Pending, "still waits for Once or Deny");
         }
         // The extra field is shown with the request.
-        let item = ask_command(&company, &call(json!({"command": "uname -a", "dangerouslyDisableSandbox": true}), true, true)).unwrap();
+        let item = ask_command(&company, &call(json!({"command": "uname -a", "dangerouslyDisableSandbox": true}), true)).unwrap();
         assert_eq!(shown(&company, item).access.unwrap().extra, r#"{"dangerouslyDisableSandbox":true}"#);
         // A press for a call other than the one shown is refused too.
-        let item = ask_command(&company, &date("uname -a", true, true)).unwrap();
-        assert!(answer_command(&company, item.n, CommandAnswer::Always, &hash("date -u")).is_err());
-        assert_eq!(rules(&company).len(), 1);
+        let item = ask_command(&company, &call(json!({"command": "loomfox inbox"}), true)).unwrap();
+        assert!(answer_command(&company, item.n, CommandAnswer::Always, &hash("loomfox task list")).is_err());
+        assert_eq!(saved(), ["gh"]);
     }
 
     #[test]
     fn an_always_answer_the_bot_never_heard_takes_back_only_the_rule_it_made() {
-        use super::super::command_rules::{add_rule, rules};
+        use super::super::program_rules::{add, remove, rules};
         use super::super::outcome::FAULT;
         use super::super::Carried;
         let (dir, company) = company();
         // Its own answers and rules, so the ones below can be made to fail.
         crate::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
         let cwd = company.join("projects").to_string_lossy().into_owned();
-        let hash = call_hash("Bash", &cwd, "date -u", &json!({"command": "date -u"}));
+        let hash = call_hash("Bash", &cwd, "gh pr list", &json!({"command": "gh pr list"}));
         let asked = |session: &str| {
-            let new = NewCommandAsk { target: "date -u".into(), input: json!({"command": "date -u"}), bound: true, cwd_usual: true, cwd: cwd.clone(), session: Some(session.into()), ..ask() };
+            let new = NewCommandAsk { target: "gh pr list".into(), input: json!({"command": "gh pr list"}), bound: true, cwd_usual: true, cwd: cwd.clone(), session: Some(session.into()), ..ask() };
             ask_command(&company, &new).unwrap()
         };
         let fail = |points: &[&'static str]| FAULT.with_borrow_mut(|now| *now = points.to_vec());
@@ -1143,17 +1185,17 @@ mod tests {
         assert!(always(&item).is_err());
         let after = get(&company, item.n);
         assert_eq!((after.status, after.tries.len()), (Status::Pending, 1));
-        assert!(rules(&company).is_empty());
+        assert!(rules().is_empty());
 
         // A rule there before the answer stays.
         fail(&[]);
-        add_rule(&company, "nadia", &cwd, "date -u").unwrap();
+        add(&["gh".to_string()]).unwrap();
         let item = asked("/s/b.jsonl");
         fail(&["tell"]);
         assert!(always(&item).is_err());
-        assert_eq!(rules(&company).len(), 1);
+        assert_eq!(rules().len(), 1);
         fail(&[]);
-        super::super::command_rules::remove_rule(&company, "nadia", &rules(&company)[0].cwd, "date -u").unwrap();
+        remove("gh").unwrap();
 
         // Nor could it wait again: it says allowed and cut short, never done, and the bot's wait,
         // once over, settles it as told no with the try kept.
@@ -1163,7 +1205,7 @@ mod tests {
         assert!(why.ends_with("It couldn't wait for you again either: Stopped at put-back for the test."), "{why}");
         let after = get(&company, item.n);
         assert_eq!((after.status, after.carried()), (Status::Approved, Carried::Failed));
-        assert!(rules(&company).is_empty());
+        assert!(rules().is_empty());
         fail(&[]);
         expire_command(&after, 9).unwrap();
         let after = get(&company, item.n);

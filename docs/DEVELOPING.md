@@ -781,25 +781,35 @@ loomfox hook --session <file> --status needs_you [--detail <text>]
   Code still asks you; Loomfox never answers it.
 - **A bot's command requests** (`hook::bridge_permission`, `approval::command`): in a bot's run
   the `PermissionRequest` hook files the call to Needs you and waits for Allow once (⌘↵),
-  Always allow (A) or Deny (D). Always allow (`approval::command_rules`) keeps a rule for that
-  bot, its company, the canonical folder it ran in and that exact command text (spaces at the
-  ends trimmed, nothing else) in Loomfox's state folder (`command-rules.json`), never in Claude
-  Code's `--settings`. It is offered only when the Bash input holds nothing but `command`,
-  `description` and `timeout` (`dangerouslyDisableSandbox` only as false; any other field is
-  shown on the request), the command uses an allowlist of characters (no quotes, `$`, `;`, `&`,
-  `|`, redirects, globs or line breaks), its program is on `command_rules::PROGRAMS`, named
-  exactly (date, uname, pwd, whoami, id, echo, ls, du, df, stat; not git, whose repository config
-  can run programs, and nothing that reads a file, since a path can be a link out of the folder),
-  and it names no path (flags only; no `/` or `..`; no flag that follows links),
-  run in the folder Loomfox launched the run in, for a run whose bot Loomfox recorded at launch
-  (`dispatch::record_launch_bot`, not the run record in the company folder). The hook answers a
-  covered call, in exactly the rule's folder, without filing it. Rules are listed in Settings ›
-  Access with Remove; firing a bot drops its rules (`fire::revoke_all`) and Undo doesn't bring
-  them back (Undo drops any rule for the bot first and refuses if one is left). Every change to
-  `command-rules.json` (an Always allow answer and its take-back, Remove, a firing) takes its lock, reads the file
-  and changes what it says now (`command_rules::edit`), so two companies' answers at once both
-  keep their rule; one that can't get the lock saves nothing and says so. It is a last lock
-  (`RecordLock::take_last`, `locks/command-rules.lock`, never one a record shares): the answer
+  Always allow (A) or Deny (D). Always allow (`approval::program_rules`) is named for the
+  program it saves ("Always allow gh"). Only `gh` and `loomfox` can have a rule
+  (`program_rules::ELIGIBLE`), and only for everyday calls: `gh` with its `-R`/`--repo` and
+  `--hostname` options read as gh reads them, `search`, `status`, `browse`, `api` for GET only,
+  or a group and one of its reading actions (`program_rules::GH_ACTIONS`: `pr view`,
+  `pr comment`, `issue list`, `run watch` and the like), and no word that writes or uploads a
+  file or ends the options; `loomfox` with `--json` and `--company` read as its command line reads
+  them and a subcommand and action on `program_rules::LOOMFOX_CALLS`, never with `--force`. A command is read the way the shell splits it (parts joined by
+  `;`, `&&`, `||`, `|`, `&` or a line break; quotes and escapes taken out). A rule is kept per
+  person in Loomfox's state folder (`program-rules.json`), never in Claude Code's `--settings`,
+  and it answers every bot Loomfox launched (`dispatch::record_launch_bot`), in any company,
+  running or new, in the folder it was launched in. The hook answers a call without filing it
+  when exactly one part is a ruled call and every other part is a plain read-only command
+  (`head`, `grep`, `sort`, reading only what is piped in, each with only flags known not to
+  write or run anything); while a request waits, a rule saved for its program on another card
+  settles it too (`command::allowed_by_rule`). It is never offered, and never answers, when the
+  command holds `$`, backticks, globs, braces, subshells, heredocs or a redirect other than to
+  `/dev/null` or another stream, changes folder, or has a word (or a value after `=` or a short
+  flag) that is an absolute path, holds `..`, starts with `@`, names Loomfox's records or an
+  agent's own settings, or leads outside the folder once links are followed (a link that can't
+  be followed counts as outside), or for a Bash input with `dangerouslyDisableSandbox: true`. A
+  deny or ask rule in your Claude Code settings, read on every call, still asks; settings it
+  can't read make it ask. Rules are listed in
+  Settings › Access with Remove. Rules kept before for one bot's exact command
+  (`approval::command_rules`, `command-rules.json`) still answer and stay listed until removed;
+  firing a bot drops those (`fire::revoke_all`). Every change to `program-rules.json` (an Always
+  allow answer and its take-back, Remove) takes its lock and reads the file as it is now; a file
+  it can't read is never written over. It is a last lock (`RecordLock::take_last`,
+  `locks/program-rules.lock`): the answer
   adds its rule while it holds the approval's lock, and nothing is locked under it. A request's hash
   covers every input field besides the description, so a call that changed isn't the one you
   pressed for; one with any field besides `timeout` opens on its own page before it can be

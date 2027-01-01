@@ -104,6 +104,7 @@ use crate::time;
 pub mod blocks;
 pub mod command;
 pub mod command_rules;
+pub mod program_rules;
 pub mod outcome;
 pub use command::{ALLOWED_ONCE, ALWAYS_ALLOWED, CommandAnswer, NewCommandAsk, answer_command, ask_command};
 pub use outcome::{Carried, Outcome, Try};
@@ -314,8 +315,16 @@ pub struct AccessRequest {
     /// The file a file change is to, as its call names it.
     #[serde(default, skip)]
     pub input_path: String,
-    /// Whether the call itself could have an Always allow rule (a plain call of a read-only
-    /// program), wherever it runs: only from the record.
+    /// The programs Always allow would save for it ("gh", "loomfox"), each one no rule covers
+    /// yet: only from the record ([`command::CommandRecord::always_programs`]).
+    #[serde(default, skip)]
+    pub programs: Vec<String>,
+    /// Whether rules already cover every program it runs, though it still asked (a deny rule in
+    /// your Claude Code settings matched): only from the record.
+    #[serde(default, skip)]
+    pub covered: bool,
+    /// Whether the call itself could have an Always allow rule (no program that never can, and
+    /// nothing the shell would expand), wherever it runs: only from the record.
     #[serde(default, skip)]
     pub plain: bool,
     /// What a Bash call asks besides its command and description, as JSON ("timeout",

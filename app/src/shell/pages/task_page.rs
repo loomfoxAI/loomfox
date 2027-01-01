@@ -4686,6 +4686,74 @@ mod tests {
             assert!(cx.debug_bounds("tp-asks").is_some() && cx.debug_bounds("ch-approval-command-1").is_none(), "a question with no request");
         }
 
+        /// A command card offers Always allow for the programs it runs: pressing it allows this
+        /// call and saves a rule every bot's later requests are answered from.
+        #[gpui::test]
+        fn always_allow_on_a_command_card_saves_its_program(cx: &mut TestAppContext) {
+            use loomfox_core::approval::command::{NewCommandAsk, ask_command};
+            let (dir, root, project, made) = root();
+            loomfox_core::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+            let company = root.join("globes/demo/companies/opn");
+            std::fs::create_dir_all(company.join("foxes/mira")).unwrap();
+            std::fs::write(company.join("foxes/mira/fox.toml"), "name = \"Mira\"\nagent = \"claude\"\n").unwrap();
+            let made = task::assign(&project, &made, Some("mira")).unwrap();
+            let made = task::set_status(&project, &made, TaskStatus::Doing).unwrap();
+            let stamp = |ago: u64| loomfox_core::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(loomfox_core::time::now_secs() - ago));
+            std::fs::create_dir_all(project.sessions_dir()).unwrap();
+            let (session, transcript) = (project.sessions_dir().join("2026-12-21-100000-aaa111.jsonl"), dir.path().join("transcript.jsonl"));
+            let command = "gh pr list --json title 2>&1 | head -5";
+            let lines = |values: &[serde_json::Value]| values.iter().map(|value| format!("{value}\n")).collect::<String>();
+            std::fs::write(
+                &transcript,
+                lines(&[
+                    serde_json::json!({"type": "user", "timestamp": stamp(30), "message": {"content": "Do it"}}),
+                    serde_json::json!({"type": "assistant", "timestamp": stamp(20), "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": command}}]}}),
+                ]),
+            )
+            .unwrap();
+            std::fs::write(
+                &session,
+                lines(&[
+                    serde_json::json!({"ts": stamp(30), "event": "start", "agent": "claude", "fox": "mira", "task": made.key}),
+                    serde_json::json!({"ts": stamp(30), "event": "transcript", "path": transcript}),
+                    serde_json::json!({"ts": stamp(19), "event": "status", "status": "needs_you", "detail": loomfox_core::approval::command::waiting_detail(command)}),
+                ]),
+            )
+            .unwrap();
+            let new = NewCommandAsk {
+                fox: "mira".into(),
+                name: "Mira".into(),
+                agent: "Claude Code".into(),
+                project: Some("forge".into()),
+                task: Some(made.key.clone()),
+                tool: "Bash".into(),
+                input: serde_json::json!({ "command": command }),
+                target: command.into(),
+                cwd: company.to_string_lossy().into_owned(),
+                cwd_usual: true,
+                bound: true,
+                session: Some(session.to_string_lossy().into_owned()),
+                wait_secs: 600,
+                ..Default::default()
+            };
+            let n = ask_command(&company, &new).unwrap().n;
+            let (shell, cx) = open(cx, &root, &made.key);
+            shell.update_in(cx, |shell, _, cx| {
+                shell.reload_now(cx);
+                shell.load_task_page(cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("ch-approval-approve-1").is_some(), "Allow once");
+            let always = cx.debug_bounds("ch-approval-always-1").expect("Always allow gh");
+            cx.simulate_click(always.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            let item = loomfox_core::approval::get(&company, &n.to_string()).unwrap();
+            assert_eq!((item.status, item.decision_note.as_deref()), (loomfox_core::approval::Status::Approved, Some(loomfox_core::approval::ALWAYS_ALLOWED)));
+            let saved: Vec<String> = loomfox_core::approval::program_rules::rules().into_iter().map(|rule| rule.program).collect();
+            assert_eq!(saved, ["gh"], "head is read-only and needs no rule");
+        }
+
         /// The task's chat shows a live edit's lines, folds them once it answered, and says what
         /// the turn changed.
         #[gpui::test]
