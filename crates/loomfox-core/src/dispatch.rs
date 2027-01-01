@@ -269,6 +269,27 @@ fn remove_config(entry: &serde_json::Value) {
     }
 }
 
+/// Removes connectors' config files (`mcp-….json`) in Loomfox's state that no session's record
+/// names and that are older than `grace`: what a crash, a failed launch or an older version
+/// left. A launch writes its file just before it records it, hence the grace.
+pub fn sweep_launch_configs(grace: std::time::Duration) -> usize {
+    let Some(file) = crate::git::state_file(LAUNCH_SERVERS) else { return 0 };
+    let Some(dir) = file.parent() else { return 0 };
+    let Ok(_lock) = crate::record_lock::RecordLock::take_last("launch-servers", "the session's connectors") else { return 0 };
+    let named: std::collections::HashSet<String> = read_launch_servers().values().filter_map(|entry| entry["config"].as_str().map(str::to_string)).collect();
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let mut gone = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let ours = path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("mcp-") && name.ends_with(".json"));
+        let old = entry.metadata().ok().filter(|meta| meta.is_file()).and_then(|meta| meta.modified().ok()).and_then(|at| at.elapsed().ok()).is_some_and(|age| age >= grace);
+        if ours && old && !named.contains(path.to_string_lossy().as_ref()) && std::fs::remove_file(&path).is_ok() {
+            gone += 1;
+        }
+    }
+    gone
+}
+
 /// The session ended: the connectors' config file written for its launch goes. Its record
 /// stays, so its pending requests still read what it was handed.
 pub fn forget_launch_config(session: &Path) {
