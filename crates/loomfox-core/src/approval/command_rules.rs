@@ -1,5 +1,7 @@
-//! Always allow: you let one bot run one exact, read-only shell command in one folder, from then
-//! on, without asking.
+//! Always allow for one exact command: one bot may run one exact, read-only shell command in one
+//! folder, from then on, without asking. The Always allow button now saves rules for programs
+//! instead ([`super::program_rules`]); the exact rules kept before still hold and are listed in
+//! Settings › Access until you remove them.
 //!
 //! A rule is the bot, its company, the canonical folder it was allowed in and the command's exact
 //! text, nothing wider: no prefixes, no other folders, no other tools. A connector rule is the
@@ -223,6 +225,7 @@ pub fn add_rule(company: &Path, fox: &str, cwd: &str, command: &str) -> Result<b
 }
 
 /// Takes back the rule [`add_rule`] made from the same words.
+#[cfg(test)]
 pub(super) fn take_back(company: &Path, fox: &str, cwd: &str, command: &str) -> Result<bool, String> {
     let (company, cwd, command) = rule_of(company, fox, cwd, command)?;
     remove_exact(&company, fox, &cwd, &command)

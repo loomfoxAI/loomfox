@@ -1363,6 +1363,22 @@ impl Shell {
         } else {
             Button::new(id, action).variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(on_click).into_any_element()
         };
+        // A command shown whole also offers Always allow for its programs, beside Allow once.
+        let always = match need {
+            Need::Approval(item) => always_label(item).map(|label| {
+                let n = item.n;
+                probed(
+                    format!("{place}-always-{ix}"),
+                    Button::new((SharedString::from(format!("{place}-always")), ix), label).variant(ButtonVariant::Outline).size(ButtonSize::Xs).on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.co.nyd.always_here = true;
+                        this.decide(n, Status::Approved, None, cx);
+                        this.co.nyd.always_here = false;
+                    })),
+                )
+            }),
+            _ => None,
+        };
         let row = div()
             .id((SharedString::from(format!("{place}-need")), ix))
             .cursor_pointer()
@@ -1377,6 +1393,7 @@ impl Shell {
                         )),
                         _ => None,
                     })
+                    .children(always)
                     .child(probed(format!("{place}-act-{ix}"), button)),
             )
             .on_click(cx.listener(move |this, _, window, cx| this.open_need(open.clone(), open_action.clone(), window, cx)));
@@ -1844,7 +1861,7 @@ impl Shell {
                 cx.notify();
                 return false;
             }
-            // Always allow only from its own button on the command's page.
+            // Always allow only from its own button (a card, a row or the command's page).
             let answer = match status {
                 Status::Approved if self.co.nyd.always_here && (self.co.nyd.deciding_here || offered) => CommandAnswer::Always,
                 Status::Approved => CommandAnswer::Once,
@@ -2441,7 +2458,7 @@ pub(in crate::shell) fn asks_more(extra: &str) -> bool {
 /// The Always allow a command request offers on its row, toast and card as well as its page,
 /// from its record: "Always allow Sume" for the connector its MCP call goes to, "Always allow
 /// edits in forge" or "Always allow web fetch" for one of the agent's own tools, and "Always
-/// allow" for one plain shell command. Off its page, only for a call shown whole (`read`, or
+/// allow gh and loomfox" for a shell command's programs no rule covers yet. Off its page, only for a call shown whole (`read`, or
 /// one a row shows whole); a connector's covers every call to it, so it needs no reading. None
 /// when it offers none.
 pub(in crate::shell) fn always_label_read(item: &loomfox_core::approval::Approval, read: bool) -> Option<String> {
@@ -2456,7 +2473,7 @@ pub(in crate::shell) fn always_label_read(item: &loomfox_core::approval::Approva
     if !ask.tool_rule.is_empty() {
         return Some(tool_always_label(&ask.tool_rule, &ask.tool_folder));
     }
-    ask.always.then(|| t!("needs.always_allow").into_owned())
+    ask.always.then(|| t!("needs.always_allow_programs", programs = crate::shell::pages::approval_detail::program_names(&ask.programs)).into_owned())
 }
 
 /// [`always_label_read`] for a request off its page, unread.

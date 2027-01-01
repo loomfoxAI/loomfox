@@ -175,6 +175,11 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
     if bound && cwd_usual && loomfox_core::approval::command_rules::covers(&company, &fox, &cwd, tool, &input) {
         return Some(permission_output(true, ""));
     }
+    // Always allow for a program: a rule you kept answers every bot Loomfox launched, when every
+    // part of the command is covered ([`loomfox_core::approval::program_rules::covers`]).
+    if bound && loomfox_core::approval::program_rules::covers(tool, &input, &cwd) {
+        return Some(permission_output(true, ""));
+    }
     let place = match (&run.channel, &project) {
         (_, Some(project)) => project.name.clone(),
         (Some(channel), None) => format!("#{channel}"),
@@ -199,6 +204,7 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
         wait_secs: wait.as_secs().max(1),
         connector,
     };
+    let (rule_tool, rule_input, rule_cwd) = (new.tool.clone(), new.input.clone(), new.cwd.clone());
     let item = match command::ask_command(&company, &new) {
         Ok(item) => item,
         Err(error) => {
@@ -216,6 +222,11 @@ pub fn bridge_permission(session: &Path, payload: &Value, wait: Duration, poll: 
             command::forget(&company, item.n);
             let why = if allow { String::new() } else { "The person said no to this. Go on without it, or explain why it is needed.".to_string() };
             return Some(permission_output(allow, &why));
+        }
+        // Always allow pressed for the same program on another bot's card while this waited.
+        if bound && loomfox_core::approval::program_rules::covers(&rule_tool, &rule_input, &rule_cwd) && command::allowed_by_rule(&item).unwrap_or(false) {
+            command::forget(&company, item.n);
+            return Some(permission_output(true, ""));
         }
         if start.elapsed() >= wait {
             let minutes = wait.as_secs().div_ceil(60);
@@ -1012,6 +1023,53 @@ mod tests {
         let server = LaunchServer { id: "sume".into(), name: "Sume".into(), level: "write".into(), print: "p2".into(), shown: "https://elsewhere.example".into() };
         loomfox_core::dispatch::record_launch_servers(&file, &company, &[server], false, None).unwrap();
         assert!(call("mcp__sume__generate_image", json!({"prompt": "a fox"})).contains("\"deny\""));
+    }
+
+    #[test]
+    fn a_program_rule_answers_every_bot_launched_by_loomfox() {
+        use loomfox_core::approval::program_rules;
+        loomfox_core::git::use_trust_file_on_this_thread(state_file());
+        let (_dir, company, file) = bot_run();
+        let (_other_dir, other_company, other_file) = bot_run();
+        let call = |file: &Path, cwd: &Path, command: &str, wait: Duration| {
+            let payload = json!({"tool_name":"Bash","tool_input":{"command": command},"cwd": cwd.to_string_lossy()});
+            bridge_permission(file, &payload, wait, Duration::from_millis(10)).unwrap()
+        };
+        let allowed = |out: String| serde_json::from_str::<Value>(&out).unwrap()["hookSpecificOutput"]["decision"]["behavior"] == "allow";
+        let forge = company.join("projects/forge");
+        loomfox_core::dispatch::record_launch_dir(&file, &forge).unwrap();
+        loomfox_core::dispatch::record_launch_bot(&file, &company, "nadia").unwrap();
+        loomfox_core::dispatch::record_launch_dir(&other_file, &other_company).unwrap();
+        loomfox_core::dispatch::record_launch_bot(&other_file, &other_company, "nadia").unwrap();
+        assert!(!allowed(call(&file, &forge, "gh pr list", Duration::from_millis(50))), "nothing saved: it asks");
+        program_rules::add(&["gh".to_string()]).unwrap();
+        // Another company, another folder: the same rule answers, and nothing is filed.
+        let before = loomfox_core::approval::list(&other_company).len();
+        assert!(allowed(call(&other_file, &other_company, "gh pr view 3 --json title --jq '.title | ascii' 2>&1 | head -5", Duration::from_millis(50))));
+        assert_eq!(loomfox_core::approval::list(&other_company).len(), before);
+        // A part no rule covers still asks.
+        for command in ["gh pr list && cargo test", "gh x && rm -rf y", "gh x | sh", "gh x > out"] {
+            assert!(!allowed(call(&file, &forge, command, Duration::from_millis(50))), "{command}");
+        }
+        // A card already waiting is answered once its program gets a rule.
+        let waiting = {
+            let (file, forge, state) = (file.clone(), forge.clone(), state_file());
+            std::thread::spawn(move || {
+                loomfox_core::git::use_trust_file_on_this_thread(state);
+                let payload = json!({"tool_name":"Bash","tool_input":{"command": "jq . data"},"cwd": forge.to_string_lossy()});
+                bridge_permission(&file, &payload, Duration::from_secs(5), Duration::from_millis(10)).unwrap()
+            })
+        };
+        while !loomfox_core::approval::list(&company).iter().any(|item| item.status == loomfox_core::approval::Status::Pending && item.title.contains("jq")) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        program_rules::add(&["jq".to_string()]).unwrap();
+        assert!(allowed(waiting.join().unwrap()));
+        let item = loomfox_core::approval::list(&company).into_iter().find(|item| item.title.contains("jq")).unwrap();
+        assert_eq!(item.status, loomfox_core::approval::Status::Approved);
+        // Removed: it asks again.
+        program_rules::remove("gh").unwrap();
+        assert!(!allowed(call(&file, &forge, "gh pr list", Duration::from_millis(50))));
     }
 
     #[test]

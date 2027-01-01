@@ -657,8 +657,8 @@ impl Shell {
         }
     }
 
-    /// Always allow on a command's page: this call, and the bot runs that exact command unasked
-    /// from now on. Only offered for one plain command ([`AccessRequest::always`]).
+    /// Always allow: this call, and from now on every bot runs the programs it names unasked.
+    /// Only offered where a rule can cover the command ([`AccessRequest::always`]).
     pub(in crate::shell) fn always_allow_here(&mut self, n: u32, cx: &mut Context<Self>) {
         self.co.nyd.always_here = true;
         self.decide_here(n, Status::Approved, cx);
@@ -1590,7 +1590,7 @@ impl Shell {
             let connector = (checked.is_some() && !ask.always && !ask.connector.is_empty()).then(|| ask.connector_name.clone());
             // Or for every call of the agent's own tool this is (an edit, a web fetch).
             let tool_rule = (checked.is_some() && !ask.always && connector.is_none() && !ask.tool_rule.is_empty()).then(|| ask.tool_rule.clone());
-            let command_text = loomfox_core::approval::command_rules::simple_command(&ask.target).unwrap_or_default().to_string();
+            let programs = program_names(&ask.programs);
             div()
                 .flex()
                 .flex_col()
@@ -1617,7 +1617,7 @@ impl Shell {
                             let label = match (&connector, &tool_rule) {
                                 (Some(name), _) => t!("needs.always_allow_connector", name = name).into_owned(),
                                 (None, Some(tool)) => crate::shell::templates::companies::tool_always_label(tool, &ask.tool_folder),
-                                (None, None) => t!("needs.always_allow").into_owned(),
+                                (None, None) => t!("needs.always_allow_programs", programs = programs).into_owned(),
                             };
                             this.child(probed(
                                 "card-always",
@@ -1644,13 +1644,17 @@ impl Shell {
                 .child(div().text_size(px(12.5)).text_color(theme.muted_foreground).child(match checked {
                     Some(_) if connector.is_some() => t!("appr.cmd_footnote_connector", who = who, name = connector.as_deref().unwrap_or_default()).into_owned(),
                     Some(_) if tool_rule.is_some() => t!("appr.cmd_footnote_tool", who = who, what = crate::shell::templates::companies::tool_always_label(tool_rule.as_deref().unwrap_or_default(), &ask.tool_folder)).into_owned(),
-                    Some(_) if always => t!("appr.cmd_footnote_always", who = who, command = command_text, folder = loomfox_core::visible::escaped(&ask.cwd)).into_owned(),
+                    Some(_) if always => t!("appr.cmd_footnote_always", programs = programs).into_owned(),
                     // Why there is no Always allow, in a line.
                     // Not a shell command: none is offered for this one (the connector is read-only or
                     // Ask first, or the run loads your own setup).
                     Some(_) if ask.tool != "Bash" => t!("appr.cmd_footnote", who = who).into_owned(),
                     Some(_) => {
-                        let why = if !ask.plain {
+                        let why = if ask.tool != "Bash" {
+                            t!("appr.cmd_always_shell")
+                        } else if ask.covered {
+                            t!("appr.cmd_always_denied")
+                        } else if !ask.plain {
                             t!("appr.cmd_always_no")
                         } else {
                             t!("appr.cmd_always_elsewhere")
@@ -2521,6 +2525,15 @@ fn chat_name(company: &CompanyView, page: &Page) -> String {
     }
 }
 
+/// "gh", "gh and loomfox", "gh, jq and loomfox": the programs an Always allow button names.
+pub(in crate::shell) fn program_names(programs: &[String]) -> String {
+    match programs {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => t!("needs.programs_and", rest = rest.join(", "), last = last).into_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2748,3 +2761,4 @@ mod tests {
         assert_eq!(outcome_glyph(&Approval { outcome: None, ..item }).1, "Approved");
     }
 }
+

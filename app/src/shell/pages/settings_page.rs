@@ -65,6 +65,8 @@ enum Revoke {
     Tool(String, String, String),
     /// A bot's Always allow for one of its connectors (bot, server, its name).
     Connector(String, String, String),
+    /// Always allow for a program, for every bot.
+    Program(String),
 }
 
 impl Shell {
@@ -1268,6 +1270,15 @@ impl Shell {
         let name_of = |id: &str| company.fox_name(id);
         // (id, title, line, what Remove takes back)
         let mut rows: Vec<(String, String, String, Revoke)> = Vec::new();
+        // Always allow for a program: yours, for every bot in every company, so listed first.
+        for rule in loomfox_core::approval::program_rules::rules() {
+            rows.push((
+                format!("program-{}", rule.program),
+                t!("access.program_title", program = rule.program).into_owned(),
+                t!("access.program_line").into_owned(),
+                Revoke::Program(rule.program),
+            ));
+        }
         if loomfox_core::folder_trust::everyone_trusted(&path) {
             rows.push(("every".into(), format!("Every bot in {}", company.name), "Can work in all the company's channel folders, bots hired later too.".into(), Revoke::Everyone));
         }
@@ -1377,6 +1388,16 @@ impl Shell {
                 let who = self.current_company().map(|company| company.fox_name(bot)).unwrap_or_else(|| loomfox_core::fox::UNKNOWN_NAME.to_string());
                 let line = match loomfox_core::approval::command_rules::remove_tool_rule(company, bot, tool, folder) {
                     Ok(_) => t!("access.tool_removed", who = who, tool = tool).into_owned(),
+                    Err(error) => error,
+                };
+                self.flash(line, cx);
+                self.reload(cx);
+                cx.notify();
+                return;
+            },
+            Revoke::Program(program) => {
+                let line = match loomfox_core::approval::program_rules::remove(program) {
+                    Ok(_) => t!("access.program_removed", program = program).into_owned(),
                     Err(error) => error,
                 };
                 self.flash(line, cx);
@@ -1786,6 +1807,34 @@ pub(in crate::shell) fn progress_ring(done: usize, total: usize, size: f32, them
 #[cfg(test)]
 mod tests {
     use super::letter_suggestions;
+
+    /// Settings › Access lists each Always allow rule for a program, and its Remove takes back
+    /// that rule alone: bots ask before that program again.
+    #[gpui::test]
+    fn access_lists_program_rules_and_remove_takes_one_back(cx: &mut gpui::TestAppContext) {
+        use loomfox_core::approval::program_rules;
+        let dir = tempfile::tempdir().unwrap();
+        loomfox_core::git::use_trust_file_on_this_thread(dir.path().join("state/trusted-repos.toml"));
+        let root = dir.path().join("loomfox");
+        let company = root.join("globes/demo/companies/co");
+        std::fs::create_dir_all(&company).unwrap();
+        std::fs::write(company.join("company.toml"), "name = \"Co\"\n").unwrap();
+        program_rules::add(&["gh".to_string(), "loomfox".to_string()]).unwrap();
+        cx.update(crate::tokens::theme::init);
+        let (shell, cx) = cx.add_window_view(move |window, cx| crate::shell::Shell::new(Some(root), "Menlo".into(), window, cx));
+        cx.run_until_parked();
+        // Tall enough for the rules under the checkup.
+        cx.simulate_resize(gpui::size(gpui::px(1440.0), gpui::px(2400.0)));
+        shell.update_in(cx, |shell, window, cx| shell.open_settings_section(super::SettingsSection::Access, window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("access-remove-program-loomfox").is_some(), "every rule is listed");
+        let remove = cx.debug_bounds("access-remove-program-gh").expect("Remove");
+        cx.simulate_click(remove.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        let left: Vec<String> = program_rules::rules().into_iter().map(|rule| rule.program).collect();
+        assert_eq!(left, ["loomfox"]);
+        assert!(cx.debug_bounds("access-remove-program-gh").is_none());
+    }
 
     /// Settings › Company's Save: the company's name changes where the app reads it; a name
     /// another company has is refused with a reason to show.
