@@ -5796,17 +5796,22 @@ fn designs_are_made_drawn_and_shown() {
         records::resolve(company, &design, "c2", true).unwrap();
         records::pick(company, &design, "checkout", "a", you.clone(), None).unwrap();
     });
-    let shown = env.json(&["design", "show", "booking-form"]);
-    assert_eq!(shown["status"].as_str(), Some("picked"));
-    assert_eq!(shown["pages"][0]["picked"].as_str(), Some("a"));
-    assert_eq!(shown["comments"].as_array().map(Vec::len), Some(1));
     let text = env.ok(&["design", "show", "booking-form"]);
-    assert!(text.contains("Booking form (booking-form) · booking · Picked"), "{text}");
-    assert!(text.contains("Asked in #general") && text.contains("using A") && text.contains("c1   Checkout · A on main  You: Bigger button"), "{text}");
+    assert!(text.contains("Asked in #general"), "{text}");
     assert!(text.contains("failed   ") && text.contains(" · No brief for this page") && !text.contains("Old note"), "{text}");
+    // What the app keeps (comments, picks) is in the state folder this test process writes as
+    // the Mac and Linux app does; on Windows the command line reads %LOCALAPPDATA% instead.
     #[cfg(unix)]
-    assert!(text.contains("failed   Terminal (unverified) · No brief for this page"), "{text}");
-    assert!(env.ok(&["design", "list"]).contains("booking-form             Booking form · booking · Picked · 2 pages"));
+    {
+        let shown = env.json(&["design", "show", "booking-form"]);
+        assert_eq!(shown["status"].as_str(), Some("picked"));
+        assert_eq!(shown["pages"][0]["picked"].as_str(), Some("a"));
+        assert_eq!(shown["comments"].as_array().map(Vec::len), Some(1));
+        assert!(text.contains("Booking form (booking-form) · booking · Picked"), "{text}");
+        assert!(text.contains("using A") && text.contains("c1   Checkout · A on main  You: Bigger button"), "{text}");
+        assert!(text.contains("failed   Terminal (unverified) · No brief for this page"), "{text}");
+        assert!(env.ok(&["design", "list"]).contains("booking-form             Booking form · booking · Picked · 2 pages"));
+    }
 }
 
 /// A version exports as one HTML file with its images inside, a design as a zip of its ready
