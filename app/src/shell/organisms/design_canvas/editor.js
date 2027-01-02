@@ -1801,9 +1801,8 @@
     if (command && (event.key === '=' || event.key === '+')) zoomBy(2);
     else if (command && (event.key === '-' || event.key === '_')) zoomBy(0.5);
     else if (command && event.key === '0') zoomTo(1);
-    // Comment is ⌘C, never a bare C, so a C typed anywhere is only ever a letter. In a field it
-    // stays Copy.
-    else if (command && !event.shiftKey && !event.altKey && !typing(event.target) && (event.code === 'KeyC' || event.key === 'c')) setTool('comment');
+    // Comment is ⇧⌘C, never a bare C, so a C typed anywhere is only ever a letter and ⌘C stays Copy.
+    else if (command && event.shiftKey && !event.altKey && !typing(event.target) && event.code === 'KeyC') setTool('comment');
     // A focused button takes its own Enter and Space (a menu item, a toolbar button).
     else if (typing(event.target) || command || event.altKey) return;
     else if ((event.key === 'Enter' || event.key === ' ') && event.target instanceof HTMLButtonElement) return;
