@@ -6,14 +6,14 @@ What changed in each Loomfox release. Every release's full list of commits, down
 
 **Designs, more to Always allow, and agent commands in chat**
 
-Designs is a new place to ask your bots for a screen, see every version they draw on one canvas, and pick the one to build. Always allow now covers a bot's connectors and its agent's own tools as well as its commands, a bot's agent commands such as `/mcp` and `/login` run from its chat, and what you decide from your own terminal is confirmed in the app. Loomfox also no longer redraws the window over and over while nothing changes.
+Designs is a new place to ask your bots for a screen, see every version they draw on one canvas, and pick the one to build. Always allow now covers a bot's connectors and its agent's own tools as well as its commands, a bot's agent commands such as `/mcp`, `/login` and `/plugin` run from its chat, and what you decide from your own terminal is confirmed in the app. Loomfox also no longer redraws the window over and over while nothing changes.
 
 #### New
 
 - 🎨 **Designs:** a new page in Companies mode. Ask a bot to draw a screen and each try becomes a version on one canvas. Select a layer to ask about it or edit it by hand, draw with the Frame, Text and Draw tools, leave comments the bot answers, compare two versions side by side, and press Use on the one you want to make its build task. A design also opens as a tab in Code mode.
 - 📤 **Export and import designs:** save a version as PNG, JPG, SVG, PDF or HTML, several as a zip, or copy one as an image. Import an HTML file or a picture as a new version. Pictures and PDF export on the Mac; Windows and Linux export HTML.
 - ✅ **More to Always allow:** besides its commands, a bot's calls to its connectors and its agent's own tools (edits, web fetch and others) can be always allowed for that bot, right on the chat card. A command card can also always allow `gh` or `loomfox` for every bot, for everyday commands in the bot's own folder; merges, checkouts, edits, deletes and the like still ask. Settings › Access lists every rule with Remove.
-- ⌨️ **Agent commands in chat:** type `/mcp`, `/login`, `/model` or another command of the bot's agent in its DM, and its terminal opens over the chat so you can answer what the command shows. A Sign in button does the same when a connector needs a sign-in.
+- ⌨️ **Agent commands in chat:** type `/mcp`, `/login`, `/model`, `/plugin`, `/agents`, `/skills` or another command of the bot's agent in its DM, and its terminal opens over the chat so you can answer what the command shows. A Sign in button does the same when a connector needs a sign-in.
 - 🔁 **Try again:** when a bot can't start on your message, the reason stays in the chat with Try again, in DMs and channels.
 - 🗂️ **Drag tasks between columns** on the board. A card slides to its new column whenever its task changes status, by you or a bot.
 - 🧾 **Tasks made from an answer** show as a live card under that answer.
