@@ -2254,6 +2254,12 @@ mod tests {
         let claude_json = tmp.path().join("claude.json");
         std::fs::write(&claude_json, "{}").unwrap();
         let trusting = AgentSpec { caps: &CLAUDE_TRUST, ..stub() };
+        // A stand-in agent for every bot: never a real one.
+        std::fs::write(tmp.path().join("agents.toml"), "[[agent]]\nid = \"stub\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"cat > /dev/null\"]\n").unwrap();
+        for bot in ["fern", "reed"] {
+            std::fs::write(company.path.join("foxes").join(bot).join("fox.toml"), format!("name = \"{}{}\"\nreports_to = \"GOD\"\nagent = \"stub\"\n", bot[..1].to_uppercase(), &bot[1..])).unwrap();
+        }
+        let company = Company::open(&company.path).unwrap();
         for bot in ["fern", "reed"] {
             loomfox_core::workflow_chat::say(&company.path, bot, "Make page 2", &[]).unwrap();
             assert_eq!(dm_wake(&host, &company, bot, format!("PROMPT-{bot}"), None, None, trusting.clone(), &claude_json, None), Ok(DmStart::Held));
@@ -2284,9 +2290,12 @@ mod tests {
         let claude_json = tmp.path().join("claude.json");
         std::fs::write(&claude_json, "{}").unwrap();
         let trusting = AgentSpec { caps: &CLAUDE_TRUST, ..stub() };
-        let iris = company.path.join("foxes/iris");
-        std::fs::create_dir_all(&iris).unwrap();
-        std::fs::write(iris.join("fox.toml"), "name = \"Iris\"\nreports_to = \"GOD\"\n").unwrap();
+        // A stand-in agent for every bot: never a real one.
+        std::fs::write(tmp.path().join("agents.toml"), "[[agent]]\nid = \"stub\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"cat > /dev/null\"]\n").unwrap();
+        std::fs::create_dir_all(company.path.join("foxes/iris")).unwrap();
+        for bot in ["fern", "reed", "iris"] {
+            std::fs::write(company.path.join("foxes").join(bot).join("fox.toml"), format!("name = \"{}{}\"\nreports_to = \"GOD\"\nagent = \"stub\"\n", bot[..1].to_uppercase(), &bot[1..])).unwrap();
+        }
         let company = Company::open(&company.path).unwrap();
         for bot in ["fern", "reed", "iris"] {
             loomfox_core::workflow_chat::say(&company.path, bot, "Make page 2", &[]).unwrap();
