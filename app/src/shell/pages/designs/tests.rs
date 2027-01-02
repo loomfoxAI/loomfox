@@ -384,6 +384,55 @@ fn a_comment_naming_a_bot_shows_it_drawing(cx: &mut TestAppContext) {
     assert_eq!(states(&shell, cx), ids(&[("a", FrameState::Ready), ("b", FrameState::Ready), ("c", FrameState::Ready)]), "the frame took the skeleton's place");
 }
 
+/// A comment's skeleton follows the bot's run, not its words: "On it" in the thread leaves it
+/// while the run goes on. A bot drawing an existing frame again shows that frame shimmering,
+/// with no skeleton beside it, and once saved neither shows.
+#[gpui::test]
+fn a_comment_skeleton_follows_the_run(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    let runs: Rc<RefCell<Vec<u32>>> = Rc::default();
+    let kept = runs.clone();
+    deliver_as(move |company| {
+        let key = format!("k{}", kept.borrow().len() + 1);
+        let n = going_run(company, &key);
+        kept.borrow_mut().push(n);
+        Sent::Run { run: n, message: Some(key) }
+    });
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    shell.update_in(cx, |shell, window, cx| {
+        shell.dsc_compose("@Fern make B calmer", window, cx);
+        shell.dsc_send(window, cx);
+    });
+    cx.run_until_parked();
+    let found = design::open(&company, "booking-form").unwrap();
+    let comment = records::read(&company, &found).comments.into_iter().find(|comment| comment.text == "@Fern make B calmer").unwrap();
+    records::reply(&company, &found, &comment.id, Author::Bot("fern".into()), "On it", Vec::new()).unwrap();
+    shell.update_in(cx, |shell, _, cx| shell.reload(cx));
+    cx.run_until_parked();
+    assert_eq!(states(&shell, cx), ids(&[("a", FrameState::Ready), ("b", FrameState::Ready), ("drawing-0", FrameState::Waiting)]), "its run goes on");
+
+    // Fern draws B again: B shimmers, no skeleton beside it.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    design::set_state(&company, "booking-form", "pick-a-time", "b", VersionState::Drawing, None).unwrap();
+    shell.update_in(cx, |shell, _, cx| shell.reload(cx));
+    cx.run_until_parked();
+    let list = frames(&shell, cx);
+    assert_eq!(list.iter().map(|frame| (frame.id.as_str(), frame.state, frame.busy)).collect::<Vec<_>>(), [("a", FrameState::Ready, false), ("b", FrameState::Ready, true)]);
+    let draft = Draft { target: Target::Existing("b".into()), html: "<h1>Calmer</h1>", assets: None, title: None, author: Author::Bot("fern".into()) };
+    design::save_version(&company, "booking-form", "pick-a-time", draft).unwrap();
+    shell.update_in(cx, |shell, _, cx| shell.reload(cx));
+    cx.run_until_parked();
+    let list = frames(&shell, cx);
+    assert_eq!(list.iter().map(|frame| (frame.id.as_str(), frame.state, frame.busy)).collect::<Vec<_>>(), [("a", FrameState::Ready, false), ("b", FrameState::Ready, false)], "saved while its run still goes");
+    end_run(&company, runs.borrow()[0]);
+    shell.update_in(cx, |shell, _, cx| shell.reload(cx));
+    cx.run_until_parked();
+    assert_eq!(states(&shell, cx).len(), 2);
+}
+
 /// A bot that stopped short says so with Ask again, which asks again for what is missing only.
 #[gpui::test]
 fn a_bot_that_stopped_short_can_be_asked_again(cx: &mut TestAppContext) {

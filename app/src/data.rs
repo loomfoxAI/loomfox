@@ -138,7 +138,7 @@ impl DesignView {
 /// [`DesignView::on_comments`]: for each comment and reply of yours, the bots it went to that
 /// are still on it (being sent it, or their run on it) and have drawn no frame on its page since.
 fn on_comments(company: &loomfox_core::Company, design: &loomfox_core::design::Design, records: &loomfox_core::design::records::Records, now: u64) -> HashMap<String, Vec<String>> {
-    use loomfox_core::design::{Author, records::Delivery};
+    use loomfox_core::design::{Author, records::{self, Delivery}};
     let yours = |author: &Author| matches!(author, Author::Person(id) if id == loomfox_core::fox::GOD);
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
     let mut note = |page: &str, created: &str, to: &[Delivery], replies: &[loomfox_core::design::records::Reply]| {
@@ -148,11 +148,17 @@ fn on_comments(company: &loomfox_core::Company, design: &loomfox_core::design::D
             if !loomfox_core::design::asking::delivery_live(company, delivery.sent.as_ref(), at, now) {
                 continue;
             }
-            // A frame of its since (being drawn or done) shows for itself. Strictly after: a run
-            // takes seconds, so a frame made in the same second came before the comment.
-            let drew = found.versions.iter().any(|version| version.author == Author::Bot(delivery.bot.clone()) && loomfox_core::time::parse_rfc3339(&version.created).is_some_and(|made| made > at));
-            // Nor one that answered in the thread since: it has said what it did.
-            let answered = replies.iter().any(|reply| reply.author == Author::Bot(delivery.bot.clone()) && loomfox_core::time::parse_rfc3339(&reply.created).is_some_and(|made| made >= at));
+            // A frame of its since (being drawn or done) shows for itself, and so does a frame
+            // from before drawn again since (its `version.toml` written: a hand edit doesn't).
+            // Strictly after: a run takes seconds, so one in the same second came before.
+            let drew = found.versions.iter().any(|version| {
+                let made = loomfox_core::time::parse_rfc3339(&version.created).unwrap_or(0);
+                let touched = std::fs::metadata(version.path.join("version.toml")).and_then(|meta| meta.modified()).ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |at| at.as_secs());
+                (version.author == Author::Bot(delivery.bot.clone()) && made > at) || (made <= at && touched > at)
+            });
+            // With no run to go by, an answer in the thread since says it is done.
+            let by_run = matches!(delivery.sent, Some(records::Sent::Run { .. }));
+            let answered = !by_run && replies.iter().any(|reply| reply.author == Author::Bot(delivery.bot.clone()) && loomfox_core::time::parse_rfc3339(&reply.created).is_some_and(|made| made >= at));
             let bots = out.entry(page.to_string()).or_default();
             if !drew && !answered && !bots.contains(&delivery.bot) {
                 bots.push(delivery.bot.clone());
