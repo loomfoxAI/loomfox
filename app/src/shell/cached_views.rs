@@ -595,14 +595,15 @@ fn a_design_tab_draws_only_when_its_design_changes(cx: &mut TestAppContext) {
     });
     settle(&shell, cx);
     assert!(drawn("DesignTab") > before, "another page does");
-    let before = drawn("DesignTab");
     shell.update_in(cx, |shell, _, cx| {
         shell.ds.page = Some("sign-in".into());
-        shell.ds_use_open("sign-in", "a", cx);
+        cx.notify();
     });
     settle(&shell, cx);
-    // No bot here to build it: Use says so, in the tab.
-    assert!(drawn("DesignTab") > before, "Use does");
+    let before = drawn("DesignTab");
+    shell.update_in(cx, |shell, _, cx| shell.ds_choose("a", cx));
+    settle(&shell, cx);
+    assert!(drawn("DesignTab") > before, "choosing a frame does");
 }
 
 /// The design canvas let show again (back in front after another tab, or a menu over it

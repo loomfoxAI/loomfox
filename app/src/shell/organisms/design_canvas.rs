@@ -1,14 +1,14 @@
-//! The design canvas: one wry web view showing an editor page with the versions of one page of
+//! The design canvas: one wry web view showing an editor page with every frame of one page of
 //! a design side by side. A web view is a native child view drawn above GPUI, so the canvas and
 //! everything floating over it (selection, toolbars, the prompt, the Properties card) live in
 //! the editor page; GPUI only places the view and hides it under menus and dialogs, as it does
 //! a Browser tab.
 //!
-//! The editor page and the version documents come from one custom protocol, so they share an
-//! origin: the editor reads each version's DOM to hit-test and edit it. Versions render in
+//! The editor page and the frame documents come from one custom protocol, so they share an
+//! origin: the editor reads each frame's DOM to hit-test and edit it. Frames render in
 //! iframes sandboxed without `allow-scripts`, cleaned again as they are read
 //! ([`loomfox_core::design::read_html`]) and served with a policy that allows only inline styles
-//! and the version's own images and fonts. Nothing here touches the network, and the view never
+//! and the frame's own images and fonts. Nothing here touches the network, and the view never
 //! leaves its own origin.
 //!
 //! What the canvas shows is a [`Scene`] the page hands it; the editor page reports selection,
@@ -58,8 +58,6 @@ pub struct View {
 const EDITOR_HTML: &str = include_str!("design_canvas/editor.html");
 const EDITOR_CSS: &str = include_str!("design_canvas/editor.css");
 const EDITOR_JS: &str = include_str!("design_canvas/editor.js");
-const COMPARE_JS: &str = include_str!("design_canvas/compare.js");
-const COMPARE_CSS: &str = include_str!("design_canvas/compare.css");
 const FONTS: [(&str, &[u8]); 3] = [
     ("Inter-400.ttf", include_bytes!("../../../assets/fonts/Inter-400.ttf")),
     ("Inter-500.ttf", include_bytes!("../../../assets/fonts/Inter-500.ttf")),
@@ -77,7 +75,7 @@ const DOCUMENT_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-s
 /// What an image or a font of a version may do: nothing (an SVG can hold scripts).
 const ASSET_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 
-/// How a version on the canvas stands.
+/// How a frame on the canvas stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FrameState {
@@ -86,24 +84,16 @@ pub enum FrameState {
     /// Left drawing: its bot won't finish it.
     Stopped,
     Failed,
-    /// Still to come from an ask.
+    /// A bot is drawing it and nothing of it is saved yet: a skeleton, named for the bot.
     Waiting,
-    /// The blank frame of a page with no versions yet, named after the page.
+    /// The blank frame of a page with nothing drawn yet, named after the page.
     Empty,
 }
 
-/// A word after a frame's name: Picked, Built, Drawing…
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Tag {
-    pub text: String,
-    /// `orange`, `blue` or `cream`.
-    pub tone: &'static str,
-}
-
-/// One version on the canvas, as the editor page draws it.
+/// One frame on the canvas, as the editor page draws it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Frame {
-    /// The version's id (`original`, `a`…); `waiting-N` for one still to come.
+    /// The frame's id (`original`, `a`…); `drawing-N` for a skeleton of one still to come.
     pub id: String,
     /// "A · Calmer, two columns".
     pub name: String,
@@ -115,31 +105,32 @@ pub struct Frame {
     pub who_tip: Option<String>,
     /// Their picture, as an address on the canvas (`/face/N`).
     pub face: Option<String>,
-    pub tag: Option<Tag>,
+    /// The one chosen for the page ("Use this frame"): it carries a small mark.
+    pub chosen: bool,
+    /// A bot is drawing it again: it shows what it had, shimmering.
+    pub busy: bool,
     pub state: FrameState,
     /// Why it stopped or failed.
     pub note: Option<String>,
     /// Its document's address on the canvas; changes when the document does.
     pub src: Option<String>,
-    /// The bot its prompt asks unless you choose another: one of the scene's `bots`, by id.
-    pub bot: Option<String>,
-    /// Why it can't be changed by hand, when it can't (it is picked).
+    /// Why it can't be changed by hand, when it can't (a bot is drawing it again).
     pub refusal: Option<String>,
     /// The colours its document names, so Properties can say "Green 600" for `#2f7d6d`.
     pub tokens: Vec<ColourToken>,
 }
 
-/// The version an ask about a layer brought, to select once it shows (once per ask).
+/// The frame an ask about a layer brought, to select once it shows (once per ask).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SelectNew {
     /// The ask's id.
     pub ask: String,
     pub version: String,
-    /// The layer the words were about, selected when the new version has it.
+    /// The layer the words were about, selected when the new frame has it.
     pub layer: String,
 }
 
-/// A bot the prompt may ask.
+/// A bot the canvas's box may @-name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Bot {
     pub id: String,
@@ -163,41 +154,14 @@ pub struct Scene {
     /// The design's name, for the Properties path.
     pub design: String,
     pub frames: Vec<Frame>,
-    /// The bots a prompt may go to: hired and working.
+    /// The bots the box may @-name: hired and working.
     pub bots: Vec<Bot>,
-    /// A version to select once it shows: the one drawn for words you sent about a layer.
+    /// A frame to select once it shows: the one drawn for words you sent about a layer.
     pub select: Option<SelectNew>,
     /// The words the editor page uses, in the app's language.
     pub copy: HashMap<&'static str, String>,
     pub fonts: Vec<Font>,
     pub shadows: Vec<String>,
-    /// Two of the page's versions side by side, when comparing.
-    pub compare: Option<CompareScene>,
-}
-
-/// Compare: two ready versions side by side, moving together, each yours to change or use.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct CompareScene {
-    pub left: String,
-    pub right: String,
-    /// Every ready version either side may show, in the page's order.
-    pub choices: Vec<CompareChoice>,
-    /// The line at the bottom, and its button that ends Compare.
-    pub hint: String,
-    pub done: String,
-    /// Said over a side's name: that it opens the list of versions.
-    pub choose: String,
-}
-
-/// A version Compare may show.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct CompareChoice {
-    pub id: String,
-    pub name: String,
-    /// Picked, Built…
-    pub tag: Option<Tag>,
-    /// Its Use button's words, when it can be used ("Use A", "Make the task").
-    pub use_label: Option<String>,
 }
 
 /// What may be read for a scene: its versions' folders and the pictures of who drew them.
@@ -218,7 +182,6 @@ pub struct Sources {
 struct Known {
     key: String,
     layers: HashMap<String, HashSet<String>>,
-    bots: HashSet<String>,
 }
 
 impl Known {
@@ -230,7 +193,7 @@ impl Known {
         if layers.contains(layer) { Ok(()) } else { Err(Rejected::UnknownLayer) }
     }
 
-    /// A ready version of the scene showing.
+    /// A ready frame of the scene showing.
     fn frame(&self, scene: &str, frame: &str) -> Result<(), Rejected> {
         if scene != self.key {
             return Err(Rejected::Stale);
@@ -350,8 +313,6 @@ fn serve(path: &str, sources: &Sources) -> Response<Cow<'static, [u8]>> {
         "/editor.html" => return respond("text/html; charset=utf-8", Some(EDITOR_CSP), Cow::Borrowed(EDITOR_HTML.as_bytes())),
         "/editor.css" => return respond("text/css; charset=utf-8", None, Cow::Borrowed(EDITOR_CSS.as_bytes())),
         "/editor.js" => return respond("text/javascript; charset=utf-8", None, Cow::Borrowed(EDITOR_JS.as_bytes())),
-        "/compare.js" => return respond("text/javascript; charset=utf-8", None, Cow::Borrowed(COMPARE_JS.as_bytes())),
-        "/compare.css" => return respond("text/css; charset=utf-8", None, Cow::Borrowed(COMPARE_CSS.as_bytes())),
         _ => {},
     }
     if let Some(name) = path.strip_prefix("/fonts/")
@@ -443,8 +404,9 @@ enum Message {
     Hello,
     Select { scene: String, frame: String, layer: String },
     Deselect { scene: String },
-    /// Words for the bot about the selected layer (or the frame, when it is the frame's own).
-    Prompt { scene: String, frame: String, layer: String, text: String, bot: String },
+    /// Words about the selected layer (or the frame, when it is the frame's own) that @-name a
+    /// bot; the page reads who from the words.
+    Prompt { scene: String, frame: String, layer: String, text: String },
     /// A comment on the selected layer.
     Comment { scene: String, frame: String, layer: String, text: String },
     Edit { scene: String, frame: String, layer: String, change: EditMessage },
@@ -452,12 +414,8 @@ enum Message {
     Properties { open: bool },
     /// The canvas was panned or zoomed.
     View { scene: String, x: f64, y: f64, zoom: f64 },
-    /// Compare shows these two versions.
-    CompareSet { scene: String, left: String, right: String },
-    /// Compare ends (Done or Esc).
-    CompareEnd { scene: String },
-    /// Use, pressed for a version Compare shows.
-    CompareUse { scene: String, frame: String },
+    /// "Use this frame", on a ready frame's label or its menu.
+    Choose { scene: String, frame: String },
 }
 
 /// Why a message from the editor page was refused.
@@ -472,17 +430,13 @@ pub enum Rejected {
     Stale,
     UnknownFrame,
     UnknownLayer,
-    /// A prompt for a bot the scene doesn't offer.
-    UnknownBot,
     BadEdit,
     BadText,
     BadView,
-    /// Compare with the same version on both sides.
-    SameVersion,
 }
 
 /// Checks one IPC message: from the editor page, small, well formed, naming only the shown
-/// page and layers its ready versions have, with edits a hand edit may make.
+/// page and layers its ready frames have, with edits a hand edit may make.
 fn parse_message(from: &str, body: &str, known: &Known) -> Result<Message, Rejected> {
     if from.split(['?', '#']).next() != Some(editor_url().as_str()) {
         return Err(Rejected::Origin);
@@ -500,16 +454,7 @@ fn parse_message(from: &str, body: &str, known: &Known) -> Result<Message, Rejec
                 return Err(Rejected::Stale);
             }
         },
-        Message::Prompt { scene, frame, layer, text, bot } => {
-            known.layer(scene, frame, layer)?;
-            if !text_ok(text) {
-                return Err(Rejected::BadText);
-            }
-            if !known.bots.contains(bot) {
-                return Err(Rejected::UnknownBot);
-            }
-        },
-        Message::Comment { scene, frame, layer, text } => {
+        Message::Prompt { scene, frame, layer, text } | Message::Comment { scene, frame, layer, text } => {
             known.layer(scene, frame, layer)?;
             if !text_ok(text) {
                 return Err(Rejected::BadText);
@@ -521,19 +466,7 @@ fn parse_message(from: &str, body: &str, known: &Known) -> Result<Message, Rejec
                 return Err(Rejected::BadEdit);
             }
         },
-        Message::CompareSet { scene, left, right } => {
-            known.frame(scene, left)?;
-            known.frame(scene, right)?;
-            if left == right {
-                return Err(Rejected::SameVersion);
-            }
-        },
-        Message::CompareUse { scene, frame } => known.frame(scene, frame)?,
-        Message::CompareEnd { scene } => {
-            if *scene != known.key {
-                return Err(Rejected::Stale);
-            }
-        },
+        Message::Choose { scene, frame } => known.frame(scene, frame)?,
         Message::View { scene, x, y, zoom } => {
             if *scene != known.key {
                 return Err(Rejected::Stale);
@@ -550,32 +483,16 @@ fn parse_message(from: &str, body: &str, known: &Known) -> Result<Message, Rejec
 /// What happened on the canvas that the page acts on.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CanvasEvent {
-    /// A layer of a version was selected (`root`: the version's own top layer), or none.
+    /// A layer of a frame was selected (`root`: the frame's own top layer), or none.
     Selected(Option<Selection>),
     /// Each names the scene it was made on (`design/page`), which the page checks is still
     /// the one shown before acting on it.
-    Prompt { scene: String, version: String, layer: String, text: String, bot: String },
+    Prompt { scene: String, version: String, layer: String, text: String },
     Comment { scene: String, version: String, layer: String, text: String },
     Edit { scene: String, version: String, layer: String, change: Change },
     /// The Properties card wants the room on the right, or gave it back.
     Properties(bool),
-    Compare(CompareEvent),
-}
-
-/// What was done in Compare, each naming the scene it was done on.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CompareEvent {
-    Set { scene: String, left: String, right: String },
-    End { scene: String },
-    Use { scene: String, version: String },
-}
-
-impl CompareEvent {
-    pub fn scene(&self) -> &str {
-        match self {
-            CompareEvent::Set { scene, .. } | CompareEvent::End { scene } | CompareEvent::Use { scene, .. } => scene,
-        }
-    }
+    Choose { scene: String, version: String },
 }
 
 /// A selected layer.
@@ -660,8 +577,7 @@ impl DesignCanvas {
             self.selection = None;
             cx.emit(CanvasEvent::Selected(None));
         }
-        let bots = scene.bots.iter().map(|bot| bot.id.clone()).collect();
-        *self.known.borrow_mut() = Known { key: scene.key.clone(), layers: sources.layers.clone(), bots };
+        *self.known.borrow_mut() = Known { key: scene.key.clone(), layers: sources.layers.clone() };
         if let Ok(mut served) = self.sources.lock() {
             *served = sources;
         }
@@ -683,7 +599,6 @@ impl DesignCanvas {
             "copy": self.scene.copy,
             "fonts": self.scene.fonts,
             "shadows": self.scene.shadows,
-            "compare": self.scene.compare,
             "view": view,
         });
         let Ok(json) = serde_json::to_string(&payload) else { return };
@@ -775,23 +690,14 @@ impl DesignCanvas {
                     cx.emit(CanvasEvent::Selected(None));
                 }
             },
-            Message::Prompt { scene, frame, layer, text, bot } => cx.emit(CanvasEvent::Prompt { scene, version: frame, layer, text: text.trim().to_string(), bot }),
+            Message::Prompt { scene, frame, layer, text } => cx.emit(CanvasEvent::Prompt { scene, version: frame, layer, text: text.trim().to_string() }),
             Message::Comment { scene, frame, layer, text } => cx.emit(CanvasEvent::Comment { scene, version: frame, layer, text: text.trim().to_string() }),
             Message::Edit { scene, frame, layer, change } => cx.emit(CanvasEvent::Edit { scene, version: frame, layer, change: change.change() }),
             Message::Properties { open } => cx.emit(CanvasEvent::Properties(open)),
-            Message::CompareSet { scene, left, right } => cx.emit(CanvasEvent::Compare(CompareEvent::Set { scene, left, right })),
-            Message::CompareEnd { scene } => cx.emit(CanvasEvent::Compare(CompareEvent::End { scene })),
-            Message::CompareUse { scene, frame } => cx.emit(CanvasEvent::Compare(CompareEvent::Use { scene, version: frame })),
+            Message::Choose { scene, frame } => cx.emit(CanvasEvent::Choose { scene, version: frame }),
             Message::View { scene, x, y, zoom } => {
                 VIEWS.with_borrow_mut(|views| views.insert(scene, View { x, y, zoom }));
             },
-        }
-    }
-
-    /// Gives the editor page the keyboard, so its keys (Esc) work at once.
-    pub fn focus_view(&self) {
-        if let Some(webview) = self.webview.borrow().as_ref() {
-            let _ = webview.focus();
         }
     }
 
@@ -1027,7 +933,6 @@ mod tests {
         Known {
             key: "booking/pick".into(),
             layers: HashMap::from([("a".to_string(), HashSet::from(["root".to_string(), "cta".to_string()]))]),
-            bots: HashSet::from(["fern".to_string()]),
         }
     }
 
@@ -1063,19 +968,18 @@ mod tests {
         assert!(matches!(parse("not json"), Err(Rejected::Malformed(_))));
         assert_eq!(parse_message("https://evil.example/editor.html", r#"{"kind":"hello"}"#, &known()), Err(Rejected::Origin));
         assert_eq!(parse_message(&format!("{}/doc/pick/a/index.html", origin()), r#"{"kind":"hello"}"#, &known()), Err(Rejected::Origin));
-        let long = format!(r#"{{"kind":"prompt","scene":"booking/pick","frame":"a","layer":"cta","text":"{}","bot":"fern"}}"#, "x".repeat(MAX_MESSAGE));
+        let long = format!(r#"{{"kind":"prompt","scene":"booking/pick","frame":"a","layer":"cta","text":"{}"}}"#, "x".repeat(MAX_MESSAGE));
         assert_eq!(parse(&long), Err(Rejected::TooLarge));
     }
 
     #[test]
     fn prompts_and_comments_need_words() {
-        assert!(parse(r#"{"kind":"prompt","scene":"booking/pick","frame":"a","layer":"cta","text":"bigger","bot":"fern"}"#).is_ok());
-        // Only a bot the scene offers; a comment names none.
-        assert_eq!(parse(r#"{"kind":"prompt","scene":"booking/pick","frame":"a","layer":"cta","text":"bigger","bot":"wren"}"#), Err(Rejected::UnknownBot));
-        assert!(matches!(parse(r#"{"kind":"prompt","scene":"booking/pick","frame":"a","layer":"cta","text":"bigger"}"#), Err(Rejected::Malformed(_))));
+        assert!(parse(r#"{"kind":"prompt","scene":"booking/pick","frame":"a","layer":"cta","text":"bigger"}"#).is_ok());
+        // Who it asks is in the words: a bot field is refused.
+        assert!(matches!(parse(r#"{"kind":"prompt","scene":"booking/pick","frame":"a","layer":"cta","text":"@Fern bigger","bot":"fern"}"#), Err(Rejected::Malformed(_))));
         assert!(matches!(parse(r#"{"kind":"comment","scene":"booking/pick","frame":"a","layer":"cta","text":"x","bot":"fern"}"#), Err(Rejected::Malformed(_))));
         assert!(parse(r#"{"kind":"comment","scene":"booking/pick","frame":"a","layer":"cta","text":"버튼을 더 크게"}"#).is_ok());
-        assert_eq!(parse(r#"{"kind":"prompt","scene":"booking/pick","frame":"a","layer":"cta","text":"   ","bot":"fern"}"#), Err(Rejected::BadText));
+        assert_eq!(parse(r#"{"kind":"prompt","scene":"booking/pick","frame":"a","layer":"cta","text":"   "}"#), Err(Rejected::BadText));
         let many = format!(r#"{{"kind":"comment","scene":"booking/pick","frame":"a","layer":"cta","text":"{}"}}"#, "가".repeat(MAX_TEXT + 1));
         assert_eq!(parse(&many), Err(Rejected::BadText));
     }
@@ -1095,20 +999,11 @@ mod tests {
     }
 
     #[test]
-    fn compare_names_two_ready_versions_of_the_shown_page() {
-        let mut known = known();
-        known.layers.insert("b".into(), HashSet::from(["root".to_string()]));
-        let parse = |body: &str| parse_message(&editor_url(), body, &known);
-        assert!(parse(r#"{"kind":"compare_set","scene":"booking/pick","left":"a","right":"b"}"#).is_ok());
-        assert_eq!(parse(r#"{"kind":"compare_set","scene":"booking/pick","left":"a","right":"a"}"#), Err(Rejected::SameVersion));
-        assert_eq!(parse(r#"{"kind":"compare_set","scene":"booking/pick","left":"a","right":"waiting-0"}"#), Err(Rejected::UnknownFrame));
-        assert_eq!(parse(r#"{"kind":"compare_set","scene":"booking/other","left":"a","right":"b"}"#), Err(Rejected::Stale));
-        assert!(parse(r#"{"kind":"compare_use","scene":"booking/pick","frame":"b"}"#).is_ok());
-        assert_eq!(parse(r#"{"kind":"compare_use","scene":"booking/pick","frame":"c"}"#), Err(Rejected::UnknownFrame));
-        assert_eq!(parse(r#"{"kind":"compare_use","scene":"other/x","frame":"a"}"#), Err(Rejected::Stale));
-        assert!(parse(r#"{"kind":"compare_end","scene":"booking/pick"}"#).is_ok());
-        assert_eq!(parse(r#"{"kind":"compare_end","scene":"other/x"}"#), Err(Rejected::Stale));
-        assert!(matches!(parse(r#"{"kind":"compare_end","scene":"booking/pick","left":"a"}"#), Err(Rejected::Malformed(_))));
+    fn use_this_frame_names_a_ready_frame_of_the_shown_page() {
+        assert!(parse(r#"{"kind":"choose","scene":"booking/pick","frame":"a"}"#).is_ok());
+        assert_eq!(parse(r#"{"kind":"choose","scene":"booking/pick","frame":"drawing-0"}"#), Err(Rejected::UnknownFrame));
+        assert_eq!(parse(r#"{"kind":"choose","scene":"other/x","frame":"a"}"#), Err(Rejected::Stale));
+        assert!(matches!(parse(r#"{"kind":"choose","scene":"booking/pick","frame":"a","task":true}"#), Err(Rejected::Malformed(_))));
     }
 
     #[test]
@@ -1197,8 +1092,7 @@ mod tests {
             assert_eq!(serve(path, &sources).status(), StatusCode::NOT_FOUND, "{path}");
         }
         assert_eq!(serve("/face/0", &sources).status(), StatusCode::OK, "a picture named in the scene");
-        assert_eq!(serve("/compare.js", &sources).status(), StatusCode::OK);
-        assert_eq!(header(&serve("/compare.css", &sources), "content-type"), "text/css; charset=utf-8");
+        assert_eq!(serve("/compare.js", &sources).status(), StatusCode::NOT_FOUND);
         let editor = serve("/editor.html", &sources);
         assert!(header(&editor, "content-security-policy").contains("connect-src 'none'"));
     }

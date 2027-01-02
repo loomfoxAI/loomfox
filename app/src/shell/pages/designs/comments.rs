@@ -1,16 +1,17 @@
 //! A design page's Comments panel: what you asked bots to draw there, the page's comment threads
 //! (open ones first, resolved ones folded to a line), a reply box per thread, and the box for a
-//! new comment on the page or one of its versions. A comment goes where a channel post would:
-//! to the bots it @-names, else to every hired, unpaused bot (projects don't list bots of their
-//! own yet), each as your direct message ([`super::prompt::deliver`]). A reply with no name goes
-//! to the thread's bots. Bots answer with `loomfox design comment reply`, which the session host
-//! writes as theirs; only the app resolves a thread.
+//! new comment on the page or one of its frames. A comment goes only to the bots it @-names,
+//! each as your direct message ([`super::prompt::deliver`]); one that names nobody is your own
+//! note, kept in the thread and sent to no bot. A reply goes to the bots it names and the bots
+//! already in its thread. Unlike a channel post, nothing here goes to every bot. Bots answer with
+//! `loomfox design comment reply`, which the session host writes as theirs; only the app
+//! resolves a thread.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 
 use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Subscription, Window, div, prelude::*, px};
-use loomfox_core::channel::{self, ChannelBot, Mention};
+use loomfox_core::channel::{self, Mention};
 use loomfox_core::design::records::{self, Anchor, Comment, Delivery, NewComment, Sent};
 use loomfox_core::design::{self, Author, Design};
 
@@ -33,7 +34,7 @@ use crate::ui::popover::Side;
 /// The Comments panel's state.
 pub(in crate::shell) struct Commenting {
     pub input: PromptInput,
-    /// The version a new comment is on, by id; None: the whole page.
+    /// The frame a new comment is on, by id; None: the whole page.
     target: Option<String>,
     menu: bool,
     /// The thread whose reply box is open, by comment id, with the box.
@@ -42,7 +43,7 @@ pub(in crate::shell) struct Commenting {
     expanded: HashSet<String>,
     error: Option<String>,
     /// The @ picker's highlighted row (↑↓ move it).
-    pick: usize,
+    pub(super) pick: usize,
     /// The @word being typed at the end of the box, if one is: the box redraws itself as you
     /// type, but the picker above it is the page's, so a change here redraws the page.
     mention: Option<String>,
@@ -60,6 +61,8 @@ pub(in crate::shell) enum MentionBox {
     Comment,
     /// The open reply box under a thread.
     Reply,
+    /// New design's prompt box.
+    Ask,
 }
 
 impl Commenting {
@@ -114,46 +117,55 @@ fn mention_picks<'a>(company: &'a CompanyView, word: &str) -> Vec<&'a crate::dat
     prompt::hired(company).into_iter().filter(|fox| fox.id.to_lowercase().starts_with(&word) || fox.name.to_lowercase().starts_with(&word)).take(6).collect()
 }
 
-/// Who gets `text` as a comment (or, with `thread`, as a reply in it), as sending will call
-/// them: the bots it @-names; else, in a thread, the bots already in it (sent to, or replying)
-/// that can answer; else every hired, unpaused bot. Empty only when none can answer.
-pub(in crate::shell) fn comment_to(company: &CompanyView, text: &str, thread: Option<&Comment>) -> Vec<String> {
+/// The hired bots `text` @-names, in the order named. `@you` and `@channel` name no bot.
+pub(in crate::shell) fn named_bots(company: &CompanyView, text: &str) -> Vec<String> {
     let bots: Vec<(&str, &str)> = company.profiles.iter().filter(|fox| !fox.pending).map(|fox| (fox.id.as_str(), fox.name.as_str())).collect();
-    let named: Vec<String> = channel::mentions_among(&bots, text)
-        .into_iter()
-        .filter_map(|mention| match mention {
-            Mention::Worker(id) => Some(id),
-            // `@you` and `@channel` call no bot: as if nobody was named.
-            _ => None,
-        })
-        .collect();
-    if !named.is_empty() {
-        return named;
-    }
-    let answers = |id: &str| company.profile(id).is_some_and(|fox| !fox.pending && fox.paused_reason.is_none());
-    if let Some(comment) = thread {
-        let mut in_thread: Vec<String> = Vec::new();
-        let repliers = comment.replies.iter().filter_map(|reply| match &reply.author {
-            Author::Bot(id) => Some(id.as_str()),
-            _ => None,
-        });
-        for id in comment.to.iter().map(|delivery| delivery.bot.as_str()).chain(repliers) {
-            if answers(id) && !in_thread.iter().any(|each| each == id) {
-                in_thread.push(id.to_string());
-            }
-        }
-        if !in_thread.is_empty() {
-            return in_thread;
+    let mut named: Vec<String> = Vec::new();
+    for mention in channel::mentions_among(&bots, text) {
+        if let Mention::Worker(id) = mention
+            && !named.contains(&id)
+        {
+            named.push(id);
         }
     }
-    let all: Vec<ChannelBot> = company.profiles.iter().map(|fox| ChannelBot { id: &fox.id, pending: fox.pending, paused: fox.paused_reason.is_some() }).collect();
-    channel::pick_everyone(&[], &all)
+    named
 }
 
-/// "Fern and Reed answer" for `ids`; never "Nobody answers" while a bot is hired.
+/// Who gets `text` as a comment (or, with `thread`, as a reply in it), as sending will call
+/// them: the bots it @-names, and in a thread the bots already in it too. A bot is in a thread
+/// once it answered there or you @-named it there; who a comment was sent to isn't enough, as
+/// comments from before named nobody and went to every bot. Empty: nobody, your own note.
+pub(in crate::shell) fn comment_to(company: &CompanyView, text: &str, thread: Option<&Comment>) -> Vec<String> {
+    let mut to = named_bots(company, text);
+    let Some(comment) = thread else { return to };
+    let answers = |id: &str| company.profile(id).is_some_and(|fox| !fox.pending && fox.paused_reason.is_none());
+    let yours = |author: &Author| matches!(author, Author::Person(id) if id == loomfox_core::fox::GOD);
+    let mut in_thread: Vec<String> = Vec::new();
+    if yours(&comment.author) {
+        in_thread.extend(named_bots(company, &comment.text));
+    }
+    for reply in &comment.replies {
+        match &reply.author {
+            Author::Bot(id) => in_thread.push(id.clone()),
+            author if yours(author) => in_thread.extend(named_bots(company, &reply.text)),
+            _ => {},
+        }
+    }
+    for id in in_thread {
+        if answers(&id) && !to.contains(&id) {
+            to.push(id);
+        }
+    }
+    to
+}
+
+/// "Iris answers", "Iris and Maya answer" for `ids`; with nobody, that it stays yours and how to
+/// ask a bot.
 pub(in crate::shell) fn who_answers(company: &CompanyView, ids: &[String]) -> String {
-    let answers = if ids.is_empty() { Answers::Nobody } else { Answers::Bots(ids.to_vec()) };
-    answers_line(company, &answers)
+    if ids.is_empty() {
+        return t!("ds.only_you").to_string();
+    }
+    answers_line(company, &Answers::Bots(ids.to_vec()))
 }
 
 /// "Fern", "Fern and Reed", "Fern, Reed and Wren".
@@ -226,10 +238,10 @@ fn place(shell: &Shell, page: Option<&design::Page>, comment: &Comment) -> Strin
     if let (Some(Anchor::Layer { layer }), Some(version)) = (&comment.anchor, version) {
         let named = shell.outline(version).iter().find(|each| each.id == *layer).map(|each| if each.text.is_empty() { each.tag.clone() } else { each.text.clone() });
         if let Some(named) = named {
-            return t!("ds.on_layer", version = label, layer = named).into();
+            return t!("ds.on_layer", frame = label, layer = named).into();
         }
     }
-    t!("ds.on_version", version = label).into()
+    t!("ds.on_frame", frame = label).into()
 }
 
 impl Shell {
@@ -245,7 +257,7 @@ impl Shell {
             .enumerate()
             .map(|(ix, (ask, _))| {
                 let bot = prompt::bot_name(company, &ask.bot);
-                let place = t!("ds.asked", bot = bot, versions = crate::i18n::count(ask.count as usize, "ds.versions")).to_string();
+                let place = t!("ds.asked", bot = bot, frames = crate::i18n::count(ask.count as usize, "ds.frames")).to_string();
                 probed_wide(
                     format!("ds-asked-{ix}"),
                     card()
@@ -385,13 +397,13 @@ impl Shell {
         probed_wide(format!("ds-resolved-{ix}"), body)
     }
 
-    /// The box for a new comment: on the whole page or one of its versions (the chip), with who
+    /// The box for a new comment: on the whole page or one of its frames (the chip), with who
     /// gets it under it.
     fn comment_box(&self, company: &CompanyView, view: &DesignView, page: &design::Page, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let state = &self.ds.comment;
         let target = state.target.as_deref().and_then(|id| page.version(id));
         let value = match target {
-            Some(version) => t!("ds.on_version_chip", version = version.label.clone()).to_string(),
+            Some(version) => t!("ds.on_frame_chip", frame = version.label.clone()).to_string(),
             None => t!("ds.on_page_chip").to_string(),
         };
         let pill = picker_pill("dsc-target-pill".into(), None, None, value, theme);
@@ -443,7 +455,7 @@ impl Shell {
 
     /// The @ picker for `text` in `which` box while an @word is typed at its end: the hired bots
     /// it may name (at most six), with their pictures, to sit above that box; and their ids.
-    fn mention_picker(&self, company: &CompanyView, text: &str, which: MentionBox, theme: &Theme, cx: &mut Context<Self>) -> (Option<AnyElement>, Vec<String>) {
+    pub(super) fn mention_picker(&self, company: &CompanyView, text: &str, which: MentionBox, theme: &Theme, cx: &mut Context<Self>) -> (Option<AnyElement>, Vec<String>) {
         let choices: Vec<&crate::data::FoxView> = trailing_mention(text).map(|(_, word)| mention_picks(company, word)).unwrap_or_default();
         let ids: Vec<String> = choices.iter().map(|fox| fox.id.clone()).collect();
         if choices.is_empty() {
@@ -452,6 +464,7 @@ impl Shell {
         let place = match which {
             MentionBox::Comment => "dsc",
             MentionBox::Reply => "ds-reply",
+            MentionBox::Ask => "ds-ask",
         };
         let current = self.ds.comment.pick.min(choices.len() - 1);
         let rows = choices.iter().enumerate().map(|(ix, fox)| {
@@ -482,7 +495,7 @@ impl Shell {
 
     /// The @ picker's keys for `which` box: with it open ↑↓ move its highlight and ↵ or Tab take
     /// it, before the box sends; an IME's keys stay its own.
-    fn mention_keys(&self, ids: Vec<String>, input: Entity<TextInput>, which: MentionBox, cx: &mut Context<Self>) -> impl Fn(&gpui::KeyDownEvent, &mut Window, &mut App) + 'static {
+    pub(super) fn mention_keys(&self, ids: Vec<String>, input: Entity<TextInput>, which: MentionBox, cx: &mut Context<Self>) -> impl Fn(&gpui::KeyDownEvent, &mut Window, &mut App) + 'static {
         cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
             let keys = &event.keystroke;
             if ids.is_empty() || keys.modifiers.modified() || input.read(cx).is_composing() {
@@ -515,6 +528,7 @@ impl Shell {
                 Some((_, input, _)) => input.clone(),
                 None => return,
             },
+            MentionBox::Ask => self.ds.ask.input.text.clone(),
         };
         let text = input.read(cx).text().to_string();
         let Some((at, _)) = trailing_mention(&text) else { return };
@@ -534,7 +548,7 @@ impl Shell {
         self.ds.comment.input.text.update(cx, |input, cx| input.set_text(text.to_string(), window, cx));
     }
 
-    /// Puts a new comment on version `id` of the shown page (None: the whole page): for
+    /// Puts a new comment on frame `id` of the shown page (None: the whole page): for
     /// screenshots and tests.
     #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
     pub(in crate::shell) fn dsc_target(&mut self, id: Option<&str>, cx: &mut Context<Self>) {

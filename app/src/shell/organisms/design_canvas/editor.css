@@ -36,21 +36,33 @@ svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-l
    ("A…", its min-width is set from the letter in fillLabel); who drew it ("Fern, edited by you") stays whole until then; how it stands always stays
    whole, and only at the smallest zoom is it cut off at the frame's edge. Hovering shows all. */
 .fn .who{overflow:hidden;text-overflow:ellipsis;flex:0 1 auto;min-width:0}
-.fn .tag{flex:none}
-.fn .tag.orange{color:var(--accent)}.fn .tag.blue{color:#8AB4FF}.fn .tag.cream{color:#FFF5DF}
+.fn .mark{flex:none;color:var(--accent-soft)}
+/* Use this frame: on a ready frame's name, shown when the name is hovered or selected. */
+.fn .use{flex:none;display:none;padding:0 6px;border-radius:9px;color:var(--fg);background:#2a2a2e}
+.fn:hover .use,.fn.on .use,.fn:focus-visible .use{display:inline-block}
+.fn .use:hover{background:#38383c}
+.fr.chosen .fbody{box-shadow:0 0 0 2px var(--accent-soft),0 12px 30px rgba(0,0,0,.35)}
+.pop.frame-menu{top:0;left:0;min-width:160px}
+.pop.frame-menu button:disabled{color:var(--soft);cursor:default;background:none}
 
 .fbody{position:relative;border-radius:6px;overflow:hidden;box-shadow:0 1px 0 rgba(0,0,0,.4),0 12px 30px rgba(0,0,0,.35)}
 .fbody iframe{display:block;border:0;pointer-events:none;background:var(--paper)}
 .hit{position:absolute;inset:0;cursor:default}
 /* A version still to come or that didn't come: a sheet with grey bars, or a note. */
 .sheet{width:360px;min-height:220px;overflow:hidden;border-radius:6px;box-sizing:border-box;padding:20px;display:flex;flex-direction:column;gap:12px}
-.sheet.wait{border:1px dashed #3A3A3D;background:#161618}
+/* A frame a bot is drawing: soft grey blocks where a page goes, with a slow shimmer. */
+.sheet.skel{position:relative;background:#18181A;border:1px solid #242427}
+.sheet.skel::after,.fr.busy .fbody::after{content:"";position:absolute;inset:0;pointer-events:none;
+  background:linear-gradient(100deg,transparent 30%,rgba(255,255,255,.05) 50%,transparent 70%);
+  background-size:250% 100%;animation:lf-shimmer 2.4s ease-in-out infinite}
+.fr.busy .fbody::after{background-color:rgba(24,24,26,.28)}
+@keyframes lf-shimmer{from{background-position:120% 0}to{background-position:-120% 0}}
+@media (prefers-reduced-motion: reduce){.sheet.skel::after,.fr.busy .fbody::after{animation:none;background-image:none}}
 .sheet.note{background:var(--paper);color:#6F6E72;font:400 13px/19px Inter,sans-serif}
 .sheet.empty{min-height:480px;background:#FFFFFF;color:#9A999E;font:400 13px/19px Inter,sans-serif;justify-content:center;align-items:center;text-align:center;padding:32px}
-.bar{height:10px;border-radius:4px;background:#232326}
-.bar{flex:none}.bar.big{height:16px}.bar.block{flex:1 1 auto;min-height:24px;height:auto;border-radius:6px}.bar.cta{height:24px}
-.progress{height:3px;border-radius:2px;background:#232326;margin-top:6px;overflow:hidden}
-.progress i{display:block;width:60%;height:100%;border-radius:2px;background:var(--accent)}
+.bar{flex:none;height:10px;border-radius:4px;background:#252528}
+.bar.head{height:28px;border-radius:6px;margin-bottom:8px}.bar.line{width:64%}.bar.line.wide{width:86%}.bar.line.short{width:42%}
+.bar.block{flex:1 1 auto;min-height:60px;height:auto;border-radius:8px;margin:6px 0}
 
 .sel{position:absolute;inset:0;pointer-events:none}
 .sel-box{position:absolute;outline:2px solid var(--accent);outline-offset:2px;border-radius:2px}
@@ -91,11 +103,6 @@ svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-l
 .ask input::placeholder{color:var(--muted)}
 .face{width:16px;height:16px;border-radius:50%;flex:none;object-fit:cover}
 .face.initial{display:grid;place-items:center;background:#FFF5DF;color:#1a1410;font:600 9px Inter,sans-serif}
-.who-b{border:0;background:none;padding:2px 6px 2px 2px;margin-left:-2px;display:flex;align-items:center;gap:6px;border-radius:11px;flex:none;cursor:pointer;
-  font:500 12px/16px Inter,sans-serif;color:var(--soft);white-space:nowrap}
-.who-b:not(:disabled):hover{background:#2a2a2e;color:var(--fg)}
-.who-b:disabled{cursor:default}
-.who-b:focus-visible{outline:2px solid var(--accent-soft);outline-offset:2px}
 .pop.bots{top:auto;bottom:38px;left:-1px;max-height:220px;overflow:auto}
 /* The @ list opens under the box, clear of the layer's toolbar above it. */
 .pop.bots[data-mention]{top:38px;bottom:auto;min-width:200px}
