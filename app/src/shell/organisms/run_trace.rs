@@ -979,7 +979,7 @@ impl Shell {
                         div()
                             .flex_none()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if state == State::Running { brand::working() } else { theme.foreground })
+                            .text_color(if state == State::Running { crate::shell::organisms::ai::trace::live_text() } else { theme.foreground })
                             .child(selectable_text::text(&self.ch.select, format!("{sub_key}-l"), StyledText::new(SharedString::from(label)))),
                     )
                     .child(div().flex_1().min_w_0().truncate().child(selectable_text::text(&self.ch.select, format!("{sub_key}-d"), StyledText::new(SharedString::from(dim)))))

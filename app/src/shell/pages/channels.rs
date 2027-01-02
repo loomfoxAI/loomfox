@@ -3542,7 +3542,7 @@ impl Shell {
                                     .flex()
                                     .gap_1()
                                     .text_sm()
-                                    .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(chat::live_words(&key, words, brand::working(), false, cx)))
+                                    .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(chat::live_words(&key, words, crate::shell::organisms::ai::trace::live_text(), false, cx)))
                                     .child(div().min_w_0().truncate().text_color(theme.muted_foreground).child(format!("· {detail}"))),
                             )
                             .children(stop.map(|stop| {

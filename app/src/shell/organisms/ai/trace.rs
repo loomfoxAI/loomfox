@@ -35,6 +35,12 @@ pub(in crate::shell) fn ink() -> Hsla {
     gpui::rgb(0xE8E7EA).into()
 }
 
+/// Words for something running now ("Thinking…", "Working 27s"): a soft grey the passing light
+/// brightens to white. The amber is the spinner's alone, so the words stay easy to read.
+pub(in crate::shell) fn live_text() -> Hsla {
+    gpui::rgb(0xB4B3B8).into()
+}
+
 /// Your bubble, and the fill of chips and inline code.
 pub(in crate::shell) fn muted_fill() -> Hsla {
     gpui::rgb(0x1E1E21).into()
@@ -69,10 +75,10 @@ pub(in crate::shell) fn words(bold: impl Into<String>, mono: Option<String>, dim
     Words { bold: bold.into(), mono, dim }
 }
 
-/// A line's colour for its state: running amber, failed red, done in ink.
+/// A line's colour for its state: running soft grey (its spinner is amber), failed red, done in ink.
 pub(in crate::shell) fn state_color(state: State) -> Hsla {
     match state {
-        State::Running => brand::working(),
+        State::Running => live_text(),
         State::Failed => brand::failed(),
         State::Done | State::Stopped => ink(),
     }
@@ -394,7 +400,7 @@ impl Shell {
                         .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .font_features(crate::tokens::fonts::numeric())
-                        .child(crate::shell::molecules::chat::live_words(key, format!("Working {}", super::model::elapsed(secs)), brand::working(), false, cx)),
+                        .child(crate::shell::molecules::chat::live_words(key, format!("Working {}", super::model::elapsed(secs)), live_text(), false, cx)),
                 )
                 .children(step.map(|step| div().min_w_0().truncate().text_size(px(13.0)).text_color(dim()).font_features(crate::tokens::fonts::numeric()).child(format!("· {step}"))))
                 .child(div().flex_1())
