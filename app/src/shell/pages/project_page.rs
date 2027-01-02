@@ -128,6 +128,11 @@ fn stat(ix: usize, value: String, label: &'static str, color: Option<Hsla>, them
     .into_any_element()
 }
 
+/// Whether an activity line only repeats a live run's: "started" for a task that runs now.
+fn said_live(said: &str, task: Option<&str>, live: &std::collections::HashSet<String>) -> bool {
+    said == verb::STARTED && task.is_some_and(|id| live.contains(id))
+}
+
 /// What a bot on the project says beside its name, in the task-state tokens' words: Needs you,
 /// else Working (and on how many runs). None when neither (its own state then shows: Idle,
 /// Paused…).
@@ -612,15 +617,16 @@ impl Shell {
                 company.profile(id).map(|fox| (fox.name.clone(), fox.portrait.clone())).unwrap_or_else(|| (id.to_string(), None))
             }
         };
+        // A line that names no one shows no face and no name, rather than a blank circle.
         let line = |dot: Hsla, name: String, portrait: Option<std::path::PathBuf>, text: String, when: String| {
+            let named = !name.is_empty();
             div()
                 .w_full()
                 .flex()
                 .items_center()
                 .gap_2()
                 .child(div().flex_none().size(px(6.0)).rounded_full().bg(dot))
-                .child(fox_badge(&name, portrait.as_ref(), 18.0))
-                .child(div().flex_none().child(name))
+                .when(named, |this| this.child(fox_badge(&name, portrait.as_ref(), 18.0)).child(div().flex_none().child(name)))
                 .child(div().flex_1().min_w_0().truncate().text_color(theme.muted_foreground).child(text))
                 .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(when))
                 .into_any_element()
@@ -628,6 +634,22 @@ impl Shell {
         // All of it on the Runs tab; a few lines on the Overview.
         let events = if overview { 3 } else { 30 };
         let mut rows: Vec<AnyElement> = Vec::new();
+        // The tasks running now, by id: their live line above already says they started.
+        let live: std::collections::HashSet<String> = company
+            .home
+            .runs
+            .iter()
+            .filter(|run| run.project == project.id)
+            .filter_map(|run| run.task_key.as_deref())
+            .filter_map(|key| {
+                company
+                    .task_rows()
+                    .filter(|row| company.projects.get(row.project).is_some_and(|other| other.id == project.id))
+                    .filter_map(|row| row.task.as_ref())
+                    .find(|task| task.key == key)
+                    .and_then(|task| task.id.clone())
+            })
+            .collect();
         for run in company.home.runs.iter().filter(|run| run.project == project.id) {
             let (name, portrait) = run.fox.as_deref().map(&who).unwrap_or_else(|| (run.agent.clone(), None));
             let what = run.task.clone().or_else(|| run.said().map(crate::shell::organisms::markdown::plain_line)).unwrap_or_else(|| "working".into());
@@ -636,7 +658,15 @@ impl Shell {
             rows.push(line(dot, name, portrait, format!("{what} · {state} · {}", dollars(run.usd)), "now".into()));
         }
         // A move that only says it is yours names no one ([`loomfox_core::activity::Event::shown`]).
-        for event in company.home.activity.iter().filter(|event| event.task.as_ref().is_some_and(|id| task_ids.contains(id))).take(events).map(|event| event.shown()) {
+        for event in company
+            .home
+            .activity
+            .iter()
+            .filter(|event| event.task.as_ref().is_some_and(|id| task_ids.contains(id)))
+            .filter(|event| !said_live(&event.verb, event.task.as_deref(), &live))
+            .take(events)
+            .map(|event| event.shown())
+        {
             let (label, flow) = match event.verb.as_str() {
                 verb::DONE => ("finished", Flow::Done),
                 verb::REVIEW => ("sent for review", Flow::Review),
@@ -1149,6 +1179,15 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_task_running_now_is_not_listed_again_as_started() {
+        let live = std::collections::HashSet::from(["SLL-1".to_string()]);
+        assert!(said_live(verb::STARTED, Some("SLL-1"), &live), "its live line says it");
+        assert!(!said_live(verb::STARTED, Some("SLL-2"), &live), "another task's start stays");
+        assert!(!said_live(verb::DONE, Some("SLL-1"), &live), "other moves stay");
+        assert!(!said_live(verb::STARTED, None, &live));
+    }
 
     #[test]
     fn a_bot_on_the_project_says_what_it_is_doing_there() {
