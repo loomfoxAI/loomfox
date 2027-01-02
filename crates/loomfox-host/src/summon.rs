@@ -1352,12 +1352,30 @@ fn allow_folder_for_bots(
     }
     let company = Company::open(&company.path).ok_or("The company's folder is gone.")?;
     for other in approval::list(&company.path).into_iter().filter(|other| other.n != item.n && other.kind == approval::Kind::Access) {
+        // One you set aside is answered only once you say so ([`allow_set_aside`]).
+        if approval::set_aside(&other) {
+            continue;
+        }
         let Some(asked) = other.access.clone().filter(|asked| asked.project.is_none() && approval::covered(&company, &other)) else { continue };
         // Covered by the grant just given: nothing more is granted, only its bots woken.
         if let Ok(more) = allow_waiters(|| host.clone(), globe, &company, &other, &asked, claude_json, &Scope::Everyone, false) {
             answered.each.extend(more.each);
             answered.notes.extend(more.notes);
         }
+    }
+    Ok(answered)
+}
+
+/// "Allow all" after a wider grant: the requests `ns` you set aside that it covers are answered
+/// as well, their bots woken. Nothing more is granted; one no longer covered is left as it is.
+pub fn allow_set_aside(host: impl FnOnce() -> Result<Arc<Host>, String>, globe: &Path, company: &Company, ns: &[u32], claude_json: &Path) -> Result<Answered, String> {
+    let host = host();
+    let mut answered = Answered { each: Vec::new(), notes: Vec::new() };
+    for item in approval::set_aside_covered(company).into_iter().filter(|item| ns.contains(&item.n)) {
+        let Some(asked) = item.access.clone() else { continue };
+        let more = allow_waiters(|| host.clone(), globe, company, &item, &asked, claude_json, &Scope::Everyone, false)?;
+        answered.each.extend(more.each);
+        answered.notes.extend(more.notes);
     }
     Ok(answered)
 }
@@ -2255,6 +2273,51 @@ mod tests {
         assert!(folder_trust::folder_grants(&company.path).is_empty(), "no folder grants added");
         // A later message to Reed is never held again.
         assert!(matches!(dm_wake(&host, &company, "reed", "again".into(), Some("again".into()), None, trusting, &claude_json, None), Ok(DmStart::Run(_))));
+    }
+
+    /// A request you set aside stays so when a wider grant covers it, until you say Allow all;
+    /// the grant is yours alone, so taking it back in Settings holds the bots again.
+    #[cfg(unix)]
+    #[test]
+    fn a_set_aside_request_is_answered_only_after_allow_all_and_the_grant_can_be_taken_back() {
+        let (tmp, host, company) = fixture();
+        let claude_json = tmp.path().join("claude.json");
+        std::fs::write(&claude_json, "{}").unwrap();
+        let trusting = AgentSpec { caps: &CLAUDE_TRUST, ..stub() };
+        let iris = company.path.join("foxes/iris");
+        std::fs::create_dir_all(&iris).unwrap();
+        std::fs::write(iris.join("fox.toml"), "name = \"Iris\"\nreports_to = \"GOD\"\n").unwrap();
+        let company = Company::open(&company.path).unwrap();
+        for bot in ["fern", "reed", "iris"] {
+            loomfox_core::workflow_chat::say(&company.path, bot, "Make page 2", &[]).unwrap();
+            assert_eq!(dm_wake(&host, &company, bot, format!("PROMPT-{bot}"), None, None, trusting.clone(), &claude_json, None), Ok(DmStart::Held));
+        }
+        let items = approval::list(&company.path);
+        let held = |bot: &str| loomfox_core::workflow_chat::held_by(&company.path, bot, &items).unwrap().clone();
+        let (fern, reed, iris) = (held("fern"), held("reed"), held("iris"));
+        // Not now on Reed's (it is declined), Iris's snoozed till later.
+        approval::access_not_now(&reed).unwrap();
+        approval::snooze(&iris, "2099-01-01T09:00:00Z").unwrap();
+        allow_folder(|| Ok(host.clone()), tmp.path(), &company, &fern, &claude_json, &Scope::Everyone).unwrap();
+        let company = Company::open(&company.path).unwrap();
+        let status = |n: u32| approval::get(&company.path, &n.to_string()).unwrap().status;
+        assert_eq!(status(reed.n), approval::Status::Declined, "declined stays declined");
+        assert_eq!(status(iris.n), approval::Status::Snoozed, "snoozed stays snoozed");
+        let asked: Vec<u32> = approval::set_aside_covered(&company).iter().map(|item| item.n).collect();
+        assert_eq!(asked.len(), 2, "both are asked about: {asked:?}");
+        // Allow all.
+        let answered = allow_set_aside(|| Ok(host.clone()), tmp.path(), &company, &asked, &claude_json).unwrap();
+        assert_eq!(status(reed.n), approval::Status::Approved);
+        assert_eq!(status(iris.n), approval::Status::Approved);
+        // Iris's held message starts; Reed's was let go with Not now, so Reed is told to send again.
+        let woken: Vec<&str> = answered.each.iter().map(|(fox, _)| fox.as_str()).collect();
+        assert_eq!(woken, ["reed", "iris"], "{answered:?}");
+        assert!(matches!(answered.each[1].1, Woken::Started(_)), "{answered:?}");
+        assert!(folder_trust::folder_grants(&company.path).is_empty(), "nothing more granted");
+        // Settings › Access: every bot's grant taken back, and Reed is held again.
+        folder_trust::revoke_everyone(&company.path, &claude_json).unwrap();
+        let company = Company::open(&company.path).unwrap();
+        assert_eq!(dm_wake(&host, &company, "reed", "again".into(), Some("again".into()), None, trusting, &claude_json, None), Ok(DmStart::Held));
     }
 
     /// Trust taken back while the bot's DM session is still open: your next message is held for

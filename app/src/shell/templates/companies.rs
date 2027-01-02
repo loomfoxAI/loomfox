@@ -392,6 +392,15 @@ impl Page {
     }
 }
 
+/// Allow's question when the grant it just gave also covers requests you set aside: the
+/// company, those requests, and each one's bots and folder in words.
+pub(in crate::shell) struct SetAside {
+    pub company: PathBuf,
+    pub ns: Vec<u32>,
+    pub names: Vec<String>,
+    pub lines: Vec<String>,
+}
+
 /// Companies mode's state.
 #[derive(Default)]
 pub(in crate::shell) struct CompaniesUi {
@@ -420,6 +429,8 @@ pub(in crate::shell) struct CompaniesUi {
     pub review: Option<(u32, crate::shell::organisms::approval_review::Review)>,
     /// Answering a message to you: the message and the answer being written.
     pub answer: Option<(loomfox_core::mail::Mail, Entity<TextInput>)>,
+    /// Folder requests you set aside that the grant just given also covers: asked about once.
+    pub set_aside: Option<SetAside>,
     /// A run's own terminal, opened from its chat to answer what its agent asks there.
     pub run_terminal: Option<Entity<crate::shell::organisms::terminal_view::TerminalView>>,
     /// The last action's error, shown on the page.
@@ -733,6 +744,7 @@ impl Shell {
             .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(page))
             .child(self.changes_dialog(theme, cx))
             .child(self.answer_dialog(theme, cx))
+            .child(self.set_aside_dialog(cx))
             .child(self.run_terminal_dialog(theme, cx))
             .child(self.fire_dialogs(theme, cx))
             .child(self.fire_toast(theme, cx))
@@ -2004,7 +2016,9 @@ impl Shell {
             let view = loomfox_core::Company::open(&company).ok_or_else(|| t!("co.company_folder_gone").into_owned())?;
             loomfox_core::folder_trust::user_claude_json().ok_or_else(|| t!("co.no_home").into_owned())?;
             let env = crate::host::AppEnv { no_host: t!("co.no_host").into_owned() };
+            let before: Vec<u32> = loomfox_core::approval::set_aside_covered(&view).iter().map(|item| item.n).collect();
             let answered = crate::host::actions::allow_folder(&env, &view, &item, &scope, crate::host::actions::Caller::Desktop)?;
+            let set_aside = loomfox_core::Company::open(&company).map(|after| set_aside_by(&after, &before)).unwrap_or_default();
             let waiting: Vec<String> = item
                 .access
                 .as_ref()
@@ -2024,14 +2038,18 @@ impl Shell {
                 crate::host::summon::Woken::Started(_) => None,
             }));
             said.extend(answered.notes);
-            Ok::<_, String>(said.join(" "))
+            Ok::<_, String>((said.join(" "), set_aside))
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(said) if say => this.flash(said, cx),
-                    Ok(_) => {},
+                    Ok((said, set_aside)) => {
+                        if say {
+                            this.flash(said, cx);
+                        }
+                        this.co.set_aside = set_aside;
+                    },
                     Err(error) => this.co.error = Some(error),
                 }
                 this.reload(cx);
@@ -2040,6 +2058,61 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    /// Allow all on [`SetAside`]: the requests you set aside that the grant covers are answered
+    /// too and their bots woken, off the UI thread.
+    pub(in crate::shell) fn allow_set_aside(&mut self, cx: &mut Context<Self>) {
+        let Some(asked) = self.co.set_aside.take() else { return };
+        let job = cx.background_executor().spawn(async move {
+            let view = loomfox_core::Company::open(&asked.company).ok_or_else(|| t!("co.company_folder_gone").into_owned())?;
+            let env = crate::host::AppEnv { no_host: t!("co.no_host").into_owned() };
+            crate::host::actions::allow_set_aside(&env, &view, &asked.ns, crate::host::actions::Caller::Desktop)?;
+            Ok::<_, String>(t!("co.also_allowed", who = loomfox_core::approval::join_names(&asked.names)).into_owned())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(said) => this.flash(said, cx),
+                    Err(error) => this.co.error = Some(error),
+                }
+                this.reload(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Asks whether Allow also answers the requests you set aside that it covers
+    /// ([`SetAside`]): Allow all, or Only this one.
+    pub(in crate::shell) fn set_aside_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let asked = self.co.set_aside.as_ref();
+        let title = asked.map(|asked| t!("co.also_allow", who = loomfox_core::approval::join_names(&asked.names)).into_owned()).unwrap_or_default();
+        let lines = asked.map(|asked| asked.lines.clone()).unwrap_or_default();
+        let footer = div()
+            .flex()
+            .gap_2()
+            .on_children_prepainted(|bounds, _, _| crate::probe::record_all("set-aside-footer-", &bounds))
+            .child(Button::new("set-aside-only", t!("co.only_this_one")).variant(ButtonVariant::Outline).on_click(cx.listener(|this, _, _, cx| {
+                this.co.set_aside = None;
+                cx.notify();
+            })))
+            .child(Button::new("set-aside-all", t!("co.allow_all")).on_click(cx.listener(|this, _, _, cx| this.allow_set_aside(cx))));
+        Dialog::new("set-aside", asked.is_some())
+            .width(px(440.0))
+            .title(title)
+            .description(t!("co.set_aside_earlier").into_owned())
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                if !*open {
+                    this.co.set_aside = None;
+                    cx.notify();
+                }
+            }))
+            .child(probed("set-aside-list", div().flex().flex_col().gap_1().text_sm().children(lines)))
+            .footer(footer)
+            .into_any_element()
     }
 
     /// Starts the runs that follow a decision ([`loomfox_host::decided::start`]) off the UI
@@ -2301,6 +2374,7 @@ impl Shell {
             || dm.editing.is_some()
             || self.co.changes.is_some()
             || self.co.answer.is_some()
+            || self.co.set_aside.is_some()
             || self.co.run_terminal.is_some()
             || self.co.fire.is_some()
             || self.co.make_lead.is_some()
@@ -2794,6 +2868,28 @@ pub(in crate::shell) fn unread_badge(n: usize, probe: String, cx: &App) -> Optio
 }
 
 /// The folder an access ask is about, in words: "#contribution’s folder", else "that folder".
+/// The requests you set aside that `company`'s grants cover now and didn't (`before`), as Allow
+/// asks about them ([`SetAside`]); none: nothing to ask.
+fn set_aside_by(company: &loomfox_core::Company, before: &[u32]) -> Option<SetAside> {
+    let items: Vec<Approval> = loomfox_core::approval::set_aside_covered(company).into_iter().filter(|item| !before.contains(&item.n)).collect();
+    if items.is_empty() {
+        return None;
+    }
+    let mut names = Vec::new();
+    let mut lines = Vec::new();
+    for item in &items {
+        let Some(ask) = &item.access else { continue };
+        let who: Vec<String> = ask.waiters().iter().map(|waiter| fox::shown_name(&company.path, &waiter.fox)).collect();
+        for name in &who {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        lines.push(t!("co.set_aside_line", who = loomfox_core::approval::join_names(&who), folder = folder_words(&ask.place)).into_owned());
+    }
+    Some(SetAside { company: company.path.clone(), ns: items.iter().map(|item| item.n).collect(), names, lines })
+}
+
 pub(in crate::shell) fn folder_words(place: &str) -> String {
     match place.trim() {
         "" => t!("co.that_folder").into_owned(),
@@ -3371,6 +3467,37 @@ mod tests {
         let company = companies.iter().find(|company| company.path == beta).unwrap();
         assert!(!super::needs(company, 0).iter().any(|need| matches!(need, super::Need::Approval(item) if item.kind == Kind::Access)));
         assert_eq!(crate::shell::pages::channels::answers_line_in(company, "contribution", &answers), "Ren answers · Ren is waiting for folder access");
+    }
+
+    /// Allow for every bot asks about the requests you set aside that it covers, naming their
+    /// bots and folders; none was covered before, and nothing else is asked about.
+    #[test]
+    fn allow_for_every_bot_asks_about_the_requests_you_set_aside() {
+        let root = two_companies("");
+        // The grant's kept record goes in the test's own state folder.
+        loomfox_core::git::use_trust_file_on_this_thread(root.path().join("trusted-repos.toml"));
+        let beta = root.path().join("globes/demo/companies/beta");
+        std::fs::write(beta.join("foxes/ren/fox.toml"), "name = \"Ren\"\nreports_to = \"GOD\"\n").unwrap();
+        std::fs::write(beta.join("company.toml"), "name = \"Beta\"\n").unwrap();
+        let folder = beta.join("channels/contribution");
+        std::fs::create_dir_all(&folder).unwrap();
+        let ask = loomfox_core::approval::NewAccessRequest {
+            ask: loomfox_core::approval::AccessRequest { fox: "ren".into(), agent: "Claude Code".into(), target: folder.to_string_lossy().into_owned(), place: "#contribution".into(), ..Default::default() },
+            name: "Ren".into(),
+            channel: Some("contribution".into()),
+        };
+        let made = loomfox_core::approval::ask_folder(&beta, &ask).unwrap();
+        loomfox_core::approval::access_not_now(&made).unwrap();
+        let company = loomfox_core::Company::open(&beta).unwrap();
+        let before: Vec<u32> = loomfox_core::approval::set_aside_covered(&company).iter().map(|item| item.n).collect();
+        assert!(before.is_empty() && super::set_aside_by(&company, &before).is_none(), "nothing covers it yet: nothing asked");
+        loomfox_core::folder_trust::grant_everyone(&beta, &root.path().join("claude.json")).unwrap();
+        let company = loomfox_core::Company::open(&beta).unwrap();
+        let asked = super::set_aside_by(&company, &before).expect("asked about");
+        assert_eq!(asked.ns, [made.n]);
+        assert_eq!(asked.names, ["Ren"]);
+        assert_eq!(asked.lines, ["Ren in #contribution’s folder"]);
+        assert_eq!(loomfox_core::approval::get(&beta, &made.n.to_string()).unwrap().status, loomfox_core::approval::Status::Declined, "still set aside until Allow all");
     }
 
     #[test]

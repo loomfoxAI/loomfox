@@ -132,6 +132,17 @@ pub fn allow_folder(env: &impl Env, company: &Company, item: &Approval, scope: &
     summon::allow_folder(|| env.host(), &globe, company, item, &claude_json, scope)
 }
 
+/// "Allow all" on the requests `ns` you set aside that a grant just given covers
+/// ([`summon::allow_set_aside`]).
+pub fn allow_set_aside(env: &impl Env, company: &Company, ns: &[u32], caller: Caller) -> Result<Answered, String> {
+    if caller == Caller::Phone {
+        return Err(format!("Folder access lasts, so it is given on your Mac. {ON_YOUR_MAC}"));
+    }
+    let globe = loomfox_core::worker::globe_of(&company.path).unwrap_or_default();
+    let claude_json = env.claude_json().ok_or("No home folder.")?;
+    summon::allow_set_aside(|| env.host(), &globe, company, ns, &claude_json)
+}
+
 /// A decision written, and what is left to start after it ([`start_follow_up`]).
 #[derive(Debug)]
 pub struct Decided {

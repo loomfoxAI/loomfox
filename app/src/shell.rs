@@ -1571,6 +1571,7 @@ impl Shell {
             || self.ch.new.is_some()
             || self.co.changes.is_some()
             || self.co.answer.is_some()
+            || self.co.set_aside.is_some()
             || self.co.fire.is_some()
             || self.co.make_lead.is_some();
         for view in self.tab_sets.values().flat_map(|set| set.tabs()).filter_map(OpenTab::browser) {
@@ -1591,9 +1592,10 @@ impl Shell {
         // The design shown (Companies' design page, or the Design tab in front) shows its canvas,
         // under nothing: in Code mode what hides a Browser tab; in Companies the task page's
         // menus and dialogs, the company search and globe menus. The design's own Use dialog,
-        // prompt menus and Export menu hide it in both.
+        // prompt menus and Export menu hide it in both, as does the bell's list, which dims the
+        // window. Toasts only push it aside ([`design_canvas::covering`]).
         let mode_overlay = if code { overlay } else { task_overlay || self.company_find.open || self.company_search.open || self.globe_menu.open };
-        let design = self.ds_canvas_wanted(cx) && !mode_overlay && !self.ds.overlay_open();
+        let design = self.ds_canvas_wanted(cx) && !mode_overlay && !self.ds.overlay_open() && !self.notify.open;
         self.ds.canvas.read(cx).set_suppressed(!design);
     }
 
@@ -2437,6 +2439,8 @@ impl Render for Shell {
         // The chat drawn below says again which Stops it shows (what Esc stops).
         self.co.esc_stops.get_mut().clear();
         self.co.esc_dm.set(false);
+        // What covers the design canvas is said again by what is drawn over it this frame.
+        self.ds.canvas.read(cx).begin_covers();
         if self.onboarding.open && std::mem::take(&mut self.onboarding.needs_focus) {
             window.focus(&self.onboarding.focus, cx);
         }

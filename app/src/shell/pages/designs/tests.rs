@@ -700,6 +700,7 @@ fn a_bot_that_cant_be_reached_doesnt_stop_the_others(cx: &mut TestAppContext) {
 #[gpui::test]
 fn waiting_for_your_ok_shows_once_and_goes_when_allowed(cx: &mut TestAppContext) {
     let (_dir, root, company) = root();
+    loomfox_core::git::use_trust_file_on_this_thread(_dir.path().join("trusted-repos.toml"));
     booking(&company);
     more_bots(&company);
     deliver_as(|_| Sent::Held { message: None });
@@ -2045,4 +2046,167 @@ fn an_at_in_a_reply_box_shows_the_bots_to_name(cx: &mut TestAppContext) {
     assert_eq!(text, "thanks @Fern ", "↵ takes the bot");
     assert_eq!(messages.borrow().len(), before, "nothing was sent");
     assert!(cx.debug_bounds("ds-reply-picker").is_none());
+}
+
+/// The canvas's web view draws over all of GPUI, so a toast over the canvas would be cut off at
+/// its edge: while one is there, the web view keeps out of its way, and takes its room back once
+/// it goes.
+#[gpui::test]
+fn a_toast_over_the_canvas_is_never_under_it(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    let (shell, cx) = open(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    assert!(shown(cx, "ds-canvas"));
+    let area = cx.debug_bounds("ds-canvas").unwrap();
+    let showing = |shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext| shell.read_with(cx, |shell, cx| shell.ds.canvas.read(cx).showing());
+    assert_eq!(showing(&shell, cx), Some(area), "the whole canvas, with nothing over it");
+    shell.update_in(cx, |shell, _, cx| {
+        shell.projects.add.toast = Some(crate::shell::organisms::add_project::AddToast {
+            seq: 1,
+            company: PathBuf::new(),
+            id: None,
+            title: "Added Booking".into(),
+            line: "It is in the sidebar.".into(),
+            undo: vec!["booking".into()],
+            ok: true,
+        });
+        cx.notify();
+    });
+    assert!(shown(cx, "add-toast"));
+    let toast = cx.debug_bounds("add-toast").unwrap();
+    assert!(toast.intersects(&area), "the toast is over the canvas: {toast:?} {area:?}");
+    let now = showing(&shell, cx).expect("most of the canvas still shows");
+    assert!(!now.intersects(&toast), "the web view keeps out of the toast: {now:?} {toast:?}");
+    assert!(f32::from(now.size.width) * f32::from(now.size.height) > f32::from(area.size.width) * f32::from(area.size.height) / 2.0, "and keeps most of its room: {now:?}");
+    shell.update_in(cx, |shell, _, cx| {
+        shell.projects.add.toast = None;
+        cx.notify();
+    });
+    assert!(!shown(cx, "add-toast"));
+    assert_eq!(showing(&shell, cx), Some(area), "its room back once the toast goes");
+}
+
+/// The comment box and a thread's reply box take files as the other composers do: + picks them,
+/// ⌘V pastes a picture, a drop adds them, × takes one out. Sent, the bot's message names each
+/// file (copied where its agent reads it), and the thread shows them.
+#[gpui::test]
+fn files_go_with_comments_and_replies(cx: &mut TestAppContext) {
+    let (dir, root, company) = root();
+    booking(&company);
+    let messages = deliver_as(|_| Sent::Run { run: 7, message: None });
+    let mine = dir.path().join("mine");
+    std::fs::create_dir_all(&mine).unwrap();
+    let (notes, sketch, brief) = (mine.join("notes.txt"), mine.join("sketch.png"), mine.join("brief.pdf"));
+    std::fs::write(&notes, "bigger slots").unwrap();
+    std::fs::write(&sketch, [0x89, b'P', b'N', b'G']).unwrap();
+    std::fs::write(&brief, "%PDF").unwrap();
+    let png = {
+        let mut bytes = Vec::new();
+        image::DynamicImage::new_rgb8(2, 2).write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+        bytes
+    };
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    let held = |shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext| shell.read_with(cx, |shell, _| shell.ds.comment.input.files.clone());
+
+    // Dropped on the box (first: a drag from the Finder comes with no click before it).
+    let at = cx.debug_bounds("dsc").unwrap().center();
+    drop_files(cx, at, &[sketch.clone(), brief.clone()]);
+    assert_eq!(held(&shell, cx), [sketch.clone(), brief.clone()], "both dropped files are held");
+    // + picks files.
+    click(cx, "dsc-attach");
+    assert!(cx.did_prompt_for_paths(), "+ asks for files");
+    let picked = notes.clone();
+    cx.simulate_path_prompt_response(move |_| Some(vec![picked]));
+    cx.run_until_parked();
+    assert_eq!(held(&shell, cx).len(), 3);
+    assert!(shown(cx, "dsc-file-2"), "its chip shows");
+    // ⌘V with a picture on the clipboard, in the box.
+    click(cx, "dsc-text");
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_image(&gpui::Image::from_bytes(gpui::ImageFormat::Png, png.clone()))));
+    cx.simulate_keystrokes("cmd-v");
+    cx.run_until_parked();
+    assert_eq!(held(&shell, cx).len(), 4, "the pasted picture is held");
+    // Dropped on the box.
+    // × takes the brief out again.
+    click(cx, "dsc-file-1-x");
+    let now = held(&shell, cx);
+    assert_eq!((now.len(), now.contains(&brief)), (3, false));
+
+    shell.update_in(cx, |shell, window, cx| {
+        shell.dsc_compose("See the sketch", window, cx);
+        shell.dsc_send(window, cx);
+    });
+    cx.run_until_parked();
+    assert!(held(&shell, cx).is_empty(), "the box is empty after sending");
+    let (bot, message) = messages.borrow().last().cloned().unwrap();
+    assert_eq!(bot, "fern");
+    let kept = loomfox_core::workflow_chat::files_dir(&company, "fern");
+    for name in ["notes.txt", "sketch.png"] {
+        assert!(message.contains(&kept.join(name).display().to_string()), "the message names {name}: {message}");
+        assert!(kept.join(name).is_file(), "{name} is where Fern's agent reads it");
+    }
+    assert!(!message.contains("brief.pdf"));
+    let found = design::open(&company, "booking-form").unwrap();
+    let comment = records::read(&company, &found).comments.into_iter().find(|comment| comment.text == "See the sketch").unwrap();
+    assert_eq!(comment.files.len(), 3, "kept with the comment: {:?}", comment.files);
+    let shown_files: &'static str = Box::leak(format!("ds-files-{}", comment.id).into_boxed_str());
+    assert!(shown(cx, shown_files), "the thread shows them");
+
+    // The reply box: the same.
+    let ix = shell.read_with(cx, |shell, _| {
+        let company = shell.current_company().unwrap();
+        let view = company.designs.iter().find(|view| view.design.id == "booking-form").unwrap();
+        view.records.as_ref().unwrap().comments.iter().filter(|each| each.page == comment.page && !each.resolved).position(|each| each.id == comment.id).unwrap()
+    });
+    let reply: &'static str = Box::leak(format!("ds-reply-{ix}").into_boxed_str());
+    click(cx, reply);
+    let boxed: &'static str = Box::leak(format!("ds-reply-box-{ix}").into_boxed_str());
+    reply_drop(&shell, cx, boxed, &notes);
+    click(cx, "ds-reply-attach");
+    let picked = brief.clone();
+    cx.simulate_path_prompt_response(move |_| Some(vec![picked]));
+    cx.run_until_parked();
+    click(cx, "ds-reply-text");
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_image(&gpui::Image::from_bytes(gpui::ImageFormat::Png, png.clone()))));
+    cx.simulate_keystrokes("cmd-v");
+    cx.run_until_parked();
+    let reply_held = shell.read_with(cx, |shell, _| shell.ds.comment.reply_files.clone());
+    assert_eq!(reply_held.len(), 3, "dropped, picked and pasted: {reply_held:?}");
+    assert!(shown(cx, "ds-reply-file-0"));
+    cx.simulate_input("thanks");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let (_, message) = messages.borrow().last().cloned().unwrap();
+    assert!(message.contains(&kept.join("brief.pdf").display().to_string()), "the reply's message names the brief: {message}");
+    let thread = records::read(&company, &found).comments.into_iter().find(|each| each.id == comment.id).unwrap();
+    let sent = thread.replies.last().unwrap();
+    assert_eq!((sent.text.as_str(), sent.files.len()), ("thanks", 3));
+    let shown_reply: &'static str = Box::leak(format!("ds-files-{}", sent.id).into_boxed_str());
+    assert!(shown(cx, shown_reply));
+}
+
+/// Files dragged in from the Finder and let go at `at`, as the window gets them.
+fn drop_files(cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>, files: &[PathBuf]) {
+    cx.simulate_event(gpui::FileDropEvent::Entered { position: at, paths: gpui::ExternalPaths(files.iter().cloned().collect()) });
+    cx.run_until_parked();
+    cx.simulate_event(gpui::FileDropEvent::Pending { position: at });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    cx.simulate_event(gpui::FileDropEvent::Submit { position: at });
+    cx.run_until_parked();
+}
+
+
+/// [`drop_files`] on the open reply box `boxed`, after what the mouse did since (clicks that
+/// opened it): the pointer is let go first, as it is before a drag from the Finder.
+fn reply_drop(shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext, boxed: &'static str, file: &Path) {
+    let before = shell.read_with(cx, |shell, _| shell.ds.comment.reply_files.len());
+    let at = cx.debug_bounds(boxed).unwrap().center();
+    cx.simulate_mouse_move(at, None, Modifiers::default());
+    drop_files(cx, at, &[file.to_path_buf()]);
+    assert_eq!(shell.read_with(cx, |shell, _| shell.ds.comment.reply_files.len()), before + 1, "dropped on the reply box");
 }

@@ -163,6 +163,9 @@ pub struct Comment {
     /// The bots it was sent to.
     #[serde(default)]
     pub to: Vec<Delivery>,
+    /// Files you sent with it, as kept for the first bot it went to ([`attached`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<std::path::PathBuf>,
 }
 
 /// An answer in a comment's thread.
@@ -176,6 +179,9 @@ pub struct Reply {
     /// The bots a reply of yours was sent to.
     #[serde(default)]
     pub to: Vec<Delivery>,
+    /// Files you sent with it ([`attached`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<std::path::PathBuf>,
 }
 
 impl Records {
@@ -373,6 +379,7 @@ pub fn comment(company: &Path, design: &Design, new: NewComment) -> Result<Comme
             resolved: false,
             replies: Vec::new(),
             to: deliveries(new.to),
+            files: Vec::new(),
         };
         records.comments.push(comment.clone());
         Ok(comment)
@@ -384,9 +391,22 @@ pub fn reply(company: &Path, design: &Design, id: &str, author: Author, text: &s
     let text = clean_text(text, "reply")?;
     change(company, design, |records| {
         let comment = records.comments.iter_mut().find(|comment| comment.id == id).ok_or_else(|| format!("No comment {id}."))?;
-        let reply = Reply { id: format!("{id}-r{}", comment.replies.len() + 1), author, text, created: crate::time::now(), to: deliveries(to) };
+        let reply = Reply { id: format!("{id}-r{}", comment.replies.len() + 1), author, text, created: crate::time::now(), to: deliveries(to), files: Vec::new() };
         comment.replies.push(reply.clone());
         Ok(reply)
+    })
+}
+
+/// Notes the files sent with your comment or reply `id` (`c1`, `c1-r2`), as they were kept.
+pub fn attached(company: &Path, design: &Design, id: &str, files: Vec<std::path::PathBuf>) -> Result<(), String> {
+    change(company, design, |records| {
+        let (comment, reply) = id.split_once("-r").map_or((id, None), |(comment, _)| (comment, Some(id)));
+        let found = records.comments.iter_mut().find(|each| each.id == comment).ok_or_else(|| format!("No comment {comment}."))?;
+        match reply {
+            None => found.files = files,
+            Some(reply) => found.replies.iter_mut().find(|each| each.id == reply).ok_or_else(|| format!("No reply {reply}."))?.files = files,
+        }
+        Ok(())
     })
 }
 

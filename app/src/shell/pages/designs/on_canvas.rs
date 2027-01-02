@@ -305,7 +305,7 @@ impl Shell {
             Ok(comment) => {
                 let message = design::comment_message(&made, &comment, None);
                 let bots = comment.to.iter().map(|delivery| delivery.bot.clone()).collect();
-                self.send_comment(path, made, comment.id.clone(), message, bots, cx);
+                self.send_comment(path, made, comment.id.clone(), message, bots, Vec::new(), cx);
                 self.ds_toast(&t!("ds.comment_posted", who = who), cx);
             },
             Err(why) => self.ds_toast(&why, cx),

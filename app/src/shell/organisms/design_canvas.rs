@@ -595,6 +595,10 @@ pub struct DesignCanvas {
     redraw: Cell<bool>,
     /// Why the web view couldn't be embedded, if it couldn't.
     error: Rc<RefCell<Option<String>>>,
+    /// Where the canvas was last drawn, and what GPUI draws over it this frame (toasts): the web
+    /// view draws over everything, so it keeps out of their way ([`uncovered`]).
+    area: Cell<Option<gpui::Bounds<gpui::Pixels>>>,
+    covers: RefCell<Vec<gpui::Bounds<gpui::Pixels>>>,
     sources: Arc<Mutex<Sources>>,
     known: Rc<RefCell<Known>>,
     scene: Scene,
@@ -625,6 +629,8 @@ impl DesignCanvas {
             suppressed: Rc::new(Cell::new(true)),
             redraw: Cell::new(false),
             error: Rc::default(),
+            area: Cell::new(None),
+            covers: RefCell::default(),
             sources: Arc::default(),
             known: Rc::default(),
             scene: Scene::default(),
@@ -830,11 +836,54 @@ impl DesignCanvas {
         self.redraw.get()
     }
 
+    /// A new frame: nothing covers the canvas until something drawn over it says so ([`cover`]).
+    /// The web view takes its whole area back now, or at its next paint.
+    ///
+    /// [`cover`]: Self::cover
+    pub fn begin_covers(&self) {
+        if std::mem::take(&mut *self.covers.borrow_mut()).is_empty() {
+            return;
+        }
+        self.fit();
+    }
+
+    /// `bounds`, drawn over the canvas this frame (a toast): the web view keeps out of it, at
+    /// once, so a cached tab that doesn't paint again keeps out of it too.
+    pub fn cover(&self, bounds: gpui::Bounds<gpui::Pixels>) {
+        self.covers.borrow_mut().push(bounds);
+        self.fit();
+    }
+
+    /// The part of the canvas the web view takes now ([`uncovered`]), None for none of it.
+    pub fn showing(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
+        uncovered(self.area.get()?, &self.covers.borrow())
+    }
+
+    /// The web view placed again over its area, less what covers it.
+    fn fit(&self) {
+        if self.suppressed.get() || self.area.get().is_none() {
+            return;
+        }
+        if let Some(webview) = self.webview.borrow().as_ref() {
+            match self.showing() {
+                Some(bounds) => {
+                    let _ = webview.set_bounds(rect_of(bounds));
+                    let _ = webview.set_visible(true);
+                },
+                None => {
+                    let _ = webview.set_visible(false);
+                },
+            }
+        }
+    }
+
     fn place(&self, bounds: gpui::Bounds<gpui::Pixels>, window: &mut Window) {
-        let rect = wry::Rect {
-            position: wry::dpi::LogicalPosition::new(f64::from(bounds.origin.x), f64::from(bounds.origin.y)).into(),
-            size: wry::dpi::LogicalSize::new(f64::from(bounds.size.width), f64::from(bounds.size.height)).into(),
+        self.area.set(Some(bounds));
+        let Some(shown) = self.showing() else {
+            self.hide();
+            return;
         };
+        let rect = rect_of(shown);
         if let Some(webview) = self.webview.borrow().as_ref() {
             let _ = webview.set_bounds(rect);
             let _ = webview.set_visible(true);
@@ -885,6 +934,41 @@ impl DesignCanvas {
             Err(failure) => *self.error.borrow_mut() = Some(t!("ds.canvas_failed", error = failure.to_string()).to_string()),
         }
     }
+}
+
+fn rect_of(bounds: gpui::Bounds<gpui::Pixels>) -> wry::Rect {
+    wry::Rect {
+        position: wry::dpi::LogicalPosition::new(f64::from(bounds.origin.x), f64::from(bounds.origin.y)).into(),
+        size: wry::dpi::LogicalSize::new(f64::from(bounds.size.width), f64::from(bounds.size.height)).into(),
+    }
+}
+
+/// The largest part of `area` none of `covers` is over, cut straight (left of, right of, above or
+/// below each one that crosses it); None when too little is left to draw in.
+pub fn uncovered(area: gpui::Bounds<gpui::Pixels>, covers: &[gpui::Bounds<gpui::Pixels>]) -> Option<gpui::Bounds<gpui::Pixels>> {
+    use gpui::{Bounds, point, px, size};
+    let mut area = area;
+    for cover in covers {
+        let (left, top, right, bottom) = (area.left(), area.top(), area.right(), area.bottom());
+        if cover.left() >= right || cover.right() <= left || cover.top() >= bottom || cover.bottom() <= top {
+            continue;
+        }
+        let cuts = [
+            Bounds::from_corners(point(left, top), point(cover.left().max(left), bottom)),
+            Bounds::from_corners(point(cover.right().min(right), top), point(right, bottom)),
+            Bounds::from_corners(point(left, top), point(right, cover.top().max(top))),
+            Bounds::from_corners(point(left, cover.bottom().min(bottom)), point(right, bottom)),
+        ];
+        let size_of = |bounds: &Bounds<gpui::Pixels>| f32::from(bounds.size.width.max(px(0.0))) * f32::from(bounds.size.height.max(px(0.0)));
+        area = cuts.into_iter().max_by(|a, b| size_of(a).total_cmp(&size_of(b))).unwrap_or(Bounds { origin: area.origin, size: size(px(0.0), px(0.0)) });
+    }
+    (area.size.width >= gpui::px(40.0) && area.size.height >= gpui::px(40.0)).then_some(area)
+}
+
+/// Put in something drawn over the window (a toast): filling it, it tells `canvas` where it is
+/// each frame, so the canvas's web view, which draws over all of GPUI, keeps out of its way.
+pub fn covering(canvas: gpui::Entity<DesignCanvas>) -> impl IntoElement {
+    gpui::canvas(move |bounds, _, cx| canvas.read(cx).cover(bounds), |_, _, _, _| {}).absolute().inset_0()
 }
 
 /// `text` as a JavaScript string literal.
@@ -949,6 +1033,22 @@ mod tests {
 
     fn parse(body: &str) -> Result<Message, Rejected> {
         parse_message(&editor_url(), body, &known())
+    }
+
+    #[test]
+    fn the_web_view_keeps_out_of_what_covers_it() {
+        use gpui::{Bounds, point, px, size};
+        let area = Bounds { origin: point(px(100.0), px(50.0)), size: size(px(800.0), px(600.0)) };
+        assert_eq!(uncovered(area, &[]), Some(area));
+        // Outside it: nothing changes.
+        assert_eq!(uncovered(area, &[Bounds { origin: point(px(950.0), px(50.0)), size: size(px(300.0), px(100.0)) }]), Some(area));
+        // A toast over its bottom-right corner: the larger part left of it or above it.
+        let toast = Bounds { origin: point(px(820.0), px(500.0)), size: size(px(380.0), px(120.0)) };
+        let kept = uncovered(area, &[toast]).unwrap();
+        assert!(!kept.intersects(&toast));
+        assert_eq!(kept, Bounds { origin: point(px(100.0), px(50.0)), size: size(px(720.0), px(600.0)) });
+        // Covered whole: none of it.
+        assert_eq!(uncovered(area, &[area]), None);
     }
 
     #[test]

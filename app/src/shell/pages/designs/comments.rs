@@ -7,6 +7,7 @@
 //! writes as theirs; only the app resolves a thread.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Subscription, Window, div, prelude::*, px};
 use loomfox_core::channel::{self, ChannelBot, Mention};
@@ -47,6 +48,8 @@ pub(in crate::shell) struct Commenting {
     mention: Option<String>,
     /// The same for the open reply box.
     reply_mention: Option<String>,
+    /// Files held in the open reply box, to send with the reply.
+    pub(in crate::shell) reply_files: Vec<PathBuf>,
     _typed: Subscription,
 }
 
@@ -74,7 +77,7 @@ impl Commenting {
                 cx.notify();
             }
         });
-        Self { input, target: None, menu: false, reply: None, expanded: HashSet::new(), error: None, pick: 0, mention: None, reply_mention: None, _typed: typed }
+        Self { input, target: None, menu: false, reply: None, expanded: HashSet::new(), error: None, pick: 0, mention: None, reply_mention: None, reply_files: Vec::new(), _typed: typed }
     }
 
     /// The open reply box: for tests.
@@ -89,6 +92,7 @@ impl Commenting {
         let mut expanded: Vec<&String> = self.expanded.iter().collect();
         expanded.sort();
         (&self.target, self.menu, self.reply.as_ref().map(|(id, ..)| id), expanded, &self.error, self.pick, &self.mention, &self.reply_mention).hash(hasher);
+        (&self.input.files, &self.reply_files).hash(hasher);
     }
 
     /// Back to the defaults, for another design or page.
@@ -96,6 +100,7 @@ impl Commenting {
         self.target = None;
         self.menu = false;
         self.reply = None;
+        self.reply_files.clear();
         self.error = None;
         self.pick = 0;
         self.reply_mention = None;
@@ -289,7 +294,6 @@ impl Shell {
     /// An open thread: where it is, the comment and its replies, what came of sending yours,
     /// Resolve, and Reply (or the reply box, while open).
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn thread(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>, comment: &Comment, ix: usize, held: &Held, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let replies = comment.replies.len();
         let id = comment.id.clone();
@@ -312,9 +316,9 @@ impl Shell {
                     .children((replies > 0).then(|| div().flex_none().text_size(px(12.5)).text_color(hex(MUTED)).child(crate::i18n::count(replies, "ds.replies"))))
                     .child(resolve),
             )
-            .child(entry(company, &comment.id, &comment.author, &comment.text, &comment.created, &comment.to, held, theme));
+            .child(entry(company, &comment.id, &comment.author, &comment.text, &comment.created, &comment.to, &comment.files, held, theme));
         for reply in &comment.replies {
-            body = body.child(entry(company, &reply.id, &reply.author, &reply.text, &reply.created, &reply.to, held, theme));
+            body = body.child(entry(company, &reply.id, &reply.author, &reply.text, &reply.created, &reply.to, &reply.files, held, theme));
         }
         let footer = match &self.ds.comment.reply {
             Some((open, input, _)) if *open == comment.id => {
@@ -327,10 +331,15 @@ impl Shell {
                     .gap(px(6.0))
                     .children(picker)
                     .capture_key_down(self.mention_keys(choices, input.clone(), MentionBox::Reply, cx))
-                    .child(probed_wide(
-                        format!("ds-reply-box-{ix}"),
-                        div().w_full().h(px(34.0)).px(px(10.0)).flex().items_center().rounded(px(8.0)).border_1().border_color(hex(LINE)).bg(hex(super::FIELD)).child(div().flex_1().min_w_0().child(input.clone())),
-                    ))
+                    .child({
+                        // The same box as a new comment's, files and all.
+                        let held = PromptInput { text: input.clone(), files: self.ds.comment.reply_files.clone() };
+                        let (weak, id) = (cx.entity().downgrade(), comment.id.clone());
+                        let actions = self.dsc_actions(MentionBox::Reply, std::rc::Rc::new(move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| this.dsc_reply_send(&id, window, cx));
+                        }), Vec::new(), cx);
+                        probed_wide(format!("ds-reply-box-{ix}"), div().w_full().child(prompt_input("ds-reply", &held, None, actions, theme, cx)))
+                    })
                     .child(probed_wide(format!("ds-reply-who-{ix}"), div().w_full().text_size(px(12.5)).text_color(hex(MUTED)).child(who_answers(company, &to))))
                     .into_any_element()
             },
@@ -367,9 +376,9 @@ impl Shell {
         let mut body = card().opacity(if expanded { 1.0 } else { 0.85 }).gap(px(10.0)).child(probed_wide(format!("ds-resolved-line-{ix}"), line));
         if expanded {
             body = body.child(div().truncate().text_size(px(12.5)).text_color(hex(MUTED)).child(place(self, page, comment)));
-            body = body.child(entry(company, &comment.id, &comment.author, &comment.text, &comment.created, &comment.to, held, theme));
+            body = body.child(entry(company, &comment.id, &comment.author, &comment.text, &comment.created, &comment.to, &comment.files, held, theme));
             for reply in &comment.replies {
-                body = body.child(entry(company, &reply.id, &reply.author, &reply.text, &reply.created, &reply.to, held, theme));
+                body = body.child(entry(company, &reply.id, &reply.author, &reply.text, &reply.created, &reply.to, &reply.files, held, theme));
             }
         }
         body = body.child(div().flex().child(probed(format!("ds-reopen-{ix}"), Button::new(("ds-reopen", ix), t!("ds.reopen").to_string()).variant(ButtonVariant::Ghost).size(ButtonSize::Xs).on_click(cx.listener(move |this, _, _, cx| this.dsc_resolve(&reopen, false, cx))))));
@@ -410,17 +419,9 @@ impl Shell {
         let text = state.input.text.read(cx).text().to_string();
         let to = comment_to(company, &text, None);
         let this = cx.entity().downgrade();
-        let actions = PromptActions {
-            attach: None,
-            remove: std::rc::Rc::new(|_, _, _| {}),
-            send: std::rc::Rc::new(move |window, cx| {
-                let _ = this.update(cx, |this, cx| this.dsc_send(window, cx));
-            }),
-            pickers: vec![probed("dsc-target", menu.into_any_element())],
-            add: None,
-            menu: None,
-            note: None,
-        };
+        let actions = self.dsc_actions(MentionBox::Comment, std::rc::Rc::new(move |window, cx| {
+            let _ = this.update(cx, |this, cx| this.dsc_send(window, cx));
+        }), vec![probed("dsc-target", menu.into_any_element())], cx);
         let _ = view;
         let error = state.error.clone().map(|error| probed_wide("dsc-error", div().w_full().text_size(px(12.5)).text_color(theme.destructive).child(error)));
         let (picker, choices) = self.mention_picker(company, &text, MentionBox::Comment, theme, cx);
@@ -552,7 +553,8 @@ impl Shell {
 
     /// Posts what the comment box says on the shown page and sends it to who answers.
     pub(in crate::shell) fn dsc_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.ds.comment.input.text.read(cx).text().trim().to_string();
+        let files = self.ds.comment.input.files.clone();
+        let text = with_files(self.ds.comment.input.text.read(cx).text().trim(), &files);
         let Some((path, made, page)) = self.shown_design(cx) else { return };
         if text.is_empty() {
             return;
@@ -565,9 +567,10 @@ impl Shell {
             Ok(comment) => {
                 self.ds.comment.error = None;
                 self.ds.comment.input.text.update(cx, |input, cx| input.set_text("", window, cx));
+                self.ds.comment.input.files.clear();
                 let message = design::comment_message(&made, &comment, None);
                 let bots = comment.to.iter().map(|delivery| delivery.bot.clone()).collect();
-                self.send_comment(path, made, comment.id.clone(), message, bots, cx);
+                self.send_comment(path, made, comment.id.clone(), message, bots, files, cx);
             },
             Err(error) => self.ds.comment.error = Some(error),
         }
@@ -577,7 +580,8 @@ impl Shell {
 
     /// Opens the reply box under comment `id`, taking the keys.
     pub(in crate::shell) fn dsc_reply_open(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| TextInput::new(cx).placeholder(t!("ds.reply_placeholder").to_string()).bare());
+        // The same box as a new comment's: lines wrap, Return sends.
+        let input = cx.new(|cx| crate::ui::textarea::Textarea::new(cx).multi_line(3).placeholder(t!("ds.reply_placeholder").to_string()).bare());
         let comment = id.to_string();
         let sub = cx.subscribe_in(&input, window, move |this, _, event: &InputEvent, window, cx| match event {
             InputEvent::Submit(_) => this.dsc_reply_send(&comment, window, cx),
@@ -592,6 +596,7 @@ impl Shell {
         });
         window.focus(&gpui::Focusable::focus_handle(input.read(cx), cx), cx);
         self.ds.comment.reply = Some((id.to_string(), input, sub));
+        self.ds.comment.reply_files.clear();
         cx.notify();
     }
 
@@ -601,7 +606,8 @@ impl Shell {
         if open != id {
             return;
         }
-        let text = input.read(cx).text().trim().to_string();
+        let files = self.ds.comment.reply_files.clone();
+        let text = with_files(input.read(cx).text().trim(), &files);
         if text.is_empty() {
             return;
         }
@@ -615,9 +621,10 @@ impl Shell {
             Ok(reply) => {
                 self.ds.comment.error = None;
                 input.update(cx, |input, cx| input.set_text("", window, cx));
+                self.ds.comment.reply_files.clear();
                 let message = design::comment_message(&made, comment, Some(&reply));
                 let bots = reply.to.iter().map(|delivery| delivery.bot.clone()).collect();
-                self.send_comment(path, made, reply.id.clone(), message, bots, cx);
+                self.send_comment(path, made, reply.id.clone(), message, bots, files, cx);
             },
             Err(error) => self.ds.comment.error = Some(error),
         }
@@ -643,14 +650,41 @@ impl Shell {
     }
 
     /// Sends `message` (comment or reply `id`) to each of `bots` off the UI thread, noting what
-    /// came of each: one that can't be reached doesn't keep it from the others.
-    pub(super) fn send_comment(&mut self, company: std::path::PathBuf, made: Design, id: String, message: String, bots: Vec<String>, cx: &mut Context<Self>) {
+    /// came of each: one that can't be reached doesn't keep it from the others. `files` go with
+    /// it, copied into each bot's conversation folder (where its agent reads them) and named at
+    /// the message's end; the thread shows them as kept for the first.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn send_comment(&mut self, company: std::path::PathBuf, made: Design, id: String, message: String, bots: Vec<String>, files: Vec<PathBuf>, cx: &mut Context<Self>) {
         if bots.is_empty() {
+            if !files.is_empty()
+                && let Err(error) = records::attached(&company, &made, &id, files)
+            {
+                self.ds.comment.error = Some(error);
+            }
             return;
         }
         let job = cx.background_executor().spawn(async move {
             let mut errors = Vec::new();
+            let mut shown = files.is_empty();
             for bot in bots {
+                let mut message = message.clone();
+                if !files.is_empty() {
+                    let folder = loomfox_core::workflow_chat::files_dir(&company, &bot);
+                    match crate::shell::molecules::attachments::attach_into(&folder, &files) {
+                        Ok(names) => {
+                            let kept: Vec<PathBuf> = names.into_iter().map(|name| folder.join(name)).collect();
+                            let paths: Vec<String> = kept.iter().map(|file| file.display().to_string()).collect();
+                            message = format!("{message}\n(They attached these files: {})", paths.join(", "));
+                            if !shown {
+                                shown = true;
+                                if let Err(error) = records::attached(&company, &made, &id, kept) {
+                                    errors.push(error);
+                                }
+                            }
+                        },
+                        Err(error) => errors.push(error),
+                    }
+                }
                 let sent = prompt::deliver(&company, &bot, &message);
                 if let Err(error) = records::delivered(&company, &made, &id, &bot, sent) {
                     errors.push(error);
@@ -672,6 +706,73 @@ impl Shell {
     }
 }
 
+/// The text a comment or reply is sent with: what you wrote, else the files' names (a message
+/// may be only files).
+fn with_files(text: &str, files: &[PathBuf]) -> String {
+    if !text.is_empty() || files.is_empty() {
+        return text.to_string();
+    }
+    files.iter().filter_map(|file| file.file_name()).map(|name| name.to_string_lossy().into_owned()).collect::<Vec<_>>().join(", ")
+}
+
+impl Shell {
+    /// The files held in `which` box.
+    fn dsc_files(&mut self, which: MentionBox) -> &mut Vec<PathBuf> {
+        match which {
+            MentionBox::Comment => &mut self.ds.comment.input.files,
+            MentionBox::Reply => &mut self.ds.comment.reply_files,
+        }
+    }
+
+    /// Holds `paths` (picked, dropped or pasted) in `which` box, each once.
+    pub(in crate::shell) fn dsc_hold(&mut self, which: MentionBox, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        crate::shell::molecules::attachments::add_unique(self.dsc_files(which), paths);
+        cx.notify();
+    }
+
+    /// + in `which` box: pick files to send with it.
+    fn dsc_pick_files(&mut self, which: MentionBox, cx: &mut Context<Self>) {
+        #[cfg(feature = "screenshot")]
+        if let Some(paths) = std::env::var_os("LOOMFOX_PICK_FILES") {
+            self.dsc_hold(which, std::env::split_paths(&paths).filter(|path| !path.as_os_str().is_empty()).collect(), cx);
+            return;
+        }
+        let paths = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some(t!("dm.attach").into_owned().into()) });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let _ = this.update(cx, |this, cx| this.dsc_hold(which, paths, cx));
+        })
+        .detach();
+    }
+
+    /// What `which` box does, as the other composers: + picks files, a drop or a pasted picture
+    /// holds them, × takes one out, and `send` sends.
+    fn dsc_actions(&self, which: MentionBox, send: crate::shell::organisms::prompt_input::Action, pickers: Vec<AnyElement>, cx: &mut Context<Self>) -> PromptActions {
+        let (pick, remove, add) = (cx.entity().downgrade(), cx.entity().downgrade(), cx.entity().downgrade());
+        PromptActions {
+            attach: Some(std::rc::Rc::new(move |_, cx| {
+                let _ = pick.update(cx, |this, cx| this.dsc_pick_files(which, cx));
+            })),
+            remove: std::rc::Rc::new(move |ix, _, cx| {
+                let _ = remove.update(cx, |this, cx| {
+                    let files = this.dsc_files(which);
+                    if ix < files.len() {
+                        files.remove(ix);
+                    }
+                    cx.notify();
+                });
+            }),
+            send,
+            pickers,
+            add: Some(std::rc::Rc::new(move |paths, _, cx| {
+                let _ = add.update(cx, |this, cx| this.dsc_hold(which, paths, cx));
+            })),
+            menu: None,
+            note: None,
+        }
+    }
+}
+
 /// A thread's card.
 fn card() -> gpui::Div {
     div().w_full().min_w_0().flex().flex_col().gap(px(6.0)).p(px(12.0)).rounded(px(10.0)).border_1().border_color(hex(LINE)).bg(hex(CARD))
@@ -680,7 +781,7 @@ fn card() -> gpui::Div {
 /// One comment or reply: who (from Loomfox's records: you are "You"), when, the words, and
 /// what came of sending yours.
 #[allow(clippy::too_many_arguments)]
-fn entry(company: &CompanyView, id: &str, author: &Author, text: &str, created: &str, to: &[Delivery], held: &Held, theme: &Theme) -> gpui::Div {
+fn entry(company: &CompanyView, id: &str, author: &Author, text: &str, created: &str, to: &[Delivery], files: &[PathBuf], held: &Held, theme: &Theme) -> gpui::Div {
     let (name, face) = comment_author(company, author, theme);
     div()
         .w_full()
@@ -698,6 +799,7 @@ fn entry(company: &CompanyView, id: &str, author: &Author, text: &str, created: 
                 .child(div().text_size(px(12.0)).text_color(hex(DIM)).child(ago(created))),
         )
         .child(div().w_full().text_size(px(13.0)).line_height(px(19.0)).text_color(hex(FG)).child(text.to_string()))
+        .children(crate::shell::molecules::composer::message_files(&format!("ds-files-{id}"), files, theme).map(|files| probed_wide(format!("ds-files-{id}"), files)))
         .children(delivery_lines(company, id, to, held).into_iter().map(|(line, problem)| {
             div().w_full().text_size(px(12.0)).line_height(px(17.0)).text_color(if problem { theme.destructive } else { hex(DIM) }).child(line)
         }))
