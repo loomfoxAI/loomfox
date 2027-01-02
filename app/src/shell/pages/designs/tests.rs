@@ -251,7 +251,7 @@ fn versions_arrive_while_the_bot_draws(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, root);
     shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
     cx.run_until_parked();
-    assert!(shown(cx, "ds-scope"), "a design with pages asks which");
+    assert!(!shown(cx, "ds-ask"), "no prompt under the canvas: you ask in Comments");
     send(&shell, cx, "Bigger slots");
     assert!(shown(cx, "ds-ask-note") && !shown(cx, "ds-retry"));
     assert!(shown(cx, "ds-canvas"));
@@ -1361,7 +1361,7 @@ fn a_design_opens_as_a_tab_in_code_mode(cx: &mut TestAppContext) {
     assert_eq!(design_tabs(&shell, cx), [("booking-form".to_string(), "Booking form".to_string())]);
     assert_eq!(shell.read_with(cx, |shell, _| shell.mode), crate::shell::CODE_MODE, "still in Code mode");
     assert_eq!(page(&shell, cx), Page::Designs, "Companies mode's page is left as it was");
-    assert!(shown(cx, "ds-name") && shown(cx, "ds-ask") && shown(cx, "ds-canvas"), "the design's own view");
+    assert!(shown(cx, "ds-name") && shown(cx, "dsc") && shown(cx, "ds-canvas"), "the design's own view");
     assert!(!shown(cx, "ds-back"), "no link back to Companies");
 
     // Opened again: the same tab, not a second one.
@@ -1503,7 +1503,7 @@ fn drafts_stay_with_their_design(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let live = shell.read_with(cx, |shell, _| shell.ds.design.clone());
     assert_eq!(live.map(|(_, id)| id).as_deref(), Some("pricing"));
-    assert!(shown(cx, "ds-ask"), "the one in front asks");
+    assert!(shown(cx, "dsc"), "the one in front takes comments");
     // One canvas, in the tab in front, showing that design; on screen in Code mode.
     let (key, frames, on) = shell.read_with(cx, |shell, cx| {
         let canvas = shell.ds.canvas.read(cx);

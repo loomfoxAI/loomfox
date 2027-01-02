@@ -718,6 +718,9 @@ impl Shell {
             .min_h_0()
             .flex()
             .flex_col()
+            // A click here is outside the canvas (its clicks never reach the app): the keyboard
+            // comes back from it, so a text box takes typing and Korean input.
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.ds.canvas.read(cx).release_keys()))
             .child(header)
             .children(self.ds_transfer_note(view, theme))
             .children(records_error)
@@ -735,8 +738,8 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .bg(hex(FIELD))
-                            .child(self.design_versions(company, view, page, beside, cx))
-                            .when(live, |this| this.child(div().flex_none().flex().justify_center().px(px(24.0)).pb(px(18.0)).child(div().w_full().max_w(px(680.0)).child(self.design_ask_box(company, Some(view), page, theme, cx))))),
+                            // No prompt under the canvas: you ask bots in the Comments panel.
+                            .child(self.design_versions(company, view, page, beside, cx)),
                     )
                     .when(live && !self.ds.props_open, |this| this.child(self.design_side(company, view, page, theme, cx))),
             )

@@ -789,6 +789,14 @@ impl DesignCanvas {
         }
     }
 
+    /// Hands the keyboard back to the app's own view: a click outside the canvas (a text box
+    /// beside it) must type there, Korean too, not reach the canvas's single-key tools.
+    pub fn release_keys(&self) {
+        if let Some(webview) = self.webview.borrow().as_ref() {
+            let _ = webview.focus_parent();
+        }
+    }
+
     /// Hides the native view. The canvas shows it again when it next paints.
     pub fn hide(&self) {
         if let Some(webview) = self.webview.borrow().as_ref() {
@@ -804,11 +812,16 @@ impl DesignCanvas {
 
     pub fn set_suppressed(&self, suppressed: bool) {
         // Only the canvas's paint shows the web view again.
-        if self.suppressed.replace(suppressed) && !suppressed {
+        let was = self.suppressed.replace(suppressed);
+        if was && !suppressed {
             self.redraw.set(true);
         }
         if suppressed {
             self.hide();
+            // Put away (a dialog, another page): a hidden canvas must not keep the keyboard.
+            if !was {
+                self.release_keys();
+            }
         }
     }
 
