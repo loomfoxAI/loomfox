@@ -163,7 +163,9 @@ fn names(company: &CompanyView, ids: &[&str]) -> String {
 
 /// What came of sending one of your comments or replies, a line each: sent, sending, waiting
 /// for your OK, or not reached (the bool: said as a problem).
-fn delivery_lines(company: &CompanyView, to: &[Delivery]) -> Vec<(String, bool)> {
+/// `held` says where each bot still waiting for your OK says so: once on the page, on the newest
+/// entry it waits on ([`held_lines`]); gone once you allow it.
+pub(super) fn delivery_lines(company: &CompanyView, id: &str, to: &[Delivery], held: &Held) -> Vec<(String, bool)> {
     let of = |want: fn(&Option<Sent>) -> bool| to.iter().filter(|delivery| want(&delivery.sent)).map(|delivery| delivery.bot.as_str()).collect::<Vec<_>>();
     let mut lines = Vec::new();
     let sending = of(|sent| sent.is_none());
@@ -176,12 +178,37 @@ fn delivery_lines(company: &CompanyView, to: &[Delivery]) -> Vec<(String, bool)>
     }
     for delivery in to {
         match &delivery.sent {
-            Some(Sent::Held { .. }) => lines.push((t!("ds.comment_held", bot = prompt::bot_name(company, &delivery.bot)).to_string(), false)),
+            Some(Sent::Held { .. }) if held.get(&delivery.bot).is_some_and(|at| at == id) => lines.push((t!("ds.comment_held", bot = prompt::bot_name(company, &delivery.bot)).to_string(), false)),
             Some(Sent::Failed { why }) => lines.push((t!("ds.comment_failed", bot = prompt::bot_name(company, &delivery.bot), why = why).to_string(), true)),
             _ => {},
         }
     }
     lines
+}
+
+/// Bot id to the comment or reply (by id) its "waiting for your OK" line shows under.
+pub(super) type Held = std::collections::HashMap<String, String>;
+
+/// Where each bot still waiting for your OK on its folder says so, once among `comments`: under
+/// the newest comment or reply of yours it was held on. A bot you allowed since (its request
+/// answered, or covered by a wider grant) says nothing.
+pub(super) fn held_lines(company: &CompanyView, comments: &[&Comment]) -> Held {
+    let mut held = Held::new();
+    let mut newest: std::collections::HashMap<String, String> = Default::default();
+    let entries = comments.iter().flat_map(|comment| std::iter::once((&comment.id, &comment.created, &comment.to)).chain(comment.replies.iter().map(|reply| (&reply.id, &reply.created, &reply.to))));
+    for (id, created, to) in entries {
+        for delivery in to.iter().filter(|delivery| matches!(delivery.sent, Some(Sent::Held { .. }))) {
+            if newest.get(&delivery.bot).is_none_or(|at| created >= at) {
+                newest.insert(delivery.bot.clone(), created.clone());
+                held.insert(delivery.bot.clone(), id.clone());
+            }
+        }
+    }
+    let waiting = |bot: &str| {
+        loomfox_core::workflow_chat::held_by(&company.path, bot, &company.home.approvals).is_some_and(|item| item.status != loomfox_core::approval::Status::Declined)
+    };
+    held.retain(|bot, _| waiting(bot));
+    held
 }
 
 /// Where a comment is: "on A · Email", "on A", or "on the page".
@@ -234,15 +261,16 @@ impl Shell {
         let tab = self.ds_side_tabs(cx);
         let open: Vec<&Comment> = all.iter().copied().filter(|comment| !comment.resolved).collect();
         let resolved: Vec<&Comment> = all.iter().copied().filter(|comment| comment.resolved).collect();
+        let held = held_lines(company, &all);
         let mut list: Vec<AnyElement> = Vec::new();
         if all.is_empty() && asks.is_empty() {
             list.push(probed_wide("ds-no-comments", div().w_full().text_size(px(13.0)).line_height(px(19.0)).text_color(hex(MUTED)).child(t!("ds.no_comments").to_string())));
         }
         for (ix, comment) in open.iter().enumerate() {
-            list.push(self.thread(company, view, page, comment, ix, theme, cx));
+            list.push(self.thread(company, view, page, comment, ix, &held, theme, cx));
         }
         for (ix, comment) in resolved.iter().enumerate() {
-            list.push(self.resolved_thread(company, view, page, comment, ix, theme, cx));
+            list.push(self.resolved_thread(company, view, page, comment, ix, &held, theme, cx));
         }
         div()
             .flex_none()
@@ -261,7 +289,8 @@ impl Shell {
     /// An open thread: where it is, the comment and its replies, what came of sending yours,
     /// Resolve, and Reply (or the reply box, while open).
     #[allow(clippy::too_many_arguments)]
-    fn thread(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>, comment: &Comment, ix: usize, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    #[allow(clippy::too_many_arguments)]
+    fn thread(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>, comment: &Comment, ix: usize, held: &Held, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let replies = comment.replies.len();
         let id = comment.id.clone();
         let resolve = div().flex().child(probed(format!("ds-resolve-{ix}"), Button::new(("ds-resolve", ix), "")
@@ -283,9 +312,9 @@ impl Shell {
                     .children((replies > 0).then(|| div().flex_none().text_size(px(12.5)).text_color(hex(MUTED)).child(crate::i18n::count(replies, "ds.replies"))))
                     .child(resolve),
             )
-            .child(entry(company, &comment.author, &comment.text, &comment.created, &comment.to, theme));
+            .child(entry(company, &comment.id, &comment.author, &comment.text, &comment.created, &comment.to, held, theme));
         for reply in &comment.replies {
-            body = body.child(entry(company, &reply.author, &reply.text, &reply.created, &reply.to, theme));
+            body = body.child(entry(company, &reply.id, &reply.author, &reply.text, &reply.created, &reply.to, held, theme));
         }
         let footer = match &self.ds.comment.reply {
             Some((open, input, _)) if *open == comment.id => {
@@ -316,7 +345,7 @@ impl Shell {
 
     /// A resolved thread, folded to one line with Reopen; pressing the line shows it all.
     #[allow(clippy::too_many_arguments)]
-    fn resolved_thread(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>, comment: &Comment, ix: usize, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn resolved_thread(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>, comment: &Comment, ix: usize, held: &Held, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let _ = view;
         let expanded = self.ds.comment.expanded.contains(&comment.id);
         let (who, _) = comment_author(company, &comment.author, theme);
@@ -338,9 +367,9 @@ impl Shell {
         let mut body = card().opacity(if expanded { 1.0 } else { 0.85 }).gap(px(10.0)).child(probed_wide(format!("ds-resolved-line-{ix}"), line));
         if expanded {
             body = body.child(div().truncate().text_size(px(12.5)).text_color(hex(MUTED)).child(place(self, page, comment)));
-            body = body.child(entry(company, &comment.author, &comment.text, &comment.created, &comment.to, theme));
+            body = body.child(entry(company, &comment.id, &comment.author, &comment.text, &comment.created, &comment.to, held, theme));
             for reply in &comment.replies {
-                body = body.child(entry(company, &reply.author, &reply.text, &reply.created, &reply.to, theme));
+                body = body.child(entry(company, &reply.id, &reply.author, &reply.text, &reply.created, &reply.to, held, theme));
             }
         }
         body = body.child(div().flex().child(probed(format!("ds-reopen-{ix}"), Button::new(("ds-reopen", ix), t!("ds.reopen").to_string()).variant(ButtonVariant::Ghost).size(ButtonSize::Xs).on_click(cx.listener(move |this, _, _, cx| this.dsc_resolve(&reopen, false, cx))))));
@@ -650,7 +679,8 @@ fn card() -> gpui::Div {
 
 /// One comment or reply: who (from Loomfox's records: you are "You"), when, the words, and
 /// what came of sending yours.
-fn entry(company: &CompanyView, author: &Author, text: &str, created: &str, to: &[Delivery], theme: &Theme) -> gpui::Div {
+#[allow(clippy::too_many_arguments)]
+fn entry(company: &CompanyView, id: &str, author: &Author, text: &str, created: &str, to: &[Delivery], held: &Held, theme: &Theme) -> gpui::Div {
     let (name, face) = comment_author(company, author, theme);
     div()
         .w_full()
@@ -668,7 +698,7 @@ fn entry(company: &CompanyView, author: &Author, text: &str, created: &str, to: 
                 .child(div().text_size(px(12.0)).text_color(hex(DIM)).child(ago(created))),
         )
         .child(div().w_full().text_size(px(13.0)).line_height(px(19.0)).text_color(hex(FG)).child(text.to_string()))
-        .children(delivery_lines(company, to).into_iter().map(|(line, problem)| {
+        .children(delivery_lines(company, id, to, held).into_iter().map(|(line, problem)| {
             div().w_full().text_size(px(12.0)).line_height(px(17.0)).text_color(if problem { theme.destructive } else { hex(DIM) }).child(line)
         }))
 }

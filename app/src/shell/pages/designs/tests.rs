@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{px, Modifiers, TestAppContext, VisualTestContext};
-use loomfox_core::design::records::{self, NewAsk, NewComment, Sent};
+use loomfox_core::design::records::{self, Comment, NewAsk, NewComment, Sent};
 use loomfox_core::design::{self, Author, Draft, Target, VersionState};
 
 use super::{card_facts, card_when, drawn_by};
@@ -693,6 +693,66 @@ fn a_bot_that_cant_be_reached_doesnt_stop_the_others(cx: &mut TestAppContext) {
     assert!(matches!(comment.to[0].sent, Some(Sent::Failed { .. })) && comment.to[1].sent == Some(Sent::Held { message: None }));
     assert_eq!(calls.get(), 2);
     assert!(shown(cx, "ds-comment-0"));
+}
+
+/// A bot held on its folder says so once on the page, under your newest comment it waits on,
+/// not under every one; once you allow it (or a grant covers it) the line goes.
+#[gpui::test]
+fn waiting_for_your_ok_shows_once_and_goes_when_allowed(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    more_bots(&company);
+    deliver_as(|_| Sent::Held { message: None });
+    for bot in ["fern", "reed"] {
+        let name = if bot == "fern" { "Fern" } else { "Reed" };
+        let ask = loomfox_core::approval::AccessRequest {
+            fox: bot.into(),
+            agent: "Claude Code".into(),
+            target: loomfox_core::workflow_chat::dir(&company, bot).to_string_lossy().into_owned(),
+            why: format!("Your message to {name} is waiting"),
+            ..Default::default()
+        };
+        loomfox_core::approval::ask_folder(&company, &loomfox_core::approval::NewAccessRequest { ask, name: name.into(), channel: None }).unwrap();
+    }
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    for text in ["First ask", "Second ask", "Third ask"] {
+        shell.update_in(cx, |shell, window, cx| {
+            shell.dsc_compose(text, window, cx);
+            shell.dsc_send(window, cx);
+        });
+        cx.run_until_parked();
+    }
+    let lines = |shell: &gpui::Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |shell, _| {
+            let company = shell.current_company().unwrap();
+            let view = company.designs.iter().find(|view| view.design.id == "booking-form").unwrap();
+            let comments: Vec<&Comment> = view.records.as_ref().unwrap().comments.iter().filter(|comment| comment.page == "pick-a-time").collect();
+            let held = super::comments::held_lines(company, &comments);
+            comments.iter().flat_map(|comment| super::comments::delivery_lines(company, &comment.id, &comment.to, &held).into_iter().map(|(line, _)| format!("{}: {line}", comment.text))).collect::<Vec<_>>()
+        })
+    };
+    let before = lines(&shell, cx);
+    assert_eq!(
+        before,
+        ["Third ask: Fern is waiting for your OK on its folder. Allow it in Needs you.", "Third ask: Reed is waiting for your OK on its folder. Allow it in Needs you."],
+        "once each, under the newest"
+    );
+    let reed = loomfox_core::workflow_chat::held_by(&company, "reed", &loomfox_core::approval::list(&company)).unwrap().clone();
+    loomfox_core::approval::folder_allowed(&company, Some("reed"), &reed.access.unwrap().target).unwrap();
+    shell.update_in(cx, |shell, _, cx| shell.reload(cx));
+    cx.run_until_parked();
+    assert_eq!(lines(&shell, cx), ["Third ask: Fern is waiting for your OK on its folder. Allow it in Needs you."], "Reed allowed: its line goes");
+    // Fern covered by a grant given since, elsewhere (Settings): its request no longer shows
+    // anywhere, nor the line.
+    let dm = loomfox_core::workflow_chat::dir(&company, "fern");
+    loomfox_core::folder_trust::grant_folder(&company, "fern", &dm, &company.join("claude.json"), false).unwrap();
+    shell.update_in(cx, |shell, _, cx| shell.reload(cx));
+    cx.run_until_parked();
+    assert!(lines(&shell, cx).is_empty());
+    let waiting = shell.read_with(cx, |shell, _| shell.current_company().unwrap().home.approvals.iter().filter(|item| loomfox_core::approval::is_open_folder_ask(item)).count());
+    assert_eq!(waiting, 0, "no Allow left in Needs you");
 }
 
 /// A bot's reply (written by the session host) shows in the thread as the bot's once the app
