@@ -878,7 +878,7 @@ impl Shell {
         }
         let (scene, sources) = self.design_scene(company, view, page);
         self.ds.canvas.update(cx, |canvas, cx| canvas.set_scene(scene, sources, cx));
-        area.child(probed("ds-canvas", div().flex_1().min_h_0().w_full().child(self.ds.canvas.clone()))).into_any_element()
+        area.child(crate::shell::pages::onboarding::probed_fill("ds-canvas", div().flex_1().min_h_0().w_full().child(self.ds.canvas.clone()))).into_any_element()
     }
 
     /// Brings Design tab `tab` to the front of the selected row's panes, its pane focused.

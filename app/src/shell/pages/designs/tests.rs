@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gpui::{Modifiers, TestAppContext, VisualTestContext};
+use gpui::{px, Modifiers, TestAppContext, VisualTestContext};
 use loomfox_core::design::records::{self, NewAsk, NewComment, Sent};
 use loomfox_core::design::{self, Author, Draft, Target, VersionState};
 
@@ -255,6 +255,9 @@ fn versions_arrive_while_the_bot_draws(cx: &mut TestAppContext) {
     send(&shell, cx, "Bigger slots");
     assert!(shown(cx, "ds-ask-note") && !shown(cx, "ds-retry"));
     assert!(shown(cx, "ds-canvas"));
+    // The canvas sizes itself to its box: it must get the room left, not 0 high.
+    let canvas = cx.debug_bounds("ds-canvas").unwrap();
+    assert!(canvas.size.height > px(200.0), "the canvas has no room: {canvas:?}");
     assert_eq!(states(&shell, cx), ids(&[("a", FrameState::Ready), ("b", FrameState::Ready), ("waiting-0", FrameState::Waiting), ("waiting-1", FrameState::Waiting), ("waiting-2", FrameState::Waiting)]), "three to come");
     let line = shell.read_with(cx, |shell, _| {
         let company = shell.current_company().unwrap();
