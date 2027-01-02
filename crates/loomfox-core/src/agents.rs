@@ -454,6 +454,9 @@ pub const CLAUDE: Caps = Caps {
         ("permissions", "Manage allow, ask and deny rules"),
         ("memory", "Edit its memory files"),
         ("hooks", "Show its hooks"),
+        ("plugin", "Manage plugins and marketplaces"),
+        ("agents", "Show how to manage its subagents"),
+        ("skills", "List its skills"),
         ("notifications", "List its notices, such as an MCP sign-in needed"),
         ("help", "Show help and its commands"),
     ],
@@ -484,7 +487,8 @@ pub const CODEX: Caps = Caps {
     session_id_flag: None,
     ollama: Ollama::CodexOss,
     // https://developers.openai.com/codex/cli/slash-commands and its `slash_command.rs`:
-    // "list MCP tools; /mcp verbose or /mcp login <name>".
+    // "list MCP tools; /mcp verbose or /mcp login <name>", "browse plugins" and "use skills to
+    // improve how Codex performs specific tasks".
     commands: &[
         ("mcp", "List its MCP tools, or sign in to one"),
         ("model", "Choose the model and reasoning effort"),
@@ -494,6 +498,8 @@ pub const CODEX: Caps = Caps {
         ("diff", "Show the Git diff"),
         ("review", "Review the working tree"),
         ("init", "Write an AGENTS.md"),
+        ("plugins", "Browse plugins"),
+        ("skills", "Browse and use skills"),
         ("logout", "Sign out of Codex"),
     ],
     mcp_sign_in: Some("mcp login {server}"),
@@ -668,6 +674,8 @@ mod tests {
         assert_eq!(command(&CLAUDE, "mcp").map(|(name, _)| name), Some("mcp"));
         assert!(command(&CLAUDE, "login").is_some() && command(&CODEX, "login").is_none());
         assert!(command(&CODEX, "mcp").is_some() && command(&CODEX, "status").is_some());
+        assert!(["plugin", "agents", "skills"].iter().all(|name| command(&CLAUDE, name).is_some()), "plugins, subagents and skills");
+        assert!(command(&CODEX, "plugins").is_some() && command(&CODEX, "skills").is_some() && command(&CODEX, "plugin").is_none());
         for (caps, gone) in [(&CLAUDE, ["exit", "clear", "resume"]), (&CODEX, ["quit", "new", "resume"])] {
             assert!(gone.iter().all(|name| command(caps, name).is_none()), "nothing that ends or swaps the session");
         }
