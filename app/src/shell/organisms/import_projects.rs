@@ -7,23 +7,23 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use gpui::{AnyElement, Context, FontWeight, PathPromptOptions, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Entity, FontWeight, PathPromptOptions, SharedString, Window, div, prelude::*, px};
 use loomfox_core::import::{self, FoundProject, Outcome, Roots, Scan, Waiting};
 
 use crate::shell::Shell;
 use crate::shell::pages::onboarding::{pill_button, probed};
 use crate::tokens::brand;
-use crate::tokens::icons::{CHECK, CHEVRON_LEFT, FOLDER, GIT_BRANCH, LAYOUT_GRID, SQUARE_TERMINAL, TRIANGLE_ALERT, X, icon};
+use crate::tokens::icons::{CHECK, CHEVRON_LEFT, FOLDER, GIT_BRANCH, LAYOUT_GRID, SEARCH, SQUARE_TERMINAL, TRIANGLE_ALERT, X, icon};
 use crate::tokens::theme::Theme;
 use crate::ui::button::{Button, ButtonVariant};
 use crate::ui::checkbox::Checkbox;
 use crate::ui::dialog::Dialog;
+use crate::ui::input::TextInput;
 
 /// The folders scan's key among [`ImportUi::scans`]; the apps go by their importer's id.
 const FOLDERS: &str = "folders";
-/// Repos last used this long ago or less are ticked to start with.
-const RECENT_SECS: u64 = 14 * 24 * 60 * 60;
 /// Session lines a project shows on the From another app sheet before "and N more".
 const SESSION_LINES: usize = 3;
 /// The dialog's own padding, which the lists bleed through to its edges.
@@ -40,12 +40,14 @@ pub(in crate::shell) enum Step {
     Done,
 }
 
-/// What a scan found, with the folders that already are projects of the company (by name).
+/// What a scan found, with the folders that already are projects of the company (by name), and
+/// where each shown session ran (its branch, else its folder's name), read off the UI thread so
+/// drawing the sheet never runs git.
 #[derive(Clone, Debug)]
 pub(in crate::shell) enum Seen {
     Looking,
     NotFound,
-    Found { projects: Vec<FoundProject>, note: Option<String>, already: HashMap<PathBuf, String> },
+    Found { projects: Vec<FoundProject>, note: Option<String>, already: HashMap<PathBuf, String>, places: HashMap<PathBuf, String> },
     Failed(String),
 }
 
@@ -57,8 +59,12 @@ pub(in crate::shell) struct ImportUi {
     pub dir: Option<PathBuf>,
     /// Each scan by key: [`FOLDERS`] or an importer's id.
     pub scans: HashMap<String, Seen>,
-    /// What is ticked, by scan key.
+    /// What is ticked, by scan key. Nothing is ticked until you tick it.
     pub ticked: HashMap<String, HashSet<PathBuf>>,
+    /// Find a project: filters the picking sheets' lists by name or folder.
+    pub search: Option<Entity<TextInput>>,
+    /// Each installed app's own icon, by importer id, read off the UI thread once.
+    pub icons: HashMap<String, Arc<gpui::Image>>,
     /// The app picked on From another app.
     pub app: Option<String>,
     /// Bring open sessions too.
@@ -109,13 +115,83 @@ fn has_sessions(id: &str) -> bool {
     matches!(id, "orca" | "paseo" | "claude-code")
 }
 
-/// What is ticked to start with: repos that aren't projects yet, used lately when the app says.
-fn ticked_at_first(projects: &[FoundProject], already: &HashMap<PathBuf, String>, now: u64) -> HashSet<PathBuf> {
+/// The app bundle an importer reads from, when the app has one (Claude Code is a command).
+fn bundle_name(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "orca" => "Orca.app",
+        "paseo" => "Paseo.app",
+        "cursor" => "Cursor.app",
+        "conductor" => "Conductor.app",
+        _ => return None,
+    })
+}
+
+/// The `.icns` file an app bundle names as its icon (`CFBundleIconFile` in its Info.plist).
+fn bundle_icon_file(bundle: &Path) -> Option<PathBuf> {
+    let output = std::process::Command::new("plutil")
+        .args(["-extract", "CFBundleIconFile", "raw", "-o", "-"])
+        .arg(bundle.join("Contents/Info.plist"))
+        .output()
+        .ok()?;
+    let name = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    if !output.status.success() || name.is_empty() || name.contains('/') {
+        return None;
+    }
+    let file = if name.ends_with(".icns") { name } else { format!("{name}.icns") };
+    Some(bundle.join("Contents/Resources").join(file)).filter(|path| path.is_file())
+}
+
+/// Each installed app's own icon as a small PNG, by importer id: found in `/Applications` or
+/// `~/Applications` and converted with `sips` through a temporary file (macOS only).
+fn app_icons(roots: &Roots) -> HashMap<String, Arc<gpui::Image>> {
+    let mut icons = HashMap::new();
+    if !cfg!(target_os = "macos") {
+        return icons;
+    }
+    for importer in import::importers() {
+        let id = importer.id();
+        let Some(name) = bundle_name(id) else { continue };
+        let Some(icns) = [roots.apps.join(name), roots.home.join("Applications").join(name)]
+            .iter()
+            .find_map(|bundle| bundle_icon_file(bundle))
+        else {
+            continue;
+        };
+        let png = std::env::temp_dir().join(format!("loomfox-app-icon-{}-{id}.png", std::process::id()));
+        let made = std::process::Command::new("sips")
+            .args(["-s", "format", "png", "-Z", "64"])
+            .arg(&icns)
+            .arg("--out")
+            .arg(&png)
+            .output()
+            .is_ok_and(|output| output.status.success());
+        let bytes = made.then(|| std::fs::read(&png).ok()).flatten();
+        let _ = std::fs::remove_file(&png);
+        if let Some(bytes) = bytes {
+            icons.insert(id.to_string(), Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes)));
+        }
+    }
+    icons
+}
+
+/// Whether `project` matches what is typed in Find a project: its name or folder, any case.
+fn matches(project: &FoundProject, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    query.is_empty()
+        || project.name.to_lowercase().contains(&query)
+        || project.path.to_string_lossy().to_lowercase().contains(&query)
+}
+
+/// Where each session a project shows ran: its branch, else its folder's name.
+fn session_places(projects: &[FoundProject]) -> HashMap<PathBuf, String> {
     projects
         .iter()
-        .filter(|project| project.repo && !already.contains_key(&project.path))
-        .filter(|project| project.last.is_none_or(|last| now.saturating_sub(last) <= RECENT_SECS))
-        .map(|project| project.path.clone())
+        .flat_map(|project| project.sessions.iter().take(SESSION_LINES))
+        .map(|session| {
+            let place = loomfox_core::git::current_branch(&session.cwd)
+                .unwrap_or_else(|| session.cwd.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default());
+            (session.cwd.clone(), place)
+        })
         .collect()
 }
 
@@ -200,6 +276,16 @@ impl Shell {
         ui.step = Step::Sources;
         ui.error = None;
         ui.sessions = true;
+        ui.ticked.clear();
+        match &ui.search {
+            Some(search) => search.update(cx, |input, cx| input.prefill("", cx)),
+            None => {
+                let search = cx.new(|cx| TextInput::new(cx).bare().placeholder(t!("import.find")));
+                cx.observe(&search, |_, _, cx| cx.notify()).detach();
+                self.projects.add.import.search = Some(search);
+            },
+        }
+        let ui = &mut self.projects.add.import;
         if ui.dir.is_none() {
             let home = Roots::real().map(|roots| roots.home);
             ui.dir = home.map(|home| if home.join("code").is_dir() { home.join("code") } else { home });
@@ -207,6 +293,17 @@ impl Shell {
         self.scan_source(FOLDERS.to_string(), cx);
         for importer in import::importers() {
             self.scan_source(importer.id().to_string(), cx);
+        }
+        if self.projects.add.import.icons.is_empty() {
+            let job = cx.background_executor().spawn(async move { Roots::real().map(|roots| app_icons(&roots)).unwrap_or_default() });
+            cx.spawn(async move |this, cx| {
+                let icons = job.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.projects.add.import.icons = icons;
+                    cx.notify();
+                });
+            })
+            .detach();
         }
         cx.notify();
     }
@@ -236,7 +333,8 @@ impl Shell {
                         .iter()
                         .filter_map(|project| import::already(&company, &project.path).map(|name| (project.path.clone(), name)))
                         .collect();
-                    Seen::Found { projects, note, already }
+                    let places = session_places(&projects);
+                    Seen::Found { projects, note, already, places }
                 },
                 Err(error) => Seen::Failed(error),
             }
@@ -244,11 +342,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let found = job.await;
             let _ = this.update(cx, |this, cx| {
-                let ui = &mut this.projects.add.import;
-                if let Seen::Found { projects, already, .. } = &found {
-                    ui.ticked.insert(key.clone(), ticked_at_first(projects, already, loomfox_core::time::now_secs()));
-                }
-                ui.scans.insert(key, found);
+                this.projects.add.import.scans.insert(key, found);
                 cx.notify();
             });
         })
@@ -667,7 +761,7 @@ impl Shell {
                 .child(text)
         });
         let id = SharedString::from(format!("import-row-{n}"));
-        div()
+        let row = div()
             .id(id.clone())
             .flex()
             .items_start()
@@ -694,13 +788,79 @@ impl Shell {
                     .child(div().text_xs().font_features(crate::tokens::fonts::numeric()).text_color(theme.muted_foreground).truncate().child(sub))
                     .children(lines),
             )
-            .children(chip)
-            .into_any_element()
+            .children(chip);
+        crate::shell::templates::companies::probed_wide(id.to_string(), row)
     }
 
-    /// The scrolling list of found folders.
-    fn pick_list(rows: Vec<AnyElement>, id: &'static str, max: f32) -> AnyElement {
+    /// The scrolling list of found folders; a line saying so when Find a project matches none.
+    fn pick_list(&self, rows: Vec<AnyElement>, id: &'static str, max: f32, theme: &Theme) -> AnyElement {
+        let rows = if rows.is_empty() { vec![self.quiet_line(&t!("import.no_match"), theme)] } else { rows };
         div().id(id).max_h(px(max)).overflow_y_scroll().flex().flex_col().children(rows).into_any_element()
+    }
+
+    /// What is typed in Find a project.
+    fn import_query(&self, cx: &gpui::App) -> String {
+        self.projects.add.import.search.as_ref().map(|search| search.read(cx).text().to_string()).unwrap_or_default()
+    }
+
+    /// The folders the list of scan `key` shows that can be ticked: matching Find a project and
+    /// not a project yet.
+    fn import_shown(&self, key: &str, cx: &gpui::App) -> Vec<PathBuf> {
+        let query = self.import_query(cx);
+        match self.projects.add.import.scans.get(key) {
+            Some(Seen::Found { projects, already, .. }) => projects
+                .iter()
+                .filter(|project| !already.contains_key(&project.path) && matches(project, &query))
+                .map(|project| project.path.clone())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Tick all: ticks every folder the list shows; Untick all when they all are.
+    fn tick_all(&mut self, key: &str, cx: &mut Context<Self>) {
+        let shown = self.import_shown(key, cx);
+        let ticked = self.projects.add.import.ticked.entry(key.to_string()).or_default();
+        if shown.iter().all(|path| ticked.contains(path)) {
+            for path in &shown {
+                ticked.remove(path);
+            }
+        } else {
+            ticked.extend(shown);
+        }
+        cx.notify();
+    }
+
+    /// Find a project, above a picking sheet's list, with Tick all at its right.
+    fn import_search(&self, key: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(search) = self.projects.add.import.search.clone() else { return div().into_any_element() };
+        let shown = self.import_shown(key, cx);
+        let ticked = self.projects.add.import.ticked.get(key);
+        let all = !shown.is_empty() && shown.iter().all(|path| ticked.is_some_and(|ticked| ticked.contains(path)));
+        let label: String = if all { t!("import.untick_all").into() } else { t!("import.tick_all").into() };
+        let key = key.to_string();
+        let button = (!shown.is_empty()).then(|| {
+            probed(
+                "import-all",
+                Button::new("import-all", label)
+                    .variant(ButtonVariant::Outline)
+                    .on_click(cx.listener(move |this, _, _, cx| this.tick_all(&key, cx))),
+            )
+        });
+        crate::shell::templates::companies::probed_wide(
+            "import-search",
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(PAD))
+                .py(px(8.0))
+                .border_t_1()
+                .border_color(theme.border)
+                .child(icon(SEARCH).size(px(14.0)).text_color(theme.muted_foreground))
+                .child(div().flex_1().min_w_0().text_sm().child(search))
+                .children(button),
+        )
     }
 
     fn folders_sheet(&self, theme: &Theme, cx: &mut Context<Self>) -> (f32, AnyElement, AnyElement, Option<AnyElement>) {
@@ -717,9 +877,11 @@ impl Shell {
         let ticked = self.import_picked().1.len();
         let (rows, found_line): (Vec<AnyElement>, String) = match ui.scans.get(FOLDERS) {
             Some(Seen::Found { projects, already, .. }) => {
+                let query = self.import_query(cx);
                 let rows = projects
                     .iter()
                     .enumerate()
+                    .filter(|(_, project)| matches(project, &query))
                     .map(|(n, project)| {
                         let taken = already.get(&project.path);
                         let sub = match taken {
@@ -765,7 +927,8 @@ impl Shell {
             .flex()
             .flex_col()
             .child(looking)
-            .child(Self::pick_list(rows, "import-folder-list", 400.0))
+            .child(self.import_search(FOLDERS, theme, cx))
+            .child(self.pick_list(rows, "import-folder-list", 400.0, theme))
             .when_some(ui.error.clone(), |this, error| this.child(div().px(px(PAD)).pt(px(10.0)).child(crate::shell::organisms::tasks::error_box(error, theme))))
             .into_any_element();
         let footer = self.import_footer(
@@ -810,6 +973,28 @@ impl Shell {
                     "conductor" => "Co".into(),
                     _ => importer.name().chars().take(1).collect(),
                 };
+                // The installed app's own icon; else the agent's mark Loomfox ships (Claude
+                // Code, Cursor); else its letters.
+                let mark: AnyElement = match (ui.icons.get(&id), importer.id()) {
+                    (Some(image), _) => gpui::img(image.clone()).flex_none().size(px(26.0)).rounded(px(6.0)).into_any_element(),
+                    (None, "claude-code") => crate::shell::atoms::logos::agent_mark("claude", importer.name(), 26.0).into_any_element(),
+                    (None, "cursor") => crate::shell::atoms::logos::agent_mark("cursor-agent", importer.name(), 26.0).into_any_element(),
+                    _ => div()
+                        .flex_none()
+                        .size(px(26.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if missing { theme.muted_foreground } else { brand::fox_orange() })
+                        .child(letters)
+                        .into_any_element(),
+                };
                 crate::shell::templates::companies::probed_wide(
                     format!("import-app-{id}"),
                     div()
@@ -828,22 +1013,7 @@ impl Shell {
                             this.projects.add.import.error = None;
                             cx.notify();
                         }))
-                        .child(
-                            div()
-                                .flex_none()
-                                .size(px(26.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(6.0))
-                                .bg(theme.background)
-                                .border_1()
-                                .border_color(theme.border)
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if missing { theme.muted_foreground } else { brand::fox_orange() })
-                                .child(letters),
-                        )
+                        .child(div().flex_none().when(missing, |this| this.opacity(0.5)).child(mark))
                         .child(
                             div()
                                 .flex_1()
@@ -870,8 +1040,8 @@ impl Shell {
             .children(apps);
         let name = import::importer(&picked_id).map(|importer| importer.name()).unwrap_or_default();
         let (right, note, n) = match ui.scans.get(&picked_id) {
-            Some(Seen::Found { projects, note, already }) if !projects.is_empty() => {
-                self.app_projects(&picked_id, name, projects, note.clone(), already, theme, cx)
+            Some(Seen::Found { projects, note, already, places }) if !projects.is_empty() => {
+                self.app_projects(&picked_id, name, projects, note.clone(), already, places, theme, cx)
             },
             Some(Seen::Found { note, .. }) => {
                 let text = note.clone().unwrap_or_else(|| t!("import.no_projects_to_bring", name = name).into());
@@ -905,6 +1075,7 @@ impl Shell {
         projects: &[FoundProject],
         note: Option<String>,
         already: &HashMap<PathBuf, String>,
+        places: &HashMap<PathBuf, String>,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> (AnyElement, Option<String>, Option<usize>) {
@@ -927,9 +1098,11 @@ impl Shell {
                 0..name.len(),
                 gpui::HighlightStyle { font_weight: Some(FontWeight::SEMIBOLD), color: Some(theme.foreground), ..Default::default() },
             )])));
+        let query = self.import_query(cx);
         let rows: Vec<AnyElement> = projects
             .iter()
             .enumerate()
+            .filter(|(_, project)| matches(project, &query))
             .map(|(n, project)| {
                 let taken = already.get(&project.path);
                 let path = crate::shell::display_path(&project.path);
@@ -953,7 +1126,7 @@ impl Shell {
                         (sub, taken.map(|name| (None, t!("import.already_project", name = name).into())), Vec::new())
                     },
                     _ => {
-                        let lines = if taken.is_some() { Vec::new() } else { self.app_project_lines(project, theme) };
+                        let lines = if taken.is_some() { Vec::new() } else { self.app_project_lines(project, places, theme) };
                         (path, taken.map(|name| (None, t!("import.already_project", name = name).into())), lines)
                     },
                 };
@@ -1011,14 +1184,15 @@ impl Shell {
             .flex()
             .flex_col()
             .child(intro)
-            .child(Self::pick_list(rows, "import-app-list", 380.0))
+            .child(self.import_search(id, theme, cx))
+            .child(self.pick_list(rows, "import-app-list", 380.0, theme))
             .children(sessions_toggle)
             .into_any_element();
         (right, footer_note, Some(ticked))
     }
 
     /// Under an Orca or Paseo project: its worktrees, and each session that would come.
-    fn app_project_lines(&self, project: &FoundProject, theme: &Theme) -> Vec<AnyElement> {
+    fn app_project_lines(&self, project: &FoundProject, places: &HashMap<PathBuf, String>, theme: &Theme) -> Vec<AnyElement> {
         let line = |mark: AnyElement, text: String| {
             div()
                 .pt(px(4.0))
@@ -1042,8 +1216,7 @@ impl Shell {
             out.push(line(dot(theme.muted_foreground), t!("import.no_open_sessions").into()));
         }
         for session in project.sessions.iter().take(SESSION_LINES) {
-            let place = loomfox_core::git::current_branch(&session.cwd)
-                .unwrap_or_else(|| session.cwd.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default());
+            let place = places.get(&session.cwd).cloned().unwrap_or_default();
             let (color, tail) = if session.done {
                 (brand::success(), t!("import.session_finished"))
             } else {
@@ -1174,7 +1347,7 @@ impl Shell {
             .mx(px(-PAD))
             .flex()
             .flex_col()
-            .child(Self::pick_list(rows, "import-done-list", 360.0))
+            .child(self.pick_list(rows, "import-done-list", 360.0, theme))
             .children(waiting)
             .into_any_element();
         let from_app = import::importers().iter().any(|importer| importer.name() == from);
@@ -1329,29 +1502,98 @@ mod tests {
     }
 
     #[test]
-    fn only_new_repos_used_lately_are_ticked_to_start() {
-        let now = 1_800_000_000;
-        let found = |name: &str, repo: bool, last: Option<u64>| FoundProject {
-            path: PathBuf::from(name),
-            name: name.into(),
-            repo,
+    fn find_a_project_matches_its_name_or_folder_in_any_case() {
+        let found = FoundProject {
+            path: PathBuf::from("/Users/a/code/kitsune-booking"),
+            name: "Booking".into(),
+            repo: true,
             branch: None,
             worktrees: Vec::new(),
             sessions: Vec::new(),
             conversations: 0,
-            last,
+            last: None,
         };
-        let projects = [
-            found("fresh", true, Some(now - 3600)),
-            found("old", true, Some(now - 60 * 86_400)),
-            found("no-date", true, None),
-            found("downloads", false, Some(now)),
-            found("shop-site", true, Some(now)),
-        ];
-        let already = HashMap::from([(PathBuf::from("shop-site"), "shop-site".to_string())]);
-        let mut ticked: Vec<PathBuf> = ticked_at_first(&projects, &already, now).into_iter().collect();
-        ticked.sort();
-        assert_eq!(ticked, [PathBuf::from("fresh"), PathBuf::from("no-date")]);
+        assert!(matches(&found, ""));
+        assert!(matches(&found, " book "));
+        assert!(matches(&found, "KITSUNE"));
+        assert!(!matches(&found, "slot-api"));
+    }
+
+    /// A company and a folder with three repos in it, scanned on Folders on this Mac.
+    #[gpui::test]
+    fn nothing_is_ticked_until_you_tick_it_and_find_narrows_the_list(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loomfox");
+        let company = root.join("globes/demo/companies/opn");
+        std::fs::create_dir_all(company.join("projects")).unwrap();
+        std::fs::write(root.join("globes/demo/globe.toml"), "name = \"demo\"\n").unwrap();
+        std::fs::write(company.join("company.toml"), "name = \"Opensource\"\nprefix = \"OPN\"\n").unwrap();
+        let code = dir.path().join("code");
+        for name in ["kitsune-booking", "slot-api", "admin-site"] {
+            std::fs::create_dir_all(code.join(name).join(".git")).unwrap();
+        }
+        cx.update(crate::tokens::theme::init);
+        let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(Some(root), "Menlo".into(), window, cx));
+        shell.update_in(cx, |shell, window, cx| {
+            shell.set_mode(crate::shell::COMPANIES_MODE, window, cx);
+            let search = cx.new(|cx| TextInput::new(cx).bare());
+            let ui = &mut shell.projects.add.import;
+            (ui.open, ui.step, ui.dir, ui.search) = (true, Step::Folders, Some(code.clone()), Some(search));
+            shell.scan_source(FOLDERS.to_string(), cx);
+        });
+        cx.run_until_parked();
+        let picked = |shell: &gpui::Entity<Shell>, cx: &mut gpui::VisualTestContext| shell.read_with(cx, |shell, _| shell.import_picked().1.len());
+        shell.read_with(cx, |shell, _| {
+            assert!(matches!(shell.projects.add.import.scans.get(FOLDERS), Some(Seen::Found { projects, .. }) if projects.len() == 3));
+        });
+        assert_eq!(picked(&shell, cx), 0, "nothing is ticked to start");
+        assert!(cx.debug_bounds("import-search").is_some(), "Find a project is drawn");
+        shell.update_in(cx, |shell, window, cx| {
+            let search = shell.projects.add.import.search.clone().unwrap();
+            window.focus(&gpui::Focusable::focus_handle(search.read(cx), cx), cx);
+        });
+        cx.simulate_input("SLOT");
+        cx.run_until_parked();
+        assert_eq!(shell.read_with(cx, |shell, cx| shell.import_query(cx)), "SLOT");
+        assert!(cx.debug_bounds("import-row-0").is_none() && cx.debug_bounds("import-row-2").is_some(), "only slot-api is listed");
+        shell.update_in(cx, |shell, _, cx| shell.toggle_import(FOLDERS, code.join("slot-api"), cx));
+        assert_eq!(picked(&shell, cx), 1);
+        // Tick all ticks every folder the list shows; again, it unticks them.
+        shell.update_in(cx, |shell, window, cx| {
+            shell.projects.add.import.search.clone().unwrap().update(cx, |input, cx| input.set_text("", window, cx));
+        });
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds("import-all").expect("Tick all is drawn");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(picked(&shell, cx), 3, "all three ticked");
+        let bounds = cx.debug_bounds("import-all").unwrap();
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(picked(&shell, cx), 0, "Untick all");
+    }
+
+    /// An app's icon is the file its Info.plist names, with or without `.icns`; a bundle with
+    /// no such file has none.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_icon_is_the_file_its_info_plist_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = |name: &str, icon: &str| {
+            let app = dir.path().join(name);
+            std::fs::create_dir_all(app.join("Contents/Resources")).unwrap();
+            let plist = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>CFBundleIconFile</key><string>{icon}</string></dict></plist>\n");
+            std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+            app
+        };
+        let orca = bundle("Orca.app", "icon.icns");
+        std::fs::write(orca.join("Contents/Resources/icon.icns"), b"icns").unwrap();
+        assert_eq!(bundle_icon_file(&orca), Some(orca.join("Contents/Resources/icon.icns")));
+        let paseo = bundle("Paseo.app", "AppIcon");
+        std::fs::write(paseo.join("Contents/Resources/AppIcon.icns"), b"icns").unwrap();
+        assert_eq!(bundle_icon_file(&paseo), Some(paseo.join("Contents/Resources/AppIcon.icns")));
+        assert_eq!(bundle_icon_file(&bundle("Gone.app", "missing.icns")), None);
+        assert_eq!(bundle_icon_file(&dir.path().join("None.app")), None);
     }
 
     #[test]
