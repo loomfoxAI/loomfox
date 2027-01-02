@@ -42,11 +42,28 @@ pub(in crate::shell) struct Commenting {
     error: Option<String>,
     /// The @ picker's highlighted row (↑↓ move it).
     pick: usize,
+    /// The @word being typed at the end of the box, if one is: the box redraws itself as you
+    /// type, but the picker above it is the page's, so a change here redraws the page.
+    mention: Option<String>,
+    _typed: Subscription,
 }
 
 impl Commenting {
     pub fn new(cx: &mut Context<Shell>) -> Self {
-        Self { input: PromptInput::new(t!("ds.comment_placeholder").to_string(), cx), target: None, menu: false, reply: None, expanded: HashSet::new(), error: None, pick: 0 }
+        let input = PromptInput::new(t!("ds.comment_placeholder").to_string(), cx);
+        let typed = cx.subscribe(&input.text, |this: &mut Shell, input, event: &InputEvent, cx| {
+            if !matches!(event, InputEvent::Change(_)) {
+                return;
+            }
+            let text = input.read(cx).text();
+            let mention = trailing_mention(&text).map(|(_, word)| word.to_string());
+            if mention != this.ds.comment.mention {
+                this.ds.comment.mention = mention;
+                this.ds.comment.pick = 0;
+                cx.notify();
+            }
+        });
+        Self { input, target: None, menu: false, reply: None, expanded: HashSet::new(), error: None, pick: 0, mention: None, _typed: typed }
     }
 
     /// The open reply box: for tests.
@@ -60,7 +77,7 @@ impl Commenting {
         use std::hash::Hash;
         let mut expanded: Vec<&String> = self.expanded.iter().collect();
         expanded.sort();
-        (&self.target, self.menu, self.reply.as_ref().map(|(id, ..)| id), expanded, &self.error, self.pick).hash(hasher);
+        (&self.target, self.menu, self.reply.as_ref().map(|(id, ..)| id), expanded, &self.error, self.pick, &self.mention).hash(hasher);
     }
 
     /// Back to the defaults, for another design or page.

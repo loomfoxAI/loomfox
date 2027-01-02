@@ -1933,8 +1933,15 @@ fn an_at_in_the_comment_box_shows_the_bots_to_name(cx: &mut TestAppContext) {
     shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
     cx.run_until_parked();
     assert!(!shown(cx, "dsc-picker"), "no picker before an @");
-    shell.update_in(cx, |shell, window, cx| shell.dsc_compose("Looks good @", window, cx));
-    assert!(shown(cx, "dsc-picker") && shown(cx, "dsc-pick-0"), "an @ shows the bots");
+    // Typed as you type it (no forced redraw): the page must redraw for the picker itself.
+    shell.update_in(cx, |shell, window, cx| {
+        let handle = gpui::Focusable::focus_handle(shell.ds.comment.input.text.read(cx), cx);
+        window.focus(&handle, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_input("Looks good @");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("dsc-picker").is_some() && cx.debug_bounds("dsc-pick-0").is_some(), "an @ typed shows the bots");
     shell.update_in(cx, |shell, window, cx| shell.dsc_compose("Looks good @zz", window, cx));
     assert!(!shown(cx, "dsc-picker"), "no bot starts with zz");
     shell.update_in(cx, |shell, window, cx| {
