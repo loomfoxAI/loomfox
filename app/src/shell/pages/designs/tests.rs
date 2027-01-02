@@ -1957,3 +1957,32 @@ fn an_at_in_the_comment_box_shows_the_bots_to_name(cx: &mut TestAppContext) {
     assert!(messages.borrow().is_empty(), "nothing was sent");
     assert!(!shown(cx, "dsc-picker"));
 }
+
+/// The reply box under a thread has the same @ picker, above it: typed as you type, ↵ takes the
+/// bot into the reply instead of sending it.
+#[gpui::test]
+fn an_at_in_a_reply_box_shows_the_bots_to_name(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    let messages = deliver_as(|_| Sent::Run { run: 7, message: None });
+    let (shell, cx) = open_big(cx, root);
+    shell.update_in(cx, |shell, _, cx| {
+        shell.open_design("booking-form".into(), cx);
+        shell.ds.page = Some("your-details".into());
+    });
+    cx.run_until_parked();
+    click(cx, "ds-reply-0");
+    assert!(shown(cx, "ds-reply-box-0") && !shown(cx, "ds-reply-picker"));
+    let before = messages.borrow().len();
+    // The box has the keys once opened; type into it as a person does.
+    cx.simulate_input("thanks @");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ds-reply-picker").is_some() && cx.debug_bounds("ds-reply-pick-0").is_some(), "an @ in the reply box shows the bots");
+    assert!(cx.debug_bounds("dsc-picker").is_none(), "only above the box being typed in");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let text = shell.read_with(cx, |shell, cx| shell.ds.comment.reply_input().unwrap().read(cx).text().to_string());
+    assert_eq!(text, "thanks @Fern ", "↵ takes the bot");
+    assert_eq!(messages.borrow().len(), before, "nothing was sent");
+    assert!(cx.debug_bounds("ds-reply-picker").is_none());
+}

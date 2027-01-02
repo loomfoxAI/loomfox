@@ -985,36 +985,109 @@
 
   // Prompt
 
+  // A bot's row in a menu: its picture (or initial) and name.
+  function botButton(bot, on, onPick) {
+    const b = menuButton('', onPick);
+    b.setAttribute('role', 'menuitem');
+    if (on) b.classList.add('on');
+    const face = document.createElement(bot.face ? 'img' : 'span');
+    face.className = bot.face ? 'face' : 'face initial';
+    if (bot.face) {
+      face.src = bot.face;
+      face.alt = '';
+    } else face.textContent = bot.name.slice(0, 1).toUpperCase();
+    const name = document.createElement('span');
+    name.textContent = bot.name;
+    b.append(face, name);
+    return b;
+  }
+
   $('ask-who').addEventListener('click', (event) => {
     const pop = $('pop-bots');
     pop.textContent = '';
+    delete pop.dataset.mention;
     for (const bot of scene.bots || []) {
-      const b = menuButton('', () => {
+      pop.append(botButton(bot, bot.id === askBot, () => {
         askBot = bot.id;
         refresh();
         askIn.focus();
-      });
-      b.setAttribute('role', 'menuitem');
-      if (bot.id === askBot) b.classList.add('on');
-      const face = document.createElement(bot.face ? 'img' : 'span');
-      face.className = bot.face ? 'face' : 'face initial';
-      if (bot.face) {
-        face.src = bot.face;
-        face.alt = '';
-      } else face.textContent = bot.name.slice(0, 1).toUpperCase();
-      const name = document.createElement('span');
-      name.textContent = bot.name;
-      b.append(face, name);
-      pop.append(b);
+      }));
     }
     togglePop(event.currentTarget, pop);
+  });
+
+  // @ in the box: the bots it may name, with their pictures, as you type; ↑↓ move, ↵ or Tab
+  // take one (a prompt then goes to that bot). The box keeps the keys.
+  let mentionPick = 0;
+  function mentionWord() {
+    const caret = askIn.selectionStart == null ? askIn.value.length : askIn.selectionStart;
+    const head = askIn.value.slice(0, caret);
+    const found = /(^|[^\p{L}\p{N}.])@([\p{L}\p{N}_-]*)$/u.exec(head);
+    return found ? { at: caret - found[2].length - 1, caret, word: found[2].toLowerCase() } : null;
+  }
+  function mentionChoices() {
+    const word = mentionWord();
+    if (!word) return [];
+    return (scene.bots || []).filter((bot) => bot.id.toLowerCase().startsWith(word.word) || bot.name.toLowerCase().startsWith(word.word)).slice(0, 6);
+  }
+  function showMentions() {
+    const pop = $('pop-bots');
+    const list = mentionChoices();
+    if (!list.length) {
+      if (pop.dataset.mention) {
+        pop.hidden = true;
+        delete pop.dataset.mention;
+      }
+      return;
+    }
+    mentionPick = Math.min(mentionPick, list.length - 1);
+    pop.textContent = '';
+    list.forEach((bot, ix) => pop.append(botButton(bot, ix === mentionPick, () => takeMention(bot))));
+    pop.dataset.mention = '1';
+    pop.hidden = false;
+  }
+  function takeMention(bot) {
+    const word = mentionWord();
+    const pop = $('pop-bots');
+    pop.hidden = true;
+    delete pop.dataset.mention;
+    if (!word) return;
+    const name = /^[\p{L}\p{N}_-]+$/u.test(bot.name) ? bot.name : bot.id;
+    const value = askIn.value;
+    askIn.value = value.slice(0, word.at) + '@' + name + ' ' + value.slice(word.caret);
+    const at = word.at + name.length + 2;
+    askIn.setSelectionRange(at, at);
+    if (!commenting) {
+      askBot = bot.id;
+      refresh();
+    }
+    askIn.focus();
+  }
+  askIn.addEventListener('input', () => {
+    mentionPick = 0;
+    showMentions();
   });
 
   askIn.addEventListener('compositionstart', () => { composing = true; });
   askIn.addEventListener('compositionend', () => { setTimeout(() => { composing = false; }, 0); });
   askIn.addEventListener('keydown', (event) => {
     // The Enter that ends a Korean or Japanese composition only confirms the text.
-    if (event.key === 'Enter' && (event.isComposing || event.keyCode === 229 || composing)) event.preventDefault();
+    if (event.key === 'Enter' && (event.isComposing || event.keyCode === 229 || composing)) {
+      event.preventDefault();
+      return;
+    }
+    const open = $('pop-bots').dataset.mention && !$('pop-bots').hidden;
+    if (!open || event.metaKey || event.ctrlKey || event.altKey) return;
+    const list = mentionChoices();
+    if (!list.length) return;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      mentionPick = (mentionPick + (event.key === 'ArrowDown' ? 1 : list.length - 1)) % list.length;
+      showMentions();
+    } else if (event.key === 'Enter' || event.key === 'Tab') {
+      event.preventDefault();
+      takeMention(list[Math.min(mentionPick, list.length - 1)]);
+    }
   });
   ask.addEventListener('submit', (event) => {
     event.preventDefault();

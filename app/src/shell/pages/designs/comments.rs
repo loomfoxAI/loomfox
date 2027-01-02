@@ -45,7 +45,18 @@ pub(in crate::shell) struct Commenting {
     /// The @word being typed at the end of the box, if one is: the box redraws itself as you
     /// type, but the picker above it is the page's, so a change here redraws the page.
     mention: Option<String>,
+    /// The same for the open reply box.
+    reply_mention: Option<String>,
     _typed: Subscription,
+}
+
+/// Which box the @ picker is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum MentionBox {
+    /// The box for a new comment.
+    Comment,
+    /// The open reply box under a thread.
+    Reply,
 }
 
 impl Commenting {
@@ -63,7 +74,7 @@ impl Commenting {
                 cx.notify();
             }
         });
-        Self { input, target: None, menu: false, reply: None, expanded: HashSet::new(), error: None, pick: 0, mention: None, _typed: typed }
+        Self { input, target: None, menu: false, reply: None, expanded: HashSet::new(), error: None, pick: 0, mention: None, reply_mention: None, _typed: typed }
     }
 
     /// The open reply box: for tests.
@@ -77,7 +88,7 @@ impl Commenting {
         use std::hash::Hash;
         let mut expanded: Vec<&String> = self.expanded.iter().collect();
         expanded.sort();
-        (&self.target, self.menu, self.reply.as_ref().map(|(id, ..)| id), expanded, &self.error, self.pick, &self.mention).hash(hasher);
+        (&self.target, self.menu, self.reply.as_ref().map(|(id, ..)| id), expanded, &self.error, self.pick, &self.mention, &self.reply_mention).hash(hasher);
     }
 
     /// Back to the defaults, for another design or page.
@@ -87,6 +98,7 @@ impl Commenting {
         self.reply = None;
         self.error = None;
         self.pick = 0;
+        self.reply_mention = None;
     }
 }
 
@@ -279,10 +291,13 @@ impl Shell {
             Some((open, input, _)) if *open == comment.id => {
                 let text = input.read(cx).text().to_string();
                 let to = comment_to(company, &text, Some(comment));
+                let (picker, choices) = self.mention_picker(company, &text, MentionBox::Reply, theme, cx);
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
+                    .children(picker)
+                    .capture_key_down(self.mention_keys(choices, input.clone(), MentionBox::Reply, cx))
                     .child(probed_wide(
                         format!("ds-reply-box-{ix}"),
                         div().w_full().h(px(34.0)).px(px(10.0)).flex().items_center().rounded(px(8.0)).border_1().border_color(hex(LINE)).bg(hex(super::FIELD)).child(div().flex_1().min_w_0().child(input.clone())),
@@ -379,39 +394,7 @@ impl Shell {
         };
         let _ = view;
         let error = state.error.clone().map(|error| probed_wide("dsc-error", div().w_full().text_size(px(12.5)).text_color(theme.destructive).child(error)));
-        // While an @word is typed: the bots it may name, with their pictures, above the box.
-        let choices: Vec<(String, String)> = trailing_mention(&text)
-            .map(|(_, word)| mention_picks(company, word).into_iter().map(|fox| (fox.id.clone(), fox.name.clone())).collect())
-            .unwrap_or_default();
-        let current = state.pick.min(choices.len().saturating_sub(1));
-        let picker = (!choices.is_empty()).then(|| {
-            let rows = choices.iter().enumerate().map(|(ix, (id, name))| {
-                let fox = company.profile(id);
-                let pick = id.clone();
-                probed_wide(
-                    format!("dsc-pick-{ix}"),
-                    div()
-                        .id(("dsc-pick", ix))
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .px(px(8.0))
-                        .py(px(5.0))
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .when(ix == current, |this| this.bg(theme.accent))
-                        .hover(|this| this.bg(theme.accent))
-                        .child(crate::shell::molecules::foxes::fox_avatar(name, fox.and_then(|fox| fox.portrait.as_ref()), 22.0))
-                        .child(div().flex_none().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(hex(FG)).child(name.clone()))
-                        .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(hex(MUTED)).child(fox.and_then(|fox| fox.role.clone()).unwrap_or_default()))
-                        .on_click(cx.listener(move |this, _, window, cx| this.dsc_pick(&pick, window, cx))),
-                )
-            });
-            probed_wide("dsc-picker", div().w_full().flex().flex_col().p(px(4.0)).rounded(px(10.0)).border_1().border_color(hex(LINE)).bg(hex(CARD)).children(rows))
-        });
-        let keys_for = choices.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
-        let input = state.input.text.clone();
+        let (picker, choices) = self.mention_picker(company, &text, MentionBox::Comment, theme, cx);
         div()
             .flex_none()
             .p(px(12.0))
@@ -421,39 +404,88 @@ impl Shell {
             .flex_col()
             .gap(px(6.0))
             .children(picker)
-            // With the picker open ↑↓ move its highlight and ↵ or Tab take it, before the box
-            // sends; an IME's keys stay its own.
-            .capture_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
-                let keys = &event.keystroke;
-                if keys_for.is_empty() || keys.modifiers.modified() || input.read(cx).is_composing() {
-                    return;
-                }
-                let n = keys_for.len();
-                let current = this.ds.comment.pick.min(n - 1);
-                match keys.key.as_str() {
-                    "down" => this.ds.comment.pick = (current + 1) % n,
-                    "up" => this.ds.comment.pick = (current + n - 1) % n,
-                    "enter" | "tab" => {
-                        cx.stop_propagation();
-                        let id = keys_for[current].clone();
-                        this.dsc_pick(&id, window, cx);
-                        return;
-                    },
-                    _ => return,
-                }
-                cx.stop_propagation();
-                cx.notify();
-            }))
+            .capture_key_down(self.mention_keys(choices, state.input.text.clone(), MentionBox::Comment, cx))
             .child(probed("dsc", div().w_full().child(prompt_input("dsc", &state.input, None, actions, theme, cx))))
             .child(probed_wide("dsc-who", div().w_full().text_size(px(12.5)).line_height(px(17.0)).text_color(hex(MUTED)).child(who_answers(company, &to))))
             .children(error)
             .into_any_element()
     }
 
-    /// Takes bot `id` from the @ picker for the @word being typed: its name when that is one
-    /// word (mentions resolve names too), else its id.
-    pub(in crate::shell) fn dsc_pick(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let input = self.ds.comment.input.text.clone();
+    /// The @ picker for `text` in `which` box while an @word is typed at its end: the hired bots
+    /// it may name (at most six), with their pictures, to sit above that box; and their ids.
+    fn mention_picker(&self, company: &CompanyView, text: &str, which: MentionBox, theme: &Theme, cx: &mut Context<Self>) -> (Option<AnyElement>, Vec<String>) {
+        let choices: Vec<&crate::data::FoxView> = trailing_mention(text).map(|(_, word)| mention_picks(company, word)).unwrap_or_default();
+        let ids: Vec<String> = choices.iter().map(|fox| fox.id.clone()).collect();
+        if choices.is_empty() {
+            return (None, ids);
+        }
+        let place = match which {
+            MentionBox::Comment => "dsc",
+            MentionBox::Reply => "ds-reply",
+        };
+        let current = self.ds.comment.pick.min(choices.len() - 1);
+        let rows = choices.iter().enumerate().map(|(ix, fox)| {
+            let pick = fox.id.clone();
+            probed_wide(
+                format!("{place}-pick-{ix}"),
+                div()
+                    .id((place, ix))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .when(ix == current, |this| this.bg(theme.accent))
+                    .hover(|this| this.bg(theme.accent))
+                    .child(crate::shell::molecules::foxes::fox_avatar(&fox.name, fox.portrait.as_ref(), 22.0))
+                    .child(div().flex_none().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(hex(FG)).child(fox.name.clone()))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(hex(MUTED)).child(fox.role.clone().unwrap_or_default()))
+                    .on_click(cx.listener(move |this, _, window, cx| this.dsc_pick(which, &pick, window, cx))),
+            )
+        });
+        let list = probed_wide(format!("{place}-picker"), div().w_full().flex().flex_col().p(px(4.0)).rounded(px(10.0)).border_1().border_color(hex(LINE)).bg(hex(CARD)).children(rows));
+        (Some(list), ids)
+    }
+
+    /// The @ picker's keys for `which` box: with it open ↑↓ move its highlight and ↵ or Tab take
+    /// it, before the box sends; an IME's keys stay its own.
+    fn mention_keys(&self, ids: Vec<String>, input: Entity<TextInput>, which: MentionBox, cx: &mut Context<Self>) -> impl Fn(&gpui::KeyDownEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+            let keys = &event.keystroke;
+            if ids.is_empty() || keys.modifiers.modified() || input.read(cx).is_composing() {
+                return;
+            }
+            let n = ids.len();
+            let current = this.ds.comment.pick.min(n - 1);
+            match keys.key.as_str() {
+                "down" => this.ds.comment.pick = (current + 1) % n,
+                "up" => this.ds.comment.pick = (current + n - 1) % n,
+                "enter" | "tab" => {
+                    cx.stop_propagation();
+                    let id = ids[current].clone();
+                    this.dsc_pick(which, &id, window, cx);
+                    return;
+                },
+                _ => return,
+            }
+            cx.stop_propagation();
+            cx.notify();
+        })
+    }
+
+    /// Takes bot `id` from the @ picker for the @word being typed in `which` box: its name when
+    /// that is one word (mentions resolve names too), else its id.
+    pub(in crate::shell) fn dsc_pick(&mut self, which: MentionBox, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let input = match which {
+            MentionBox::Comment => self.ds.comment.input.text.clone(),
+            MentionBox::Reply => match &self.ds.comment.reply {
+                Some((_, input, _)) => input.clone(),
+                None => return,
+            },
+        };
         let text = input.read(cx).text().to_string();
         let Some((at, _)) = trailing_mention(&text) else { return };
         let name = self.current_company().and_then(|company| company.profile(id)).map(|fox| fox.name.clone()).unwrap_or_default();
@@ -520,7 +552,14 @@ impl Shell {
         let comment = id.to_string();
         let sub = cx.subscribe_in(&input, window, move |this, _, event: &InputEvent, window, cx| match event {
             InputEvent::Submit(_) => this.dsc_reply_send(&comment, window, cx),
-            InputEvent::Change(_) => cx.notify(),
+            InputEvent::Change(text) => {
+                let mention = trailing_mention(text).map(|(_, word)| word.to_string());
+                if mention != this.ds.comment.reply_mention {
+                    this.ds.comment.reply_mention = mention;
+                    this.ds.comment.pick = 0;
+                }
+                cx.notify();
+            },
         });
         window.focus(&gpui::Focusable::focus_handle(input.read(cx), cx), cx);
         self.ds.comment.reply = Some((id.to_string(), input, sub));

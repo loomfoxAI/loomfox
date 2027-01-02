@@ -97,6 +97,8 @@ svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-l
 .who-b:disabled{cursor:default}
 .who-b:focus-visible{outline:2px solid var(--accent-soft);outline-offset:2px}
 .pop.bots{top:auto;bottom:38px;left:-1px;max-height:220px;overflow:auto}
+/* The @ list opens under the box, clear of the layer's toolbar above it. */
+.pop.bots[data-mention]{top:38px;bottom:auto;min-width:200px}
 .pop.bots button{display:flex;align-items:center;gap:8px}
 .send{width:22px;height:22px;border-radius:6px;border:0;background:#2a2a2e;color:var(--soft);font-size:12px;flex:none;display:grid;place-items:center;padding:0}
 .send:hover{background:#3a3a3e;color:#fff}
