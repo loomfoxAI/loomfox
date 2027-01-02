@@ -772,7 +772,7 @@ impl Shell {
             .or_else(|| company.projects.iter().find(|project| !project.hidden).map(|project| project.name.clone()));
         let suggestion = match (worker, project) {
             (Some(worker), Some(project)) => Some(format!("Goes to {worker}, in {project}. You can change both on Home.")),
-            (Some(worker), None) => Some(format!("Goes to {worker}. Add a project first: a task runs in a project.")),
+            (Some(worker), None) => Some(format!("Goes to {worker}, in a new project named after this company.")),
             (None, _) => Some("Hire a bot first, then give them a task.".to_string()),
         };
         let give = Button::new("co-search-give", "Give someone a task")

@@ -129,8 +129,6 @@ impl Shell {
         let body = draft.body.read(cx).text().trim().to_string();
         let error = if title.is_empty() {
             Some(t!("tasks.draft_needs_title").into_owned())
-        } else if company.projects.iter().all(|project| Some(&project.id) != draft.project.as_ref()) {
-            Some(t!("ch.add_project_first").into_owned())
         } else if draft.fox.as_deref().is_some_and(|id| company.profile(id).is_none()) {
             Some(t!("tasks.draft_no_bot").into_owned())
         } else {
@@ -143,8 +141,9 @@ impl Shell {
             cx.notify();
             return;
         }
-        let Some(project) = company.projects.iter().find(|project| Some(&project.id) == draft.project.as_ref()) else { return };
-        let (project_path, company_path) = (project.path.clone(), company.path.clone());
+        // None: the company has no project yet, so the job makes one first.
+        let project_path = company.projects.iter().find(|project| Some(&project.id) == draft.project.as_ref()).map(|project| project.path.clone());
+        let (company_path, company_name) = (company.path.clone(), company.name.clone());
         let from = draft.from.clone();
         let composer = draft.composer.clone();
         let channel = match &from {
@@ -165,7 +164,11 @@ impl Shell {
         cx.notify();
         let notes_at = company_path.clone();
         let job = cx.background_executor().spawn(async move {
-            let made = loomfox_core::task::create(&loomfox_core::Project::open(project_path), &new)?;
+            let project = match project_path {
+                Some(path) => loomfox_core::Project::open(path),
+                None => loomfox_core::project::for_task(&notes_at, &company_name)?,
+            };
+            let made = loomfox_core::task::create(&project, &new)?;
             let id = made.id.clone().unwrap_or_else(|| made.key.clone());
             match &from {
                 DraftFrom::Note { root } => {
@@ -593,6 +596,23 @@ mod tests {
         assert!(drafted(&shell, cx).is_none(), "refused and closed");
         assert!(tasks(&other).is_empty(), "nothing made in Zed");
         assert!(tasks(&company).is_empty(), "nor in Opensource");
+    }
+
+    /// A company with no project still gets its task: a project named after the company is
+    /// made for it, and the task goes there.
+    #[gpui::test]
+    fn a_company_with_no_project_gets_one_for_the_task(cx: &mut TestAppContext) {
+        let (_dir, root, company) = root();
+        std::fs::remove_dir_all(company.join("projects/forge")).unwrap();
+        let (shell, cx) = open(cx, root);
+        shell.update_in(cx, |shell, window, cx| seed(shell, "Ship an app", Some("theo".into()), window, cx));
+        assert_eq!(drafted(&shell, cx).map(|draft| draft.2), Some(None), "no project to pick");
+        click(cx, "chat-draft-create");
+        assert!(!shown(cx, "chat-draft-error"));
+        let made = loomfox_core::project::listed(&company);
+        assert_eq!(made.iter().map(|project| project.name.as_str()).collect::<Vec<_>>(), ["Opensource"]);
+        let tasks = loomfox_core::task::list(&made[0], &[], &|id: &str| id.to_string());
+        assert_eq!(tasks.iter().map(|task| (task.title.as_str(), task.fox.as_deref())).collect::<Vec<_>>(), [("Ship an app", Some("theo"))]);
     }
 
     /// A bot that isn't in the company can't be given the task.

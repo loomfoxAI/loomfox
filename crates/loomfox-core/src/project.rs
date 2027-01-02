@@ -245,6 +245,21 @@ pub fn free_name(base: &str, projects: &[Project]) -> String {
     (1..).map(|n| if n == 1 { base.to_string() } else { format!("{base} {n}") }).find(|name| !taken(name)).unwrap_or_default()
 }
 
+/// The project a new task goes in: the first shown code project, else the first shown one.
+/// A company with none gets one first, named after it (`name`): a new repository, or an empty
+/// folder where git can't make one. A task never waits for someone to add a project.
+pub fn for_task(company: &Path, name: &str) -> Result<Project, String> {
+    let projects = listed(company);
+    let shown = || projects.iter().filter(|project| !project.hidden);
+    if let Some(project) = shown().find(|project| project.kind == ProjectKind::Code).or_else(|| shown().next()) {
+        return Ok(project.clone());
+    }
+    let name = free_name(if name.trim().is_empty() { "Workspace" } else { name.trim() }, &projects);
+    let new = |kind, source| NewProject { name: name.clone(), kind, source, lead: None, trust_hooks: false };
+    create_project(company, &new(ProjectKind::Code, Source::Init), &mut |_| {})
+        .or_else(|_| create_project(company, &new(ProjectKind::Folder, Source::Empty), &mut |_| {}))
+}
+
 /// The folder id a new project called `name` gets in `company`: `projects/{id}`.
 pub fn next_id(company: &Path, name: &str) -> String {
     let ids: Vec<String> = subdirs(&company.join("projects")).into_iter().map(|(id, _)| id).collect();
@@ -633,6 +648,35 @@ pub(crate) mod tests {
         assert!(!off.land_on_main && crate::land::turned_on(&off).is_none());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "off reads as the file did before");
         assert!(set_land_on_main(company, "nope", true).is_err());
+    }
+
+    #[test]
+    fn a_task_in_a_company_with_no_project_gets_one_made() {
+        let (_dir, company) = company();
+        let made = for_task(&company, "Sellie").unwrap();
+        assert_eq!((made.name.as_str(), made.kind), ("Sellie", ProjectKind::Code));
+        assert!(made.repo().is_some_and(|repo| repo.join("README.md").is_file()), "a new repository for worktrees");
+        assert_eq!(for_task(&company, "Sellie").unwrap().id, made.id, "made once, then used");
+        let task = crate::task::create(&made, &crate::task::NewTask { title: "Ship an app".into(), ..Default::default() }).unwrap();
+        assert!(task.dir.starts_with(&made.path));
+        assert_eq!(listed(&company).len(), 1);
+    }
+
+    #[test]
+    fn a_task_uses_a_shown_project_and_never_a_hidden_one() {
+        let (_dir, company) = company();
+        let folder = |name: &str| NewProject { name: name.into(), kind: ProjectKind::Folder, source: Source::Empty, lead: None, trust_hooks: false };
+        let notes = create_project(&company, &folder("Notes"), &mut |_| {}).unwrap();
+        assert_eq!(for_task(&company, "Sellie").unwrap().id, notes.id, "an existing project is used");
+        let code = NewProject { name: "Site".into(), kind: ProjectKind::Code, source: Source::Init, lead: None, trust_hooks: false };
+        let site = create_project(&company, &code, &mut |_| {}).unwrap();
+        assert_eq!(for_task(&company, "Sellie").unwrap().id, site.id, "a code project first");
+        set_hidden(&company, &site.id, true).unwrap();
+        set_hidden(&company, &notes.id, true).unwrap();
+        let made = for_task(&company, "Site").unwrap();
+        assert!(made.id != site.id && made.id != notes.id && !made.hidden, "hidden projects aren't used");
+        assert_eq!(made.name, "Site 2", "a hidden project keeps its name");
+        assert_eq!(for_task(&company, " ").unwrap().id, made.id);
     }
 
     use super::*;

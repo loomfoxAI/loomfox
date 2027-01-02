@@ -998,17 +998,21 @@ impl Shell {
             .as_ref()
             .and_then(|id| company.projects.iter().find(|project| &project.id == id))
             .or_else(|| company.projects.iter().find(|project| !project.hidden));
-        let Some(project) = project.map(|project| loomfox_core::Project::open(project.path.clone())) else {
-            self.tk.error = Some(t!("tasks.project_first").into());
-            cx.notify();
-            return;
-        };
+        // None: the company has no project yet, so the job makes one first.
+        let project = project.map(|project| project.path.clone());
+        let (company_path, company_name) = (company.path.clone(), company.name.clone());
         let fox = self.tk.new_bot.clone().or_else(|| default_bot(company).map(|fox| fox.id.clone()));
         let new = loomfox_core::task::NewTask { title, fox, by: Some(GOD.to_string()), ..Default::default() };
         self.tk.busy = true;
         self.tk.error = None;
         cx.notify();
-        let job = cx.background_executor().spawn(async move { loomfox_core::task::create(&project, &new).map(|_| ()) });
+        let job = cx.background_executor().spawn(async move {
+            let project = match project {
+                Some(path) => loomfox_core::Project::open(path),
+                None => loomfox_core::project::for_task(&company_path, &company_name)?,
+            };
+            loomfox_core::task::create(&project, &new).map(|_| ())
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
