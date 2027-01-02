@@ -886,8 +886,8 @@ impl Shell {
         self.give_task(&ceo, "Plan the team".into(), body, None, window, cx);
     }
 
-    /// A task for worker `fox`, in the company's first project (a code one if there is one),
-    /// started with the worker's agent. Its session opens as a tab; Home stays. False, with the
+    /// A task for worker `fox`, in the company's first project (a code one if there is one; one
+    /// is made when the company has none), started with the worker's agent. Its session opens as a tab; Home stays. False, with the
     /// reason on the page, when it can't start.
     pub(in crate::shell) fn give_task(
         &mut self,
@@ -913,9 +913,9 @@ impl Shell {
             .find(|(_, project)| !project.hidden)
             .map(|(ix, _)| ix)
             .or_else(|| company.projects.iter().position(|project| !project.hidden));
-        let Some(project) = project.and_then(|ix| company.projects.get(ix)) else {
-            return refuse(self, t!("home.add_project_first").into(), cx);
-        };
+        // None: the company has no project yet, so the job makes one first.
+        let project = project.and_then(|ix| company.projects.get(ix)).map(|project| project.path.clone());
+        let (company_path, company_name) = (company.path.clone(), company.name.clone());
         if let Some(refusal) = loomfox_core::usage::launch_refusal(&company.path, fox) {
             return refuse(self, refusal, cx);
         }
@@ -929,7 +929,6 @@ impl Shell {
         let Some(spec) = spec else {
             return refuse(self, self.agents.no_agent(), cx);
         };
-        let project = loomfox_core::Project::open(project.path.clone());
         let new =
             NewTask { title, body, fox: Some(fox.to_string()), agent: Some(spec.id.clone()), goal, ..NewTask::default() };
         let root = self.root.clone();
@@ -937,23 +936,26 @@ impl Shell {
         self.home.busy = true;
         self.co.error = None;
         cx.notify();
-        let setup_project = project.clone();
         let job = cx.background_executor().spawn(async move {
+            let project = match project {
+                Some(path) => loomfox_core::Project::open(path),
+                None => loomfox_core::project::for_task(&company_path, &company_name)?,
+            };
             let made = task::create(&project, &new)?;
             let made = task::start(&project, &made)?;
             let read = crate::shell::loads::Read::now(&numbers, root);
-            Ok::<_, String>((made, read))
+            Ok::<_, String>((project, made, read))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             let _ = this.update_in(cx, |this, _, cx| {
                 this.home.busy = false;
                 match result {
-                    Ok((made, read)) => {
+                    Ok((project, made, read)) => {
                         this.show_read(read, cx);
                         let path = this.row_path(&made.dir).unwrap_or(made.dir.clone());
                         let prompt = crate::shell::organisms::tasks::task_prompt(&made.title, &made.body);
-                        this.co.error = this.run_worktree_setup(&setup_project, &made, cx);
+                        this.co.error = this.run_worktree_setup(&project, &made, cx);
                         this.open_tab_with(&path, Launch::Agent(spec), made.fox.clone(), Some(prompt), cx);
                     },
                     Err(error) => this.co.error = Some(error),
