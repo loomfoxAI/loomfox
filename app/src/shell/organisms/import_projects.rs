@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::{AnyElement, Context, Entity, FontWeight, PathPromptOptions, SharedString, Window, div, prelude::*, px};
 use loomfox_core::import::{self, FoundProject, Outcome, Roots, Scan, Waiting};
@@ -62,6 +63,8 @@ pub(in crate::shell) struct ImportUi {
     pub ticked: HashMap<String, HashSet<PathBuf>>,
     /// Find a project: filters the picking sheets' lists by name or folder.
     pub search: Option<Entity<TextInput>>,
+    /// Each installed app's own icon, by importer id, read off the UI thread once.
+    pub icons: HashMap<String, Arc<gpui::Image>>,
     /// The app picked on From another app.
     pub app: Option<String>,
     /// Bring open sessions too.
@@ -110,6 +113,65 @@ fn app_count(id: &str, n: usize) -> String {
 /// Whether the app brings sessions along.
 fn has_sessions(id: &str) -> bool {
     matches!(id, "orca" | "paseo" | "claude-code")
+}
+
+/// The app bundle an importer reads from, when the app has one (Claude Code is a command).
+fn bundle_name(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "orca" => "Orca.app",
+        "paseo" => "Paseo.app",
+        "cursor" => "Cursor.app",
+        "conductor" => "Conductor.app",
+        _ => return None,
+    })
+}
+
+/// The `.icns` file an app bundle names as its icon (`CFBundleIconFile` in its Info.plist).
+fn bundle_icon_file(bundle: &Path) -> Option<PathBuf> {
+    let output = std::process::Command::new("plutil")
+        .args(["-extract", "CFBundleIconFile", "raw", "-o", "-"])
+        .arg(bundle.join("Contents/Info.plist"))
+        .output()
+        .ok()?;
+    let name = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    if !output.status.success() || name.is_empty() || name.contains('/') {
+        return None;
+    }
+    let file = if name.ends_with(".icns") { name } else { format!("{name}.icns") };
+    Some(bundle.join("Contents/Resources").join(file)).filter(|path| path.is_file())
+}
+
+/// Each installed app's own icon as a small PNG, by importer id: found in `/Applications` or
+/// `~/Applications` and converted with `sips` through a temporary file (macOS only).
+fn app_icons(roots: &Roots) -> HashMap<String, Arc<gpui::Image>> {
+    let mut icons = HashMap::new();
+    if !cfg!(target_os = "macos") {
+        return icons;
+    }
+    for importer in import::importers() {
+        let id = importer.id();
+        let Some(name) = bundle_name(id) else { continue };
+        let Some(icns) = [roots.apps.join(name), roots.home.join("Applications").join(name)]
+            .iter()
+            .find_map(|bundle| bundle_icon_file(bundle))
+        else {
+            continue;
+        };
+        let png = std::env::temp_dir().join(format!("loomfox-app-icon-{}-{id}.png", std::process::id()));
+        let made = std::process::Command::new("sips")
+            .args(["-s", "format", "png", "-Z", "64"])
+            .arg(&icns)
+            .arg("--out")
+            .arg(&png)
+            .output()
+            .is_ok_and(|output| output.status.success());
+        let bytes = made.then(|| std::fs::read(&png).ok()).flatten();
+        let _ = std::fs::remove_file(&png);
+        if let Some(bytes) = bytes {
+            icons.insert(id.to_string(), Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes)));
+        }
+    }
+    icons
 }
 
 /// Whether `project` matches what is typed in Find a project: its name or folder, any case.
@@ -231,6 +293,17 @@ impl Shell {
         self.scan_source(FOLDERS.to_string(), cx);
         for importer in import::importers() {
             self.scan_source(importer.id().to_string(), cx);
+        }
+        if self.projects.add.import.icons.is_empty() {
+            let job = cx.background_executor().spawn(async move { Roots::real().map(|roots| app_icons(&roots)).unwrap_or_default() });
+            cx.spawn(async move |this, cx| {
+                let icons = job.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.projects.add.import.icons = icons;
+                    cx.notify();
+                });
+            })
+            .detach();
         }
         cx.notify();
     }
@@ -900,6 +973,28 @@ impl Shell {
                     "conductor" => "Co".into(),
                     _ => importer.name().chars().take(1).collect(),
                 };
+                // The installed app's own icon; else the agent's mark Loomfox ships (Claude
+                // Code, Cursor); else its letters.
+                let mark: AnyElement = match (ui.icons.get(&id), importer.id()) {
+                    (Some(image), _) => gpui::img(image.clone()).flex_none().size(px(26.0)).rounded(px(6.0)).into_any_element(),
+                    (None, "claude-code") => crate::shell::atoms::logos::agent_mark("claude", importer.name(), 26.0).into_any_element(),
+                    (None, "cursor") => crate::shell::atoms::logos::agent_mark("cursor-agent", importer.name(), 26.0).into_any_element(),
+                    _ => div()
+                        .flex_none()
+                        .size(px(26.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if missing { theme.muted_foreground } else { brand::fox_orange() })
+                        .child(letters)
+                        .into_any_element(),
+                };
                 crate::shell::templates::companies::probed_wide(
                     format!("import-app-{id}"),
                     div()
@@ -918,22 +1013,7 @@ impl Shell {
                             this.projects.add.import.error = None;
                             cx.notify();
                         }))
-                        .child(
-                            div()
-                                .flex_none()
-                                .size(px(26.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(6.0))
-                                .bg(theme.background)
-                                .border_1()
-                                .border_color(theme.border)
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if missing { theme.muted_foreground } else { brand::fox_orange() })
-                                .child(letters),
-                        )
+                        .child(div().flex_none().when(missing, |this| this.opacity(0.5)).child(mark))
                         .child(
                             div()
                                 .flex_1()
@@ -1491,6 +1571,29 @@ mod tests {
         cx.simulate_click(bounds.center(), gpui::Modifiers::default());
         cx.run_until_parked();
         assert_eq!(picked(&shell, cx), 0, "Untick all");
+    }
+
+    /// An app's icon is the file its Info.plist names, with or without `.icns`; a bundle with
+    /// no such file has none.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_icon_is_the_file_its_info_plist_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = |name: &str, icon: &str| {
+            let app = dir.path().join(name);
+            std::fs::create_dir_all(app.join("Contents/Resources")).unwrap();
+            let plist = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>CFBundleIconFile</key><string>{icon}</string></dict></plist>\n");
+            std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+            app
+        };
+        let orca = bundle("Orca.app", "icon.icns");
+        std::fs::write(orca.join("Contents/Resources/icon.icns"), b"icns").unwrap();
+        assert_eq!(bundle_icon_file(&orca), Some(orca.join("Contents/Resources/icon.icns")));
+        let paseo = bundle("Paseo.app", "AppIcon");
+        std::fs::write(paseo.join("Contents/Resources/AppIcon.icns"), b"icns").unwrap();
+        assert_eq!(bundle_icon_file(&paseo), Some(paseo.join("Contents/Resources/AppIcon.icns")));
+        assert_eq!(bundle_icon_file(&bundle("Gone.app", "missing.icns")), None);
+        assert_eq!(bundle_icon_file(&dir.path().join("None.app")), None);
     }
 
     #[test]
