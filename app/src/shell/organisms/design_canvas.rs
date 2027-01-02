@@ -88,6 +88,8 @@ pub enum FrameState {
     Failed,
     /// Still to come from an ask.
     Waiting,
+    /// The blank frame of a page with no versions yet, named after the page.
+    Empty,
 }
 
 /// A word after a frame's name: Picked, Built, Drawing…

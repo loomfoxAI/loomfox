@@ -224,7 +224,7 @@
         sheet.append(progress);
       }
     } else {
-      sheet.className = 'sheet note';
+      sheet.className = def.state === 'empty' ? 'sheet empty' : 'sheet note';
       sheet.textContent = def.note || '';
     }
     frame.body.append(sheet);

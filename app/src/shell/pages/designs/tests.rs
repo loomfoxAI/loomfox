@@ -1903,3 +1903,21 @@ fn versions_rows_use_and_compare(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(shown(cx, "ds-version-use-0") && !shown(cx, "ds-version-compare-0"));
 }
+
+/// A new design's page has no versions yet: the canvas still shows, with its grid and one blank
+/// frame named after the page, as a new page in Figma does.
+#[gpui::test]
+fn a_page_with_no_versions_shows_one_blank_frame_on_the_canvas(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    let new = design::NewDesign { name: "Landing".into(), project: "booking".into(), created_from: None, first_page: Some("Home".into()) };
+    design::create(&company, new).unwrap();
+    let (shell, cx) = open(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("landing".into(), cx));
+    cx.run_until_parked();
+    assert!(shown(cx, "ds-canvas"), "the canvas shows for an empty page");
+    let canvas = cx.debug_bounds("ds-canvas").unwrap();
+    assert!(canvas.size.height > px(200.0), "the canvas has no room: {canvas:?}");
+    let frames = frames(&shell, cx);
+    assert_eq!(frames.iter().map(|frame| (frame.id.as_str(), frame.state, frame.name.as_str())).collect::<Vec<_>>(), [("empty", FrameState::Empty, "Home")]);
+    assert!(shell.read_with(cx, |shell, cx| shell.ds_canvas_wanted(cx)), "the canvas is placed, not hidden");
+}
