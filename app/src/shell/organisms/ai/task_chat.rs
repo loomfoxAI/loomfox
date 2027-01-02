@@ -976,8 +976,9 @@ impl Shell {
         let spin = |cx: &mut Context<Self>| crate::shell::molecules::chat::spin(format!("tp-you-{ix}-spin"), theme, cx);
         let working = |since: u64, cx: &mut Context<Self>| {
             let words = t!("brief.is_working", name = name, elapsed = model::elapsed(now.saturating_sub(since))).into_owned();
-            let words = crate::shell::molecules::chat::live_words(&format!("tp-you-{ix}"), words, brand::working(), false, cx);
-            Some(ai::delivery_line_of(spin(cx), words, brand::working()))
+            let live = crate::shell::organisms::ai::trace::live_text();
+            let words = crate::shell::molecules::chat::live_words(&format!("tp-you-{ix}"), words, live, false, cx);
+            Some(ai::delivery_line_of(spin(cx), words, live))
         };
         if let Some(sent_now) = self.tp.sent.as_ref().filter(|sent_now| sent_now.task == task.key && sent_now.at + 2 >= sent) {
             return match delivery(sent_now, &data.chat, &data.runs) {

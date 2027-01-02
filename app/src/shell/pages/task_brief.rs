@@ -467,7 +467,7 @@ impl Shell {
                 .border_color(gpui::rgba(0xF5B83D47))
                 .bg(gpui::rgb(0x120F08))
                 .child(crate::shell::molecules::chat::spin("tp-live-spin", theme, cx))
-                .child(div().flex_none().whitespace_nowrap().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(brand::working()).child(t!("brief.is_working", name = name, elapsed = elapsed)))
+                .child(div().flex_none().whitespace_nowrap().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(crate::shell::organisms::ai::trace::live_text()).child(t!("brief.is_working", name = name, elapsed = elapsed)))
                 .children(doing.map(|doing| div().min_w_0().truncate().text_size(px(13.0)).text_color(gpui::rgb(0xAAA9AD)).child(doing)))
                 .child(div().flex_1())
                 .child(probed(
