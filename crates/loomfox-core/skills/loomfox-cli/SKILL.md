@@ -250,21 +250,23 @@ can reply, and the user sees only what you send this way.
 ## Drawing a design
 
 A design is a set of pages (steps of a flow, emails, states) for one project; each page has
-versions A, B, C… shown side by side in the app. Each version is one HTML file with its
-images. When asked to design something, draw a version and save it:
+frames A, B, C… shown side by side on the app's canvas, each labelled with its letter and
+title. Each frame is one HTML file with its images. When asked to design something, draw a
+frame and save it:
 
 ```sh
 loomfox design create --name "Booking form" --project booking --page Checkout
-loomfox design draw booking-form --page checkout --title "Calmer, two columns"   # starts version A; it shows as drawing
-loomfox design save booking-form --page checkout --version a --file a.html
-loomfox design layers booking-form --page checkout --version a
-loomfox design mark booking-form --page checkout --version a --state failed --note "No brief for the confirm step"
+loomfox design draw booking-form --page checkout --title "Calmer, two columns"   # starts frame A; it shows as drawing
+loomfox design save booking-form --page checkout --frame a --file a.html
+loomfox design layers booking-form --page checkout --frame a
+loomfox design mark booking-form --page checkout --frame a --state failed --note "No brief for the confirm step"
 loomfox design rename booking-form --name "Table booking"
 ```
 
 - Asked from the app's Designs page, your direct message names the design, its pages and how
-  many versions to draw: draw and save each one as below, one at a time, so they show up as you
-  finish them. A design that is still "Untitled design" gets a short name from you
+  many frames to draw: draw and save each one as below, one at a time, so they show up as you
+  finish them. A new frame goes next to the frames already on the page: never replace or
+  hide one. A design that is still "Untitled design" gets a short name from you
   (`rename`; its id stays). Then reply in the direct message. If you can't draw one, mark it
   failed with a note saying why rather than leaving it drawing.
 
@@ -275,31 +277,33 @@ loomfox design rename booking-form --name "Table booking"
   `save` copies them in (or name the folder with `--assets DIR`). Nothing loads from the
   network.
 - Every element gets a layer id, `data-lf-id`, which comments and the user's selections point
-  at. To change a version, edit the saved file `save` prints (also in `loomfox design show`)
-  and save that file again with `--version`, keeping the `data-lf-id` of every element you
+  at. To change a frame, edit the saved file `save` prints (also in `loomfox design show`)
+  and save that file again with `--frame`, keeping the `data-lf-id` of every element you
   keep. Saving your first file again gives new ids, and `save` lists the layers that went.
-- `loomfox design export` writes a version as one HTML file with its images and fonts inside it, or every
-  ready version as a zip, for handing a design to someone outside Loomfox. On macOS `--format png|jpg|svg|pdf`
+- `loomfox design export` writes a frame as one HTML file with its images and fonts inside it, or every
+  ready frame as a zip, for handing a design to someone outside Loomfox. On macOS `--format png|jpg|svg|pdf`
   (or an `--out` ending in one) draws it as a picture instead; `--scale 1|2|3` sets a PNG or JPG's size. `loomfox design import` brings an
-  HTML file or a PNG, JPEG, GIF, WebP or SVG image in as a new version, cleaned like `save`:
+  HTML file or a PNG, JPEG, GIF, WebP or SVG image in as a new frame, cleaned like `save`:
 
   ```sh
-  loomfox design export booking-form --page checkout --version b --out booking-b.html
-  loomfox design export booking-form --page checkout --version b --out booking-b.png --scale 3
+  loomfox design export booking-form --page checkout --frame b --out booking-b.html
+  loomfox design export booking-form --page checkout --frame b --out booking-b.png --scale 3
   loomfox design export booking-form --out booking-form.zip
   loomfox design import booking-form --page checkout --file mockup.html
   ```
-- One file per version. A new idea is a new version (`draw`, then `save`), not an edit of
-  someone else's. Run `loomfox design show booking-form` for its pages, versions and the open
+- One file per frame. A new idea is a new frame (`draw`, then `save`), not an edit of
+  someone else's. Run `loomfox design show booking-form` for its pages, frames and the open
   comments to answer.
-- A comment sent to you comes as a direct message naming the design, the page, the version and
-  the comment's id. Answer in its thread, from your own session:
+- A comment reaches you only when the user @-names you in it (or you are already in its
+  thread). It comes as a direct message naming the design, the page, the frame and the
+  comment's id. Answer in its thread, from your own session:
   `loomfox design comment reply booking-form c1 --text "Made the slots 34 px tall in A."`. If
-  it asks for a change, draw it as a new version first, then say so in the thread. Resolving
+  it asks for a change, draw it as a new frame first, then say so in the thread. Resolving
   comments is the user's.
-- Picking a version (Use A) and building it is the user's, in the app: picking makes a task for
-  the bot that drew it, with the design and its comments. A picked version can't be saved
-  over: save your change as a new version.
+- The user may mark one frame of a page as the one to use ("Use this frame"); `design show`
+  says which ("chosen: B"). When you build a page from a design, build it from that frame.
+  Choosing makes no task, and the chosen frame can't be saved over: save your change as a new
+  frame.
 
 ## Rules
 
@@ -332,7 +336,7 @@ loomfox design rename booking-form --name "Table booking"
 - `loomfox task` (list, show, ready, create, start, move, assign, block, unblock, parent, order, say, edit, diff, merge, pr, archive, unarchive, delete, discard): a task's whole life; `ready` lists the ones whose waits are done, `pr` opens or shows its pull request, `archive` keeps the branch, `discard` drops it, `delete` moves it to the Trash (its own branch kept as `trash/<id>`; `--keep-subtasks` keeps its sub-tasks as top-level tasks; refused while a session runs on it).
 - `loomfox approval` (request, list, show, answer, approve, decline, request-changes, snooze, retry, folder-access, revoke-folders): bots request and answer; approve, decline, request-changes, snooze, retry and revoke-folders are the user's alone. `folder-access` shows what bots may do in folders unasked.
 - `loomfox connector` (list, request): connectors a bot can ask for.
-- `loomfox design` (list, show, create, rename, page add, draw, save, mark, layers): designs and their versions (above).
+- `loomfox design` (list, show, create, rename, page add, draw, save, mark, layers): designs and their frames (above).
 - `loomfox channel` (list, read, post, allow): channels; `allow` is the user's OK for bots to work in channel folders.
 - `loomfox goal` (list, create, done) and `loomfox dispatch list`, `loomfox send`, `loomfox ask`, `loomfox reply`, `loomfox done`, `loomfox inbox`: goals and the mail loop (loomfox-orchestration).
 - `loomfox agent` (installed, launch, list, read, send, keys, wait, kill): agents on this Mac and sessions in the host; read, send, keys and wait are for people and debugging (below).

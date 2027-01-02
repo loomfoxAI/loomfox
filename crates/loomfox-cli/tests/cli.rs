@@ -5736,7 +5736,8 @@ fn designs_are_made_drawn_and_shown() {
     env.booking();
     assert!(env.ok(&["design", "list"]).contains("No designs yet"));
     let made = env.json(&["design", "create", "--name", "Booking form", "--project", "booking", "--page", "Checkout", "--from", "channel:general", "--post", "p1"]);
-    assert_eq!((made["id"].as_str(), made["status"].as_str(), made["pages"][0]["id"].as_str()), (Some("booking-form"), Some("exploring"), Some("checkout")));
+    assert_eq!((made["id"].as_str(), made["pages"][0]["id"].as_str()), (Some("booking-form"), Some("checkout")));
+    assert!(made.get("status").is_none(), "a design has no status: {made}");
     assert_eq!(made["created_from"], serde_json::json!({ "kind": "channel", "id": "general", "post": "p1" }));
     assert!(env.fails(&["design", "create", "--name", "X", "--project", "nope"], 1).contains("nope"));
     assert!(env.fails(&["design", "create", "--name", "X", "--project", "booking", "--from", "mail:x"], 1).contains("--from"));
@@ -5758,7 +5759,7 @@ fn designs_are_made_drawn_and_shown() {
     )
     .unwrap();
     let file = work.join("a.html");
-    let saved = env.json(&["design", "save", "booking-form", "--version", "a", "--file", file.to_str().unwrap()]);
+    let saved = env.json(&["design", "save", "booking-form", "--frame", "a", "--file", file.to_str().unwrap()]);
     assert_eq!((saved["state"].as_str(), saved["layers"].as_u64()), (Some("ready"), Some(4)), "{saved}");
     assert_eq!(saved["assets"], serde_json::json!(["logo.png"]));
     let removed = saved["removed"].to_string();
@@ -5767,23 +5768,23 @@ fn designs_are_made_drawn_and_shown() {
     assert!(!html.contains("script") && !html.contains("https") && html.contains("data-lf-id=\"main\""), "{html}");
     assert!(env.company().join("designs/booking-form/pages/checkout/a/assets/logo.png").is_file());
     let text = env.ok(&["design", "save", "booking-form", "--file", file.to_str().unwrap()]);
-    assert!(text.contains("Saved version B of Checkout") && text.contains("Removed:") && text.contains("Not copied: notes.txt"), "{text}");
+    assert!(text.contains("Saved frame B of Checkout") && text.contains("Removed:") && text.contains("Not copied: notes.txt"), "{text}");
 
     // Saving the same file again gives the same layer ids.
-    let layers = env.json(&["design", "layers", "booking-form", "--version", "a"]);
+    let layers = env.json(&["design", "layers", "booking-form", "--frame", "a"]);
     let again = env.json(&["design", "layers", "booking-form", "--version", "b"]);
     assert_eq!(layers, again);
     assert_eq!(layers[0]["id"].as_str(), Some("main"));
     assert_eq!((layers[1]["tag"].as_str(), layers[1]["text"].as_str(), layers[1]["parent"].as_str()), (Some("h1"), Some("Book a table"), Some("main")));
-    let text = env.ok(&["design", "layers", "booking-form", "--version", "a"]);
+    let text = env.ok(&["design", "layers", "booking-form", "--frame", "a"]);
     assert!(text.starts_with("main <main>\n") && text.contains(&format!("\n  {} <h1> Book a table\n", layers[1]["id"].as_str().unwrap())), "{text}");
 
     env.json(&["design", "page", "add", "booking-form", "--name", "Confirm"]);
     assert!(env.fails(&["design", "draw", "booking-form"], 1).contains("--page"));
     env.json(&["design", "draw", "booking-form", "--page", "confirm"]);
-    let failed = env.json(&["design", "mark", "booking-form", "--page", "confirm", "--version", "a", "--state", "failed", "--note", "No brief for this page"]);
+    let failed = env.json(&["design", "mark", "booking-form", "--page", "confirm", "--frame", "a", "--state", "failed", "--note", "No brief for this page"]);
     assert_eq!((failed["state"].as_str(), failed["note"].as_str()), (Some("failed"), Some("No brief for this page")));
-    assert!(env.fails(&["design", "mark", "booking-form", "--page", "confirm", "--version", "q", "--state", "drawing"], 1).contains("No version q"));
+    assert!(env.fails(&["design", "mark", "booking-form", "--page", "confirm", "--frame", "q", "--state", "drawing"], 1).contains("No frame q"));
 
     // The app comments and picks; the command line shows it, open comments only.
     env.in_app(|company, _| {
@@ -5804,13 +5805,14 @@ fn designs_are_made_drawn_and_shown() {
     #[cfg(unix)]
     {
         let shown = env.json(&["design", "show", "booking-form"]);
-        assert_eq!(shown["status"].as_str(), Some("picked"));
-        assert_eq!(shown["pages"][0]["picked"].as_str(), Some("a"));
+        assert!(shown.get("status").is_none());
+        assert_eq!(shown["pages"][0]["chosen"].as_str(), Some("a"));
+        assert_eq!(shown["pages"][0]["frames"].as_array().map(Vec::len), Some(2));
         assert_eq!(shown["comments"].as_array().map(Vec::len), Some(1));
-        assert!(text.contains("Booking form (booking-form) · booking · Picked"), "{text}");
-        assert!(text.contains("using A") && text.contains("c1   Checkout · A on main  You: Bigger button"), "{text}");
+        assert!(text.starts_with("Booking form (booking-form) · booking\n"), "{text}");
+        assert!(text.contains("chosen: A") && !text.to_lowercase().contains("version") && text.contains("c1   Checkout · A on main  You: Bigger button"), "{text}");
         assert!(text.contains("failed   Terminal (unverified) · No brief for this page"), "{text}");
-        assert!(env.ok(&["design", "list"]).contains("booking-form             Booking form · booking · Picked · 2 pages"));
+        assert!(env.ok(&["design", "list"]).contains("booking-form             Booking form · booking · 2 pages"));
     }
 }
 
@@ -5829,13 +5831,13 @@ fn designs_export_and_import() {
     env.json(&["design", "draw", "menu"]);
 
     let out = env.home.join("menu-a.html");
-    let exported = env.json(&["design", "export", "menu", "--version", "a", "--out", out.to_str().unwrap()]);
+    let exported = env.json(&["design", "export", "menu", "--frame", "a", "--out", out.to_str().unwrap()]);
     assert_eq!(exported["missing"], serde_json::json!([]));
     let html = std::fs::read_to_string(&out).unwrap();
     assert!(html.contains("data:image/png;base64,") && !html.contains("assets/") && html.contains("data-lf-id=\"main\""), "{html}");
     assert!(env.fails(&["design", "export", "menu", "--version", "a", "--out", out.to_str().unwrap()], 1).contains("--force"));
     env.json(&["design", "export", "menu", "--version", "a", "--out", out.to_str().unwrap(), "--force"]);
-    assert!(env.fails(&["design", "export", "menu", "--version", "b", "--out", env.home.join("b.html").to_str().unwrap()], 1).contains("isn't ready"));
+    assert!(env.fails(&["design", "export", "menu", "--frame", "b", "--out", env.home.join("b.html").to_str().unwrap()], 1).contains("isn't ready"));
 
     let zip = env.home.join("menu.zip");
     let exported = env.json(&["design", "export", "menu", "--out", zip.to_str().unwrap()]);
@@ -5988,7 +5990,7 @@ fn an_import_is_never_a_bots() {
     let toml = std::fs::read_to_string(Path::new(imported["file"].as_str().unwrap()).with_file_name("version.toml")).unwrap();
     assert!(toml.contains("author = \"imported\"") && !toml.contains("ren"), "{toml}");
     let shown = env.json(&["design", "show", "menu"]);
-    assert_eq!(shown["pages"][0]["versions"][0]["author"]["kind"].as_str(), Some("imported"));
+    assert_eq!(shown["pages"][0]["frames"][0]["author"]["kind"].as_str(), Some("imported"));
     env.in_app(|company, _| {
         let design = loomfox_core::design::open(company, "menu").unwrap();
         assert!(loomfox_core::design::records::read(company, &design).asks.is_empty(), "an import asks no bot");
@@ -6088,7 +6090,7 @@ fn the_skills_design_example_runs() {
     assert_eq!(ran, 6);
     let shown = env.json(&["design", "show", "booking-form"]);
     assert_eq!(shown["name"].as_str(), Some("Table booking"), "renamed, the id the same");
-    let a = &shown["pages"][0]["versions"][0];
+    let a = &shown["pages"][0]["frames"][0];
     assert_eq!((a["title"].as_str(), a["state"].as_str(), a["note"].as_str()), (Some("Calmer, two columns"), Some("failed"), Some("No brief for the confirm step")));
     let text = env.ok(&["design", "show", "booking-form"]);
     assert!(text.contains("A         failed   ") && text.contains(" · Calmer, two columns · No brief") && text.contains(&Path::new("checkout").join("a").join("index.html").display().to_string()), "{text}");

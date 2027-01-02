@@ -137,9 +137,9 @@ fn escape(text: &str) -> String {
 pub(super) fn insert(document: &Document, layer: &NewLayer) -> Result<(), String> {
     let taken = document.root().descendants().into_iter().any(|node| node.is_element() && node.attr(LAYER_ATTR).is_some_and(|attr| *attr == *layer.id));
     if taken {
-        return Err("That layer is already in this version.".into());
+        return Err("That layer is already in this frame.".into());
     }
-    let body = document.body().ok_or("This version has no page to draw on.")?;
+    let body = document.body().ok_or("This frame has no page to draw on.")?;
     body.append_html(layer.markup());
     Ok(())
 }

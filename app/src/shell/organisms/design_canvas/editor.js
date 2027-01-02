@@ -1,4 +1,4 @@
-// The design editor page: one page of a design, its versions side by side. Each version
+// The design editor page: one page of a design, every frame of it side by side. Each frame
 // renders in an iframe sandboxed without scripts; this page is the only code that runs. It reads
 // the frames' documents directly (same origin, so it may), hit-tests clicks itself through a
 // transparent layer over each frame, and draws the selection, toolbars, prompt box and
@@ -74,19 +74,11 @@
   let propsTimer = 0;
   // Comment mode: words in the prompt become a comment. It stays on as you pick other layers.
   let commenting = false;
-  // Who the prompt asks: the frame's bot until you choose another.
-  let askBot = null;
-  // The new version to select once it shows, and the asks already followed.
+  // The new frame to select once it shows, and the asks already followed.
   let pending = null;
   const followed = new Set();
   let composing = false;
   let toastTimer = 0;
-  // Compare (compare.js): the two versions shown side by side, as "left\nright", or ''; the
-  // view before it began, put back when it ends; the frames laid out (all, or the two).
-  const compare = window.lfCompare({ root: canvas, send });
-  let pair = '';
-  let beforeCompare = null;
-  let laid = [];
   // A frame or line being dragged out: { frame, kind, from: {x, y}, to, points }; a text being
   // typed: { frame, x, y }; a drawn layer waiting for its version to come back: { frame, id }.
   let making = null;
@@ -128,10 +120,44 @@
     const frame = { def, wrap, label, body, iframe: null, doc: null, w: 360, h: 480, x: 0, src: null };
     label.addEventListener('click', (event) => {
       event.stopPropagation();
+      if (event.target.closest('.use')) {
+        choose(frame);
+        return;
+      }
       const root = rootLayer(frame);
       if (root) select(frame, root);
     });
+    label.addEventListener('contextmenu', (event) => frameMenu(frame, event));
     return frame;
+  }
+
+  // "Use this frame": marks a ready frame as the one chosen for the page. Nothing else changes.
+  function choose(frame) {
+    closePops();
+    if (frame.def.state !== 'ready' || frame.def.chosen) return;
+    send({ kind: 'choose', scene: scene.key, frame: frame.def.id });
+  }
+
+  // A ready frame's menu, at the pointer: Use this frame.
+  function frameMenu(frame, event) {
+    event.preventDefault();
+    event.stopPropagation();
+    const pop = $('pop-frame');
+    if (frame.def.state !== 'ready') {
+      pop.hidden = true;
+      return;
+    }
+    pop.textContent = '';
+    const use = menuButton(frame.def.chosen ? t('chosen') : t('use_frame'), () => choose(frame));
+    use.setAttribute('role', 'menuitem');
+    use.disabled = !!frame.def.chosen;
+    pop.append(use);
+    const rect = canvas.getBoundingClientRect();
+    pop.style.left = event.clientX - rect.left + 'px';
+    pop.style.top = event.clientY - rect.top + 'px';
+    closePops();
+    pop.hidden = false;
+    use.focus();
   }
 
   // How wide a version's letter is with the ellipsis after it, in the label's own font.
@@ -157,19 +183,28 @@
       face.src = def.face;
       label.append(face);
     }
-    const who = [def.who, def.tag && def.tag.text].filter(Boolean);
+    const who = [def.who, def.chosen && t('chosen')].filter(Boolean);
     if (def.who) {
       const span = document.createElement('span');
       span.className = 'who';
       span.textContent = def.face ? def.who : '· ' + def.who;
       label.append(span);
     }
-    if (def.tag) {
-      const tag = document.createElement('span');
-      tag.className = 'tag ' + def.tag.tone;
-      tag.textContent = '· ' + def.tag.text;
-      label.append(tag);
+    // The chosen frame's small mark; any other ready one offers Use this frame on hover.
+    if (def.chosen) {
+      const mark = document.createElement('span');
+      mark.className = 'mark';
+      mark.textContent = '\u2713 ' + t('chosen');
+      label.append(mark);
+    } else if (def.state === 'ready' && !def.busy) {
+      const use = document.createElement('span');
+      use.className = 'use';
+      use.setAttribute('role', 'button');
+      use.textContent = t('use_frame');
+      label.append(use);
     }
+    frame.wrap.classList.toggle('chosen', !!def.chosen);
+    frame.wrap.classList.toggle('busy', !!def.busy);
     // Either may be cut short with an ellipsis, so the hover says both in full.
     label.title = [[def.name].concat(who).join(' · '), def.who_tip].filter(Boolean).join('\n');
     label.setAttribute('aria-label', [def.name].concat(who).join(', '));
@@ -198,30 +233,30 @@
           event.stopPropagation();
           pick(frame, event.clientX, event.clientY);
         });
+        hit.addEventListener('contextmenu', (event) => frameMenu(frame, event));
       }
       frame.src = def.src;
       frame.doc = null;
       frame.iframe.src = def.src;
       return;
     }
+    const skeleton = def.state === 'drawing' || def.state === 'waiting';
+    const shown = frame.body.firstElementChild;
+    // A skeleton stays the same element while it stays one, so its shimmer never restarts.
+    if (skeleton && !frame.iframe && shown && shown.classList.contains('skel')) return;
     frame.iframe = null;
     frame.doc = null;
     frame.src = null;
     frame.body.textContent = '';
     const sheet = document.createElement('div');
-    if (def.state === 'drawing' || def.state === 'waiting') {
-      sheet.className = 'sheet wait';
-      for (const kind of ['big', '', '', 'block', 'cta']) {
+    if (skeleton) {
+      // Soft grey blocks where a page goes: a header bar, lines of text and a block of content.
+      sheet.className = 'sheet skel';
+      sheet.setAttribute('aria-label', def.name);
+      for (const kind of ['head', 'line wide', 'line', 'line short', 'block', 'line', 'line short']) {
         const bar = document.createElement('div');
         bar.className = 'bar ' + kind;
-        if (!kind) bar.style.width = '70%';
         sheet.append(bar);
-      }
-      if (def.state === 'drawing') {
-        const progress = document.createElement('div');
-        progress.className = 'progress';
-        progress.append(document.createElement('i'));
-        sheet.append(progress);
       }
     } else {
       sheet.className = def.state === 'empty' ? 'sheet empty' : 'sheet note';
@@ -267,8 +302,7 @@
   function followNew() {
     if (!pending) return;
     const frame = frames.get(pending.version);
-    // A version Compare hides is selected once Compare ends.
-    if (!frame || !frame.doc || (pair && !laid.includes(frame))) return;
+    if (!frame || !frame.doc) return;
     const layer = findLayer(frame.doc, pending.layer) || rootLayer(frame);
     followed.add(pending.ask);
     pending = null;
@@ -279,7 +313,7 @@
     if (viewed) return;
     const ready = order.filter((f) => f.def.state === 'ready');
     if (ready.some((f) => !f.doc)) return;
-    const saved = pair ? null : scene.view;
+    const saved = scene.view;
     if (saved) setView(saved.x, saved.y, saved.zoom);
     else fit();
     viewed = true;
@@ -321,15 +355,8 @@
       const sheet = f.iframe ? null : f.body.firstElementChild;
       if (sheet) sheet.style.height = f.h + 'px';
     }
-    const two = compare.pair();
-    laid = two ? two.map((id) => frames.get(id)).filter(Boolean) : order;
-    for (const f of order) {
-      const off = !laid.includes(f);
-      f.wrap.classList.toggle('cmp-off', off);
-      f.label.classList.toggle('cmp-off', off);
-    }
     let x = 0;
-    for (const f of laid) {
+    for (const f of order) {
       f.x = x;
       f.wrap.style.left = x + 'px';
       f.wrap.style.top = '0px';
@@ -347,12 +374,6 @@
     const copyChanged = JSON.stringify(next.copy) !== JSON.stringify(scene.copy);
     scene = next;
     if (copyChanged) translate();
-    compare.apply(next);
-    const nextPair = next.compare ? next.compare.left + '\n' + next.compare.right : '';
-    const comparing = nextPair && nextPair !== pair;
-    const stopped = !nextPair && pair && !fresh;
-    if (!pair && nextPair) beforeCompare = !fresh && viewed ? { x: view.x, y: view.y, zoom: view.zoom } : null;
-    pair = nextPair;
     if (fresh) {
       if (propsOpen) setProps(false, true);
       sel = null;
@@ -379,10 +400,13 @@
         frame = makeFrame(def);
         frames.set(def.id, frame);
       }
-      // A frame whose state changed (drawn now, failed) starts its body again.
-      if (frame.def.state !== def.state) {
+      // A frame whose state changed (drawn now, failed) starts its body again; a skeleton that
+      // is still one keeps its shimmer going.
+      const skel = (state) => state === 'drawing' || state === 'waiting';
+      if (frame.def.state !== def.state && !(skel(frame.def.state) && skel(def.state))) {
         frame.iframe = null;
         frame.src = null;
+        frame.body.textContent = '';
       }
       frame.def = def;
       fillLabel(frame);
@@ -399,17 +423,8 @@
     // Keep the names in the frames' order.
     for (const f of order) labelsEl.append(f.label);
     layout();
-    if (sel && (!frames.has(sel.frame.def.id) || (comparing && !laid.includes(sel.frame)))) deselect();
+    if (sel && !frames.has(sel.frame.def.id)) deselect();
     else if (sel) refresh();
-    if (comparing && viewed) {
-      if (propsOpen) setProps(false);
-      fit();
-    } else if (stopped) {
-      const back = beforeCompare;
-      beforeCompare = null;
-      if (back) setView(back.x, back.y, back.zoom);
-      else fit();
-    }
     if (next.select && !followed.has(next.select.ask)) pending = next.select;
     followNew();
     settleView();
@@ -461,10 +476,9 @@
   }
 
   function fit() {
-    if (!laid.length) return;
-    const last = laid[laid.length - 1];
-    // Compare fits both at any size: they are read side by side.
-    frameRect(0, 0, last.x + last.w, Math.max(...laid.map((f) => f.h)), PAD + LABEL, 120, PAD, pair ? MIN_ZOOM : FIT_LEAST);
+    if (!order.length) return;
+    const last = order[order.length - 1];
+    frameRect(0, 0, last.x + last.w, Math.max(...order.map((f) => f.h)), PAD + LABEL, 120, PAD, FIT_LEAST);
   }
 
   function zoomToSelection() {
@@ -532,8 +546,7 @@
     draw();
     placeText();
     clearTimeout(saveTimer);
-    // Compare's view is its own: the page's saved view stays as it was.
-    if (!scene.key || !viewed || pair) return;
+    if (!scene.key || !viewed) return;
     saveTimer = setTimeout(() => {
       const told = { kind: 'view', scene: scene.key, x: Math.round(view.x * 100) / 100, y: Math.round(view.y * 100) / 100, zoom: Math.round(view.zoom * 10000) / 10000 };
       const key = JSON.stringify(told);
@@ -565,20 +578,10 @@
     const id = el.getAttribute('data-lf-id');
     const same = sel && sel.frame === frame && sel.id === id;
     sel = { frame, el, id, root: el === rootLayer(frame) };
-    if (!same) {
-      askIn.value = '';
-      askBot = botFor(frame);
-    }
+    if (!same) askIn.value = '';
     selEl.hidden = false;
     refresh();
     send({ kind: 'select', scene: scene.key, frame: frame.def.id, layer: id });
-  }
-
-  // Who a layer's words go to: the bot named for its version, else the first who can be asked.
-  function botFor(frame) {
-    const bots = scene.bots || [];
-    if (bots.some((bot) => bot.id === frame.def.bot)) return frame.def.bot;
-    return bots.length ? bots[0].id : null;
   }
 
   function deselect() {
@@ -835,24 +838,13 @@
     }
     for (const b of document.querySelectorAll('.tb .comment')) b.setAttribute('aria-pressed', String(commenting));
     for (const b of document.querySelectorAll('.tb .props')) b.setAttribute('aria-pressed', String(propsOpen));
-    const chosen = (scene.bots || []).find((b) => b.id === askBot);
-    const bot = chosen ? chosen.name : null;
-    const face = chosen ? chosen.face : null;
-    $('ask-face').hidden = !face || commenting;
-    if (face) $('ask-face').src = face;
-    $('ask-initial').hidden = !!face || !bot || commenting;
-    $('ask-initial').textContent = bot ? bot.slice(0, 1).toUpperCase() : '';
-    $('ask-name').textContent = bot || '';
-    // A comment goes to who it names, not to one bot: nothing to choose then.
-    $('ask-who').hidden = commenting || !bot;
-    $('ask-who').disabled = (scene.bots || []).length < 2;
-    if (commenting) askIn.placeholder = sel.root ? t('comment_version') : t('comment_layer', { kind: kindWord() });
-    else if (!bot) askIn.placeholder = t('ask_no_bot');
-    else askIn.placeholder = sel.root ? t('ask_version', { bot }) : t('ask_layer', { bot, kind: kindWord() });
+    // Words go only to the bots they @-name; with none they are your own note.
+    if (commenting) askIn.placeholder = sel.root ? t('comment_frame') : t('comment_layer', { kind: kindWord() });
+    else askIn.placeholder = sel.root ? t('ask_frame') : t('ask_layer', { kind: kindWord() });
   }
 
   function closePops() {
-    for (const pop of document.querySelectorAll('.tb .pop, .ask .pop')) pop.hidden = true;
+    for (const pop of document.querySelectorAll('.tb .pop, .ask .pop, #pop-frame')) pop.hidden = true;
     for (const b of document.querySelectorAll('.tb [aria-haspopup], .ask [aria-haspopup]')) b.setAttribute('aria-expanded', 'false');
   }
 
@@ -1002,22 +994,8 @@
     return b;
   }
 
-  $('ask-who').addEventListener('click', (event) => {
-    const pop = $('pop-bots');
-    pop.textContent = '';
-    delete pop.dataset.mention;
-    for (const bot of scene.bots || []) {
-      pop.append(botButton(bot, bot.id === askBot, () => {
-        askBot = bot.id;
-        refresh();
-        askIn.focus();
-      }));
-    }
-    togglePop(event.currentTarget, pop);
-  });
-
   // @ in the box: the bots it may name, with their pictures, as you type; ↑↓ move, ↵ or Tab
-  // take one (a prompt then goes to that bot). The box keeps the keys.
+  // take one (the words then go to that bot too). The box keeps the keys.
   let mentionPick = 0;
   function mentionWord() {
     const caret = askIn.selectionStart == null ? askIn.value.length : askIn.selectionStart;
@@ -1057,10 +1035,6 @@
     askIn.value = value.slice(0, word.at) + '@' + name + ' ' + value.slice(word.caret);
     const at = word.at + name.length + 2;
     askIn.setSelectionRange(at, at);
-    if (!commenting) {
-      askBot = bot.id;
-      refresh();
-    }
     askIn.focus();
   }
   askIn.addEventListener('input', () => {
@@ -1097,11 +1071,9 @@
       askIn.focus();
       return;
     }
-    if (commenting) send({ kind: 'comment', scene: scene.key, frame: sel.frame.def.id, layer: sel.id, text });
-    else if (!askBot) {
-      toast(t('ask_no_bot'));
-      return;
-    } else send({ kind: 'prompt', scene: scene.key, frame: sel.frame.def.id, layer: sel.id, text, bot: askBot });
+    // Outside comment mode, words that @-name a bot ask it to draw a new frame from this one;
+    // the app reads who from the words, and words that name nobody stay your note.
+    send({ kind: commenting ? 'comment' : 'prompt', scene: scene.key, frame: sel.frame.def.id, layer: sel.id, text });
     askIn.value = '';
     if (tool === 'comment') setTool('select');
   });
@@ -1612,7 +1584,7 @@
   function startMaking(event) {
     const frame = frameAt(event.clientX, event.clientY);
     if (!frame) {
-      toast(t('draw_on_version'));
+      toast(t('draw_on_frame'));
       return;
     }
     const why = drawRefusal(frame);
@@ -1779,7 +1751,7 @@
   canvas.addEventListener('mouseleave', () => { pointer = null; });
 
   function chrome(target) {
-    return layerBar.contains(target) || frameBar.contains(target) || ask.contains(target) || labelsEl.contains(target) || compare.contains(target) || toolsEl.contains(target) || target === textNew;
+    return layerBar.contains(target) || frameBar.contains(target) || ask.contains(target) || labelsEl.contains(target) || $('pop-frame').contains(target) || toolsEl.contains(target) || target === textNew;
   }
 
   canvas.addEventListener('mousedown', (event) => {
@@ -1893,10 +1865,10 @@
   });
 
   // Esc closes the innermost thing open: a menu, a field being typed in, Properties, comment
-  // mode, the selection, then Compare.
+  // mode, then the selection.
   function escape(event) {
     event.preventDefault();
-    const pops = [...document.querySelectorAll('.tb .pop, .ask .pop')].some((pop) => !pop.hidden);
+    const pops = [...document.querySelectorAll('.tb .pop, .ask .pop, #pop-frame')].some((pop) => !pop.hidden);
     if (pops) {
       closePops();
       return;
@@ -1914,7 +1886,6 @@
       setTool('select');
       return;
     }
-    if (compare.escape()) return;
     if (typing(event.target)) {
       if (props.contains(event.target)) {
         fillProps();
@@ -1926,9 +1897,7 @@
     }
     if (propsOpen) setProps(false);
     else if (commenting) setCommenting(false);
-    else if (sel || !pair) deselect();
-    // Last of all, Esc ends Compare.
-    else compare.leave();
+    else deselect();
   }
 
   canvas.addEventListener('click', (event) => {
@@ -1948,7 +1917,7 @@
         f.src = src;
       }
     },
-    // An edit wasn't saved: say why and show the version as it is.
+    // An edit wasn't saved: say why and show the frame as it is.
     refused: (frame, why) => {
       toast(why);
       if (drawnLayer && drawnLayer.frame === frame) {
@@ -1972,7 +1941,7 @@
       wanted = { scene: key, frame, layer, lock: true };
       pickWanted();
     },
-    // Bring a version into view.
+    // Bring a frame into view.
     reveal: (key, frame) => {
       if (key !== scene.key) return;
       const f = frames.get(frame);

@@ -1,11 +1,11 @@
-//! Import and Export on a design's page. Export opens a menu of the shown page's ready versions
+//! Import and Export on a design's page. Export opens a menu of the shown page's ready frames
 //! (ticked: the one selected on the canvas, else the first, or the ones you ticked), a format
-//! (PNG, JPG, SVG, PDF or HTML) and, for PNG and JPG, a size (1x, 2x, 3x). One version saves as
-//! one file, several as a zip of them; Copy as image puts one version on the clipboard as a
-//! PNG; Save the design file saves every ready version of the design as a zip of HTML files.
-//! Pictures are drawn by WebKit from the version cleaned again (`loomfox_core::design::render`),
+//! (PNG, JPG, SVG, PDF or HTML) and, for PNG and JPG, a size (1x, 2x, 3x). One frame saves as
+//! one file, several as a zip of them; Copy as image puts one frame on the clipboard as a
+//! PNG; Save the design file saves every ready frame of the design as a zip of HTML files.
+//! Pictures are drawn by WebKit from the frame cleaned again (`loomfox_core::design::render`),
 //! on the main thread, as WebKit needs; reading and writing files runs off it. Import picks an
-//! HTML file or an image and saves it as the shown page's next version, cleaned like a bot's
+//! HTML file or an image and saves it as the shown page's next frame, cleaned like a bot's
 //! draft (`loomfox_core::design::transfer`). What it did, or why it failed, shows under the
 //! header.
 
@@ -32,7 +32,7 @@ pub(in crate::shell) struct Transfer {
     /// What Export writes, and how large a PNG or JPG is drawn.
     pub format: Format,
     pub scale: Scale,
-    /// The versions ticked in it, by (page, version), for the design it was opened on.
+    /// The frames ticked in it, by (page, frame), for the design it was opened on.
     pub ticked: Vec<(String, String)>,
     pub design: Option<String>,
     /// An export or import is running.
@@ -106,7 +106,7 @@ async fn draw_all(cx: &mut AsyncApp, documents: Vec<String>, format: Format, sca
     Ok(out)
 }
 
-/// A ready version's document as exported (cleaned again, its files inline), with what it left out.
+/// A ready frame's document as exported (cleaned again, its files inline), with what it left out.
 fn documents(versions: &[design::Version]) -> Result<(Vec<String>, Vec<String>), String> {
     let mut documents = Vec::with_capacity(versions.len());
     let mut missing = Vec::new();
@@ -197,7 +197,7 @@ fn field(label: String, control: impl IntoElement) -> Div {
     div().flex().flex_col().gap(px(6.0)).child(div().text_size(px(12.5)).text_color(hex(MUTED)).child(label)).child(control)
 }
 
-/// A version as the menu names it: "A · Calmer, two columns", or "Original".
+/// A frame as the menu names it: "A · Calmer, two columns", or "Original".
 fn version_name(version: &design::Version) -> String {
     match &version.title {
         Some(title) => format!("{} · {}", version.label, design::one_line(title, 48)),
@@ -205,7 +205,7 @@ fn version_name(version: &design::Version) -> String {
     }
 }
 
-/// The ready versions of `page` on `view`, by (page, version).
+/// The ready frames of `page` on `view`, by (page, frame).
 fn ready(view: &DesignView, page: &str) -> Vec<(String, String)> {
     view.design.page(page).map(|page| page.versions.iter().filter(|version| version.state == VersionState::Ready).map(|version| (page.id.clone(), version.id.clone())).collect()).unwrap_or_default()
 }
@@ -271,7 +271,7 @@ impl Shell {
         self.ds_export_open(true, page.as_deref(), cx);
     }
 
-    /// Draws the version Export would tick first, in the format `out`'s extension names (at
+    /// Draws the frame Export would tick first, in the format `out`'s extension names (at
     /// `LOOMFOX_SCREENSHOT_EXPORT_SCALE`, else 2x), through the same drawing as Export, and
     /// writes it to `out`: for screenshot runs, which check the real drawing.
     #[cfg(feature = "screenshot")]
@@ -299,17 +299,23 @@ impl Shell {
         .detach();
     }
 
-    /// Opens or closes the Export menu; opening ticks the shown page's first ready version.
+    /// Opens or closes the Export menu; opening ticks the page's chosen frame, else the one
+    /// selected, else its first ready one.
     fn ds_export_open(&mut self, open: bool, page: Option<&str>, cx: &mut Context<Self>) {
         let state = &mut self.ds.transfer;
         state.open = open;
         if open {
             let shown = self.ds_shown(cx);
             let selected = self.ds.selection.as_ref().map(|selection| selection.version.clone());
+            // The frame chosen for the page, else the one selected, else the first ready one.
+            let chosen = shown.as_ref().zip(page).and_then(|((_, made, _), page)| {
+                let company = self.current_company()?;
+                company.designs.iter().find(|view| view.design.id == made.id)?.picked.get(page).cloned()
+            });
             let first = shown.as_ref().and_then(|(_, made, _)| page.and_then(|page| made.page(page))).and_then(|page| {
                 let ready = |version: &&design::Version| version.state == VersionState::Ready;
-                let chosen = page.versions.iter().filter(ready).find(|version| Some(&version.id) == selected.as_ref());
-                chosen.or_else(|| page.versions.iter().find(ready)).map(|version| (page.id.clone(), version.id.clone()))
+                let named = |id: &Option<String>| page.versions.iter().filter(ready).find(|version| Some(&version.id) == id.as_ref());
+                named(&chosen).or_else(|| named(&selected)).or_else(|| page.versions.iter().find(ready)).map(|version| (page.id.clone(), version.id.clone()))
             });
             let state = &mut self.ds.transfer;
             state.design = shown.map(|(_, made, _)| made.id);
@@ -386,7 +392,7 @@ impl Shell {
             }));
             size_row = size_row.child(probed(id, button));
         }
-        // Copy as image puts one picture on the clipboard, so it needs exactly one version.
+        // Copy as image puts one picture on the clipboard, so it needs exactly one frame.
         let can_copy = count == 1 && !busy;
         let copy = render::SUPPORTED.then(|| {
             probed(
@@ -420,7 +426,7 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Exports the ticked versions in the chosen format: one as one file, several as a zip.
+    /// Exports the ticked frames in the chosen format: one as one file, several as a zip.
     fn ds_export_ticked(&mut self, cx: &mut Context<Self>) {
         let Some((_, made, Some(page))) = self.ds_shown(cx) else { return };
         let ticked: Vec<(String, String)> = self.ds.transfer.ticked.iter().filter(|(each, _)| *each == page).cloned().collect();
@@ -451,7 +457,7 @@ impl Shell {
         }
     }
 
-    /// Asks where to save `name`, then draws `versions` as `format` and writes them there: one
+    /// Asks where to save `name`, then draws `frames` as `format` and writes them there: one
     /// as the file itself, several as a zip with each at its path in `paths`.
     fn ds_save_drawn(&mut self, name: String, versions: Vec<design::Version>, paths: Vec<String>, format: Format, scale: Scale, cx: &mut Context<Self>) {
         let design = self.ds.transfer.design.clone();
@@ -486,7 +492,7 @@ impl Shell {
         .detach();
     }
 
-    /// Copy as image: the one ticked version as a PNG on the clipboard, at the size chosen (2x
+    /// Copy as image: the one ticked frame as a PNG on the clipboard, at the size chosen (2x
     /// when the format has none).
     fn ds_copy_image(&mut self, cx: &mut Context<Self>) {
         let Some((_, made, Some(page))) = self.ds_shown(cx) else { return };
@@ -516,7 +522,7 @@ impl Shell {
         .detach();
     }
 
-    /// Save the design file: every ready version of the design, as a zip.
+    /// Save the design file: every ready frame of the design, as a zip.
     fn ds_export_design(&mut self, cx: &mut Context<Self>) {
         let Some((_, made, _)) = self.ds_shown(cx) else { return };
         let name = transfer::zip_name(&made);
@@ -551,7 +557,7 @@ impl Shell {
         .detach();
     }
 
-    /// Import: picks a file and saves it as the shown page's next version.
+    /// Import: picks a file and saves it as the shown page's next frame.
     pub(in crate::shell) fn ds_import(&mut self, cx: &mut Context<Self>) {
         let Some((company, made, page)) = self.ds_shown(cx) else { return };
         self.ds.transfer.design = Some(made.id.clone());

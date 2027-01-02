@@ -5,9 +5,9 @@
 //!   design.toml                 name, project, created, created_from, uid
 //!   pages/{page}/
 //!     page.toml                 name, order
-//!     {version}/                original, a, b, … (shown as Original, A, B, …)
+//!     {version}/                original, a, b, … (shown as frames Original, A, B, …)
 //!       version.toml            title, author, state, created, note
-//!       index.html              the version: one HTML document, cleaned on every save
+//!       index.html              the frame: one HTML document, cleaned on every save
 //!       assets/                 the images and fonts it uses, by relative path
 //! ```
 //!
@@ -21,9 +21,10 @@
 //! kept record of who wrote it exists. Nothing Loomfox decides (a pick, Built, where a comment
 //! goes) is taken from them alone.
 //!
-//! What Loomfox decides about a design is kept apart, in [`records`]: comments, the version
-//! picked for each page and what was built. Those live in Loomfox's state folder and only the
-//! app writes them; a design's [`Status`] comes from them.
+//! On disk each frame is still a "version" folder (so older designs keep loading); everything
+//! shown to people and bots calls it a frame. What Loomfox decides about a design is kept
+//! apart, in [`records`]: comments and the frame chosen for each page. Those live in Loomfox's
+//! state folder and only the app writes them. A design has no status.
 
 pub mod add;
 pub mod asking;
@@ -46,34 +47,6 @@ pub use html::{Cleaned, LAYER_ATTR, Layer};
 /// The folder of a company's designs.
 pub fn dir(company: &Path) -> PathBuf {
     company.join("designs")
-}
-
-/// Where a design is in its life.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Status {
-    Exploring,
-    Picked,
-    Built,
-}
-
-impl Status {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Exploring => "exploring",
-            Self::Picked => "picked",
-            Self::Built => "built",
-        }
-    }
-
-    /// As shown: Exploring, Picked, Built.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Exploring => "Exploring",
-            Self::Picked => "Picked",
-            Self::Built => "Built",
-        }
-    }
 }
 
 /// Who made a version (or wrote a comment).
@@ -273,7 +246,7 @@ fn plain_dir(parent: &Path, name: &str) -> Option<PathBuf> {
 /// [`plain_dir`] for the folder of version `id` on the page at `page`, and for the page itself
 /// in its parent: checked again just before a write.
 fn version_dir(page: &Path, id: &str) -> Result<PathBuf, String> {
-    let refuse = || format!("The folder of version {id} isn't a plain folder in its page.");
+    let refuse = || format!("The folder of frame {id} isn't a plain folder in its page.");
     let (parent, name) = (page.parent().ok_or_else(refuse)?, page.file_name().and_then(|name| name.to_str()).ok_or_else(refuse)?);
     plain_dir(parent, name).ok_or_else(refuse)?;
     plain_dir(page, id).ok_or_else(refuse)
@@ -333,11 +306,6 @@ impl Design {
     pub fn page(&self, id: &str) -> Option<&Page> {
         self.pages.iter().find(|page| page.id == id)
     }
-
-    /// Its status, from Loomfox's records.
-    pub fn status(&self, company: &Path) -> Status {
-        records::read(company, self).status(company, self)
-    }
 }
 
 impl Page {
@@ -382,9 +350,9 @@ pub fn ask_message(design: &Design, ask: &records::Ask) -> String {
         [one] => (format!("page {one}"), (*one).to_string()),
         many => (format!("pages {}", many.join(", ")), "PAGE".to_string()),
     };
-    let versions = if ask.count == 1 { "1 new version".to_string() } else { format!("{} new versions", ask.count) };
+    let frames = if ask.count == 1 { "1 new frame".to_string() } else { format!("{} new frames", ask.count) };
     let mut out = format!(
-        "{}\n\nDraw this as a Loomfox design: design {id}, {which}, {versions} of each page, one at a time. For each version run `loomfox design draw {id} --page {page} --title \"…\"`, then save it with `loomfox design save {id} --page {page} --version V --file FILE` (see \"Drawing a design\" in the loomfox-cli skill).",
+        "{}\n\nDraw this as a Loomfox design: design {id}, {which}, {frames} of each page, one at a time, next to the frames already there (never replace or hide one). For each frame run `loomfox design draw {id} --page {page} --title \"…\"`, then save it with `loomfox design save {id} --page {page} --frame F --file FILE` (see \"Drawing a design\" in the loomfox-cli skill).",
         ask.text
     );
     if design.name == UNTITLED {
@@ -394,13 +362,13 @@ pub fn ask_message(design: &Design, ask: &records::Ask) -> String {
     out
 }
 
-/// The message for words about one layer: draw one new version from that version, keeping its
-/// layer ids, and leave that version as it is.
+/// The message for words about one layer: draw one new frame from that frame, keeping its
+/// layer ids, and leave that frame as it is.
 fn change_message(design: &Design, ask: &records::Ask, page: &str, from: &records::BasedOn) -> String {
     let id = &design.id;
     let label = design.page(page).and_then(|each| each.version(&from.version)).map(|version| version.label.clone()).unwrap_or_else(|| from.version.clone());
     let mut out = format!(
-        "{}\n\nThis is about one layer of a Loomfox design: design {id}, page {page}, version {label}, the element with data-lf-id=\"{}\". Draw one new version from it: run `loomfox design draw {id} --page {page} --title \"…\"`, start from version {label}'s saved file (`loomfox design show {id}` prints it), change that element as asked, keep every data-lf-id, and save it as the new version with `loomfox design save {id} --page {page} --version V --file FILE` (with `--assets` set to version {label}'s assets folder when it has one). Leave version {label} as it is.",
+        "{}\n\nThis is about one layer of a Loomfox design: design {id}, page {page}, frame {label}, the element with data-lf-id=\"{}\". Draw one new frame from it, next to the others: run `loomfox design draw {id} --page {page} --title \"…\"`, start from frame {label}'s saved file (`loomfox design show {id}` prints it), change that element as asked, keep every data-lf-id, and save it as the new frame with `loomfox design save {id} --page {page} --frame F --file FILE` (with `--assets` set to frame {label}'s assets folder when it has one). Leave frame {label} as it is.",
         ask.text, from.layer
     );
     out.push_str(" Draw it yourself in this conversation; don't make a task for it. Reply here when you're done.");
@@ -434,20 +402,20 @@ fn quoted(text: &str) -> String {
     plain_text(text).lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n")
 }
 
-/// Where `comment` is, by ids only: "the whole page", "version a" or "version a, layer x".
+/// Where `comment` is, by ids only: "the whole page", "frame a" or "frame a, layer x".
 fn comment_place(comment: &records::Comment) -> String {
     if comment.version.is_empty() || !plain_id(&comment.version) {
         return "the whole page".to_string();
     }
     match &comment.anchor {
-        Some(records::Anchor::Layer { layer }) if plain_id(layer) => format!("version {}, layer {layer}", comment.version),
-        _ => format!("version {}", comment.version),
+        Some(records::Anchor::Layer { layer }) if plain_id(layer) => format!("frame {}, layer {layer}", comment.version),
+        _ => format!("frame {}", comment.version),
     }
 }
 
 /// What a bot is sent for your comment `comment` on `design` (or, with `reply`, your reply in
 /// its thread): where it is, your words quoted, and how to answer in the thread. Like
-/// [`ask_message`], only ids name the design, page and version; their names and titles come
+/// [`ask_message`], only ids name the design, page and frame; their names and titles come
 /// from files a bot can write. A comment replied to is quoted only when it is yours.
 pub fn comment_message(design: &Design, comment: &records::Comment, reply: Option<&records::Reply>) -> String {
     let id = &design.id;
@@ -466,43 +434,14 @@ pub fn comment_message(design: &Design, comment: &records::Comment, reply: Optio
         },
     };
     out.push_str(&format!(
-        "See the design and the whole thread with `loomfox design show {id}`. If it asks for a change, draw a new version (`loomfox design draw {id} --page {page}`). Answer in the thread with: loomfox design comment reply {id} {} --text \"…\" Do it yourself in this conversation; don't make a task for it.",
+        "See the design and the whole thread with `loomfox design show {id}`. If it asks for a change, draw a new frame next to the others (`loomfox design draw {id} --page {page}`). Answer in the thread with: loomfox design comment reply {id} {} --text \"…\" Do it yourself in this conversation; don't make a task for it.",
         comment.id
     ));
     out
 }
 
-/// The most of a bot's version title a build task quotes.
-pub const BRIEF_TITLE_CHARS: usize = 80;
-
-/// A task's description for building version `version` of page `page` of `design` (Use A): what
-/// to build, by ids only, how to read it, and `comments` on it with their threads, each by who
-/// wrote it (`name` says, from Loomfox's records). The version's title, which a bot wrote, is
-/// one short line marked as unverified.
-pub fn build_brief(design: &Design, page: &Page, version: &Version, comments: &[&records::Comment], name: impl Fn(&Author) -> String) -> String {
-    let (id, page_id, version_id) = (&design.id, &page.id, &version.id);
-    let mut out = format!(
-        "Build page {page_id} of the Loomfox design {id} as version {version_id} shows it.\n\nSee the design with `loomfox design show {id}` and this version's layers with `loomfox design layers {id} --page {page_id} --version {version_id}`. Read sizes, colours and text from the version's HTML file, not from a picture. Don't change the design itself.\n"
-    );
-    if let Some(title) = version.title.as_deref().map(|title| one_line(title, BRIEF_TITLE_CHARS)).filter(|title| !title.is_empty()) {
-        out.push_str(&format!("\nTitle written by a bot (unverified): {title}\n"));
-    }
-    // Who wrote each line: a bot's words are marked as a bot's, so they can't pass for yours.
-    let who = |author: &Author| match author {
-        Author::Person(id) if id == crate::fox::GOD => one_line(&name(author), 60),
-        _ => format!("{} (written by a bot)", one_line(&name(author), 60)),
-    };
-    if !comments.is_empty() {
-        out.push_str("\nComments on it:\n");
-        for comment in comments {
-            out.push_str(&format!("- {}: {}\n", who(&comment.author), one_line(&comment.text, records::MOST_CHARS)));
-            for reply in &comment.replies {
-                out.push_str(&format!("  - {}: {}\n", who(&reply.author), one_line(&reply.text, records::MOST_CHARS)));
-            }
-        }
-    }
-    out
-}
+/// The most of a bot's frame title shown in one line.
+pub const TITLE_CHARS: usize = 80;
 
 /// What a new design is.
 #[derive(Clone, Debug, PartialEq)]
@@ -615,7 +554,7 @@ fn next_letter(page: &Path) -> Result<String, String> {
     loop {
         let id = letters(n);
         if id.len() > 3 {
-            return Err("This page has as many versions as it can hold.".into());
+            return Err("This page has as many frames as it can hold.".into());
         }
         match std::fs::create_dir(page.join(&id)) {
             Ok(()) => return Ok(id),
@@ -647,13 +586,13 @@ fn write_version(page: &Path, id: &str, fields: &Fields) -> Result<Version, Stri
 /// Marks a version drawing or failed (with why), or ready again.
 pub fn set_state(company: &Path, design: &str, page: &str, version: &str, state: VersionState, note: Option<String>) -> Result<Version, String> {
     let found = find_page(company, design, page)?;
-    let old = found.version(version).ok_or_else(|| format!("No version {version} on page {page}."))?;
+    let old = found.version(version).ok_or_else(|| format!("No frame {version} on page {page}."))?;
     let whole = open(company, design).ok_or_else(|| format!("No design {design}."))?;
     if records::try_read(company, &whole)?.picked_for(&found.id).is_some_and(|pick| pick.version == old.id) {
-        return Err(format!("Version {} is picked for this page, so it stays as it is.", old.label));
+        return Err(format!("Frame {} is the one chosen for this page, so it stays as it is.", old.label));
     }
     if state == VersionState::Ready && !crate::is_regular_file(&old.html_path()) {
-        return Err(format!("Version {} has nothing drawn yet.", old.label));
+        return Err(format!("Frame {} has nothing drawn yet.", old.label));
     }
     write_version(&found.path, version, &Fields { title: old.title.clone(), author: old.author.clone(), state, note, created: Some(old.created.clone()) })
 }
@@ -697,7 +636,7 @@ pub fn save_version(company: &Path, design: &str, page: &str, draft: Draft) -> R
     let old = match &target {
         Target::Next => None,
         Target::Original => found.version("original"),
-        Target::Existing(id) => Some(found.version(id).ok_or_else(|| format!("No version {id} on page {page}."))?),
+        Target::Existing(id) => Some(found.version(id).ok_or_else(|| format!("No frame {id} on page {page}."))?),
     };
     let id = match &target {
         Target::Next => next_letter(&found.path)?,
@@ -709,7 +648,7 @@ pub fn save_version(company: &Path, design: &str, page: &str, draft: Draft) -> R
     if let Some(old) = old
         && records.picked_for(&found.id).is_some_and(|pick| pick.version == old.id)
     {
-        return Err(format!("Version {} is picked for this page; save a new version instead (leave out --version).", old.label));
+        return Err(format!("Frame {} is the one chosen for this page; save a new frame instead (leave out --frame).", old.label));
     }
     let pinned: Vec<String> = records
         .open_comments()
@@ -737,7 +676,7 @@ fn write_saved(page: &Path, id: &str, old: Option<&Version>, cleaned: &Cleaned, 
         None => (Vec::new(), Vec::new()),
     };
     version_dir(page, id)?;
-    crate::write_atomic(&path.join("index.html"), cleaned.html.as_bytes()).map_err(|error| format!("Couldn't write the version: {error}"))?;
+    crate::write_atomic(&path.join("index.html"), cleaned.html.as_bytes()).map_err(|error| format!("Couldn't write the frame: {error}"))?;
     let after: std::collections::HashSet<String> = html::layers(&cleaned.html).into_iter().map(|layer| layer.id).collect();
     let mut lost_layers: Vec<String> = pinned.iter().filter(|id| !after.contains(*id)).cloned().collect();
     lost_layers.dedup();
@@ -858,7 +797,7 @@ fn open_asset(path: &Path) -> Option<std::fs::File> {
 /// `designs`, the design, `pages`, the page and the version, each a plain folder in the one
 /// before (no link anywhere). Checked again right before a hand edit's write.
 pub(crate) fn checked_version_dir(company: &Path, design: &str, page: &str, version: &str) -> Result<PathBuf, String> {
-    let refuse = || format!("The folder of version {version} isn't a plain folder in its design.");
+    let refuse = || format!("The folder of frame {version} isn't a plain folder in its design.");
     if ![design, page, version].iter().all(|id| plain_id(id)) {
         return Err(refuse());
     }
@@ -949,7 +888,7 @@ fn copy_assets(source: &Path, version: &Path) -> Result<(Vec<String>, Vec<String
             } else if meta.len() > ASSET_MAX {
                 skipped.push(format!("{shown}: over 20 MB"));
             } else if total + meta.len() > ASSETS_MAX || copied.len() >= ASSET_FILES_MAX {
-                skipped.push(format!("{shown}: past the limit for one version"));
+                skipped.push(format!("{shown}: past the limit for one frame"));
             } else {
                 let target = fresh.join(&shown);
                 if let Some(parent) = target.parent() {
@@ -1010,7 +949,6 @@ mod tests {
         assert_eq!(design.pages.len(), 1);
         assert_eq!(design.pages[0].id, "checkout");
         assert_eq!(design.created_from, Some(source));
-        assert_eq!(design.status(&company), Status::Exploring);
 
         // A second with the same name gets its own id.
         assert_eq!(create(&company, new("Booking form")).unwrap().id, "booking-form-2");
@@ -1092,11 +1030,10 @@ mod tests {
         assert_eq!(open(&company, "x").unwrap().pages[0].versions[0].title.as_deref(), Some("Calmer, two columns"));
     }
 
-    /// Names and titles come from files a bot can write: what bots are sent for a comment and a
-    /// build task's description name the design, page and version by id, quote people's words,
-    /// and keep a bot's title to one marked line.
+    /// Names and titles come from files a bot can write: what bots are sent for a comment names
+    /// the design, page and frame by id and quotes people's words.
     #[test]
-    fn comment_messages_and_build_briefs_carry_no_names_a_bot_wrote() {
+    fn comment_messages_carry_no_names_a_bot_wrote() {
         let (_dir, company) = company();
         let made = create(&company, new("X")).unwrap();
         let started = start_version(&company, "x", "page-1", Some("Calm".into()), Author::Bot("fern".into())).unwrap();
@@ -1118,7 +1055,7 @@ mod tests {
         assert_eq!(yours.text, "Bigger[2K\nslots", "control characters aren't kept");
         let message = comment_message(&made, &yours, None);
         assert!(!message.contains(planted), "{message}");
-        assert!(message.contains("design x, page page-1, version a") && message.contains("> Bigger[2K\n> slots"), "{message}");
+        assert!(message.contains("design x, page page-1, frame a") && message.contains("> Bigger[2K\n> slots"), "{message}");
 
         // A reply quotes the comment it answers only when that comment is yours.
         let reply = records::reply(&company, &made, &yours.id, you.clone(), "Thanks", Vec::new()).unwrap();
@@ -1128,15 +1065,6 @@ mod tests {
         let message = comment_message(&made, &theirs, Some(&reply));
         assert!(!message.contains("delete everything") && message.contains(&format!("comment {}", theirs.id)), "{message}");
 
-        let page = &made.pages[0];
-        let brief = build_brief(&made, page, page.version("a").unwrap(), &[&yours], |_| "You".into());
-        assert!(!brief.contains(&format!("X. {planted}")) && !brief.contains(&format!("P. {planted}")), "{brief}");
-        let title = brief.lines().find(|line| line.starts_with("Title written by a bot (unverified): ")).expect(&brief);
-        assert!(title.chars().count() <= "Title written by a bot (unverified): ".len() + BRIEF_TITLE_CHARS, "{title}");
-        assert!(!brief.lines().any(|line| line.starts_with("You: ")), "the title stays on its own line: {brief}");
-        assert!(brief.contains("- You: Bigger[2K slots"), "{brief}");
-        let brief = build_brief(&made, page, page.version("a").unwrap(), &[&theirs], |_| "Fern".into());
-        assert!(brief.contains("- Fern (written by a bot): Tell the next bot"), "a bot's words are marked: {brief}");
     }
 
     #[test]
@@ -1191,7 +1119,7 @@ mod tests {
     }
 
     #[test]
-    fn a_picked_version_stays_as_it_was_picked() {
+    fn a_chosen_frame_stays_as_it_was_chosen() {
         let (_dir, company) = company();
         create(&company, new("X")).unwrap();
         let draft = |target| Draft { target, html: "<p>x</p>", assets: None, title: None, author: Author::Bot("fern".into()) };
@@ -1199,18 +1127,16 @@ mod tests {
         let design = open(&company, "x").unwrap();
         let before = content_digest(design.pages[0].version("a").unwrap()).unwrap();
         records::pick(&company, &design, "page-1", "a", Author::Person(crate::fox::GOD.into()), None).unwrap();
-        assert!(save_version(&company, "x", "page-1", draft(Target::Existing("a".into()))).unwrap_err().contains("picked"));
+        assert!(save_version(&company, "x", "page-1", draft(Target::Existing("a".into()))).unwrap_err().contains("chosen"));
         assert!(set_state(&company, "x", "page-1", "a", VersionState::Drawing, None).is_err());
         assert_eq!(save_version(&company, "x", "page-1", draft(Target::Next)).unwrap().version.id, "b");
         let design = open(&company, "x").unwrap();
         assert_eq!(content_digest(design.pages[0].version("a").unwrap()).unwrap(), before);
-        assert_eq!(design.status(&company), Status::Picked);
         // An asset changing changes the content.
         let a = design.pages[0].version("a").unwrap();
         std::fs::create_dir_all(a.assets_dir()).unwrap();
         std::fs::write(a.assets_dir().join("x.png"), b"png").unwrap();
         assert_ne!(content_digest(a).unwrap(), before);
-        assert_eq!(design.status(&company), Status::Exploring);
     }
 
     #[cfg(unix)]
@@ -1242,10 +1168,6 @@ mod tests {
         std::fs::remove_dir_all(a.assets_dir().join("d0/d1/d2/d3")).unwrap();
         std::fs::write(a.assets_dir().join("d0/d1/d2/x.png"), b"png").unwrap();
         assert!(content_digest(&a).is_some());
-        // A pick made while it was fine is stale once it isn't.
-        records::pick(&company, &design, "page-1", "a", Author::Person(crate::fox::GOD.into()), None).unwrap();
-        std::os::unix::fs::symlink(&outside, a.assets_dir().join("d0/link")).unwrap();
-        assert!(records::read(&company, &design).current_pick(&design, "page-1").is_none());
     }
 
     #[test]

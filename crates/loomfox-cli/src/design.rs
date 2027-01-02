@@ -1,7 +1,7 @@
 //! `loomfox design …`: designs in the company folder, through `loomfox_core::design`. Bots
-//! draw versions here, and answer in a comment's thread through the session host, which writes
-//! the reply as the session's own bot; comments, resolving them and picking a version are the
-//! app's, so this only reads them.
+//! draw frames here, next to the ones already there, and answer in a comment's thread through
+//! the session host, which writes the reply as the session's own bot; comments, resolving them
+//! and choosing a frame are the app's, so this only reads them.
 
 use std::path::Path;
 
@@ -25,16 +25,8 @@ pub fn design(global: &Global, command: DesignCommand) -> Result<Out> {
             let mut text = String::new();
             let mut items = Vec::new();
             for found in &designs {
-                let status = found.status(&company);
                 let pages = found.pages.len();
-                text.push_str(&format!(
-                    "{:<24} {} · {} · {} · {pages} {}\n",
-                    found.id,
-                    found.name,
-                    found.project,
-                    status.label(),
-                    if pages == 1 { "page" } else { "pages" }
-                ));
+                text.push_str(&format!("{:<24} {} · {} · {pages} {}\n", found.id, found.name, found.project, if pages == 1 { "page" } else { "pages" }));
                 items.push(design_json(&here, found, false));
             }
             if designs.is_empty() {
@@ -55,7 +47,7 @@ pub fn design(global: &Global, command: DesignCommand) -> Result<Out> {
             };
             let made = design::create(&company, design::NewDesign { name, project, created_from, first_page: page })?;
             let text = format!(
-                "Made {} ({}) for {} with page {}.\nDraw a version: loomfox design draw {}\n",
+                "Made {} ({}) for {} with page {}.\nDraw a frame: loomfox design draw {}\n",
                 made.name,
                 made.id,
                 made.project,
@@ -76,7 +68,7 @@ pub fn design(global: &Global, command: DesignCommand) -> Result<Out> {
             let page = page_of(&company, &id, page)?;
             let version = design::start_version(&company, &id, &page.id, title, author())?;
             let text = format!(
-                "Drawing version {} of {}. Save it with:\n  loomfox design save {id} --page {} --version {} --file FILE\n",
+                "Drawing frame {} of {}. Save it with:\n  loomfox design save {id} --page {} --frame {} --file FILE\n",
                 version.label, page.name, page.id, version.id
             );
             Ok(Out::new(text, version_json(&here, &version)))
@@ -95,7 +87,7 @@ pub fn design(global: &Global, command: DesignCommand) -> Result<Out> {
             let saved = design::save_version(&company, &id, &page.id, draft)?;
             let layers = design::layers(&saved.version).len();
             let mut text = format!(
-                "Saved version {} of {} ({layers} layers) as {}\nTo change it, edit that file and save it again with --version {}.\n",
+                "Saved frame {} of {} ({layers} layers) as {}\nTo change it, edit that file and save it again with --frame {}.\n",
                 saved.version.label,
                 page.name,
                 saved.version.html_path().display(),
@@ -132,22 +124,22 @@ pub fn design(global: &Global, command: DesignCommand) -> Result<Out> {
                     let format = export_format(format.as_deref(), &out, false)?;
                     let page = page_of(&company, &id, page)?;
                     let wanted = version.to_ascii_lowercase();
-                    let shown = page.version(&wanted).ok_or_else(|| format!("No version {version} on page {}.", page.id))?;
+                    let shown = page.version(&wanted).ok_or_else(|| format!("No frame {version} on page {}.", page.id))?;
                     if !format.drawn() {
                         let exported = transfer::export_version_to(shown, &out)?;
-                        let mut text = format!("Exported version {} of {} to {}\n", shown.label, page.name, out.display());
+                        let mut text = format!("Exported frame {} of {} to {}\n", shown.label, page.name, out.display());
                         for file in &exported.missing {
                             text.push_str(&format!("Not put in (gone, a link, or not an image or a font): {file}\n"));
                         }
                         return Ok(Out::new(text, json!({ "out": out, "format": format.ext(), "missing": exported.missing })));
                     }
                     if shown.state != VersionState::Ready {
-                        return Err(format!("Version {} isn't ready yet, so there is nothing to draw.", shown.label).into());
+                        return Err(format!("Frame {} isn't ready yet, so there is nothing to draw.", shown.label).into());
                     }
                     let drawn = render::render_blocking(shown, format, scale)?;
                     loomfox_core::write_atomic(&out, &drawn.bytes).map_err(|error| format!("Couldn't write {}: {error}", out.display()))?;
                     let size = if format.scaled() { format!(" at {}", scale.label()) } else { String::new() };
-                    let mut text = format!("Exported version {} of {} as {}{size} to {}\n", shown.label, page.name, format.label(), out.display());
+                    let mut text = format!("Exported frame {} of {} as {}{size} to {}\n", shown.label, page.name, format.label(), out.display());
                     for file in &drawn.missing {
                         text.push_str(&format!("Not put in (gone, a link, or not an image or a font): {file}\n"));
                     }
@@ -162,7 +154,7 @@ pub fn design(global: &Global, command: DesignCommand) -> Result<Out> {
                         },
                         None => None,
                     };
-                    let count = |files: usize| if files == 1 { "1 version".to_string() } else { format!("{files} versions") };
+                    let count = |files: usize| if files == 1 { "1 frame".to_string() } else { format!("{files} frames") };
                     if format.drawn() {
                         let transfer::ExportedDesign { zip, files, missing } = render::render_design_blocking(&found, only.as_deref(), format, scale)?;
                         loomfox_core::write_atomic(&out, &zip).map_err(|error| format!("Couldn't write {}: {error}", out.display()))?;
@@ -185,7 +177,7 @@ pub fn design(global: &Global, command: DesignCommand) -> Result<Out> {
             let page = page_of(&company, &id, page)?;
             let saved = transfer::import_file(&company, &id, &page.id, &file)?;
             let layers = design::layers(&saved.version).len();
-            let mut text = format!("Imported {} as version {} of {} ({layers} layers)\n", file.display(), saved.version.label, page.name);
+            let mut text = format!("Imported {} as frame {} of {} ({layers} layers)\n", file.display(), saved.version.label, page.name);
             if !saved.removed.is_empty() {
                 text.push_str(&format!("Removed: {}.\n", saved.removed.join(", ")));
             }
@@ -194,7 +186,7 @@ pub fn design(global: &Global, command: DesignCommand) -> Result<Out> {
             }
             let missing = transfer::missing_assets(&saved.version);
             if !missing.is_empty() {
-                text.push_str(&format!("Not in the version, so shown broken: {}. Save it again with --version {} and --assets DIR to bring them.\n", missing.join(", "), saved.version.id));
+                text.push_str(&format!("Not in the frame, so shown broken: {}. Save it again with --frame {} and --assets DIR to bring them.\n", missing.join(", "), saved.version.id));
             }
             let mut value = version_json(&here, &saved.version);
             value["layers"] = json!(layers);
@@ -211,12 +203,12 @@ pub fn design(global: &Global, command: DesignCommand) -> Result<Out> {
                 DesignStateArg::Failed => VersionState::Failed,
             };
             let version = design::set_state(&company, &id, &page.id, &version.to_ascii_lowercase(), state, note)?;
-            Ok(Out::new(format!("Version {} of {} is {}.", version.label, page.name, state.as_str()), version_json(&here, &version)))
+            Ok(Out::new(format!("Frame {} of {} is {}.", version.label, page.name, state.as_str()), version_json(&here, &version)))
         },
         DesignCommand::Layers { design: id, page, version } => {
             let page = page_of(&company, &id, page)?;
             let version = version.to_ascii_lowercase();
-            let found = page.version(&version).ok_or_else(|| format!("No version {version} on page {}.", page.id))?;
+            let found = page.version(&version).ok_or_else(|| format!("No frame {version} on page {}.", page.id))?;
             let layers = design::layers(found);
             let mut text = String::new();
             for layer in &layers {
@@ -224,7 +216,7 @@ pub fn design(global: &Global, command: DesignCommand) -> Result<Out> {
                 text.push_str(&format!("{}{} <{}>{}\n", "  ".repeat(depth), layer.id, layer.tag, if layer.text.is_empty() { String::new() } else { format!(" {}", layer.text) }));
             }
             if layers.is_empty() {
-                text = format!("Version {} has no layers yet.", found.label);
+                text = format!("Frame {} has no layers yet.", found.label);
             }
             Ok(Out::new(text, json!(layers)))
         },
@@ -283,7 +275,7 @@ fn read_html(file: &Path) -> Result<String> {
         return Err(format!("{} is not a file.", file.display()).into());
     }
     if meta.len() > HTML_MAX {
-        return Err("A version's HTML file may be at most 5 MB; put images in its assets folder.".into());
+        return Err("A frame's HTML file may be at most 5 MB; put images in its assets folder.".into());
     }
     std::fs::read_to_string(file).map_err(|error| format!("Can't read {} as text: {error}", file.display()).into())
 }
@@ -367,7 +359,7 @@ fn page_json(here: &Here, page: &Page) -> Value {
         "id": page.id,
         "name": page.name,
         "order": page.order,
-        "versions": page.versions.iter().map(|version| version_json(here, version)).collect::<Vec<_>>(),
+        "frames": page.versions.iter().map(|version| version_json(here, version)).collect::<Vec<_>>(),
     })
 }
 
@@ -377,13 +369,11 @@ fn design_json(here: &Here, found: &Design, comments: bool) -> Value {
         "id": found.id,
         "name": found.name,
         "project": found.project,
-        "status": records.status(&here.company.path, found).as_str(),
         "created": found.created,
         "created_from": found.created_from,
         "pages": found.pages.iter().map(|page| {
             let mut value = page_json(here, page);
-            value["picked"] = json!(records.picked_for(&page.id).map(|choice| &choice.version));
-            value["picked_changed"] = json!(records.picked_for(&page.id).is_some() && records.current_pick(found, &page.id).is_none());
+            value["chosen"] = json!(records.chosen(found, &page.id).map(|choice| &choice.version));
             value
         }).collect::<Vec<_>>(),
     });
@@ -394,7 +384,7 @@ fn design_json(here: &Here, found: &Design, comments: bool) -> Value {
                 json!({
                     "id": comment.id,
                     "page": comment.page,
-                    "version": comment.version,
+                    "frame": comment.version,
                     "anchor": comment.anchor,
                     "author": author_json(here, &comment.author),
                     "text": comment.text,
@@ -412,7 +402,7 @@ fn design_json(here: &Here, found: &Design, comments: bool) -> Value {
     value
 }
 
-/// A version's label (A, Original) from its folder name.
+/// A frame's label (A, Original) from its folder name.
 fn label(version: &str) -> String {
     design::version_label(version).unwrap_or_else(|| version.to_string())
 }
@@ -425,7 +415,7 @@ fn said(text: &str, indent: &str) -> String {
 
 fn show_text(here: &Here, found: &Design) -> String {
     let records = design::records::read(&here.company.path, found);
-    let mut text = format!("{} ({}) · {} · {}\n", found.name, found.id, found.project, records.status(&here.company.path, found).label());
+    let mut text = format!("{} ({}) · {}\n", found.name, found.id, found.project);
     if let Some(from) = &found.created_from {
         let place = match from.kind.as_str() {
             "channel" => format!("#{}", from.id),
@@ -436,14 +426,10 @@ fn show_text(here: &Here, found: &Design) -> String {
     }
     text.push_str("\nPages\n");
     for page in &found.pages {
-        let picked = match (records.picked_for(&page.id), records.current_pick(found, &page.id)) {
-            (Some(pick), Some(_)) => format!(" · using {}", label(&pick.version)),
-            (Some(pick), None) => format!(" · {} was picked, and has changed since", label(&pick.version)),
-            (None, _) => String::new(),
-        };
+        let picked = records.chosen(found, &page.id).map(|pick| format!(" · chosen: {} (build from this frame)", label(&pick.version))).unwrap_or_default();
         text.push_str(&format!("  {:<20} {}{picked}\n", page.id, page.name));
         if page.versions.is_empty() {
-            text.push_str("    no versions yet\n");
+            text.push_str("    nothing drawn yet\n");
         }
         for version in &page.versions {
             let title = version.title.as_deref().map(|title| format!(" · {title}")).unwrap_or_default();
@@ -489,7 +475,7 @@ fn export_format(asked: Option<&str>, out: &Path, zipped: bool) -> Result<render
     let ext = out.extension().and_then(|ext| ext.to_str()).map(|ext| ext.to_ascii_lowercase());
     if zipped {
         if ext.as_deref() != Some("zip") {
-            return Err("Without --version, --out is a .zip of every version.".into());
+            return Err("Without --frame, --out is a .zip of every frame.".into());
         }
         return Ok(asked.unwrap_or(render::Format::Html));
     }

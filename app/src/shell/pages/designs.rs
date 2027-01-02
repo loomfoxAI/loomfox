@@ -1,13 +1,13 @@
-//! Companies › Designs: every design in the company (search, project and status filters, a card
-//! each), New design, and a design's own page: its pages on the left, each page's versions side
-//! by side, and the page's comments on the right. The data is `loomfox_core::design`, read with
-//! the company ([`crate::data::DesignView`]); the page reads nothing itself but a shown
-//! version's layers, kept until its file changes. New design and the box under a design's
-//! versions ask a bot to draw ([`prompt`]); pages it is drawing show it, and an ask that stopped
-//! short says so with Retry.
+//! Companies › Designs: every design in the company (search and project filters, a card each),
+//! New design, and a design's own page: its pages on the left, every frame of the shown page
+//! side by side, and the page's comments on the right. The data is `loomfox_core::design`, read
+//! with the company ([`crate::data::DesignView`]); the page reads nothing itself but a shown
+//! frame's layers, kept until its file changes. New design and comments that @-name a bot ask
+//! it to draw ([`prompt`], [`comments`]); a frame it is drawing shows as a skeleton, and an ask
+//! that stopped short says so with Ask again. A design has no status.
 //!
-//! Versions show rendered on the design canvas ([`on_canvas`]): click a layer for its toolbar,
-//! the prompt about it and its Properties. Who drew a version is what its own file says,
+//! Frames show rendered on the design canvas ([`on_canvas`]): click a layer for its toolbar,
+//! the box about it and its Properties. Who drew a frame is what its own file says,
 //! so a name there carries a tooltip saying Loomfox can't confirm it, and a person is never shown
 //! as you; only comments, which are Loomfox's own records, can say "You".
 
@@ -20,7 +20,7 @@ use std::time::SystemTime;
 use gpui::{AnyElement, App, Context, Div, Entity, FontWeight, Hsla, Subscription, Window, div, prelude::*, px, relative};
 use loomfox_core::design::asking::{self, State};
 use loomfox_core::design::html::ColourToken;
-use loomfox_core::design::{self, Author, Layer, Status, Version, VersionState};
+use loomfox_core::design::{self, Author, Layer, Version, VersionState};
 
 use crate::data::{CompanyView, DesignView};
 use crate::shell::Shell;
@@ -33,16 +33,14 @@ use crate::tokens::brand;
 use crate::tokens::fonts;
 use crate::tokens::icons::{CHEVRON_RIGHT, PLUS, SEARCH, icon};
 use crate::tokens::theme::Theme;
-use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::input::{InputEvent, TextInput};
 
+mod choose;
 mod comments;
-mod compare;
 mod on_canvas;
 mod prompt;
 mod side;
 mod transfer;
-mod use_a;
 
 // The boards' colors that the theme has no slot for.
 const FG: u32 = 0xF6F5F4;
@@ -59,7 +57,6 @@ const INK: u32 = 0x1A1A1C;
 const PAPER_LINE: u32 = 0xDEDAD2;
 const GREEN: u32 = 0x2F7A64;
 const ORANGE: u32 = 0xFF9A4B;
-const BLUE: u32 = 0x8AB4FF;
 const CREAM: u32 = 0xFFF5DF;
 
 fn hex(value: u32) -> Hsla {
@@ -74,40 +71,30 @@ pub(in crate::shell) struct DesignsUi {
     search: Entity<TextInput>,
     /// The project filter, by project id; None: every project.
     project: Option<String>,
-    /// The status filter; None: any status.
-    status: Option<Status>,
     /// The design what follows belongs to, by its company's folder and its id (ids repeat
-    /// across companies): drafts, menus and the Use confirm are one design's.
+    /// across companies): drafts and menus are one design's.
     design: Option<(PathBuf, String)>,
     /// The page open on a design's page, by its id; None (or one that is gone): the first.
     pub page: Option<String>,
-    /// The prompt box: on New design, and under a design's versions.
+    /// The prompt box on New design.
     ask: prompt::Asking,
     /// The Comments panel: the new comment's box, the open reply box, resolved threads shown.
     comment: comments::Commenting,
-    /// The Use confirm, while open; whether its task is being made; why it failed.
-    use_a: Option<use_a::UseA>,
-    use_busy: bool,
-    /// The Use confirm's bot menu is open.
-    use_menu: bool,
-    use_error: Option<String>,
     /// Import and Export on a design's page.
     transfer: transfer::Transfer,
     /// What was last marked seen (design, page, ids), so a page is marked once per change.
     seen_marked: RefCell<Option<(String, String, Vec<String>)>>,
-    /// Each shown version's layers, by its document, with the document's time when read.
+    /// Each shown frame's layers, by its document, with the document's time when read.
     outlines: RefCell<HashMap<PathBuf, Outline>>,
-    /// The canvas showing the open page's versions.
+    /// The canvas showing the open page's frames.
     pub canvas: Entity<DesignCanvas>,
     /// The layer selected on the canvas, if one is.
     pub selection: Option<Selection>,
     /// The canvas's Properties card is open: the Comments column makes room for it.
     pub props_open: bool,
-    /// Words you sent about a layer, by ask id with that layer: its new version is selected
+    /// Words you sent about a layer, by ask id with that layer: its new frame is selected
     /// once it shows.
     pub follow: Option<(String, String)>,
-    /// Two versions side by side on the canvas, while comparing.
-    compare: Option<compare::Comparing>,
     /// The right column's tab.
     side: side::SideTab,
     _search: Subscription,
@@ -127,15 +114,10 @@ impl DesignsUi {
         Self {
             search,
             project: None,
-            status: None,
             design: None,
             page: None,
             ask: prompt::Asking::new(cx),
             comment: comments::Commenting::new(cx),
-            use_a: None,
-            use_busy: false,
-            use_menu: false,
-            use_error: None,
             transfer: transfer::Transfer::default(),
             seen_marked: RefCell::new(None),
             outlines: RefCell::new(HashMap::new()),
@@ -143,7 +125,6 @@ impl DesignsUi {
             selection: None,
             props_open: false,
             follow: None,
-            compare: None,
             side: side::SideTab::default(),
             _search,
             _canvas,
@@ -152,42 +133,10 @@ impl DesignsUi {
 }
 
 impl DesignsUi {
-    /// The Use dialog or a prompt menu is open: the canvas hides under it.
+    /// A prompt menu or Export is open: the canvas hides under it.
     pub(in crate::shell) fn overlay_open(&self) -> bool {
-        self.use_a.is_some() || self.ask.menu_open() || self.transfer.open
+        self.ask.menu_open() || self.transfer.open
     }
-}
-
-/// The status filter's choices, in order.
-const STATUSES: [Option<Status>; 4] = [None, Some(Status::Exploring), Some(Status::Picked), Some(Status::Built)];
-
-fn status_label(status: Option<Status>) -> String {
-    match status {
-        None => t!("ds.any_status").into(),
-        Some(Status::Exploring) => t!("ds.exploring").into(),
-        Some(Status::Picked) => t!("ds.picked").into(),
-        Some(Status::Built) => t!("ds.built").into(),
-    }
-}
-
-/// A design's status as a pill: Exploring orange, Picked blue, Built cream.
-fn status_pill(status: Status) -> Div {
-    let color = match status {
-        Status::Exploring => ORANGE,
-        Status::Picked => BLUE,
-        Status::Built => CREAM,
-    };
-    div()
-        .flex_none()
-        .px(px(8.0))
-        .py(px(2.0))
-        .rounded_full()
-        .border_1()
-        .border_color(hex(color).opacity(0.5))
-        .text_size(px(12.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(hex(color))
-        .child(status_label(Some(status)))
 }
 
 /// A page's serif title, as the boards draw it.
@@ -231,17 +180,6 @@ fn unverified_name(id: impl Into<gpui::ElementId>, name: Div, unverified: bool) 
     }
 }
 
-/// Who wrote a comment or a reply, by name, from Loomfox's own records: you are "You".
-fn author_name(company: &CompanyView, author: &Author) -> String {
-    match author {
-        Author::Person(id) if id == loomfox_core::fox::GOD => t!("ds.you").into(),
-        Author::Bot(id) => company.profile(id).map(|fox| fox.name.clone()).unwrap_or_else(|| id.clone()),
-        Author::Person(id) => id.clone(),
-        Author::Imported => t!("ds.imported").into(),
-        Author::Unknown => t!("ds.someone").into(),
-    }
-}
-
 /// Who wrote a comment or a reply, from Loomfox's own records: you are "You".
 fn comment_author(company: &CompanyView, author: &Author, theme: &Theme) -> (String, AnyElement) {
     match author {
@@ -263,24 +201,24 @@ fn ago(stamp: &str) -> String {
     loomfox_core::time::parse_rfc3339(stamp).map(|at| crate::i18n::ago(at, loomfox_core::time::now_secs())).unwrap_or_default()
 }
 
-/// "booking · 2 pages · 3 versions · 4 comments": the card's facts, the counts above zero
+/// "booking · 2 pages · 3 frames · 4 comments": the card's facts, the counts above zero
 /// (pages only when there are more than one).
 pub(in crate::shell) fn card_facts(company: &CompanyView, view: &DesignView) -> String {
-    let versions: usize = view.design.pages.iter().map(|page| page.versions.len()).sum();
+    let frames: usize = view.design.pages.iter().map(|page| page.versions.len()).sum();
     let comments = view.comments().len();
     let mut facts = vec![project_name(company, &view.design.project)];
     if view.design.pages.len() > 1 {
         facts.push(crate::i18n::count(view.design.pages.len(), "ds.pages"));
     }
-    facts.push(if versions == 0 { t!("ds.no_versions").into() } else { crate::i18n::count(versions, "ds.versions") });
+    facts.push(if frames == 0 { t!("ds.no_frames").into() } else { crate::i18n::count(frames, "ds.frames") });
     if comments > 0 {
         facts.push(crate::i18n::count(comments, "ds.comments"));
     }
     facts.join(" · ")
 }
 
-/// "Drawn by Fern · 2h ago" from the newest version, or "Made 2h ago", as the text before the
-/// name, the name with whether it is only the version's word, and the text after it.
+/// "Drawn by Fern · 2h ago" from the newest frame, or "Made 2h ago", as the text before the
+/// name, the name with whether it is only the frame's word, and the text after it.
 pub(in crate::shell) fn card_when(company: &CompanyView, view: &DesignView) -> (String, Option<(String, bool)>, String) {
     let newest = view.design.pages.iter().flat_map(|page| &page.versions).max_by(|a, b| a.created.cmp(&b.created));
     match newest {
@@ -295,12 +233,6 @@ pub(in crate::shell) fn card_when(company: &CompanyView, view: &DesignView) -> (
         },
         None => (t!("ds.made", ago = ago(&view.design.created)).into(), None, String::new()),
     }
-}
-
-/// The task a design's card links to: the first page's (in order) whose current pick has one,
-/// with whether it is done.
-fn card_task(view: &DesignView) -> Option<(loomfox_core::design::records::TaskLink, bool)> {
-    view.design.pages.iter().find_map(|page| view.tasks.get(&page.id).cloned())
 }
 
 /// "from #general": where the design was asked for, when it says.
@@ -322,14 +254,13 @@ fn shown_page<'a>(view: &'a DesignView, asked: Option<&str>) -> Option<&'a desig
 }
 
 impl Shell {
-    /// Companies › Designs: the header, search and filters, and a card per design.
+    /// Companies › Designs: the header, search and project filter, and a card per design.
     pub(in crate::shell) fn designs_page(&self, company: &CompanyView, cx: &mut Context<Self>) -> AnyElement {
         let query = self.ds.search.read(cx).text();
         let shown: Vec<&DesignView> = company
             .designs
             .iter()
             .filter(|view| self.ds.project.as_ref().is_none_or(|project| view.design.project == *project))
-            .filter(|view| self.ds.status.is_none_or(|status| view.status == Some(status)))
             .filter(|view| matches(company, view, &query))
             .collect();
 
@@ -399,7 +330,7 @@ impl Shell {
             .into_any_element()
     }
 
-    /// The search box, a chip per project with designs, and the status switch.
+    /// The search box and a chip per project with designs.
     fn designs_toolbar(&self, company: &CompanyView, cx: &mut Context<Self>) -> AnyElement {
         let search = probed(
             "ds-search",
@@ -434,13 +365,6 @@ impl Shell {
             |this, id| this.ds.project = id,
             cx,
         );
-        let status_seg = segments(
-            "ds-status",
-            STATUSES.iter().map(|status| (status_label(*status), self.ds.status == *status)).collect(),
-            STATUSES.to_vec(),
-            |this, status| this.ds.status = status,
-            cx,
-        );
         div()
             .flex()
             .flex_wrap()
@@ -448,14 +372,13 @@ impl Shell {
             .gap_3()
             .child(search)
             .child(div().flex_none().child(project_seg))
-            .child(div().flex_none().ml_auto().child(status_seg))
             .into_any_element()
     }
 
-    /// A design's card: a picture of its versions, its name and status, then its facts.
+    /// A design's card: a picture of its frames, its name, then its facts.
     fn design_card(&self, ix: usize, company: &CompanyView, view: &DesignView, cx: &mut Context<Self>) -> AnyElement {
         let id = view.design.id.clone();
-        let versions = view.design.pages.first().map_or(0, |page| page.versions.len());
+        let frames = view.design.pages.first().map_or(0, |page| page.versions.len());
         let faces: Vec<AnyElement> = {
             let mut bots: Vec<&str> = Vec::new();
             for version in view.design.pages.iter().flat_map(|page| &page.versions) {
@@ -470,10 +393,6 @@ impl Shell {
                 .filter_map(|bot| company.profile(bot))
                 .map(|fox| fox_badge(&fox.name, fox.portrait.as_ref(), 18.0))
                 .collect()
-        };
-        let status = match view.status {
-            Some(status) => status_pill(status).into_any_element(),
-            None => div().flex_none().text_size(px(12.0)).text_color(hex(DIM)).child(t!("ds.unreadable").to_string()).into_any_element(),
         };
         probed_wide(
             format!("ds-card-{ix}"),
@@ -490,7 +409,7 @@ impl Shell {
                 .overflow_hidden()
                 .cursor_pointer()
                 .hover(|style| style.border_color(hex(0x4A4A4E)))
-                .child(thumbnail(versions))
+                .child(thumbnail(frames))
                 .child(
                     div()
                         .flex()
@@ -505,8 +424,7 @@ impl Shell {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(div().flex_1().min_w_0().truncate().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).text_color(hex(FG)).child(view.design.name.clone()))
-                                .child(status),
+                                .child(div().flex_1().min_w_0().truncate().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).text_color(hex(FG)).child(view.design.name.clone())),
                         )
                         .child(
                             div()
@@ -528,25 +446,7 @@ impl Shell {
                                     probed(format!("ds-card-who-{ix}"), unverified_name(("ds-card-who", ix), div().min_w_0().truncate().child(name), unverified))
                                 }))
                                 .child(div().flex_none().whitespace_nowrap().child(after))
-                        })
-                        .children(card_task(view).map(|(link, done)| {
-                            let name = link.id.clone().unwrap_or_else(|| format!("#{}", link.key));
-                            let text = if done { t!("ds.built_in", task = name) } else { t!("ds.card_task", task = name) };
-                            div().flex().child(probed(
-                                format!("ds-card-task-{ix}"),
-                                div()
-                                    .id(("ds-card-task", ix))
-                                    .text_size(px(12.5))
-                                    .text_color(hex(BLUE))
-                                    .cursor_pointer()
-                                    .hover(|style| style.underline())
-                                    .child(text.to_string())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.ds_open_task(&link, window, cx);
-                                    })),
-                            ))
-                        })),
+                        }),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.open_design(id.clone(), cx))),
         )
@@ -557,17 +457,15 @@ impl Shell {
         self.ds.page = None;
         self.ds.ask.reset();
         self.ds.comment.reset();
-        self.ds.use_a = None;
         self.ds.design = self.current_company().map(|company| (company.path.clone(), id.clone()));
         self.ds.selection = None;
         self.ds.props_open = false;
         self.ds.follow = None;
-        self.ds.compare = None;
         self.go(Page::Design(id), cx);
     }
 
     /// Before drawing: the design shown now (Companies' design page, or the Design tab in front)
-    /// gets the boxes, menus and Use confirm to itself. Another design's drafts are cleared, so
+    /// gets the boxes and menus to itself. Another design's drafts are cleared, so
     /// nothing typed for one is sent to the next.
     pub(in crate::shell) fn ds_attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = self.shown_design_key(cx) else { return };
@@ -577,14 +475,10 @@ impl Shell {
         self.ds.page = None;
         self.ds.ask.reset();
         self.ds.comment.reset();
-        self.ds.use_a = None;
-        self.ds.use_menu = false;
-        self.ds.use_error = None;
         self.ds.transfer = Default::default();
         self.ds.selection = None;
         self.ds.props_open = false;
         self.ds.follow = None;
-        self.ds.compare = None;
         for input in [self.ds.ask.input.text.clone(), self.ds.comment.input.text.clone()] {
             input.update(cx, |input, cx| input.set_text("", window, cx));
         }
@@ -602,8 +496,7 @@ impl Shell {
         self.ds.ask.stamp(&mut hasher);
         self.ds.comment.stamp(&mut hasher);
         self.ds.transfer.hash(&mut hasher);
-        (self.ds.selection.as_ref().map(|selection| (&selection.version, &selection.layer)), self.ds.props_open, &self.ds.compare, self.ds.side).hash(&mut hasher);
-        (self.ds.use_a.as_ref().map(|using| (&using.design, &using.page, &using.version, &using.bot)), self.ds.use_busy, self.ds.use_menu, &self.ds.use_error).hash(&mut hasher);
+        (self.ds.selection.as_ref().map(|selection| (&selection.version, &selection.layer)), self.ds.props_open, self.ds.side).hash(&mut hasher);
         (loomfox_core::time::now_secs() / 60).hash(&mut hasher);
         hasher.finish()
     }
@@ -622,8 +515,8 @@ impl Shell {
         self.go(Page::NewDesign, cx);
     }
 
-    /// A design's page: Designs › its name, its pages, the shown page's versions side by side
-    /// and that page's comments.
+    /// A design's page: Designs › its name, its pages, every frame of the shown page side by
+    /// side and that page's comments.
     pub(in crate::shell) fn design_page(&self, company: &CompanyView, id: &str, theme: &Theme, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let back = back_link(cx);
         self.design_view(company, id, Some(back), None, theme, cx)
@@ -631,7 +524,7 @@ impl Shell {
 
     /// A Design tab in Code mode: the same view, with no way back to Companies › Designs (modes
     /// change only from the top bar).
-    /// `live`: the tab in front, which has the ask box, comments and Use; a Design tab showing
+    /// `live`: the tab in front, which has the comments and the canvas; a Design tab showing
     /// beside it in another pane shows the design alone until you click it.
     /// A tab drawn for another company than the one shown (its row moved, say) draws nothing:
     /// it never shows this company's design of the same id, nor its drafts.
@@ -703,11 +596,8 @@ impl Shell {
                     .gap(px(12.0))
                     .min_w_0()
                     .child(probed("ds-name", div().flex_none().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(hex(FG)).child(view.design.name.clone())))
-                    .children(view.status.map(status_pill))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).text_color(hex(MUTED)).child(facts.join(" · ")))
-                    .child(self.ds_transfer_buttons(view, page, cx))
-                    .children(page.and_then(|page| self.header_use(company, view, page, cx)))
-                    .children(page.filter(|_| live).and_then(|page| self.compare_button(view, page, cx))),
+                    .child(self.ds_transfer_buttons(view, page, cx)),
             );
         let records_error = view.records.as_ref().err().map(|error| {
             probed("ds-records-error", div().px(px(PAGE_X)).py(px(8.0)).text_sm().text_color(theme.destructive).child(t!("ds.records_error", error = error).to_string()))
@@ -739,12 +629,10 @@ impl Shell {
                             .flex_col()
                             .bg(hex(FIELD))
                             // No prompt under the canvas: you ask bots in the Comments panel.
-                            .child(self.design_versions(company, view, page, beside, cx)),
+                            .child(self.design_frames(company, view, page, beside, cx)),
                     )
                     .when(live && !self.ds.props_open, |this| this.child(self.design_side(company, view, page, theme, cx))),
             )
-            // Only over the design it is for.
-            .children(self.ds.use_a.as_ref().filter(|using| live && using.design == id).and_then(|_| self.use_dialog(company, theme, cx)))
             .into_any_element()
     }
 
@@ -766,7 +654,7 @@ impl Shell {
         .detach();
     }
 
-    /// The design's pages, in order: a picture, the name and its versions; the shown one lit.
+    /// The design's pages, in order: a picture, the name and its frames; the shown one lit.
     fn design_pages(&self, company: &CompanyView, view: &DesignView, shown: Option<&design::Page>, cx: &mut Context<Self>) -> AnyElement {
         let comments = view.comments();
         let rows: Vec<AnyElement> = view
@@ -814,7 +702,6 @@ impl Shell {
                             this.ds.comment.reset();
                             this.ds.selection = None;
                             this.ds.props_open = false;
-                            this.ds.compare = None;
                             cx.notify();
                         })),
                 )
@@ -836,12 +723,12 @@ impl Shell {
             .into_any_element()
     }
 
-    /// The shown page's versions side by side on the canvas, with a waiting frame for each version
-    /// still to come; above them what the latest ask on the page came to. The canvas is one view,
+    /// Every frame of the shown page side by side on the canvas, with a skeleton for each frame a
+    /// bot is drawing; above them what the latest ask on the page came to. The canvas is one view,
     /// so only the design in front holds it: a Design tab beside it (`beside`) says so, and a
     /// click anywhere on it brings that tab to the front.
-    fn design_versions(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>, beside: Option<gpui::EntityId>, cx: &mut Context<Self>) -> AnyElement {
-        let area = div().id("ds-versions").flex_1().min_h_0().w_full();
+    fn design_frames(&self, company: &CompanyView, view: &DesignView, page: Option<&design::Page>, beside: Option<gpui::EntityId>, cx: &mut Context<Self>) -> AnyElement {
+        let area = div().id("ds-frames").flex_1().min_h_0().w_full();
         let Some(page) = page else { return area.into_any_element() };
         let latest = view.asks.iter().rev().find(|(ask, _)| ask.pages.iter().any(|asked| asked.page == page.id));
         let note = latest.and_then(|(ask, state)| {
@@ -859,11 +746,7 @@ impl Shell {
                     .children(retry.then(|| prompt::retry_button(view.design.id.clone(), ask.id.clone(), cx))),
             ))
         });
-        // A pick whose version changed since: said, with Use to pick it again as it is now.
-        let changed = view.stale.get(&page.id).and_then(|id| page.version(id)).map(|version| {
-            probed("ds-pick-changed", div().px(px(24.0)).pt(px(18.0)).text_size(px(13.5)).text_color(hex(ORANGE)).child(t!("ds.picked_changed", version = version.label.clone()).to_string()))
-        });
-        let area = area.flex().flex_col().children(note).children(changed);
+        let area = area.flex().flex_col().children(note);
         if let Some(tab) = beside {
             let area = area.child(
                 probed(
@@ -890,63 +773,6 @@ impl Shell {
         }
     }
 
-    /// The header's Use: the picked version's task (or Make the task), else Use for the version
-    /// selected on the canvas, else for the newest ready one.
-    fn header_use(&self, company: &CompanyView, view: &DesignView, page: &design::Page, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let ready = |id: &str| page.version(id).filter(|version| version.state == VersionState::Ready);
-        let selected = self.ds.selection.as_ref().and_then(|selection| ready(&selection.version));
-        let version = view.picked.get(&page.id).and_then(|id| ready(id)).or(selected).or_else(|| page.versions.iter().rev().find(|version| version.state == VersionState::Ready))?;
-        let ix = page.versions.iter().position(|each| each.id == version.id)?;
-        self.use_row(company, view, &page.id, version, ix, cx)
-    }
-
-    /// Under a ready version: Use A; once picked, the task building it (a link to it, with its
-    /// status), or Make the task when it couldn't be made.
-    fn use_row(&self, company: &CompanyView, view: &DesignView, page: &str, version: &Version, ix: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if version.state != VersionState::Ready || view.records.is_err() {
-            return None;
-        }
-        let (page_id, version_id) = (page.to_string(), version.id.clone());
-        let open = cx.listener(move |this, _, _, cx| this.ds_use_open(&page_id, &version_id, cx));
-        if view.picked.get(page) != Some(&version.id) {
-            let label = t!("ds.use", version = version.label.clone()).to_string();
-            return Some(div().flex().child(probed(format!("ds-use-{ix}"), Button::new(("ds-use", ix), label).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(open))).into_any_element());
-        }
-        let Some((link, done)) = view.tasks.get(page) else {
-            return Some(div().flex().child(probed(format!("ds-make-task-{ix}"), Button::new(("ds-make-task", ix), t!("ds.make_task").to_string()).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(open))).into_any_element());
-        };
-        let name = link.id.clone().unwrap_or_else(|| format!("#{}", link.key));
-        let status = company
-            .projects
-            .iter()
-            .position(|project| project.id == link.project)
-            .and_then(|at| company.task_rows().chain(company.cancelled_rows.iter()).find(|row| row.project == at && row.task.as_ref().is_some_and(|task| task.key == link.key)))
-            .and_then(|row| row.task.as_ref())
-            .map(|task| crate::shell::pages::tasks_page::status_title(task.status));
-        let text = match (done, status) {
-            (true, _) => t!("ds.built_in", task = name).to_string(),
-            (false, Some(status)) => t!("ds.building_in", task = name, status = status).to_string(),
-            (false, None) => t!("ds.building_in_bare", task = name).to_string(),
-        };
-        // In a Design tab it is only a line: the task's page is in Companies mode, and modes
-        // change only from the top bar.
-        if self.mode == crate::shell::CODE_MODE {
-            return Some(div().flex().child(probed(format!("ds-task-{ix}"), div().text_size(px(13.0)).text_color(hex(MUTED)).child(text))).into_any_element());
-        }
-        let link = link.clone();
-        Some(div().flex().child(probed(
-            format!("ds-task-{ix}"),
-            div()
-                .id(("ds-task", ix))
-                .text_size(px(13.0))
-                .text_color(hex(BLUE))
-                .cursor_pointer()
-                .hover(|style| style.underline())
-                .child(text)
-                .on_click(cx.listener(move |this, _, window, cx| this.ds_open_task(&link, window, cx))),
-        )).into_any_element())
-    }
-
     /// `version`'s layers, read once and again only when its document changes.
     fn outline(&self, version: &Version) -> Rc<Vec<Layer>> {
         self.read_outline(version).1
@@ -971,7 +797,7 @@ impl Shell {
     }
 }
 
-/// A page's row line: who is drawing it, waiting for your OK, stopped short, or its versions.
+/// A page's row line: who is drawing it, waiting for your OK, stopped short, or its frames.
 pub(in crate::shell) fn page_line(company: &CompanyView, view: &DesignView, page: &design::Page) -> String {
     let now = loomfox_core::time::now_secs();
     let drawing = page.versions.iter().any(|version| version.state == VersionState::Drawing && !stalled(view, &page.id, version, now));
@@ -981,8 +807,11 @@ pub(in crate::shell) fn page_line(company: &CompanyView, view: &DesignView, page
         Some((_, State::Held)) => t!("ds.waiting_for_ok").into(),
         Some((_, State::Stopped { .. } | State::NotStarted(_))) => t!("ds.stopped_short").into(),
         _ if drawing => t!("ds.drawing_now").into(),
-        _ if page.versions.is_empty() => t!("ds.no_versions").into(),
-        _ => crate::i18n::count(page.versions.len(), "ds.versions"),
+        _ if !view.on_comments.get(&page.id).is_none_or(Vec::is_empty) => {
+            t!("ds.bot_drawing", bot = prompt::bot_name(company, &view.on_comments[&page.id][0])).into()
+        },
+        _ if page.versions.is_empty() => t!("ds.no_frames").into(),
+        _ => crate::i18n::count(page.versions.len(), "ds.frames"),
     }
 }
 
@@ -1023,9 +852,9 @@ fn back_link(cx: &mut Context<Shell>) -> AnyElement {
     )
 }
 
-/// A card's picture: a sheet per version (three at most) on the boards' dotted dark, plain
-/// cream sheets with a few lines, not the versions themselves.
-fn thumbnail(versions: usize) -> AnyElement {
+/// A card's picture: a sheet per frame (three at most) on the boards' dotted dark, plain
+/// cream sheets with a few lines, not the frames themselves.
+fn thumbnail(frames: usize) -> AnyElement {
     let sheet = || {
         div()
             .flex_1()
@@ -1052,8 +881,8 @@ fn thumbnail(versions: usize) -> AnyElement {
         .px(px(16.0))
         .bg(hex(FIELD))
         .overflow_hidden()
-        .children((0..versions.clamp(1, 3)).map(|_| sheet()))
-        .when(versions == 0, |this| this.opacity(0.35))
+        .children((0..frames.clamp(1, 3)).map(|_| sheet()))
+        .when(frames == 0, |this| this.opacity(0.35))
         .into_any_element()
 }
 

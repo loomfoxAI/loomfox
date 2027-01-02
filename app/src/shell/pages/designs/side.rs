@@ -1,24 +1,21 @@
-//! The right column of a design's page: its tabs (Comments, Layers, Versions) and the last two.
-//! Layers is the selected version's layers as a tree: a row selects its layer on the canvas, a
-//! layer selected there lights its row, and each row's lock locks or unlocks it the way the
-//! canvas's Lock does. Versions lists the page's versions with who made them, when, and which
-//! is picked; one pressed is selected and brought into view on the canvas. Everything named
-//! here goes to the canvas, which acts only on what its current scene has.
+//! The right column of a design's page: its tabs (Comments, Layers) and Layers. Layers is each
+//! frame of the page as a root, the shown one open with its layers as a tree: a row selects its
+//! layer on the canvas, a layer selected there lights its row, and each row's lock locks or
+//! unlocks it the way the canvas's Lock does. Everything named here goes to the canvas, which
+//! acts only on what its current scene has.
 
 use std::collections::HashMap;
 
 use gpui::{AnyElement, Context, Div, FontWeight, div, prelude::*, px};
-use loomfox_core::design::records::Comment;
 use loomfox_core::design::{self, Layer, Version, VersionState};
 
-use super::{BLUE, CREAM, DIM, FG, HOVER, LINE, MUTED, ORANGE, SEG_ON, ago, drawn_by, hex, stalled};
+use super::{CREAM, DIM, FG, HOVER, LINE, MUTED, ORANGE, SEG_ON, drawn_by, hex, stalled};
 use crate::data::{CompanyView, DesignView};
 use crate::shell::Shell;
 use crate::shell::pages::onboarding::probed;
 use crate::shell::templates::companies::probed_wide;
 use crate::tokens::icons::{CHEVRON_DOWN, CHEVRON_RIGHT, HASH, HEADING, IMAGE, LAYOUT, LOCK, RECTANGLE_HORIZONTAL, TEXT_CURSOR_INPUT, TYPE, icon};
 use crate::tokens::theme::Theme;
-use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::tooltip::Tooltip;
 
 /// Which tab the right column shows.
@@ -27,7 +24,6 @@ pub(in crate::shell) enum SideTab {
     #[default]
     Comments,
     Layers,
-    Versions,
 }
 
 /// What a layer is, in the canvas's words (`dse.kind_*`), by its tag, with its icon.
@@ -76,28 +72,17 @@ pub(in crate::shell) fn tree(layers: &[Layer]) -> Vec<Row> {
         .collect()
 }
 
-/// The version the Layers tab shows: the one selected on the canvas, else the picked one, else
+/// The frame the Layers tab shows: the one selected on the canvas, else the chosen one, else
 /// the newest; ready ones only.
 pub(in crate::shell) fn layers_version<'a>(view: &DesignView, page: &'a design::Page, selected: Option<&str>) -> Option<&'a Version> {
     let ready = |id: &str| page.version(id).filter(|version| version.state == VersionState::Ready);
     selected.and_then(ready).or_else(|| view.picked.get(&page.id).and_then(|id| ready(id))).or_else(|| page.versions.iter().rev().find(|version| version.state == VersionState::Ready))
 }
 
-/// "Fern, edited by you · 2m ago": who drew a version (marked when you changed it by hand, as
-/// the canvas marks it) and when it was made; the parts it has.
-pub(in crate::shell) fn byline(who: Option<String>, edited: bool, when: String) -> String {
-    let who = match (who, edited) {
-        (Some(who), true) => Some(t!("ds.edited_by_you_after", who = who).to_string()),
-        (None, true) => Some(t!("ds.edited_by_you").to_string()),
-        (who, false) => who,
-    };
-    who.into_iter().chain((!when.is_empty()).then_some(when)).collect::<Vec<_>>().join(" · ")
-}
-
 impl Shell {
     /// The right column's tab row.
     pub(super) fn ds_side_tabs(&self, cx: &mut Context<Self>) -> Div {
-        let tabs = [(SideTab::Comments, "ds.comments_tab", "ds-tab-comments"), (SideTab::Layers, "ds.layers_tab", "ds-tab-layers"), (SideTab::Versions, "ds.versions_tab", "ds-tab-versions")];
+        let tabs = [(SideTab::Comments, "ds.comments_tab", "ds-tab-comments"), (SideTab::Layers, "ds.layers_tab", "ds-tab-layers")];
         div().flex_none().flex().gap(px(16.0)).px(px(12.0)).pt(px(12.0)).border_b_1().border_color(hex(LINE)).children(tabs.into_iter().map(|(tab, key, name)| {
             let on = self.ds.side == tab;
             probed(
@@ -126,7 +111,6 @@ impl Shell {
         let body = match (self.ds.side, page) {
             (SideTab::Comments, _) | (_, None) => return self.design_comments(company, view, page, theme, cx),
             (SideTab::Layers, Some(page)) => self.design_layers(company, view, page, cx),
-            (SideTab::Versions, Some(page)) => self.design_version_list(company, view, page, cx),
         };
         div()
             .flex_none()
@@ -141,9 +125,9 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Layers: each version of the page as a root, newest last as on the canvas; the shown one
-    /// (selected on the canvas, else picked, else the newest ready one) open with its layers as a
-    /// tree under it. Pressing a root shows that version.
+    /// Layers: each frame of the page as a root, newest last as on the canvas; the shown one
+    /// (selected on the canvas, else chosen, else the newest ready one) open with its layers as a
+    /// tree under it. Pressing a root shows that frame.
     fn design_layers(&self, company: &CompanyView, view: &DesignView, page: &design::Page, cx: &mut Context<Self>) -> AnyElement {
         if page.versions.is_empty() {
             return div()
@@ -258,142 +242,6 @@ impl Shell {
         )
     }
 
-    /// Versions: each version of the page, newest last as on the canvas, then how to use it.
-    fn design_version_list(&self, company: &CompanyView, view: &DesignView, page: &design::Page, cx: &mut Context<Self>) -> AnyElement {
-        let scene = super::on_canvas::scene_key(company, view, page);
-        let comments: Vec<&Comment> = view.records.as_ref().map(|records| records.comments.iter().filter(|comment| comment.page == page.id && !comment.resolved).collect()).unwrap_or_default();
-        let picked = view.picked.get(&page.id);
-        let built = view.tasks.get(&page.id).is_some_and(|(_, done)| *done);
-        let selected = self.ds.selection.as_ref().map(|selection| selection.version.as_str());
-        let now = loomfox_core::time::now_secs();
-        let comparable = page.versions.iter().filter(|version| version.state == VersionState::Ready).count() >= 2;
-        let cards: Vec<AnyElement> = page
-            .versions
-            .iter()
-            .enumerate()
-            .map(|(ix, version)| {
-                let is_picked = picked == Some(&version.id);
-                let title = match &version.title {
-                    Some(title) => format!("{} · {title}", version.label),
-                    None => version.label.clone(),
-                };
-                let edited = view.records.as_ref().is_ok_and(|records| records.edited_by_you(&view.design, &page.id, &version.id));
-                let byline = byline(drawn_by(company, &version.author).map(|(name, _)| name), edited, ago(&version.created));
-                let open = comments.iter().filter(|comment| comment.version == version.id).count();
-                let state = if is_picked && built {
-                    Some((t!("ds.built").to_string(), CREAM))
-                } else if is_picked && view.stale.get(&page.id) == Some(&version.id) {
-                    Some((t!("ds.changed_since").to_string(), ORANGE))
-                } else if is_picked {
-                    Some((t!("ds.picked").to_string(), BLUE))
-                } else {
-                    match version.state {
-                        VersionState::Drawing if stalled(view, &page.id, version, now) => Some((t!("ds.stopped_short").to_string(), ORANGE)),
-                        VersionState::Drawing => Some((t!("ds.drawing_now").to_string(), ORANGE)),
-                        VersionState::Failed => Some((t!("ds.failed").to_string(), ORANGE)),
-                        VersionState::Ready => None,
-                    }
-                };
-                let mut facts: Vec<String> = Vec::new();
-                if open > 0 {
-                    facts.push(crate::i18n::count(open, "ds.comments"));
-                }
-                let (scene, id) = (scene.clone(), version.id.clone());
-                probed_wide(
-                    format!("ds-version-row-{ix}"),
-                    div()
-                        .id(("ds-version-row", ix))
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .p(px(10.0))
-                        .rounded(px(10.0))
-                        .border_1()
-                        .border_color(if is_picked { hex(ORANGE) } else if selected == Some(version.id.as_str()) { hex(DIM) } else { hex(0x232326) })
-                        .bg(if selected == Some(version.id.as_str()) { hex(SEG_ON) } else { hex(0x141416) })
-                        .cursor_pointer()
-                        .hover(|style| style.bg(hex(HOVER)))
-                        .child(div().truncate().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(hex(FG)).child(title))
-                        .when(!byline.is_empty() || state.is_some() || !facts.is_empty(), |this| {
-                            this.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .min_w_0()
-                                    .text_size(px(12.0))
-                                    .line_height(px(17.0))
-                                    .when(!byline.is_empty(), |this| this.child(div().flex_none().text_color(hex(DIM)).child(byline)))
-                                    .children(state.map(|(text, color)| div().flex_none().text_color(hex(color)).child(text)))
-                                    .children((!facts.is_empty()).then(|| div().truncate().text_color(hex(DIM)).child(facts.join(" · ")))),
-                            )
-                        })
-                        .children(version.note.as_ref().filter(|note| !note.trim().is_empty()).map(|note| div().truncate().text_size(px(12.0)).line_height(px(17.0)).text_color(hex(MUTED)).child(note.trim().to_string())))
-                        .children(self.version_actions(view, page, version, ix, comparable, cx))
-                        .on_click(cx.listener(move |this, _, _, cx| this.ds_show_version(&scene, &id, cx))),
-                )
-            })
-            .collect();
-        div()
-            .id("ds-version-list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p(px(12.0))
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .children(cards)
-            .child(probed_wide("ds-versions-note", div().w_full().text_size(px(12.0)).line_height(px(17.0)).text_color(hex(DIM)).child(t!("ds.versions_note").to_string())))
-            .into_any_element()
-    }
-
-    /// Under a ready version in Versions: Use A (Make the task once picked, nothing once its
-    /// task is made), and Compare while the page has two ready versions.
-    fn version_actions(&self, view: &DesignView, page: &design::Page, version: &Version, ix: usize, comparable: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if version.state != VersionState::Ready {
-            return None;
-        }
-        let use_label = if view.records.is_err() {
-            None
-        } else if view.picked.get(&page.id) != Some(&version.id) {
-            Some(t!("ds.use", version = version.label.clone()).to_string())
-        } else {
-            (!view.tasks.contains_key(&page.id)).then(|| t!("ds.make_task").to_string())
-        };
-        if use_label.is_none() && !comparable {
-            return None;
-        }
-        let (page_id, use_id, compare_id) = (page.id.clone(), version.id.clone(), version.id.clone());
-        Some(
-            div()
-                .flex()
-                .gap(px(6.0))
-                .pt(px(4.0))
-                .children(use_label.map(|label| {
-                    probed(
-                        format!("ds-version-use-{ix}"),
-                        Button::new(("ds-version-use", ix), label).variant(ButtonVariant::Default).size(ButtonSize::Sm).on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.ds_use_open(&page_id, &use_id, cx);
-                        })),
-                    )
-                }))
-                .when(comparable, |this| {
-                    this.child(probed(
-                        format!("ds-version-compare-{ix}"),
-                        Button::new(("ds-version-compare", ix), t!("ds.compare").to_string()).variant(ButtonVariant::Outline).size(ButtonSize::Sm).on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.ds_compare_open(Some(&compare_id), cx);
-                        })),
-                    ))
-                })
-                .into_any_element(),
-        )
-    }
-
     /// A Layers row pressed: its layer selected on the canvas, while `scene` is still shown.
     pub(in crate::shell) fn ds_pick_layer(&mut self, scene: &str, version: &str, layer: &str, cx: &mut Context<Self>) {
         self.ds.canvas.update(cx, |canvas, cx| canvas.select_layer(scene, version, layer, cx));
@@ -406,7 +254,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// A version pressed (in Versions, or a Layers chip): selected and brought into view.
+    /// A frame pressed (a Layers root): selected and brought into view.
     pub(in crate::shell) fn ds_show_version(&mut self, scene: &str, version: &str, cx: &mut Context<Self>) {
         let root = self
             .ds_on_canvas(cx)
@@ -439,14 +287,5 @@ mod tests {
         assert_eq!(shape, vec![("card", 0, true, false), ("title", 1, false, true), ("cta", 2, false, true), ("free", 0, false, false)]);
         assert_eq!(rows[0].name, rows[0].kind, "a layer with no text is named for what it is");
         assert_eq!(rows[1].name, "Pick a time");
-    }
-
-    #[test]
-    fn a_byline_says_only_what_it_knows() {
-        assert_eq!(byline(Some("Fern".into()), true, "2m ago".into()), "Fern, edited by you · 2m ago");
-        assert_eq!(byline(None, true, String::new()), "Edited by you");
-        assert_eq!(byline(Some("Fern".into()), false, String::new()), "Fern");
-        assert_eq!(byline(None, false, "now".into()), "now");
-        assert_eq!(byline(None, false, String::new()), "");
     }
 }

@@ -109,7 +109,7 @@ impl Job {
                     self.step = Step::Measuring { slot: self.measure(), laid, layouts };
                     return None;
                 }
-                let Some((width, height)) = parse_size(&text) else { return Some(Err("The version couldn't be measured.".into())) };
+                let Some((width, height)) = parse_size(&text) else { return Some(Err("The frame couldn't be measured.".into())) };
                 if let Some(why) = too_big(width, height, self.format, self.scale) {
                     return Some(Err(why));
                 }

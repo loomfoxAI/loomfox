@@ -84,17 +84,15 @@ pub struct CompanyView {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DesignView {
     pub design: loomfox_core::design::Design,
-    /// Its comments, picks and built pages; an error when they are there but can't be read.
+    /// Its comments and chosen frames; an error when they are there but can't be read.
     pub records: Result<loomfox_core::design::records::Records, String>,
-    /// Exploring, Picked (while a pick is current) or Built; None while the records can't be read.
-    pub status: Option<loomfox_core::design::Status>,
-    /// The version picked for each page whose pick is current, by page id.
+    /// The frame chosen for each page ("Use this frame"), by page id.
     pub picked: HashMap<String, String>,
-    /// The version picked for each page that has changed since, by page id.
-    pub stale: HashMap<String, String>,
-    /// The task made to build each page's current pick, by page id, with whether it is done.
-    pub tasks: HashMap<String, (loomfox_core::design::records::TaskLink, bool)>,
-    /// What is new to you on each page (versions, comments, replies), by page id: ids, none for a page with nothing new.
+    /// The bots on a comment or reply of yours on each page, by page id, in the order sent:
+    /// still being sent it, or their run still on it, with no frame of theirs since. Each
+    /// shows a frame being drawn until a frame of theirs comes or their run ends.
+    pub on_comments: HashMap<String, Vec<String>>,
+    /// What is new to you on each page (frames, comments, replies), by page id: ids, none for a page with nothing new.
     pub unseen: HashMap<String, Vec<String>>,
     /// What you asked bots to draw here, oldest first, each with what came of it so far.
     pub asks: Vec<(loomfox_core::design::records::Ask, loomfox_core::design::asking::State)>,
@@ -103,32 +101,27 @@ pub struct DesignView {
 impl DesignView {
     pub fn read(company: &std::path::Path, design: loomfox_core::design::Design) -> Self {
         let records = loomfox_core::design::records::try_read(company, &design);
-        let (mut picked, mut stale, mut tasks, mut unseen) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
-        let status = records.as_ref().ok().map(|records| {
+        let (mut picked, mut unseen) = (HashMap::new(), HashMap::new());
+        if let Ok(records) = &records {
             for page in &design.pages {
-                if let Some(pick) = records.picked_for(&page.id) {
-                    let current = records.current_pick(&design, &page.id).is_some();
-                    (if current { &mut picked } else { &mut stale }).insert(page.id.clone(), pick.version.clone());
-                    if let (true, Some(link)) = (current, &pick.task) {
-                        tasks.insert(page.id.clone(), (link.clone(), loomfox_core::design::records::task_done(company, link)));
-                    }
+                if let Some(pick) = records.chosen(&design, &page.id) {
+                    picked.insert(page.id.clone(), pick.version.clone());
                 }
                 let new = records.unseen(&design, &page.id);
                 if !new.is_empty() {
                     unseen.insert(page.id.clone(), new);
                 }
             }
-            // Read each task once: the status from what was read above.
-            records.status_with(&design, |link| tasks.values().any(|(each, done)| each == link && *done))
-        });
-        let asks = match (&records, loomfox_core::Company::open(company)) {
+        }
+        let (asks, on_comments) = match (&records, loomfox_core::Company::open(company)) {
             (Ok(records), Some(open)) => {
                 let now = loomfox_core::time::now_secs();
-                records.asks.iter().map(|ask| (ask.clone(), loomfox_core::design::asking::state(&open, &design, ask, now))).collect()
+                let asks = records.asks.iter().map(|ask| (ask.clone(), loomfox_core::design::asking::state(&open, &design, ask, now))).collect();
+                (asks, on_comments(&open, &design, records, now))
             },
-            _ => Vec::new(),
+            _ => (Vec::new(), HashMap::new()),
         };
-        DesignView { design, records, status, picked, stale, tasks, unseen, asks }
+        DesignView { design, records, picked, on_comments, unseen, asks }
     }
 
     /// The asks still drawing (or waiting to) on `page`.
@@ -140,6 +133,48 @@ impl DesignView {
     pub fn comments(&self) -> Vec<&loomfox_core::design::records::Comment> {
         self.records.as_ref().map(|records| records.open_comments().collect()).unwrap_or_default()
     }
+}
+
+/// [`DesignView::on_comments`]: for each comment and reply of yours, the bots it went to that
+/// are still on it (being sent it, or their run on it) and have drawn no frame on its page since.
+fn on_comments(company: &loomfox_core::Company, design: &loomfox_core::design::Design, records: &loomfox_core::design::records::Records, now: u64) -> HashMap<String, Vec<String>> {
+    use loomfox_core::design::{Author, records::{self, Delivery}};
+    let yours = |author: &Author| matches!(author, Author::Person(id) if id == loomfox_core::fox::GOD);
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    let mut note = |page: &str, created: &str, to: &[Delivery], replies: &[loomfox_core::design::records::Reply]| {
+        let Some(at) = loomfox_core::time::parse_rfc3339(created) else { return };
+        let Some(found) = design.page(page) else { return };
+        for delivery in to {
+            if !loomfox_core::design::asking::delivery_live(company, delivery.sent.as_ref(), at, now) {
+                continue;
+            }
+            // A frame of its since (being drawn or done) shows for itself, and so does a frame
+            // from before drawn again since (its `version.toml` written: a hand edit doesn't).
+            // Strictly after: a run takes seconds, so one in the same second came before.
+            let drew = found.versions.iter().any(|version| {
+                let made = loomfox_core::time::parse_rfc3339(&version.created).unwrap_or(0);
+                let touched = std::fs::metadata(version.path.join("version.toml")).and_then(|meta| meta.modified()).ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |at| at.as_secs());
+                (version.author == Author::Bot(delivery.bot.clone()) && made > at) || (made <= at && touched > at)
+            });
+            // With no run to go by, an answer in the thread since says it is done.
+            let by_run = matches!(delivery.sent, Some(records::Sent::Run { .. }));
+            let answered = !by_run && replies.iter().any(|reply| reply.author == Author::Bot(delivery.bot.clone()) && loomfox_core::time::parse_rfc3339(&reply.created).is_some_and(|made| made >= at));
+            let bots = out.entry(page.to_string()).or_default();
+            if !drew && !answered && !bots.contains(&delivery.bot) {
+                bots.push(delivery.bot.clone());
+            }
+        }
+    };
+    for comment in records.open_comments() {
+        if yours(&comment.author) {
+            note(&comment.page, &comment.created, &comment.to, &comment.replies);
+        }
+        for reply in comment.replies.iter().filter(|reply| yours(&reply.author)) {
+            note(&comment.page, &reply.created, &reply.to, &comment.replies);
+        }
+    }
+    out.retain(|_, bots| !bots.is_empty());
+    out
 }
 
 /// The company's designs ([`DesignView`]), newest first.
