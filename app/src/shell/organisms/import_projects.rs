@@ -730,9 +730,50 @@ impl Shell {
         self.projects.add.import.search.as_ref().map(|search| search.read(cx).text().to_string()).unwrap_or_default()
     }
 
-    /// Find a project, above a picking sheet's list.
-    fn import_search(&self, theme: &Theme) -> AnyElement {
+    /// The folders the list of scan `key` shows that can be ticked: matching Find a project and
+    /// not a project yet.
+    fn import_shown(&self, key: &str, cx: &gpui::App) -> Vec<PathBuf> {
+        let query = self.import_query(cx);
+        match self.projects.add.import.scans.get(key) {
+            Some(Seen::Found { projects, already, .. }) => projects
+                .iter()
+                .filter(|project| !already.contains_key(&project.path) && matches(project, &query))
+                .map(|project| project.path.clone())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Tick all: ticks every folder the list shows; Untick all when they all are.
+    fn tick_all(&mut self, key: &str, cx: &mut Context<Self>) {
+        let shown = self.import_shown(key, cx);
+        let ticked = self.projects.add.import.ticked.entry(key.to_string()).or_default();
+        if shown.iter().all(|path| ticked.contains(path)) {
+            for path in &shown {
+                ticked.remove(path);
+            }
+        } else {
+            ticked.extend(shown);
+        }
+        cx.notify();
+    }
+
+    /// Find a project, above a picking sheet's list, with Tick all at its right.
+    fn import_search(&self, key: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(search) = self.projects.add.import.search.clone() else { return div().into_any_element() };
+        let shown = self.import_shown(key, cx);
+        let ticked = self.projects.add.import.ticked.get(key);
+        let all = !shown.is_empty() && shown.iter().all(|path| ticked.is_some_and(|ticked| ticked.contains(path)));
+        let label: String = if all { t!("import.untick_all").into() } else { t!("import.tick_all").into() };
+        let key = key.to_string();
+        let button = (!shown.is_empty()).then(|| {
+            probed(
+                "import-all",
+                Button::new("import-all", label)
+                    .variant(ButtonVariant::Outline)
+                    .on_click(cx.listener(move |this, _, _, cx| this.tick_all(&key, cx))),
+            )
+        });
         crate::shell::templates::companies::probed_wide(
             "import-search",
             div()
@@ -744,7 +785,8 @@ impl Shell {
                 .border_t_1()
                 .border_color(theme.border)
                 .child(icon(SEARCH).size(px(14.0)).text_color(theme.muted_foreground))
-                .child(div().flex_1().min_w_0().text_sm().child(search)),
+                .child(div().flex_1().min_w_0().text_sm().child(search))
+                .children(button),
         )
     }
 
@@ -812,7 +854,7 @@ impl Shell {
             .flex()
             .flex_col()
             .child(looking)
-            .child(self.import_search(theme))
+            .child(self.import_search(FOLDERS, theme, cx))
             .child(self.pick_list(rows, "import-folder-list", 400.0, theme))
             .when_some(ui.error.clone(), |this, error| this.child(div().px(px(PAD)).pt(px(10.0)).child(crate::shell::organisms::tasks::error_box(error, theme))))
             .into_any_element();
@@ -1062,7 +1104,7 @@ impl Shell {
             .flex()
             .flex_col()
             .child(intro)
-            .child(self.import_search(theme))
+            .child(self.import_search(id, theme, cx))
             .child(self.pick_list(rows, "import-app-list", 380.0, theme))
             .children(sessions_toggle)
             .into_any_element();
@@ -1436,6 +1478,19 @@ mod tests {
         assert!(cx.debug_bounds("import-row-0").is_none() && cx.debug_bounds("import-row-2").is_some(), "only slot-api is listed");
         shell.update_in(cx, |shell, _, cx| shell.toggle_import(FOLDERS, code.join("slot-api"), cx));
         assert_eq!(picked(&shell, cx), 1);
+        // Tick all ticks every folder the list shows; again, it unticks them.
+        shell.update_in(cx, |shell, window, cx| {
+            shell.projects.add.import.search.clone().unwrap().update(cx, |input, cx| input.set_text("", window, cx));
+        });
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds("import-all").expect("Tick all is drawn");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(picked(&shell, cx), 3, "all three ticked");
+        let bounds = cx.debug_bounds("import-all").unwrap();
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(picked(&shell, cx), 0, "Untick all");
     }
 
     #[test]
