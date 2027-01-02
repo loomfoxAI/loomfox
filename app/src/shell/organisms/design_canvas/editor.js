@@ -1780,15 +1780,14 @@
     return target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement;
   }
 
-  const SHORTCUTS = { h: 'hand', v: 'select', f: 'frame', t: 'text', p: 'draw' };
+  // Tools are ⇧⌘ and a letter, never a bare letter, so typing is only ever typing. By the key's
+  // place, so a Korean keyboard picks the same tools. Frame is A: ⇧⌘F is the app's Search Files.
+  const SHORTCUTS = { KeyH: 'hand', KeyV: 'select', KeyA: 'frame', KeyT: 'text', KeyP: 'draw', KeyC: 'comment' };
 
-  // The tool a key picks: by the letter typed, or, when that isn't a Latin letter (a Korean
-  // keyboard types jamo), by the key's place.
   function shortcut(event) {
-    const key = (event.key || '').toLowerCase();
-    if (/^[a-z]$/.test(key)) return SHORTCUTS[key] || null;
-    const code = /^Key([A-Z])$/.exec(event.code || '');
-    return code ? SHORTCUTS[code[1].toLowerCase()] || null : null;
+    const command = event.metaKey || event.ctrlKey;
+    if (!command || !event.shiftKey || event.altKey || typing(event.target)) return null;
+    return SHORTCUTS[event.code] || null;
   }
 
   document.addEventListener('keydown', (event) => {
@@ -1801,14 +1800,12 @@
     if (command && (event.key === '=' || event.key === '+')) zoomBy(2);
     else if (command && (event.key === '-' || event.key === '_')) zoomBy(0.5);
     else if (command && event.key === '0') zoomTo(1);
-    // Comment is ⇧⌘C, never a bare C, so a C typed anywhere is only ever a letter and ⌘C stays Copy.
-    else if (command && event.shiftKey && !event.altKey && !typing(event.target) && event.code === 'KeyC') setTool('comment');
+    else if (shortcut(event)) setTool(shortcut(event));
     // A focused button takes its own Enter and Space (a menu item, a toolbar button).
     else if (typing(event.target) || command || event.altKey) return;
     else if ((event.key === 'Enter' || event.key === ' ') && event.target instanceof HTMLButtonElement) return;
     else if (event.shiftKey && event.code === 'Digit1') fit();
     else if (event.shiftKey && event.code === 'Digit2') zoomToSelection();
-    else if (shortcut(event)) setTool(shortcut(event));
     else if (event.key === 'Enter' && sel) askIn.focus();
     else if (event.key === ' ') {
       spaceDown = true;

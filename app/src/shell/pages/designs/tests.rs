@@ -1921,3 +1921,32 @@ fn a_page_with_no_versions_shows_one_blank_frame_on_the_canvas(cx: &mut TestAppC
     assert_eq!(frames.iter().map(|frame| (frame.id.as_str(), frame.state, frame.name.as_str())).collect::<Vec<_>>(), [("empty", FrameState::Empty, "Home")]);
     assert!(shell.read_with(cx, |shell, cx| shell.ds_canvas_wanted(cx)), "the canvas is placed, not hidden");
 }
+
+/// Typing @ in the comment box shows the bots it may name, with their pictures, above the box;
+/// the word narrows them, and ↵ takes the highlighted one into the box instead of sending.
+#[gpui::test]
+fn an_at_in_the_comment_box_shows_the_bots_to_name(cx: &mut TestAppContext) {
+    let (_dir, root, company) = root();
+    booking(&company);
+    let messages = deliver_as(|_| Sent::Run { run: 99, message: None });
+    let (shell, cx) = open(cx, root);
+    shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
+    cx.run_until_parked();
+    assert!(!shown(cx, "dsc-picker"), "no picker before an @");
+    shell.update_in(cx, |shell, window, cx| shell.dsc_compose("Looks good @", window, cx));
+    assert!(shown(cx, "dsc-picker") && shown(cx, "dsc-pick-0"), "an @ shows the bots");
+    shell.update_in(cx, |shell, window, cx| shell.dsc_compose("Looks good @zz", window, cx));
+    assert!(!shown(cx, "dsc-picker"), "no bot starts with zz");
+    shell.update_in(cx, |shell, window, cx| {
+        shell.dsc_compose("Looks good @fe", window, cx);
+        let handle = gpui::Focusable::focus_handle(shell.ds.comment.input.text.read(cx), cx);
+        window.focus(&handle, cx);
+    });
+    assert!(shown(cx, "dsc-pick-0"));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let text = shell.read_with(cx, |shell, cx| shell.ds.comment.input.text.read(cx).text().to_string());
+    assert_eq!(text, "Looks good @Fern ", "↵ takes the bot");
+    assert!(messages.borrow().is_empty(), "nothing was sent");
+    assert!(!shown(cx, "dsc-picker"));
+}
