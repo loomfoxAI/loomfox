@@ -210,9 +210,9 @@ pub fn export_version(version: &Version) -> Result<Exported, String> {
 
 fn export_within(version: &Version, most: usize) -> Result<Exported, String> {
     if version.state != VersionState::Ready {
-        return Err(format!("Version {} isn't ready to export.", version.label));
+        return Err(format!("Frame {} isn't ready to export.", version.label));
     }
-    let html = super::read_html(version).ok_or_else(|| format!("Version {} has nothing drawn.", version.label))?;
+    let html = super::read_html(version).ok_or_else(|| format!("Frame {} has nothing drawn.", version.label))?;
     let document = Document::from(html.as_str());
     let mut cache: HashMap<String, Option<String>> = HashMap::new();
     let mut missing: Vec<String> = Vec::new();
@@ -245,7 +245,7 @@ fn export_within(version: &Version, most: usize) -> Result<Exported, String> {
         }
     });
     if too_big {
-        return Err(format!("Version {} is too big for one file (over {} MB with its images and fonts).", version.label, most / (1024 * 1024)));
+        return Err(format!("Frame {} is too big for one file (over {} MB with its images and fonts).", version.label, most / (1024 * 1024)));
     }
     missing.sort();
     Ok(Exported { html: document.html().to_string(), missing })
@@ -299,7 +299,7 @@ pub fn export_design(design: &Design, only: Option<&[(String, String)]>) -> Resu
         }
     }
     if entries.is_empty() {
-        return Err("Nothing to export: no version is ready yet.".into());
+        return Err("Nothing to export: no frame is ready yet.".into());
     }
     let files = entries.iter().map(|(name, _)| name.clone()).collect();
     Ok(ExportedDesign { zip: zip(&entries), files, missing })
@@ -453,7 +453,7 @@ pub fn import_html(company: &Path, design: &str, page: &str, html: &str, title: 
     if html.len() > IMPORT_HTML_MAX {
         return Err("The HTML to import may be at most 5 MB besides its images and fonts.".into());
     }
-    let title = title.map(|title| super::one_line(&title, super::BRIEF_TITLE_CHARS)).filter(|title| !title.is_empty());
+    let title = title.map(|title| super::one_line(&title, super::TITLE_CHARS)).filter(|title| !title.is_empty());
     let draft = Draft { target: Target::Next, html: &html, assets: (!written.is_empty()).then_some(assets.path()), title, author: Author::Imported };
     super::save_version(company, design, page, draft)
 }
@@ -543,7 +543,7 @@ pub fn import_file(company: &Path, design: &str, page: &str, file: &Path) -> Res
             let html = format!(
                 "<!doctype html><html><head><style>body{{margin:0}}img{{display:block;max-width:100%;height:auto}}</style></head><body><img src=\"assets/{name}\" alt=\"\"></body></html>"
             );
-            let title = title.map(|title| super::one_line(&title, super::BRIEF_TITLE_CHARS)).filter(|title| !title.is_empty());
+            let title = title.map(|title| super::one_line(&title, super::TITLE_CHARS)).filter(|title| !title.is_empty());
             let draft = Draft { target: Target::Next, html: &html, assets: Some(assets.path()), title, author: Author::Imported };
             super::save_version(company, design, page, draft)
         },

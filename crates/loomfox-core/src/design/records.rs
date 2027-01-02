@@ -1,5 +1,6 @@
-//! A design's records: comments and their threads, which version of each page was picked (Use A),
-//! by whom and with which task, what you asked bots to draw, and what you have seen of each page. These are Loomfox's own, kept in its state folder (one JSON file per
+//! A design's records: comments and their threads, which frame of each page you chose ("Use this
+//! frame"), what you asked bots to draw, and what you have seen of each page. A pick kept from
+//! before frames may carry a task link; it loads and is ignored. These are Loomfox's own, kept in its state folder (one JSON file per
 //! design, by the company folder's path and the design's random uid), never in the company
 //! folder; only the app (or the session host, for a session) writes them. A record file that is missing or
 //! can't be read is a design with no comments and nothing picked.
@@ -8,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Author, Design, Status};
+use super::{Author, Design};
 use crate::record_lock::RecordLock;
 
 /// Everything kept for one design.
@@ -94,31 +95,15 @@ impl Ask {
     }
 }
 
-/// A version picked for a page ("Use A").
+/// The frame chosen for a page ("Use this frame"): a mark, nothing more.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pick {
     pub page: String,
     pub version: String,
     pub by: Author,
     pub at: String,
-    /// The version's content when it was picked ([`super::content_digest`]): a pick whose
-    /// version changed since is stale ([`Records::current_pick`]).
+    /// The frame's content when it was chosen ([`super::content_digest`]).
     pub digest: String,
-    /// The task made to build it, once made: the page is Built when that task is done.
-    #[serde(default)]
-    pub task: Option<TaskLink>,
-}
-
-/// A task, as a pick links to it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskLink {
-    /// Its project, by id.
-    pub project: String,
-    /// How commands name it in that project (its number).
-    pub key: String,
-    /// The company's short id for it (`ALX-4`).
-    #[serde(default)]
-    pub id: Option<String>,
 }
 
 /// Who a comment or a reply of yours went to, and what came of sending it to each.
@@ -193,24 +178,6 @@ impl Records {
         now.as_deref() == Some(kept.as_str())
     }
 
-    /// Exploring until a version is picked; Picked while a pick is current (its version as it
-    /// was picked); Built once the task made for a current pick is done (`done` says, by link).
-    pub fn status_with(&self, design: &Design, done: impl Fn(&TaskLink) -> bool) -> Status {
-        let current: Vec<&Pick> = design.pages.iter().filter_map(|page| self.current_pick(design, &page.id)).collect();
-        if current.iter().any(|pick| pick.task.as_ref().is_some_and(&done)) {
-            Status::Built
-        } else if !current.is_empty() {
-            Status::Picked
-        } else {
-            Status::Exploring
-        }
-    }
-
-    /// [`Records::status_with`], with each task read from `company`'s projects ([`task_done`]).
-    pub fn status(&self, company: &Path, design: &Design) -> Status {
-        self.status_with(design, |link| task_done(company, link))
-    }
-
     /// The ids on `page` you haven't seen: its ready versions and the comments and replies not
     /// yours, none of them in [`Records::seen`]. The page as a whole counts once you've seen it.
     pub fn unseen(&self, design: &Design, page: &str) -> Vec<String> {
@@ -230,14 +197,13 @@ impl Records {
         out
     }
 
-    /// The pick for `page` while its version is still as it was picked.
-    pub fn current_pick(&self, design: &Design, page: &str) -> Option<&Pick> {
+    /// The frame chosen for `page`, while that frame is still on it (changed since or not).
+    pub fn chosen(&self, design: &Design, page: &str) -> Option<&Pick> {
         let pick = self.picked_for(page)?;
-        let version = design.page(page)?.version(&pick.version)?;
-        (super::content_digest(version).as_deref() == Some(pick.digest.as_str())).then_some(pick)
+        design.page(page)?.version(&pick.version).map(|_| pick)
     }
 
-    /// The version picked for `page`, if any, current or not.
+    /// The frame chosen for `page`, if any, even one no longer there.
     pub fn picked_for(&self, page: &str) -> Option<&Pick> {
         self.picked.iter().find(|choice| choice.page == page)
     }
@@ -246,16 +212,6 @@ impl Records {
     pub fn open_comments(&self) -> impl Iterator<Item = &Comment> {
         self.comments.iter().filter(|comment| !comment.resolved)
     }
-}
-
-/// Whether the task `link` names is done in `company` (archived or not); false when it isn't
-/// there or can't be read.
-pub fn task_done(company: &Path, link: &TaskLink) -> bool {
-    if !super::plain_id(&link.project) {
-        return false;
-    }
-    let project = crate::Project::open(company.join("projects").join(&link.project));
-    crate::task::get(&project, &[], &link.key).is_ok_and(|task| task.status == crate::task::TaskStatus::Done)
 }
 
 /// The folder every design's records are in (see [`file`]): what the app watches for a bot's
@@ -364,7 +320,7 @@ pub fn comment(company: &Path, design: &Design, new: NewComment) -> Result<Comme
     }
     let page = design.page(&new.page).ok_or_else(|| format!("No page {} in {}.", new.page, design.id))?;
     if !new.version.is_empty() && page.version(&new.version).is_none() {
-        return Err(format!("No version {} on page {}.", new.version, page.id));
+        return Err(format!("No frame {} on page {}.", new.version, page.id));
     }
     change(company, design, |records| {
         let n = records.comments.iter().filter_map(|comment| comment.id.strip_prefix('c')?.parse::<u32>().ok()).max().unwrap_or(0) + 1;
@@ -451,40 +407,24 @@ pub fn resolve(company: &Path, design: &Design, id: &str, resolved: bool) -> Res
     })
 }
 
-/// Picks `version` for `page` (Use A), in place of any pick before (and its task link). With
-/// `expect`, only while the version's content is still that digest (what you were shown).
+/// Chooses frame `version` for `page` ("Use this frame"), in place of any choice before. With
+/// `expect`, only while the frame's content is still that digest (what you were shown). Nothing
+/// else changes: the other frames stay, and no task is made.
 pub fn pick(company: &Path, design: &Design, page: &str, version: &str, by: Author, expect: Option<&str>) -> Result<Pick, String> {
     let found = design.page(page).ok_or_else(|| format!("No page {page} in {}.", design.id))?;
-    let picked = found.version(version).ok_or_else(|| format!("No version {version} on page {page}."))?;
+    let picked = found.version(version).ok_or_else(|| format!("No frame {version} on page {page}."))?;
     if picked.state != super::VersionState::Ready {
-        return Err(format!("Version {} isn't ready.", picked.label));
+        return Err(format!("Frame {} isn't ready.", picked.label));
     }
-    let digest = super::content_digest(picked).ok_or_else(|| format!("Version {} can't be read.", picked.label))?;
+    let digest = super::content_digest(picked).ok_or_else(|| format!("Frame {} can't be read.", picked.label))?;
     if expect.is_some_and(|expect| expect != digest) {
-        return Err(format!("Version {} changed while you looked: look again before you use it.", picked.label));
+        return Err(format!("Frame {} changed while you looked: look again before you use it.", picked.label));
     }
     change(company, design, |records| {
         records.picked.retain(|choice| choice.page != page);
-        let choice = Pick { page: page.into(), version: version.into(), by, at: crate::time::now(), digest, task: None };
+        let choice = Pick { page: page.into(), version: version.into(), by, at: crate::time::now(), digest };
         records.picked.push(choice.clone());
         Ok(choice)
-    })
-}
-
-/// Links the task made to build `page`'s pick of `version`, only while that pick stands and the
-/// version is still `expect` (its digest when picked and now).
-pub fn link_task(company: &Path, design: &Design, page: &str, version: &str, expect: &str, task: TaskLink) -> Result<(), String> {
-    let now = design.page(page).and_then(|found| found.version(version)).and_then(super::content_digest);
-    if now.as_deref() != Some(expect) {
-        return Err(format!("Version {version} changed since it was picked: look again before you use it."));
-    }
-    change(company, design, |records| {
-        let pick = records.picked.iter_mut().find(|choice| choice.page == page && choice.version == version).ok_or_else(|| format!("Version {version} isn't picked for page {page}."))?;
-        if pick.digest != expect {
-            return Err(format!("Version {version} changed since it was picked: look again before you use it."));
-        }
-        pick.task = Some(task);
-        Ok(())
     })
 }
 
@@ -500,7 +440,7 @@ pub struct NewAsk {
     pub based_on: Option<(String, String)>,
 }
 
-/// The most versions one ask may be for, per page.
+/// The most frames one ask may be for, per page.
 pub const MOST_VERSIONS: u32 = 6;
 
 /// Keeps what you asked `design`'s bot to draw, before it is sent; returns it with its id.
@@ -516,7 +456,7 @@ pub fn ask(company: &Path, design: &Design, new: NewAsk) -> Result<Ask, String> 
         return Err("Pick a page to draw.".into());
     }
     if !(1..=MOST_VERSIONS).contains(&new.count) {
-        return Err(format!("Ask for 1 to {MOST_VERSIONS} versions."));
+        return Err(format!("Ask for 1 to {MOST_VERSIONS} frames."));
     }
     let mut pages = Vec::new();
     for id in &new.pages {
@@ -530,12 +470,12 @@ pub fn ask(company: &Path, design: &Design, new: NewAsk) -> Result<Ask, String> 
         Some((version, layer)) => {
             let [asked] = pages.as_slice() else { return Err("Words about one layer are for one page.".into()) };
             let page = design.page(&asked.page).ok_or_else(|| format!("No page {} in {}.", asked.page, design.id))?;
-            let found = page.version(&version).ok_or_else(|| format!("No version {version} on page {}.", page.id))?;
+            let found = page.version(&version).ok_or_else(|| format!("No frame {version} on page {}.", page.id))?;
             if found.state != super::VersionState::Ready {
-                return Err(format!("Version {} isn't ready to draw from.", found.label));
+                return Err(format!("Frame {} isn't ready to draw from.", found.label));
             }
             if !super::html::well_formed(&layer) || !super::layers(found).iter().any(|each| each.id == layer) {
-                return Err(format!("Version {} has no layer {layer}.", found.label));
+                return Err(format!("Frame {} has no layer {layer}.", found.label));
             }
             Some(BasedOn { version: found.id.clone(), layer })
         },
@@ -611,6 +551,17 @@ mod tests {
 
     /// Records kept before edits were marked by their content (a bare list of versions) still
     /// load, with no version marked.
+    /// Records kept before frames (a pick with the task made to build it, a status word) still
+    /// load: the pick stays, the task and the status are ignored, and neither is written back.
+    #[test]
+    fn records_with_a_task_link_and_a_status_still_load() {
+        let old = r#"{"status":"built","picked":[{"page":"checkout","version":"b","by":{"person":"you"},"at":"2026-12-01T00:00:00Z","digest":"d","task":{"project":"booking","key":"4","id":"ALX-4"}}],"comments":[]}"#;
+        let old: Records = serde_json::from_str(old).unwrap();
+        assert_eq!(old.picked_for("checkout").map(|pick| pick.version.as_str()), Some("b"));
+        let again = serde_json::to_string(&old).unwrap();
+        assert!(!again.contains("task") && !again.contains("status"), "{again}");
+    }
+
     #[test]
     fn records_with_the_old_edit_list_still_load() {
         let old: Records = serde_json::from_str(r#"{"comments":[],"edited":{"page-1":["a"]}}"#).unwrap();
@@ -621,7 +572,6 @@ mod tests {
     fn comments_threads_and_choices_round_trip() {
         let (_dir, company, booking) = design();
         assert_eq!(read(&company, &booking), Records::default());
-        assert_eq!(read(&company, &booking).status(&company, &booking), Status::Exploring);
 
         let first = comment(&company, &booking, NewComment {
             page: "checkout".into(),
@@ -659,7 +609,6 @@ mod tests {
         pick(&company, &booking, "checkout", "b", Author::Person(crate::fox::GOD.into()), None).unwrap();
 
         let records = read(&company, &booking);
-        assert_eq!(records.status(&company, &booking), Status::Picked);
         assert_eq!(records.picked.len(), 1, "one pick per page");
         assert_eq!(records.picked_for("checkout").map(|choice| choice.version.as_str()), Some("b"));
         assert_eq!(records.open_comments().map(|comment| comment.id.as_str()).collect::<Vec<_>>(), ["c1", "c3"]);
@@ -673,11 +622,10 @@ mod tests {
         mark_seen(&company, &booking, "checkout", &records.unseen(&booking, "checkout")).unwrap();
         assert!(read(&company, &booking).unseen(&booking, "checkout").is_empty());
 
-        // A picked version changed by hand is no longer the pick.
+        // A chosen frame changed by hand stays the chosen one.
         std::fs::write(booking.page("checkout").unwrap().version("b").unwrap().html_path(), "<p>Changed</p>").unwrap();
-        assert!(read(&company, &booking).current_pick(&booking, "checkout").is_none());
-        assert_eq!(read(&company, &booking).status(&company, &booking), Status::Exploring);
-        // Only a ready version that is there can be picked.
+        assert_eq!(read(&company, &booking).chosen(&booking, "checkout").map(|pick| pick.version.as_str()), Some("b"));
+        // Only a ready frame that is there can be chosen.
         assert!(pick(&company, &booking, "checkout", "q", Author::Person(crate::fox::GOD.into()), None).is_err());
         assert!(pick(&company, &booking, "nope", "a", Author::Person(crate::fox::GOD.into()), None).is_err());
         // Only as you were shown it.
@@ -685,32 +633,6 @@ mod tests {
         let drawing = super::super::start_version(&company, &booking.id, "checkout", None, bot("fern")).unwrap();
         let booking = super::super::open(&company, &booking.id).unwrap();
         assert!(pick(&company, &booking, "checkout", &drawing.id, Author::Person(crate::fox::GOD.into()), None).is_err());
-
-        // Built once the task made for the current pick is done; Picked again after a new pick.
-        let picked = pick(&company, &booking, "checkout", "b", Author::Person(crate::fox::GOD.into()), None).unwrap();
-        let digest = picked.digest.clone();
-        let project = crate::Project::open(company.join("projects/booking"));
-        let task = crate::task::create(&project, &crate::task::NewTask { title: "Build B".into(), ..Default::default() }).unwrap();
-        let link = TaskLink { project: "booking".into(), key: task.key.clone(), id: task.id.clone() };
-        let a = super::super::content_digest(booking.page("checkout").unwrap().version("a").unwrap()).unwrap();
-        assert!(link_task(&company, &booking, "checkout", "a", &a, link.clone()).is_err(), "A isn't the pick");
-        assert!(link_task(&company, &booking, "checkout", "b", "old", link.clone()).is_err(), "not as picked");
-        link_task(&company, &booking, "checkout", "b", &digest, link.clone()).unwrap();
-        assert_eq!(read(&company, &booking).status(&company, &booking), Status::Picked, "the task is still to do");
-        crate::task::set_status(&project, &task, crate::task::TaskStatus::Done).unwrap();
-        assert!(task_done(&company, &link));
-        assert_eq!(read(&company, &booking).status(&company, &booking), Status::Built);
-        assert!(!task_done(&company, &TaskLink { project: "../booking".into(), ..link.clone() }));
-        pick(&company, &booking, "checkout", "b", Author::Person(crate::fox::GOD.into()), None).unwrap();
-        assert_eq!(read(&company, &booking).status(&company, &booking), Status::Picked, "a new pick has no task yet");
-
-        // A version changed after its pick doesn't get a task linked.
-        let html = booking.page("checkout").unwrap().version("b").unwrap().html_path();
-        let before = std::fs::read_to_string(&html).unwrap();
-        let picked = pick(&company, &booking, "checkout", "b", Author::Person(crate::fox::GOD.into()), None).unwrap();
-        std::fs::write(&html, "<p>Changed after the pick</p>").unwrap();
-        assert!(link_task(&company, &booking, "checkout", "b", &picked.digest, link.clone()).is_err());
-        std::fs::write(&html, before).unwrap();
 
         // Kept in the state folder, not in the company's.
         let file = file(&company, &booking).unwrap();

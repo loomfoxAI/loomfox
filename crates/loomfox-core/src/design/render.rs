@@ -197,7 +197,7 @@ pub fn too_big(width: f64, height: f64, format: Format, scale: Scale) -> Option<
     let (pw, ph) = (width * s, height * s);
     if pw > SIDE_MAX || ph > SIDE_MAX || pw * ph > PIXELS_MAX {
         return Some(format!(
-            "This version is too big for a {} at {} ({} × {} pixels). Try a smaller size, or PDF.",
+            "This frame is too big for a {} at {} ({} × {} pixels). Try a smaller size, or PDF.",
             format.label(),
             scale.label(),
             pw.round() as u64,
@@ -302,14 +302,14 @@ pub fn render_design_blocking(design: &Design, only: Option<&[(String, String)]>
             if !wanted || version.state != super::VersionState::Ready || super::version_label(&version.id).is_none() || !super::plain_id(&page.id) {
                 continue;
             }
-            let drawn = render_blocking(version, format, scale).map_err(|error| format!("Version {} of {}: {error}", version.label, page.name))?;
+            let drawn = render_blocking(version, format, scale).map_err(|error| format!("Frame {} of {}: {error}", version.label, page.name))?;
             let name = zip_path(design, &page.id, &version.id, format, scale);
             missing.extend(drawn.missing.iter().map(|file| format!("{name}: {file}")));
             entries.push((name, drawn.bytes));
         }
     }
     if entries.is_empty() {
-        return Err("Nothing to export: no version is ready yet.".into());
+        return Err("Nothing to export: no frame is ready yet.".into());
     }
     let files = entries.iter().map(|(name, _)| name.clone()).collect();
     Ok(super::transfer::ExportedDesign { zip: super::transfer::zip(&entries), files, missing })

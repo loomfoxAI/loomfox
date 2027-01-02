@@ -189,7 +189,7 @@ pub fn apply(html: &str, layer: &str, change: &Change) -> Result<String, String>
         return Err("That change can't be made by hand.".into());
     }
     let document = Document::from(html::clean(html).html.as_str());
-    let node = find(&document, layer).ok_or("That layer isn't in this version any more.")?;
+    let node = find(&document, layer).ok_or("That layer isn't in this frame any more.")?;
     if locked(&node) && *change != Change::Locked(false) {
         return Err("That layer is locked. Unlock it to change it.".into());
     }
@@ -211,20 +211,17 @@ pub fn apply(html: &str, layer: &str, change: &Change) -> Result<String, String>
     Ok(html::prepare(&document.html()).html)
 }
 
-/// Makes `change` to layer `layer` of version `version` on page `page` of design `design` and
-/// writes it, keeping who drew it, its title and when. A picked version, one still being
-/// drawn or one that failed is left as it is.
+/// Makes `change` to layer `layer` of frame `version` on page `page` of design `design` and
+/// writes it, keeping who drew it, its title and when. A frame still being drawn, or one that
+/// failed, is left as it is; the chosen frame is yours to change like any other.
 pub fn edit_layer(company: &Path, design: &str, page: &str, version: &str, layer: &str, change: &Change) -> Result<Version, String> {
     let whole = super::open(company, design).ok_or_else(|| format!("No design {design}."))?;
     let found = whole.page(page).ok_or_else(|| format!("No page {page} in {design}."))?;
-    let shown = found.version(version).ok_or_else(|| format!("No version {version} on page {page}."))?;
+    let shown = found.version(version).ok_or_else(|| format!("No frame {version} on page {page}."))?;
     match shown.state {
         VersionState::Ready => {},
         VersionState::Drawing => return Err(format!("{} is still being drawn.", shown.label)),
         VersionState::Failed => return Err(format!("{} has nothing to change.", shown.label)),
-    }
-    if super::records::try_read(company, &whole)?.picked_for(&found.id).is_some_and(|pick| pick.version == shown.id) {
-        return Err(format!("{} is picked, so it stays as it was when picked. Ask for a new version to change it.", shown.label));
     }
     let dir = super::version_dir(&found.path, &shown.id)?;
     let text = super::read_document(&dir.join("index.html")).ok_or_else(|| format!("{} has no document yet.", shown.label))?;
@@ -232,13 +229,13 @@ pub fn edit_layer(company: &Path, design: &str, page: &str, version: &str, layer
     // Marked edited by you first, as the version will be; the document is written only once the
     // mark is saved, and the mark is taken back if the document can't be.
     let digest = super::content_digest_of(&super::html::clean(&out).html, &shown.assets_dir())
-        .ok_or_else(|| format!("{} can't be changed by hand: its assets folder holds more than a saved version may, or something a save doesn't make.", shown.label))?;
+        .ok_or_else(|| format!("{} can't be changed by hand: its assets folder holds more than a saved frame may, or something a save doesn't make.", shown.label))?;
     super::records::hand_edit(company, &whole, &found.id, &shown.id, digest, || {
         #[cfg(test)]
         BEFORE_WRITE.with(|hook| hook.borrow().as_ref().map(|hook| hook()));
         // The folder is checked again right before the write, from the company folder down.
         let dir = super::checked_version_dir(company, &whole.id, &found.id, &shown.id)?;
-        crate::write_atomic(&dir.join("index.html"), out.as_bytes()).map_err(|error| format!("Couldn't write the version: {error}"))
+        crate::write_atomic(&dir.join("index.html"), out.as_bytes()).map_err(|error| format!("Couldn't write the frame: {error}"))
     })?;
     Ok(shown.clone())
 }
@@ -347,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_keeps_who_drew_it_and_never_touches_a_pick() {
+    fn an_edit_keeps_who_drew_it_and_the_chosen_frame_stays_chosen() {
         use crate::design::{Author, Draft, NewDesign, Target, VersionState, create, open, records, save_version, set_state};
         let dir = tempfile::tempdir().unwrap();
         let company = dir.path().join("co");
@@ -366,9 +363,10 @@ mod tests {
         let kept = records::read(&company, &design);
         assert!(kept.edited_by_you(&design, "page-1", "a") && !kept.edited_by_you(&design, "page-1", "b"), "marked edited by you");
         records::pick(&company, &design, "page-1", "a", Author::Person(crate::fox::GOD.into()), None).unwrap();
-        let before = std::fs::read(a.html_path()).unwrap();
-        assert!(edit_layer(&company, "x", "page-1", "a", "root", &gap).unwrap_err().contains("picked"));
-        assert_eq!(std::fs::read(a.html_path()).unwrap(), before);
+        let wider = Change::Style(vec![("gap".into(), "20px".into())]);
+        edit_layer(&company, "x", "page-1", "a", "root", &wider).unwrap();
+        let design = open(&company, "x").unwrap();
+        assert_eq!(records::read(&company, &design).chosen(&design, "page-1").map(|pick| pick.version.as_str()), Some("a"));
         set_state(&company, "x", "page-1", "b", VersionState::Drawing, None).unwrap();
         assert!(edit_layer(&company, "x", "page-1", "b", "root", &gap).unwrap_err().contains("being drawn"));
         assert!(edit_layer(&company, "x", "page-1", "z", "root", &gap).is_err());
@@ -440,7 +438,7 @@ mod tests {
         lock(&folder, 0o555);
         let failed = edit_layer(&company, "x", "page-1", "a", "root", &gap);
         lock(&folder, 0o755);
-        assert!(failed.unwrap_err().contains("Couldn't write the version"));
+        assert!(failed.unwrap_err().contains("Couldn't write the frame"));
         assert_eq!(std::fs::read(a.html_path()).unwrap(), before);
         assert_eq!(std::fs::read(&kept).unwrap(), records_before, "the records are as they were");
         assert!(records::read(&company, &design).edited_by_you(&design, "page-1", "a"), "still as your last edit left it");

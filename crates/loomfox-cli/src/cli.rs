@@ -58,8 +58,8 @@ pub enum Command {
         #[command(subcommand)]
         command: TaskCommand,
     },
-    /// Designs: pages of a product drawn as versions (A, B, C…) for a project. A version is one
-    /// HTML file with its images; the app shows them side by side.
+    /// Designs: pages of a product drawn as frames (A, B, C…) for a project. A frame is one
+    /// HTML file with its images; the app shows every frame of a page side by side.
     Design {
         #[command(subcommand)]
         command: DesignCommand,
@@ -683,7 +683,7 @@ pub enum BrowserCommand {
 pub enum DesignCommand {
     /// The company's designs, newest first.
     List,
-    /// A design: its pages, their versions and the open comments.
+    /// A design: its pages, their frames (and the one chosen) and the open comments.
     Show {
         /// The design's id.
         design: String,
@@ -720,22 +720,22 @@ pub enum DesignCommand {
         #[command(subcommand)]
         command: DesignPageCommand,
     },
-    /// Start the next version of a page (A, B, C…), shown as being drawn until you save it.
-    /// Prints the version's letter.
+    /// Start the next frame of a page (A, B, C…), next to the others, shown as being drawn until
+    /// you save it. Prints the frame's letter.
     Draw {
         /// The design's id.
         design: String,
         /// The page's id. Default: the design's only page.
         #[arg(long)]
         page: Option<String>,
-        /// What this version tries, in a few words: "Calmer, two columns".
+        /// What this frame tries, in a few words: "Calmer, two columns".
         #[arg(long)]
         title: Option<String>,
     },
-    /// Save an HTML file as a version of a page and mark it ready. The HTML is cleaned (no
+    /// Save an HTML file as a frame of a page and mark it ready. The HTML is cleaned (no
     /// scripts, no event handlers, no outside addresses) and every element gets a layer id
     /// (data-lf-id); the files in --assets are copied in as its assets/ folder. To change a
-    /// version, edit its saved file (printed here and by `design show`) and save that again, so
+    /// frame, edit its saved file (printed here and by `design show`) and save that again, so
     /// its layer ids stay.
     Save {
         /// The design's id.
@@ -746,8 +746,8 @@ pub enum DesignCommand {
         /// The HTML file.
         #[arg(long, value_name = "FILE")]
         file: PathBuf,
-        /// The version to save into (its letter, from `design draw`). Default: a new version.
-        #[arg(long, conflicts_with = "original")]
+        /// The frame to save into (its letter, from `design draw`). Default: a new frame.
+        #[arg(long = "frame", alias = "version", value_name = "FRAME", conflicts_with = "original")]
         version: Option<String>,
         /// Save it as the page's Original (what is there now, imported or copied).
         #[arg(long)]
@@ -756,19 +756,19 @@ pub enum DesignCommand {
         /// next to the file, when there is one.
         #[arg(long, value_name = "DIR")]
         assets: Option<PathBuf>,
-        /// What this version tries, in a few words. Default: the title it was drawn with.
+        /// What this frame tries, in a few words. Default: the title it was drawn with.
         #[arg(long)]
         title: Option<String>,
     },
-    /// Mark a version as being drawn again, or as failed (say why with --note).
+    /// Mark a frame as being drawn again, or as failed (say why with --note).
     Mark {
         /// The design's id.
         design: String,
         /// The page's id. Default: the design's only page.
         #[arg(long)]
         page: Option<String>,
-        /// The version's letter.
-        #[arg(long)]
+        /// The frame's letter.
+        #[arg(long = "frame", alias = "version", value_name = "FRAME")]
         version: String,
         #[arg(long, value_enum)]
         state: DesignStateArg,
@@ -776,30 +776,30 @@ pub enum DesignCommand {
         #[arg(long)]
         note: Option<String>,
     },
-    /// The layers of a version: each element's layer id, tag, text and the layer it is in.
+    /// The layers of a frame: each element's layer id, tag, text and the layer it is in.
     Layers {
         /// The design's id.
         design: String,
         /// The page's id. Default: the design's only page.
         #[arg(long)]
         page: Option<String>,
-        /// The version's letter, or original.
-        #[arg(long)]
+        /// The frame's letter, or original.
+        #[arg(long = "frame", alias = "version", value_name = "FRAME")]
         version: String,
     },
-    /// Export a version as one HTML file with its images and fonts inside it, or as a PNG, JPG,
-    /// SVG or PDF picture of it (macOS), or (without --version) every ready version of the
-    /// design, or of --page, as a zip of those files.
+    /// Export a frame as one HTML file with its images and fonts inside it, or as a PNG, JPG,
+    /// SVG or PDF picture of it (macOS), or (without --frame) every ready frame of the design,
+    /// or of --page, as a zip of those files.
     Export {
         /// The design's id.
         design: String,
-        /// The page's id. With --version, default: the design's only page.
+        /// The page's id. With --frame, default: the design's only page.
         #[arg(long)]
         page: Option<String>,
-        /// The version's letter, or original.
-        #[arg(long)]
+        /// The frame's letter, or original.
+        #[arg(long = "frame", alias = "version", value_name = "FRAME")]
         version: Option<String>,
-        /// Where to write it: a file for a version (its extension may name the format), a .zip
+        /// Where to write it: a file for a frame (its extension may name the format), a .zip
         /// for more.
         #[arg(long, value_name = "FILE")]
         out: PathBuf,
@@ -813,8 +813,8 @@ pub enum DesignCommand {
         #[arg(long)]
         force: bool,
     },
-    /// Import an HTML file, or a PNG, JPEG, GIF, WebP or SVG image, as a new version of a page,
-    /// marked imported. It is cleaned exactly like a saved version; images and fonts inside it
+    /// Import an HTML file, or a PNG, JPEG, GIF, WebP or SVG image, as a new frame of a page,
+    /// marked imported. It is cleaned exactly like a saved frame; images and fonts inside it
     /// as data: addresses become files of its assets/ folder.
     Import {
         /// The design's id.
@@ -836,7 +836,7 @@ pub enum DesignCommand {
 #[derive(Subcommand, Debug)]
 pub enum DesignCommentCommand {
     /// Reply in a comment's thread, as your bot (only from a bot's own session). Comments,
-    /// resolving them and picking a version are the app's.
+    /// resolving them and choosing a frame are the app's.
     Reply {
         /// The design's id.
         design: String,

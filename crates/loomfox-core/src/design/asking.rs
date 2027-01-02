@@ -105,19 +105,40 @@ pub fn state(company: &Company, design: &Design, ask: &Ask, now: u64) -> State {
     if let Some(started) = crate::dispatch::get(company, run).and_then(|found| crate::time::parse_rfc3339(&found.started)) {
         newest = newest.max(started);
     }
-    let over = match crate::dispatch::get(company, run) {
-        None => true,
-        Some(found) if found.ended.is_some() => true,
-        Some(found) => message.is_some_and(|message| {
-            crate::turn::read(&company.path, run).is_some_and(|turn| turn.message.as_deref().is_some_and(|given| crate::turn::covers(given, message)) && turn.over(&found.session_file))
-        }),
-    };
-    if over {
+    if !run_on(company, run, message) {
         stopped(Stop::Ended)
     } else if now.saturating_sub(newest) > QUIET_SECS {
         stopped(Stop::Quiet)
     } else {
         State::Drawing { done, wanted }
+    }
+}
+
+/// Whether bot run `run` is still on your message `message` (its key in the DM): the run is
+/// there and hasn't ended, and its turn on that message isn't over. The same run and turn
+/// records the chat's Working line reads.
+pub fn run_on(company: &Company, run: u32, message: Option<&str>) -> bool {
+    match crate::dispatch::get(company, run) {
+        None => false,
+        Some(found) if found.ended.is_some() => false,
+        Some(found) => !message.is_some_and(|message| {
+            crate::turn::read(&company.path, run).is_some_and(|turn| turn.message.as_deref().is_some_and(|given| crate::turn::covers(given, message)) && turn.over(&found.session_file))
+        }),
+    }
+}
+
+/// Whether a comment or reply of yours sent to a bot as `sent`, at `at` (seconds since the
+/// epoch), still has that bot on it at `now`: being sent, or its run still on your message.
+/// Waiting for your OK isn't being on it. A run that never says its turn ended reads as done
+/// after [`QUIET_SECS`], so nothing shown from this waits forever.
+pub fn delivery_live(company: &Company, sent: Option<&Sent>, at: u64, now: u64) -> bool {
+    match sent {
+        None => now.saturating_sub(at) <= SENDING_SECS,
+        Some(Sent::Run { run, message }) => {
+            let started = crate::dispatch::get(company, *run).and_then(|found| crate::time::parse_rfc3339(&found.started)).unwrap_or(at);
+            run_on(company, *run, message.as_deref()) && now.saturating_sub(at.max(started)) <= QUIET_SECS
+        },
+        Some(Sent::Held { .. } | Sent::Failed { .. }) => false,
     }
 }
 
@@ -194,7 +215,7 @@ mod tests {
         let asked = records::ask(&company.path, &made, about(&layer)).unwrap();
         assert_eq!((asked.count, asked.based_on.as_ref().map(|from| from.version.as_str())), (1, Some("a")));
         let message = design::ask_message(&made, &asked);
-        assert!(message.contains(&format!("data-lf-id=\"{layer}\"")) && message.contains("loomfox design draw") && !message.contains("--version a "), "{message}");
+        assert!(message.contains(&format!("data-lf-id=\"{layer}\"")) && message.contains("loomfox design draw") && !message.contains("--frame a "), "{message}");
         let run = run(&company, "t#1");
         records::sent(&company.path, &made, &asked.id, Sent::Run { run: run.n, message: Some("t#1".into()) }).unwrap();
         assert_eq!(state_now(&company, &made.id), State::Drawing { done: 0, wanted: 1 });
@@ -262,6 +283,27 @@ mod tests {
         assert_eq!(state_now(&company, &made.id), State::Stopped { done: 0, wanted: 1, why: Stop::Ended });
     }
 
+    /// A comment sent to a bot is being worked on while it is being sent and while the run that
+    /// has it is on your message; not once that run ends, nor while it waits for your OK, nor
+    /// after going quiet.
+    #[test]
+    fn a_comment_is_live_only_while_its_run_is_on_it() {
+        let (_dir, company, _made) = company();
+        let now = crate::time::now_secs();
+        assert!(delivery_live(&company, None, now, now), "being sent");
+        assert!(!delivery_live(&company, None, now, now + SENDING_SECS + 1), "never sent");
+        assert!(!delivery_live(&company, Some(&Sent::Held { message: None }), now, now));
+        assert!(!delivery_live(&company, Some(&Sent::Failed { why: "x".into() }), now, now));
+        let mut run = run(&company, "t#1");
+        let sent = Sent::Run { run: run.n, message: Some("t#1".into()) };
+        assert!(delivery_live(&company, Some(&sent), now, now));
+        assert!(!delivery_live(&company, Some(&sent), now, now + QUIET_SECS + 5), "gone quiet");
+        run.ended = Some(crate::time::now());
+        crate::dispatch::save(&run).unwrap();
+        assert!(!delivery_live(&company, Some(&sent), now, now), "its run ended");
+        assert!(!delivery_live(&company, Some(&Sent::Run { run: 99, message: None }), now, now), "no such run");
+    }
+
     /// A run that never says its turn ended still stops: quiet for long enough.
     #[test]
     fn a_quiet_ask_stops() {
@@ -318,8 +360,8 @@ mod tests {
         let asked = ask(&company, &made, 3);
         let text = design::ask_message(&made, &asked);
         assert!(text.starts_with("A pricing page\n\n"), "{text}");
-        assert!(text.contains("design untitled-design, page prices, 3 new versions"), "{text}");
-        assert!(text.contains("loomfox design save untitled-design --page prices --version V --file FILE"), "{text}");
+        assert!(text.contains("design untitled-design, page prices, 3 new frames"), "{text}");
+        assert!(text.contains("loomfox design save untitled-design --page prices --frame F --file FILE"), "{text}");
         assert!(text.contains("loomfox design rename untitled-design"), "{text}");
         let named = design::rename(&company.path, &made.id, "Studio pricing").unwrap();
         assert_eq!((named.id.as_str(), named.name.as_str()), ("untitled-design", "Studio pricing"));
