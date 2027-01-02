@@ -455,6 +455,7 @@ pub const CLAUDE: Caps = Caps {
         ("memory", "Edit its memory files"),
         ("hooks", "Show its hooks"),
         ("plugin", "Manage plugins and marketplaces"),
+        ("reload-plugins", "Load plugins you just installed"),
         ("agents", "Show how to manage its subagents"),
         ("skills", "List its skills"),
         ("notifications", "List its notices, such as an MCP sign-in needed"),
@@ -676,6 +677,7 @@ mod tests {
         assert!(command(&CODEX, "mcp").is_some() && command(&CODEX, "status").is_some());
         assert!(["plugin", "agents", "skills"].iter().all(|name| command(&CLAUDE, name).is_some()), "plugins, subagents and skills");
         assert!(command(&CODEX, "plugins").is_some() && command(&CODEX, "skills").is_some() && command(&CODEX, "plugin").is_none());
+        assert!(command(&CLAUDE, "reload-plugins").is_some() && command(&CODEX, "reload-plugins").is_none(), "what /plugin install asks for next");
         for (caps, gone) in [(&CLAUDE, ["exit", "clear", "resume"]), (&CODEX, ["quit", "new", "resume"])] {
             assert!(gone.iter().all(|name| command(caps, name).is_none()), "nothing that ends or swaps the session");
         }
