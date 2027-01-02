@@ -899,7 +899,7 @@ fn waiting_for_your_ok_shows_once_and_goes_when_allowed(cx: &mut TestAppContext)
     let (shell, cx) = open_big(cx, root);
     shell.update_in(cx, |shell, _, cx| shell.open_design("booking-form".into(), cx));
     cx.run_until_parked();
-    for text in ["First ask", "Second ask", "Third ask"] {
+    for text in ["@Fern @Reed first ask", "@Fern @Reed second ask", "@Fern @Reed third ask"] {
         shell.update_in(cx, |shell, window, cx| {
             shell.dsc_compose(text, window, cx);
             shell.dsc_send(window, cx);
@@ -918,14 +918,14 @@ fn waiting_for_your_ok_shows_once_and_goes_when_allowed(cx: &mut TestAppContext)
     let before = lines(&shell, cx);
     assert_eq!(
         before,
-        ["Third ask: Fern is waiting for your OK on its folder. Allow it in Needs you.", "Third ask: Reed is waiting for your OK on its folder. Allow it in Needs you."],
+        ["@Fern @Reed third ask: Fern is waiting for your OK on its folder. Allow it in Needs you.", "@Fern @Reed third ask: Reed is waiting for your OK on its folder. Allow it in Needs you."],
         "once each, under the newest"
     );
     let reed = loomfox_core::workflow_chat::held_by(&company, "reed", &loomfox_core::approval::list(&company)).unwrap().clone();
     loomfox_core::approval::folder_allowed(&company, Some("reed"), &reed.access.unwrap().target).unwrap();
     shell.update_in(cx, |shell, _, cx| shell.reload(cx));
     cx.run_until_parked();
-    assert_eq!(lines(&shell, cx), ["Third ask: Fern is waiting for your OK on its folder. Allow it in Needs you."], "Reed allowed: its line goes");
+    assert_eq!(lines(&shell, cx), ["@Fern @Reed third ask: Fern is waiting for your OK on its folder. Allow it in Needs you."], "Reed allowed: its line goes");
     // Fern covered by a grant given since, elsewhere (Settings): its request no longer shows
     // anywhere, nor the line.
     let dm = loomfox_core::workflow_chat::dir(&company, "fern");
@@ -2072,7 +2072,7 @@ fn files_go_with_comments_and_replies(cx: &mut TestAppContext) {
     assert_eq!((now.len(), now.contains(&brief)), (3, false));
 
     shell.update_in(cx, |shell, window, cx| {
-        shell.dsc_compose("See the sketch", window, cx);
+        shell.dsc_compose("@Fern see the sketch", window, cx);
         shell.dsc_send(window, cx);
     });
     cx.run_until_parked();
@@ -2086,7 +2086,7 @@ fn files_go_with_comments_and_replies(cx: &mut TestAppContext) {
     }
     assert!(!message.contains("brief.pdf"));
     let found = design::open(&company, "booking-form").unwrap();
-    let comment = records::read(&company, &found).comments.into_iter().find(|comment| comment.text == "See the sketch").unwrap();
+    let comment = records::read(&company, &found).comments.into_iter().find(|comment| comment.text == "@Fern see the sketch").unwrap();
     assert_eq!(comment.files.len(), 3, "kept with the comment: {:?}", comment.files);
     let shown_files: &'static str = Box::leak(format!("ds-files-{}", comment.id).into_boxed_str());
     assert!(shown(cx, shown_files), "the thread shows them");

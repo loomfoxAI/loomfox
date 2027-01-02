@@ -735,6 +735,7 @@ impl Shell {
         match which {
             MentionBox::Comment => &mut self.ds.comment.input.files,
             MentionBox::Reply => &mut self.ds.comment.reply_files,
+            MentionBox::Ask => &mut self.ds.ask.input.files,
         }
     }
 
