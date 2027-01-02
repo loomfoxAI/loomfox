@@ -218,6 +218,50 @@ pub struct Message<'a> {
     pub about: Option<String>,
 }
 
+/// Who a message's `to` names, in words: a bot's name for `worker:theo` or a run of that bot
+/// (`dispatch:5`), "everyone" for `@company`, "you" for you; else as written.
+pub fn to_words(company: &Company, to: &str) -> String {
+    let to = to.trim();
+    let name = |id: &str| company.foxes().into_iter().find(|fox| fox.id == id).map(|fox| fox.name);
+    if to == "@company" {
+        return "everyone".into();
+    }
+    if to == "you" || to == crate::fox::GOD {
+        return "you".into();
+    }
+    if let Some(id) = to.strip_prefix("worker:") {
+        return name(id).unwrap_or_else(|| id.to_string());
+    }
+    if let Some(n) = to.strip_prefix("dispatch:").and_then(|n| n.parse::<u32>().ok()) {
+        return crate::dispatch::get(company, n).and_then(|run| run.worker).and_then(|id| name(&id)).unwrap_or_else(|| format!("run #{n}"));
+    }
+    to.strip_prefix('@').and_then(name).unwrap_or_else(|| to.to_string())
+}
+
+/// A message's subject as people read it: a design named by its id (`design-2`) by its name.
+pub fn plain_subject(company: &Company, subject: &str) -> String {
+    let mut designs = crate::design::list(&company.path);
+    // Longest id first, so `design-2` never takes part of `design-22`.
+    designs.sort_by_key(|design| std::cmp::Reverse(design.id.len()));
+    let mut out = subject.to_string();
+    for design in designs.iter().filter(|design| !design.name.is_empty()) {
+        let mut at = 0;
+        while let Some(found) = out[at..].find(&design.id) {
+            let start = at + found;
+            let end = start + design.id.len();
+            let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '-' || c == '_');
+            if word(out[..start].chars().next_back()) || word(out[end..].chars().next()) {
+                at = end;
+                continue;
+            }
+            let name = format!("“{}”", design.name);
+            out.replace_range(start..end, &name);
+            at = start + name.len();
+        }
+    }
+    out
+}
+
 pub fn send(company: &Company, sender: &Sender, message: Message, live: Live) -> Result<Sent, String> {
     send_to(company, sender, message, live, None, None)
 }
@@ -238,11 +282,12 @@ fn send_to(company: &Company, sender: &Sender, message: Message, live: Live, fre
     if let Some(why) = needs_approval(company, sender, message.to.trim(), &boxes, free) {
         let everyone = message.to.trim() == "@company";
         let who = if everyone { "everyone".to_string() } else { message.to.trim().to_string() };
+        let who = if everyone { who } else { to_words(company, &who) };
         let approval = crate::approval::create(
             &company.path,
             &crate::approval::NewApproval {
                 kind: crate::approval::Kind::Decision,
-                title: format!("Message {who}: {}", if message.subject.is_empty() { "(no subject)" } else { &message.subject }),
+                title: format!("Message {who}: {}", if message.subject.is_empty() { "(no subject)".to_string() } else { plain_subject(company, &message.subject) }),
                 summary: why,
                 on_approval: if everyone {
                     "The message goes to every running session.".into()
@@ -676,6 +721,34 @@ mod tests {
         assert_eq!(answered.sent, Some(2));
         let released = mail::waiting(&company.path, &Mailbox::Dispatch(3));
         assert_eq!(released.iter().filter(|mail| mail.to == "@project:p" && mail.from == "dispatch:1").count(), 1);
+    }
+
+    /// A held message's title names who it goes to and what about in words, never handles or
+    /// ids: `worker:fern` is Fern, a run of hers is Fern, a design is its name.
+    #[test]
+    fn a_held_message_says_who_and_what_in_words() {
+        let (_dir, company) = company();
+        let fern = saved(&company, 2, "fern", Some(1));
+        assert_eq!(to_words(&company, "worker:fern"), "FERN");
+        assert_eq!(to_words(&company, &format!("dispatch:{}", fern.n)), "FERN");
+        assert_eq!(to_words(&company, "dispatch:99"), "run #99");
+        assert_eq!(to_words(&company, "@company"), "everyone");
+        assert_eq!(to_words(&company, "GOD"), "you");
+        crate::design::create(&company.path, crate::design::NewDesign { name: "Sign up".into(), project: "p".into(), created_from: None, first_page: None }).unwrap();
+        let id = crate::design::list(&company.path)[0].id.clone();
+        assert_eq!(plain_subject(&company, &format!("{id}: yours stands")), "“Sign up”: yours stands");
+        assert_eq!(plain_subject(&company, &format!("{id}-old and {id}x")), format!("{id}-old and {id}x"), "only the whole id");
+        let sam = saved(&company, 1, "sam", Some(1));
+        create_fox(&company.path, &NewFox { id: "theo".into(), name: "Theo".into(), reports_to: GOD.into(), ..NewFox::default() }).unwrap();
+        let company = Company::open(&company.path).unwrap();
+        let theo = saved(&company, 3, "theo", Some(2));
+        let live = vec![sam.session_file.clone(), fern.session_file.clone(), theo.session_file.clone()];
+        // Theo's run works for another goal, and Theo isn't up Sam's line: held for your OK.
+        let mut message = note("dispatch:3", "hi");
+        message.subject = format!("{id}: yours stands");
+        assert!(matches!(send(&company, &Sender::Run(Box::new(sam)), message, &live).unwrap(), Sent::Approval(_)));
+        let held = crate::approval::list(&company.path).into_iter().next().unwrap();
+        assert_eq!(held.title, "Message Theo: “Sign up”: yours stands");
     }
 
     #[test]

@@ -3747,6 +3747,27 @@ pub(in crate::shell) fn probed_shrink(name: impl Into<String>, element: impl Int
         .into_any_element()
 }
 
+/// [`probed`] for an element that fills the rest of a column: the wrapper grows with the room
+/// left (a plain probe's wrapper is only as tall as what it holds, so a view that sizes itself to
+/// its box, like the design canvas, came out 0 high).
+pub(in crate::shell) fn probed_fill(name: impl Into<String>, element: impl IntoElement) -> AnyElement {
+    let name = name.into();
+    let selector = name.clone();
+    div()
+        .debug_selector(move || selector)
+        .flex()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .on_children_prepainted(move |bounds, _, _| {
+            if let Some(bounds) = bounds.first() {
+                crate::probe::record(name.clone(), *bounds);
+            }
+        })
+        .child(element)
+        .into_any_element()
+}
+
 /// Each step's illustration and its size, none used twice. The name step and the path step
 /// have none (the path cards carry their own), nor the skill shown on its own.
 fn step_art(kind: usize) -> Option<(Art, f32, f32)> {

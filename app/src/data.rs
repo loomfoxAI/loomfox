@@ -894,7 +894,7 @@ pub fn globes(root: Option<&std::path::Path>) -> Vec<GlobeView> {
                 .sum();
             let waiting = companies
                 .iter()
-                .map(|company| approval::list(&company.path).iter().filter(|item| item.needs_you(now)).count())
+                .map(|company| approval::list(&company.path).iter().filter(|item| item.needs_you(now) && !approval::covered(company, item)).count())
                 .sum();
             GlobeView {
                 name: globe.name(),
@@ -1444,7 +1444,11 @@ fn home(
         spend_months: usage::months(company),
         budget: usage::budget_settings(&company.join("company.toml")),
         // A bot's command request shows what its hook recorded, not what the company folder says.
-        approvals: approval::list(company).into_iter().rev().map(|item| approval::command::shown(company, item)).collect(),
+        // A folder request a wider grant covers since asks for nothing: it isn't shown.
+        approvals: {
+            let open = loomfox_core::Company::open(company);
+            approval::list(company).into_iter().rev().filter(|item| !open.as_ref().is_some_and(|open| approval::covered(open, item))).map(|item| approval::command::shown(company, item)).collect()
+        },
         spend_by_fox,
         spend_by_project: usage::spend_by_project(company, &month),
         spend_by_task: usage::spend_by_task(company),

@@ -440,7 +440,7 @@ impl Shell {
         );
         // Above the Code status bar there.
         let lift = if self.mode == crate::shell::CODE_MODE { 44.0 } else { 20.0 };
-        let row = div().absolute().right(px(20.0)).bottom(px(lift)).w(px(412.0)).child(card);
+        let row = div().absolute().right(px(20.0)).bottom(px(lift)).w(px(412.0)).child(card).child(crate::shell::organisms::design_canvas::covering(self.ds.canvas.clone()));
         Some(gpui::deferred(row).with_priority(3).into_any_element())
     }
 

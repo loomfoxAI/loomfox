@@ -269,7 +269,7 @@ impl Shell {
         );
         // Beside the company rail and above the Code status bar; notification toasts are at the right.
         let lift = 16.0 + if self.mode == CODE_MODE { 28.0 } else { 0.0 };
-        let row = div().absolute().left(px(64.0)).bottom(px(lift)).w(px(236.0)).child(card);
+        let row = div().absolute().left(px(64.0)).bottom(px(lift)).w(px(236.0)).child(card).child(crate::shell::organisms::design_canvas::covering(self.ds.canvas.clone()));
         Some(gpui::deferred(row).with_priority(3).into_any_element())
     }
 

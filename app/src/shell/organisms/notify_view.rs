@@ -1074,7 +1074,13 @@ impl Shell {
             return None;
         }
         let list = motion_stack(&format!("notify-toasts-{}", self.notify.toast_era), cards, 10.0, cx);
-        let stack = div().absolute().right(px(20.0)).bottom(px(if code_footer { 44.0 } else { 20.0 })).w(px(380.0)).child(list);
+        let stack = div()
+            .absolute()
+            .right(px(20.0))
+            .bottom(px(if code_footer { 44.0 } else { 20.0 }))
+            .w(px(380.0))
+            .child(list)
+            .child(crate::shell::organisms::design_canvas::covering(self.ds.canvas.clone()));
         Some(deferred(stack).with_priority(3).into_any_element())
     }
 

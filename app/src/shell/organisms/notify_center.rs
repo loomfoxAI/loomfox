@@ -369,10 +369,20 @@ impl Shell {
                             Some(ask) => t!("notify.needs_ok_many", place = ask.place).into_owned(),
                             None => approval.title.clone(),
                         },
+                        // A bot's message held for your OK: who to, about what, in words.
+                        Kind::Decision if approval.mail.is_some() => {
+                            let mail = approval.mail.as_ref().expect("checked");
+                            let open = loomfox_core::Company::open(&company.path);
+                            let to = open.as_ref().map_or_else(|| mail.to.clone(), |open| loomfox_core::orchestrate::to_words(open, &mail.to));
+                            let subject = open.as_ref().map_or_else(|| mail.subject.clone(), |open| loomfox_core::orchestrate::plain_subject(open, &mail.subject));
+                            if subject.trim().is_empty() { t!("notify.asks_to_message", to = to).into_owned() } else { t!("notify.asks_to_message_about", to = to, subject = subject).into_owned() }
+                        },
                         Kind::Budget | Kind::Decision => t!("notify.needs_decision", title = approval.title).into_owned(),
                     };
-                    // Answered what you asked: the same item, with the answer.
+                    // Answered what you asked: the same item, with the answer; a held message,
+                    // what it says.
                     let answer = approval.questions.iter().rev().find_map(|asked| asked.answer.as_deref()).map(quoted);
+                    let said = approval.mail.as_ref().filter(|_| approval.kind == Kind::Decision && answer.is_none()).map(|mail| quoted(&mail.body));
                     if answer.is_some() {
                         text = t!("notify.answered_on", title = approval.title).into_owned();
                     }
@@ -410,7 +420,7 @@ impl Shell {
                     if let Some(reaches) = crate::shell::templates::companies::always_reaches(approval, false) {
                         place.push(reaches);
                     }
-                    Item { text, quote: answer, place, task_id, task, at, actions, access: approval.kind == Kind::Access, ..base }
+                    Item { text, quote: answer.or(said), place, task_id, task, at, actions, access: approval.kind == Kind::Access, ..base }
                 },
                 Need::Question(run) => {
                     if failure(&run.state) {

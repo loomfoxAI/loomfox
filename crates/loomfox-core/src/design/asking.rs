@@ -85,7 +85,8 @@ pub fn state(company: &Company, design: &Design, ask: &Ask, now: u64) -> State {
         Some(Sent::Failed { why }) => return State::NotStarted(why.clone()),
         Some(Sent::Run { run, message }) => (*run, message.as_deref()),
         Some(Sent::Held { message }) => {
-            let items = crate::approval::list(&company.path);
+            // A request a wider grant covers since waits on nothing.
+            let items: Vec<_> = crate::approval::list(&company.path).into_iter().filter(|item| !crate::approval::covered(company, item)).collect();
             match crate::workflow_chat::held_by(&company.path, &ask.bot, &items) {
                 Some(item) if item.status == crate::approval::Status::Declined => return stopped(Stop::SetAside),
                 Some(_) => return State::Held,

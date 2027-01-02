@@ -46,6 +46,7 @@ svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-l
 .sheet{width:360px;min-height:220px;overflow:hidden;border-radius:6px;box-sizing:border-box;padding:20px;display:flex;flex-direction:column;gap:12px}
 .sheet.wait{border:1px dashed #3A3A3D;background:#161618}
 .sheet.note{background:var(--paper);color:#6F6E72;font:400 13px/19px Inter,sans-serif}
+.sheet.empty{min-height:480px;background:#FFFFFF;color:#9A999E;font:400 13px/19px Inter,sans-serif;justify-content:center;align-items:center;text-align:center;padding:32px}
 .bar{height:10px;border-radius:4px;background:#232326}
 .bar{flex:none}.bar.big{height:16px}.bar.block{flex:1 1 auto;min-height:24px;height:auto;border-radius:6px}.bar.cta{height:24px}
 .progress{height:3px;border-radius:2px;background:#232326;margin-top:6px;overflow:hidden}
@@ -96,6 +97,8 @@ svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-l
 .who-b:disabled{cursor:default}
 .who-b:focus-visible{outline:2px solid var(--accent-soft);outline-offset:2px}
 .pop.bots{top:auto;bottom:38px;left:-1px;max-height:220px;overflow:auto}
+/* The @ list opens under the box, clear of the layer's toolbar above it. */
+.pop.bots[data-mention]{top:38px;bottom:auto;min-width:200px}
 .pop.bots button{display:flex;align-items:center;gap:8px}
 .send{width:22px;height:22px;border-radius:6px;border:0;background:#2a2a2e;color:var(--soft);font-size:12px;flex:none;display:grid;place-items:center;padding:0}
 .send:hover{background:#3a3a3e;color:#fff}

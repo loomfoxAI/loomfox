@@ -165,6 +165,24 @@ impl Shell {
                 waiting += 1;
             }
         }
+        // A page with nothing on it yet: one blank frame named after it, as a new Figma page has.
+        if frames.is_empty() {
+            frames.push(Frame {
+                id: "empty".into(),
+                name: page.name.clone(),
+                short: page.name.chars().next().map(String::from).unwrap_or_default(),
+                who: None,
+                who_tip: None,
+                face: None,
+                tag: None,
+                state: FrameState::Empty,
+                note: Some(t!("ds.page_empty").to_string()),
+                src: None,
+                bot: None,
+                refusal: None,
+                tokens: Vec::new(),
+            });
+        }
         // The bots a prompt may go to, each with their picture.
         let bots = prompt::hired(company)
             .into_iter()
@@ -230,10 +248,10 @@ impl Shell {
         Some((company, view, page))
     }
 
-    /// Whether the canvas is on screen: a design is shown and its shown page has versions, or an
-    /// ask is still to bring some.
+    /// Whether the canvas is on screen: a design is shown with a page (one with no versions yet
+    /// shows a blank frame for it).
     pub(in crate::shell) fn ds_canvas_wanted(&self, cx: &App) -> bool {
-        self.ds_on_canvas(cx).is_some_and(|(_, view, page)| super::canvas_wanted(view, page))
+        self.ds_on_canvas(cx).is_some()
     }
 
     /// Whether `scene` is the one shown.
@@ -287,7 +305,7 @@ impl Shell {
             Ok(comment) => {
                 let message = design::comment_message(&made, &comment, None);
                 let bots = comment.to.iter().map(|delivery| delivery.bot.clone()).collect();
-                self.send_comment(path, made, comment.id.clone(), message, bots, cx);
+                self.send_comment(path, made, comment.id.clone(), message, bots, Vec::new(), cx);
                 self.ds_toast(&t!("ds.comment_posted", who = who), cx);
             },
             Err(why) => self.ds_toast(&why, cx),

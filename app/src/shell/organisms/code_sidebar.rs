@@ -531,6 +531,7 @@ impl Shell {
         list.push(self.discard_dialog(theme, cx));
         list.push(self.rename_tab_dialog(cx));
         list.push(self.answer_dialog(theme, cx));
+        list.push(self.set_aside_dialog(cx));
         list.push(self.command_dialog(theme, cx));
         list.push(self.command_confirm_dialog(theme, cx));
         list.push(self.remove_project_dialog(theme, cx));

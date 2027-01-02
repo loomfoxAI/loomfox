@@ -1301,6 +1301,29 @@ pub fn is_open_folder_ask(item: &Approval) -> bool {
         && item.access.as_ref().is_some_and(|ask| ask.kind == AccessKind::FolderTrust)
 }
 
+/// Whether open folder request `item` asks for nothing any more: each bot waiting on it may
+/// already work there, by a grant you gave since on another request or in Settings (every bot,
+/// this bot's channel folders, this folder, or for a project run the project).
+pub fn covered(company: &crate::Company, item: &Approval) -> bool {
+    is_open_folder_ask(item)
+        && item.access.as_ref().is_some_and(|ask| match &ask.project {
+            Some(project) => company.foxes().iter().any(|fox| fox.id == ask.fox && fox.trust_projects.contains(project)),
+            None => ask.waiters().iter().all(|waiter| crate::folder_trust::granted(company, &waiter.fox, Path::new(&ask.target))),
+        })
+}
+
+/// Whether `item` is a folder request you set aside (Not now, or declined): a wider grant
+/// covers it only once you say so.
+pub fn set_aside(item: &Approval) -> bool {
+    matches!(item.status, Status::Declined | Status::Snoozed)
+}
+
+/// The folder requests of the company's channels you set aside that its grants now cover
+/// ([`covered`]): what Allow asks about before it answers them too.
+pub fn set_aside_covered(company: &crate::Company) -> Vec<Approval> {
+    list(&company.path).into_iter().filter(|item| set_aside(item) && item.access.as_ref().is_some_and(|ask| ask.project.is_none()) && covered(company, item)).collect()
+}
+
 fn open_folder_ask(company: &Path, fox: &str, project: Option<&str>, path: &str) -> Option<Approval> {
     list(company).into_iter().filter(is_open_folder_ask).find(|item| {
         item.access.as_ref().is_some_and(|ask| match (project, ask.project.as_deref()) {

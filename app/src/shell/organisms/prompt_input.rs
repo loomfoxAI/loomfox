@@ -193,6 +193,7 @@ pub(in crate::shell) fn prompt_input(
             "dm" => "dm-send",
             "ds" => "ds-send",
             "dsc" => "dsc-send",
+            "ds-reply" => "ds-reply-send",
             _ => "wf-describe-send",
         },
         can_send,

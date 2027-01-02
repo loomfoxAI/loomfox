@@ -718,6 +718,9 @@ impl Shell {
             .min_h_0()
             .flex()
             .flex_col()
+            // A click here is outside the canvas (its clicks never reach the app): the keyboard
+            // comes back from it, so a text box takes typing and Korean input.
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.ds.canvas.read(cx).release_keys()))
             .child(header)
             .children(self.ds_transfer_note(view, theme))
             .children(records_error)
@@ -735,8 +738,8 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .bg(hex(FIELD))
-                            .child(self.design_versions(company, view, page, beside, cx))
-                            .when(live, |this| this.child(div().flex_none().flex().justify_center().px(px(24.0)).pb(px(18.0)).child(div().w_full().max_w(px(680.0)).child(self.design_ask_box(company, Some(view), page, theme, cx))))),
+                            // No prompt under the canvas: you ask bots in the Comments panel.
+                            .child(self.design_versions(company, view, page, beside, cx)),
                     )
                     .when(live && !self.ds.props_open, |this| this.child(self.design_side(company, view, page, theme, cx))),
             )
@@ -856,12 +859,6 @@ impl Shell {
                     .children(retry.then(|| prompt::retry_button(view.design.id.clone(), ask.id.clone(), cx))),
             ))
         });
-        if !canvas_wanted(view, page) {
-            return area
-                .children(note)
-                .child(probed("ds-page-empty", div().p(px(24.0)).max_w(px(460.0)).text_size(px(14.0)).line_height(px(22.0)).text_color(hex(MUTED)).child(t!("ds.page_empty").to_string())))
-                .into_any_element();
-        }
         // A pick whose version changed since: said, with Use to pick it again as it is now.
         let changed = view.stale.get(&page.id).and_then(|id| page.version(id)).map(|version| {
             probed("ds-pick-changed", div().px(px(24.0)).pt(px(18.0)).text_size(px(13.5)).text_color(hex(ORANGE)).child(t!("ds.picked_changed", version = version.label.clone()).to_string()))
@@ -878,7 +875,7 @@ impl Shell {
         }
         let (scene, sources) = self.design_scene(company, view, page);
         self.ds.canvas.update(cx, |canvas, cx| canvas.set_scene(scene, sources, cx));
-        area.child(probed("ds-canvas", div().flex_1().min_h_0().w_full().child(self.ds.canvas.clone()))).into_any_element()
+        area.child(crate::shell::pages::onboarding::probed_fill("ds-canvas", div().flex_1().min_h_0().w_full().child(self.ds.canvas.clone()))).into_any_element()
     }
 
     /// Brings Design tab `tab` to the front of the selected row's panes, its pane focused.
@@ -987,11 +984,6 @@ pub(in crate::shell) fn page_line(company: &CompanyView, view: &DesignView, page
         _ if page.versions.is_empty() => t!("ds.no_versions").into(),
         _ => crate::i18n::count(page.versions.len(), "ds.versions"),
     }
-}
-
-/// Whether `page` shows the canvas: it has versions, or an ask is still to bring some.
-fn canvas_wanted(view: &DesignView, page: &design::Page) -> bool {
-    !page.versions.is_empty() || view.live_on(&page.id).next().is_some()
 }
 
 /// Whether `version` on `page` was left drawing: no ask going is drawing it, and an ask that
